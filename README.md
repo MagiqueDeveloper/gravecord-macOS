@@ -190,7 +190,7 @@ analytics service, so there is nothing of yours that we receive, keep or could s
 | User-configured servers (AudioBookShelf, Jellyfin, Plex, Navidrome, tosu), `api.stats.fm`, `gensokyoradio.net`, `ws.audioscrobbler.com` | RichPresence plugin, to poll active media and presence status | No, plugin only |
 | `cdn.jsdelivr.net` or configured `customTheme` URL | ShikiCodeblocks plugin, to download VS Code code block themes | No, plugin only |
 | `store.line.me`, sticker CDNs | MoreStickers plugin, to import LINE packs and download sticker files | No, plugin only |
-| `lyrica.thororen.com`, `translate.googleapis.com`, local Tidal WebSocket | MusicControls plugin, for synced lyrics, translations, and TidaLuna controls | No, plugin only |
+| `lyrica.thororen.com`, `clients5.google.com`, local Tidal WebSocket | MusicControls plugin, for synced lyrics, translations, and TidaLuna controls | No, plugin only |
 | `st.ayaka.one`, `raw.githubusercontent.com` | SekaiStickers plugin | No, plugin only |
 | `dc.songspotlight.nexpid.xyz`, music preview APIs | SongSpotlight plugin (sign-in on request; public profile preview lookups) | No, plugin only |
 | User-chosen file host (Zipline, S3, WebDAV, Nest, E-Z Host, Gofile, Catbox, Litterbox, PixelDrain, PixelVault, custom/ShareX) and `discord.nfp.is` | FileUpload plugin, when uploading files outside Discord | No, plugin only |
@@ -207,6 +207,22 @@ analytics service, so there is nothing of yours that we receive, keep or could s
   `0.1.0 (1a2b3c4) (x64)`, and every `panic.log` entry names it. `cargo xtask package` refuses to make a release from
   a working tree with changes or from a commit that is on neither `integration` nor `main`, and prints the commit,
   which the release notes give. The stamp says which source a release claims; it does not prove it.
+- **Builds made on GitHub:** the [build workflow](.github/workflows/build.yml) builds the Windows and Linux packages on
+  GitHub's servers from a commit on `main`. Its runs, with their logs and files, are under
+  [Actions](https://github.com/LoreanXavier/gravecord/actions/workflows/build.yml). You need a GitHub account to
+  download the files, and GitHub deletes them after 90 days. GitHub signs a record of which commit and workflow each
+  file came from. The [GitHub CLI](https://cli.github.com) checks that record. This command fails unless the workflow
+  made the file from the commit you name (its full hash, shown on the run's page):
+
+  ```bash
+  gh attestation verify gravecord-setup.exe --repo LoreanXavier/gravecord \
+    --signer-workflow LoreanXavier/gravecord/.github/workflows/build.yml --source-digest <commit>
+  ```
+
+  These files are for checking and testing. They are not signed with the release key, so no installed copy takes one
+  as an update. If you install one, it still looks for updates in the official releases and takes the next newer one.
+  The check says nothing about the files on the Releases page: those come from the maintainer's PC, and a build of the
+  same commit on GitHub does not have the same bytes.
 - **How to be sure:** [build it from source](#building-from-source) yourself, from the commit a release names.
 
 ## Built-in plugins
@@ -235,7 +251,7 @@ contributed to the two projects:
 - [Equicord](https://github.com/Equicord/Equicord): Copyright (c) Equicord contributors (a fork of Vencord),
   GPL-3.0-or-later.
 
-**Coverage:** 328 plugins are ported. 17 more are things gravecord-macOS already does without a plugin, and 1 is
+**Coverage:** 328 plugins are ported, and PasscodeLock is one of gravecord-macOS's own. 17 more are things gravecord-macOS already does without a plugin, and 1 is
 planned and not listed here. [PLUGINS.md](PLUGINS.md) has the full status table, with each plugin's source and settings.
 Plugin names are the ones the Plugins page shows. Plugins marked † can reach a site outside Discord once turned on; [PRIVACY.md](PRIVACY.md) says what each one sends.
 
@@ -445,6 +461,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | OpenInApp † | Vencord | V, Chloe | Opens Spotify, Steam, Epic, Tidal, Apple Music, VRChat and Telegram links in their apps. |
 | OverrideForumDefaults | Vencord | Inbestigator | Applies configured default layout and sort order to forum channels without a saved override. |
 | PartyMode | Equicord | UwU | Displays combo counters and confetti/shake effects while typing in chat. |
+| PasscodeLock | gravecord | | Asks for a 6 digit PIN at the start, from a title bar button, with `/lock` or when idle. Hides the app from someone at your PC; it does not encrypt anything. |
 | PauseInvitesForever | Vencord | Dolfies, amia | Restores the option to pause server invites indefinitely in Security Actions. |
 | PermissionsViewer | Vencord | Nuckyz, V | Shows the permissions of a member, a channel or a server's roles. |
 | PetPet | Vencord | V, u32 | Adds `/petpet` slash command to render a headpat GIF from an avatar, attachment, or image URL. |
@@ -672,8 +689,8 @@ Developer and Log Out:
 - Taskbar badges and flashing, and Windows notifications.
 - One instance at a time, and spellcheck.
 - Windows Credential Manager and macOS Keychain store sign-in tokens.
-- Branding: gravecord-macOS artwork by default, with an Original option under Settings > Appearance. The executable and
-  installer keep the gravecord-macOS icon.
+- Branding: gravecord-macOS artwork by default, with an Original option and your own picture for the Home button under
+  Settings > Appearance. The executable and installer keep the gravecord-macOS icon.
 
 ## Install
 
@@ -870,9 +887,10 @@ account token in a gitignored `secrets.toml`. Building, running, `cargo test` an
 `%USERPROFILE%\gravecord-release-keys`, or in the folder named by `GRAVECORD_RELEASE_KEYS`. It then writes the matching
 public key into `app/src/release_key.rs` and stops: a package is made only from a clean tree, so commit that change on
 your own branch (not in a pull request) and run it again. `--check` runs the clean-tree and branch checks alone, and
-`--allow-dirty` makes a local test package from any tree, stamped dirty. If you publish your own builds,
-build with `GRAVECORD_UPDATE_REPOSITORY=https://github.com/<you>/<repo>` so your copies look for updates in your
-releases.
+`--allow-dirty` makes a local test package from any tree, stamped dirty. `--unsigned` packages without a key and
+leaves `app/src/release_key.rs` as committed; installed copies do not take such a package as an update. If you publish
+your own builds, build with `GRAVECORD_UPDATE_REPOSITORY=https://github.com/<you>/<repo>` so your copies look for
+updates in your releases.
 
 **Before sending a change:**
 

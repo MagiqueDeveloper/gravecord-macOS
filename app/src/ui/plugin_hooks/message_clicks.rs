@@ -694,11 +694,8 @@ impl Root {
         let channel = self.channel?;
         self.guild?;
         self.stores
-            .guilds
-            .iter()
-            .flat_map(|guild| guild.channels.iter())
-            .find(|known| known.id == channel)
-            .cloned()
+            .guild_channel(channel)
+            .map(|(_, known)| known.clone())
     }
 
     /// `PermissionStore.can(permission, channel)`: false in DMs, as the original's checks see them.

@@ -41,6 +41,20 @@ pub(super) fn attachment_preview_url(attachment: &Attachment) -> Option<String> 
     }
 }
 
+/// A channel's messages, oldest first, in the order their pictures come into view: from the message the view starts at
+/// down, then the ones above it upwards. A view at the bottom (no message) starts at the newest.
+pub(super) fn shown_first(
+    messages: &[Message],
+    start: Option<dc_state::Id>,
+) -> impl Iterator<Item = &Message> {
+    let split = start.map_or(messages.len(), |start| {
+        messages.partition_point(|message| message.id < start)
+    });
+    messages[split..]
+        .iter()
+        .chain(messages[..split].iter().rev())
+}
+
 pub(super) fn wanted(
     message: &Message,
     animate_gifs: bool,
@@ -260,7 +274,7 @@ pub(super) fn spoiler_cover(id: &str, blur: bool) -> gpui::Stateful<gpui::Div> {
         .occlude()
         .absolute()
         .inset_0()
-        .rounded(px(8.))
+        .rounded(px(crate::ui::theme_radius(8.)))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -283,7 +297,7 @@ pub(super) fn spoiler_cover(id: &str, blur: bool) -> gpui::Stateful<gpui::Div> {
             .id(SharedString::from(format!("{id}-label")))
             .px(px(12.))
             .py(px(8.))
-            .rounded(px(20.))
+            .rounded(px(crate::ui::theme_radius(20.)))
             .bg(rgba(0x00000099))
             .group_hover(group.clone(), |style| style.bg(rgba(0x000000e0)))
             .text_size(px(15.))
@@ -735,7 +749,7 @@ impl Root {
             .parity("attachment-sensitive-toggle")
             .occlude()
             .size(px(32.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--control-overlay-secondary-background-default"))
             .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
             .cursor_pointer()
@@ -772,7 +786,7 @@ impl Root {
                     )))
                     .occlude()
                     .size(px(32.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .bg(color("--control-overlay-secondary-background-default"))
                     .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
                     .cursor_pointer()
@@ -828,7 +842,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .when(cfg!(target_os = "macos"), |this| {
                         this.bg(opaque_spoiler_background())
                     })
@@ -841,7 +855,7 @@ impl Root {
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .bg(rgba(0x000000d9))
                             .flex()
                             .flex_col()
@@ -905,7 +919,7 @@ impl Root {
                     .relative()
                     .w(size.0)
                     .h(size.1)
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .overflow_hidden()
                     .bg(color("--spoiler-hidden-background"))
                     .children(poster.map(|image| {
@@ -963,13 +977,17 @@ impl Root {
             }
         });
         let failed = image.is_none() && attachment.is_image() && self.image_has_failed(&key);
+        let ready = self.media_tile_ready(image.as_deref(), &key, true);
+        let loading = !hidden && !ready && !self.image_has_failed(&key);
         let radius = super::theme_radii().sm_or(8.);
+        let placeholder = attachment.placeholder.as_deref();
+        let layer = self.picture_loading(&key, loading, placeholder, [radius; 4], cx);
         let rendered_media = image.as_ref().map(|image| {
             self.media_image_frozen(image.clone(), &key, (w, h), radius, (mosaic_cell, hidden), cx)
         });
         let tile_bg = if hidden {
             Some(color("--spoiler-hidden-background"))
-        } else if attachment.is_video() || !self.media_tile_ready(image.as_deref(), &key, true) {
+        } else if attachment.is_video() || !ready {
             Some(color("--background-base-low"))
         } else {
             None
@@ -980,6 +998,7 @@ impl Root {
             .rounded(px(radius))
             .overflow_hidden()
             .when(cfg!(target_os = "macos") && hidden, |this| this.invisible())
+            .children(layer)
             .children(rendered_media)
             .when(failed && !hidden, |this| this.child(self.image_failed(cx)))
             .when(!hidden && attachment.is_clip(), |this| {
@@ -1485,7 +1504,7 @@ impl Root {
             .top_0()
             .left_0()
             .right_0()
-            .rounded_t(px(8.))
+            .rounded_t(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .child(
                 // `.overlayGradient_fWPGCD`
@@ -1566,7 +1585,7 @@ impl Root {
                                                 gpui::img(pic)
                                                     .flex_none()
                                                     .size(px(16.))
-                                                    .rounded(px(4.)),
+                                                    .rounded(px(crate::ui::theme_radius(4.))),
                                             )
                                         })
                                         .when_some(
@@ -1615,7 +1634,7 @@ impl Root {
                     .id(SharedString::from(format!("clip-popout-user-{uid}")))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .cursor_pointer()
                     .hover(|s| s.bg(color("--background-mod-subtle")))
                     .flex()
@@ -1660,7 +1679,7 @@ impl Root {
                     .top(top)
                     .w(px(220.))
                     .p(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-surface-high"))

@@ -313,7 +313,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("cY+Oob"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if busy {
@@ -397,7 +397,7 @@ impl Root {
                                 .justify_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("TkTvBz"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.nitro_resubscribe_modal = None;

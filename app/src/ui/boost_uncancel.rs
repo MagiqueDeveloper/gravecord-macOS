@@ -224,7 +224,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("etZP4B"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if disabled {
@@ -308,7 +308,7 @@ impl Root {
                                 .justify_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("BddRzS"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.boost_uncancel_modal = None;

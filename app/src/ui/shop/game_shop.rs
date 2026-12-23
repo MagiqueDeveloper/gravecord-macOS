@@ -677,7 +677,7 @@ impl Root {
             .relative()
             .flex_none()
             .w_full()
-            .h(px(HEADER))
+            .h(px(crate::ui::channel_header_height()))
             .pl(px(16.))
             .pr(px(12.))
             .pb(px(1.))
@@ -860,7 +860,7 @@ impl Root {
                     .id("shop-menu")
                     .occlude()
                     .absolute()
-                    .top(px(HEADER - 4.))
+                    .top(px(crate::ui::channel_header_height() - 4.))
                     .left(px(89.))
                     .pt(px(6.))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1970,7 +1970,7 @@ impl Root {
                             .items_center()
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight(700.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("PHioKd")),
                     )
                 })

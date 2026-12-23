@@ -705,7 +705,7 @@ impl Root {
                             .items_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.game_leaderboard_overlay =
                                     Some(LeaderboardOverlayMode::ActivitySharingModal {
@@ -798,7 +798,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.game_leaderboard_overlay = None;
                                     cx.notify();

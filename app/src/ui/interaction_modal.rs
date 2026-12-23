@@ -461,7 +461,7 @@ impl Root {
                                                     .justify_center()
                                                     .text_size(px(14.))
                                                     .font_weight(FontWeight(700.))
-                                                    .text_color(color("--white"))
+                                                    .text_color(color("--control-primary-text-default"))
                                                     .child(initial),
                                             )
                                             .child(
@@ -493,13 +493,13 @@ impl Root {
                                                                     .items_center()
                                                                     .gap(px(2.))
                                                                     .when(verified, |b| {
-                                                                        b.child(icon("select_check", 10., "--white"))
+                                                                        b.child(icon("select_check", 10., "--control-primary-text-default"))
                                                                     })
                                                                     .child(
                                                                         div()
                                                                             .text_size(px(10.))
                                                                             .font_weight(FontWeight(700.))
-                                                                            .text_color(color("--white"))
+                                                                            .text_color(color("--control-primary-text-default"))
                                                                             .child(dc_intl::tr("APP")),
                                                                     ),
                                                             ),
@@ -564,12 +564,12 @@ impl Root {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(icon("link_external_small", 14., "--white"))
+                                            .child(icon("link_external_small", 14., "--control-primary-text-default"))
                                             .child(
                                                 div()
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight(600.))
-                                                    .text_color(color("--white"))
+                                                    .text_color(color("--control-primary-text-default"))
                                                     .child(dc_intl::t("wuRE8M")),
                                             )
                                             .on_click(cx.listener(move |_, _, _, cx| {

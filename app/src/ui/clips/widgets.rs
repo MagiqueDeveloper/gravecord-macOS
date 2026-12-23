@@ -120,6 +120,7 @@ pub(super) fn button(
         .justify_center()
         .gap(px(4.))
         .cursor_pointer()
+        .letter_spacing(px(0.))
         .text_size(px(text_size))
         .line_height(px(line))
         .font_weight(FontWeight(500.))

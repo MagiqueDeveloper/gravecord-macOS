@@ -156,7 +156,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child("Create Role")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.create_role(guild);

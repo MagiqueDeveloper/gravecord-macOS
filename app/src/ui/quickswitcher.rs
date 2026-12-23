@@ -18,7 +18,9 @@ use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, Image, ImageFormat, IntoElement,
     ScrollHandle, SharedString, Subscription, Task, Window, deferred, div, img, prelude::*, px,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -137,6 +139,17 @@ pub(crate) struct QuickSwitcher {
     selected: Option<usize>,
     seen_tutorial: bool,
     member_search_task: Option<Task<()>>,
+    /// The rows worked out last, and from what (`Root::switcher_rows`).
+    rows: RefCell<Option<(RowsOf, Rc<Vec<SwitcherRow>>)>>,
+}
+
+/// What the switcher's rows are worked out from: the query, the place it was opened in and the state of the stores.
+#[derive(Debug, PartialEq)]
+struct RowsOf {
+    query: String,
+    guild: Option<Id>,
+    channel: Option<Id>,
+    revision: u64,
 }
 
 /// The protip's text around its symbols (`BGHbLb`): `0` before the first symbol, `1` after the last one, before
@@ -227,6 +240,10 @@ fn parse_query_mode(raw: &str) -> (Option<QueryMode>, &str) {
 
 /// NFD / accent stripping + lowercase (`787578` / `240248:sS`).
 fn fold_text(text: &str) -> String {
+    // A plain name, which most are, has no marks to take off.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     strip_marks(text).to_lowercase()
 }
 
@@ -276,13 +293,29 @@ fn score_string(query: &str, candidate: &str) -> f64 {
     0.0
 }
 
+/// A query as names are compared with it.
+struct UserQuery {
+    folded: String,
+    stripped: String,
+    skeleton: String,
+}
+
+impl UserQuery {
+    fn new(query: &str) -> Self {
+        let folded = fold_text(query);
+        Self {
+            stripped: strip_separators(&folded),
+            skeleton: skeleton(&folded),
+            folded,
+        }
+    }
+}
+
 /// Scores a single user candidate string (`787578`): `10` prefix, `5` substring, `1` fuzzy / skeleton fuzzy.
-fn score_user_candidate(
-    query_folded: &str,
-    query_stripped: &str,
-    query_skel: &str,
-    name: &str,
-) -> f64 {
+fn score_user_candidate(query: &UserQuery, name: &str) -> f64 {
+    let query_folded = query.folded.as_str();
+    let query_stripped = query.stripped.as_str();
+    let query_skel = query.skeleton.as_str();
     if name.is_empty() || query_folded.is_empty() {
         return 0.0;
     }
@@ -314,14 +347,11 @@ fn match_user_names<'a>(
     user: &'a User,
     friend_nickname: Option<&'a str>,
     guild_nicknames: &[&'a str],
-    query: &str,
+    query: &UserQuery,
 ) -> Option<(&'a str, f64)> {
-    let q_folded = fold_text(query);
-    if q_folded.is_empty() {
+    if query.folded.is_empty() {
         return None;
     }
-    let q_stripped = strip_separators(&q_folded);
-    let q_skel = skeleton(&q_folded);
 
     let mut best_name: Option<&'a str> = None;
     let mut best_score = 0.0;
@@ -335,7 +365,7 @@ fn match_user_names<'a>(
         .flatten()
         .chain(guild_nicknames.iter().copied())
     {
-        let tier = score_user_candidate(&q_folded, &q_stripped, &q_skel, candidate);
+        let tier = score_user_candidate(query, candidate);
         if tier > best_score {
             best_score = tier;
             best_name = Some(candidate);
@@ -350,7 +380,7 @@ fn matched_user_name<'a>(
     nickname: Option<&'a str>,
     query: &str,
 ) -> Option<&'a str> {
-    match_user_names(user, nickname, &[], query).map(|(name, _)| name)
+    match_user_names(user, nickname, &[], &UserQuery::new(query)).map(|(name, _)| name)
 }
 
 /// Official `KJ.getDisplayNickname` (`320264`): shows the matched `comparator` when it was a guild nickname or
@@ -1068,6 +1098,7 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
     // 1. Users (`787578` + `450827`).
     if matches!(mode, None | Some(QueryMode::User | QueryMode::UserGlobal)) {
         let strict_guild = mode == Some(QueryMode::User) && ctx.current_guild.is_some();
+        let user_query = UserQuery::new(query);
         for entry in collect_indexed_users(ctx.stores, ctx.current_guild) {
             if strict_guild && !entry.is_friend && !entry.in_current_guild {
                 continue;
@@ -1092,7 +1123,7 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
                         .collect()
                 };
                 if let Some((comp, tier)) =
-                    match_user_names(entry.user, entry.friend_nickname, &guild_nicks, query)
+                    match_user_names(entry.user, entry.friend_nickname, &guild_nicks, &user_query)
                 {
                     matched = Some((comp.to_owned(), tier));
                 }
@@ -1196,11 +1227,12 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
                 } else {
                     text_kind || vocal_kind
                 };
-                if !include || !can_view_guild_channel(ctx.stores, guild, channel) {
+                if !include {
                     continue;
                 }
+                // The name first: working out a permission costs more, and few names match.
                 let mut tier = score_string(query, &channel.name);
-                if tier <= 0.0 {
+                if tier <= 0.0 || !can_view_guild_channel(ctx.stores, guild, channel) {
                     continue;
                 }
                 if vocal_kind && !voice_only {
@@ -1232,11 +1264,11 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
 
             if !voice_only {
                 for thread in &guild.threads {
-                    if thread.archived || !can_view_guild_thread(ctx.stores, guild, thread) {
+                    if thread.archived {
                         continue;
                     }
                     let mut tier = score_string(query, &thread.name);
-                    if tier <= 0.0 {
+                    if tier <= 0.0 || !can_view_guild_thread(ctx.stores, guild, thread) {
                         continue;
                     }
                     if in_current {
@@ -1636,6 +1668,32 @@ impl Root {
         build_switcher_rows(&ctx, raw_query)
     }
 
+    /// The open switcher's rows for `query`. A search reads every person, channel and server the account knows, so the
+    /// frames after a key press, the arrows and Enter use the rows it found until something changes.
+    fn switcher_rows(&self, query: &str) -> Rc<Vec<SwitcherRow>> {
+        let Some(switcher) = self.quick_switcher.as_ref() else {
+            return Rc::new(self.compute_switcher_rows(query));
+        };
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("switcher_rows") {
+            return Rc::new(self.compute_switcher_rows(query));
+        }
+        let of = RowsOf {
+            query: query.to_owned(),
+            guild: self.guild,
+            channel: self.channel,
+            revision: self.data_revision,
+        };
+        if let Some((known, rows)) = switcher.rows.borrow().as_ref()
+            && *known == of
+        {
+            return rows.clone();
+        }
+        let rows = Rc::new(self.compute_switcher_rows(query));
+        *switcher.rows.borrow_mut() = Some((of, rows.clone()));
+        rows
+    }
+
     fn request_switcher_images(&mut self, rows: &[SwitcherRow]) {
         let mut requests: Vec<(String, String)> = Vec::new();
         for row in rows {
@@ -1691,7 +1749,7 @@ impl Root {
     }
 
     fn sync_switcher_query(&mut self, new_query: String, cx: &mut Context<Self>) {
-        let rows = self.compute_switcher_rows(&new_query);
+        let rows = self.switcher_rows(&new_query);
         let first = first_selectable_index(&rows);
         if let Some(switcher) = self.quick_switcher.as_mut() {
             switcher.query = new_query.clone();
@@ -1787,7 +1845,11 @@ impl Root {
         else {
             return;
         };
-        let rows = self.compute_switcher_rows(&query);
+        // Called while an update is applied, before the revision counts it.
+        if let Some(switcher) = self.quick_switcher.as_ref() {
+            switcher.rows.take();
+        }
+        let rows = self.switcher_rows(&query);
         if let Some(switcher) = self.quick_switcher.as_mut() {
             let valid = switcher
                 .selected
@@ -1931,6 +1993,7 @@ impl Root {
             selected: initial_selected,
             seen_tutorial,
             member_search_task: None,
+            rows: RefCell::default(),
         });
         cx.notify();
     }
@@ -1946,7 +2009,7 @@ impl Root {
         let Some(query) = self.quick_switcher.as_ref().map(|s| s.query.clone()) else {
             return false;
         };
-        let rows = self.compute_switcher_rows(&query);
+        let rows = self.switcher_rows(&query);
         let Some(switcher) = self.quick_switcher.as_mut() else {
             return false;
         };
@@ -1993,7 +2056,7 @@ impl Root {
             return;
         };
         let (mode, _) = parse_query_mode(&query);
-        let rows = self.compute_switcher_rows(&query);
+        let rows = self.switcher_rows(&query);
         let Some(chosen_idx) = index
             .or(current_selected)
             .or_else(|| first_selectable_index(&rows))
@@ -2524,7 +2587,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let switcher = self.quick_switcher.as_ref()?;
-        let rows_data = self.compute_switcher_rows(&switcher.query);
+        let rows_data = self.switcher_rows(&switcher.query);
         let first_selectable = first_selectable_index(&rows_data);
         let selected_idx = switcher
             .selected
@@ -3594,6 +3657,45 @@ mod capture_tests {
                 [{ "user_id": "1", "roles": [] }]
             ]
         })
+    }
+
+    #[test]
+    fn the_rows_of_a_query_are_searched_once_until_something_changes() {
+        run_gpui_test(|app| {
+            let (requests, _queue) = request_channel();
+            let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+            let root = app.new(|cx| Root::new(requests, updates, cx));
+            let (_, cx) = app.add_window_view(|_, _| Empty);
+            cx.update(|window, cx| {
+                root.update(cx, |root, cx| {
+                    root.update(
+                        Update::Dispatch {
+                            name: "READY".to_owned(),
+                            data: ready_payload(),
+                        },
+                        cx,
+                    );
+                    root.select(100, Some(101));
+                    root.open_quick_switcher(window, cx);
+                    root.sync_switcher_query("general".to_owned(), cx);
+                    let found = root.switcher_rows("general");
+                    assert!(!found.is_empty());
+                    // The frames after the key press.
+                    assert!(Rc::ptr_eq(&found, &root.switcher_rows("general")));
+                    // Another query, then an update from the network.
+                    assert!(!Rc::ptr_eq(&found, &root.switcher_rows("genera")));
+                    let found = root.switcher_rows("general");
+                    root.update(
+                        Update::Dispatch {
+                            name: "GUILD_MEMBERS_CHUNK".to_owned(),
+                            data: serde_json::json!({"guild_id": "100", "members": []}),
+                        },
+                        cx,
+                    );
+                    assert!(!Rc::ptr_eq(&found, &root.switcher_rows("general")));
+                });
+            });
+        });
     }
 
     #[test]

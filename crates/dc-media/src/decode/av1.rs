@@ -439,3 +439,44 @@ fn downsample_chroma_hbd(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 64x48 keyframe (temporal delimiter, sequence header, frame) and the frame that follows it.
+    const KEY: &[u8] = &[
+        0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xf7, 0x9b, 0x5f, 0x20, 0x08, 0x32,
+        0x14, 0x10, 0x00, 0xc6, 0x00, 0x00, 0x02, 0x80, 0x00, 0x00, 0x0a, 0x05, 0x78, 0x71, 0xf0,
+        0xc3, 0xca, 0x9d, 0x95, 0xfe, 0xf8,
+    ];
+    const DELTA: &[u8] = &[
+        0x12, 0x00, 0x32, 0x11, 0x30, 0x03, 0x80, 0x80, 0x00, 0x00, 0x06, 0xc6, 0x00, 0x00, 0x02,
+        0x80, 0x00, 0x20, 0x00, 0x9c, 0x50,
+    ];
+
+    /// A frame that breaks while it is decoded comes back as an error or a wrong picture, never as a panic inside the
+    /// decoder (which ends the process), and the next keyframe plays.
+    #[test]
+    fn damaged_frames_leave_the_decoder_usable() {
+        let mut refused = 0;
+        for (packet, header) in [(KEY, 16), (DELTA, 4)] {
+            for at in header..packet.len() {
+                for mask in [0x01, 0x10, 0x55, 0x80, 0xff] {
+                    let mut damaged = packet.to_vec();
+                    damaged[at] ^= mask;
+                    let mut decoder = Av1SoftwareDecoder::new().unwrap();
+                    if packet == DELTA {
+                        assert_eq!(decoder.decode(KEY, 0).unwrap().len(), 1);
+                    }
+                    refused += usize::from(decoder.decode(&damaged, 1).is_err());
+                    decoder.flush();
+                    let frames = decoder.decode(KEY, 2).unwrap();
+                    assert_eq!(frames.len(), 1, "byte {at} mask {mask:#x}");
+                    assert_eq!((frames[0].1.width, frames[0].1.height), (64, 48));
+                }
+            }
+        }
+        assert!(refused > 0, "no damaged frame reached the error path");
+    }
+}

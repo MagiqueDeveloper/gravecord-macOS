@@ -555,7 +555,7 @@ impl Root {
             .text_size(px(16.))
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .child("Add")
             .when(waiting, |this| this.opacity(0.5))
             .when(!waiting, |this| {
@@ -618,7 +618,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(if invite_code.is_some() {
                                 "Copy"
                             } else {

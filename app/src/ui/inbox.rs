@@ -1889,7 +1889,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     crate::storage::set(TUTORIAL_SEEN, serde_json::json!(true));
                                     cx.notify();

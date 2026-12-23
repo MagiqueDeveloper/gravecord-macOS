@@ -5099,11 +5099,7 @@ impl Root {
 
     /// The guild a channel belongs to.
     pub(super) fn guild_of_channel(&self, channel: Id) -> Option<Id> {
-        self.stores.guilds.iter().find_map(|guild| {
-            (guild.channels.iter().any(|known| known.id == channel)
-                || guild.threads.iter().any(|known| known.id == channel))
-            .then_some(guild.id)
-        })
+        self.stores.guild_of_channel(channel).map(|guild| guild.id)
     }
 
     /// The level a channel's row shows: its own, else what it inherits from the server.
@@ -9279,10 +9275,13 @@ impl Root {
             (Act::Paste, Target::Composer | Target::TextArea) => {
                 // The browser's paste reaches the composer's own paste handler whichever way it was asked for, so a
                 // picture or files on the clipboard attach from the menu as they do from Ctrl+V.
-                let attached = target == Target::Composer
-                    && cx
-                        .read_from_clipboard()
-                        .is_some_and(|item| self.paste_clipboard_item(&item, cx));
+                let attached = cx.read_from_clipboard().is_some_and(|item| {
+                    if target == Target::Composer {
+                        return self.paste_clipboard_item(&item, cx);
+                    }
+                    self.context_field(target)
+                        .is_some_and(|field| self.paste_into_post(&field, &item, cx))
+                });
                 if !attached && let Some(field) = self.context_field(target) {
                     field.update(cx, |field, cx| field.paste_clipboard(cx));
                 }
@@ -11793,18 +11792,12 @@ mod tests {
             user_limit: 0,
             bitrate: 64_000,
             video_quality_mode: 1,
-            rtc_region: None,
+            extras: dc_state::Extras::default(),
             topic: None,
             rate_limit_per_user: 0,
             flags: 0,
             nsfw: false,
             default_auto_archive_duration: None,
-            available_tags: Vec::new(),
-            default_sort_order: None,
-            default_forum_layout: 0,
-            default_reaction_emoji: None,
-            linked_lobby_application_id: None,
-            member_list_id: None,
             application_id: None,
         }
     }

@@ -65,9 +65,10 @@ pub(super) fn measure_text(window: &Window, text: &str, size: f32, weight: f32) 
     if text.is_empty() {
         return 0.;
     }
-    let mut font = gpui::font(super::SANS);
+    let mut font = gpui::font(super::ui_font());
     font.weight = FontWeight(weight);
     font.features = super::kerning();
+    font.letter_spacing = super::ui_letter_spacing();
     let run = gpui::TextRun {
         len: text.len(),
         font,
@@ -1533,7 +1534,7 @@ impl Root {
                         .items_center()
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_new_thread(window, cx)))
                         .child(dc_intl::tr("Create Thread"))
                 }))
@@ -1668,7 +1669,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_new_thread(window, cx)),
                             )
@@ -1809,7 +1810,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.thread_modal = false;
                                 cx.notify();
@@ -1888,6 +1889,191 @@ impl Root {
                         .child(message.content.clone()),
                 )
         });
+        let header = div()
+            .h(px(super::channel_header_height()))
+            .pl(px(16.))
+            .pr(px(self.title_clearance(16., 0.)))
+            .flex()
+            .items_center()
+            .child(icon("threads_title", 20., "--text-muted"))
+            .child(
+                div()
+                    .ml(px(6.))
+                    .flex_1()
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-strong"))
+                    .child(dc_intl::tr("New Thread")),
+            )
+            .child(
+                div()
+                    .id("new-thread-close")
+                    .size(px(32.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.new_thread = None;
+                        cx.notify();
+                    }))
+                    .child(icon("modal_close", 20., "--text-subtle")),
+            );
+        let fields = div()
+            .px(px(16.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .size(px(64.))
+                    .rounded_full()
+                    .bg(color("--background-mod-strong"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("threads_title", 32., "--text-subtle")),
+            )
+            .child(
+                div()
+                    .mt(px(16.))
+                    .mb(px(8.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-strong"))
+                    .child(if from_message {
+                        dc_intl::tr("Thread Name (Optional)")
+                    } else {
+                        dc_intl::tr("Thread Name")
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(40.))
+                    .px(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--input-border-default"))
+                    .bg(color("--input-background-default"))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(form.name.clone()),
+                    ),
+            )
+            .children(starter)
+            .when(!from_message, |this| {
+                this.child(
+                    div()
+                        .mt(px(24.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-strong"))
+                        .child(dc_intl::tr("Private Thread")),
+                )
+            })
+            .when(!from_message, |this| {
+                this.child(
+                    div()
+                        .id("new-thread-private")
+                        .mt(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(form) = this.new_thread.as_mut() {
+                                form.private = !form.private;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size(px(20.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(if private {
+                                    color("--checkbox-border-selected-default")
+                                } else {
+                                    color("--checkbox-border-default")
+                                })
+                                .bg(if private {
+                                    color("--checkbox-background-selected-default")
+                                } else {
+                                    color("--checkbox-background-default")
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(private, |this| {
+                                    this.child(icon("checkbox_check", 18., "--white"))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .line_height(px(20.))
+                                .text_color(color("--text-default"))
+                                .child(dc_intl::tr(
+                                    "Only people you invite and moderators can see",
+                                )),
+                        ),
+                )
+            });
+        let message = div().px(px(8.)).pb(px(8.)).child(
+            div()
+                .min_h(px(56.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color("--border-subtle"))
+                .bg(color("--background-surface-high"))
+                .flex()
+                .items_center()
+                .px(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .py(px(17.))
+                        .child(form.message.clone()),
+                )
+                .children(self.images.get("emoji_button").cloned().map(|image| {
+                    let field = form.message.clone();
+                    div()
+                        .id("new-thread-emoji")
+                        .ml(px(8.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, window, cx| {
+                                let at = event.position();
+                                this.picker_field = Some(field.clone());
+                                this.open_picker(
+                                    super::picker::Target::Field,
+                                    gpui::point(at.x, at.y - px(24.)),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(img(image).size(px(18.)).grayscale(true))
+                })),
+        );
+        if let Some(layout) = super::theme_layout() {
+            let body = div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(div().flex_1())
+                .child(fields)
+                .child(message);
+            return Some(
+                super::theme_side_chat(layout, 480., header, body)
+                    .parity("new-thread")
+                    .into_any_element(),
+            );
+        }
         Some(
             div()
                 .parity("new-thread")
@@ -1935,182 +2121,10 @@ impl Root {
                             .bg(color("--background-base-lower")),
                     )
                 })
-                .child(
-                    div()
-                        .h(px(49.))
-                        .px(px(16.))
-                        .flex()
-                        .items_center()
-                        .child(icon("threads_title", 20., "--text-muted"))
-                        .child(
-                            div()
-                                .ml(px(6.))
-                                .flex_1()
-                                .line_height(px(20.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(dc_intl::tr("New Thread")),
-                        )
-                        .child(
-                            div()
-                                .id("new-thread-close")
-                                .size(px(32.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.new_thread = None;
-                                    cx.notify();
-                                }))
-                                .child(icon("modal_close", 20., "--text-subtle")),
-                        ),
-                )
+                .child(header)
                 .child(div().flex_1())
-                .child(
-                    div()
-                        .px(px(16.))
-                        .pb(px(6.))
-                        .child(
-                            div()
-                                .size(px(64.))
-                                .rounded_full()
-                                .bg(color("--background-mod-strong"))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("threads_title", 32., "--text-subtle")),
-                        )
-                        .child(
-                            div()
-                                .mt(px(16.))
-                                .mb(px(8.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(if from_message {
-                                    dc_intl::tr("Thread Name (Optional)")
-                                } else {
-                                    dc_intl::tr("Thread Name")
-                                }),
-                        )
-                        .child(
-                            div()
-                                .h(px(40.))
-                                .px(px(12.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(color("--input-border-default"))
-                                .bg(color("--input-background-default"))
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .child(form.name.clone()),
-                                ),
-                        )
-                        .children(starter)
-                        .when(!from_message, |this| {
-                            this.child(
-                                div()
-                                    .mt(px(24.))
-                                    .line_height(px(20.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(dc_intl::tr("Private Thread")),
-                            )
-                        })
-                        .when(!from_message, |this| {
-                            this.child(
-                                div()
-                                    .id("new-thread-private")
-                                    .mt(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(form) = this.new_thread.as_mut() {
-                                            form.private = !form.private;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(20.))
-                                            .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(if private {
-                                                color("--checkbox-border-selected-default")
-                                            } else {
-                                                color("--checkbox-border-default")
-                                            })
-                                            .bg(if private {
-                                                color("--checkbox-background-selected-default")
-                                            } else {
-                                                color("--checkbox-background-default")
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(private, |this| {
-                                                this.child(icon("checkbox_check", 18., "--white"))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .line_height(px(20.))
-                                            .text_color(color("--text-default"))
-                                            .child(dc_intl::tr(
-                                                "Only people you invite and moderators can see",
-                                            )),
-                                    ),
-                            )
-                        }),
-                )
-                .child(
-                    div().px(px(8.)).pb(px(8.)).child(
-                        div()
-                            .min_h(px(56.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
-                            .flex()
-                            .items_center()
-                            .px(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .py(px(17.))
-                                    .child(form.message.clone()),
-                            )
-                            .children(self.images.get("emoji_button").cloned().map(|image| {
-                                let field = form.message.clone();
-                                div()
-                                    .id("new-thread-emoji")
-                                    .ml(px(8.))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(
-                                        move |this, event: &gpui::ClickEvent, window, cx| {
-                                            let at = event.position();
-                                            this.picker_field = Some(field.clone());
-                                            this.open_picker(
-                                                super::picker::Target::Field,
-                                                gpui::point(at.x, at.y - px(24.)),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .child(img(image).size(px(18.)).grayscale(true))
-                            })),
-                    ),
-                )
+                .child(fields)
+                .child(message)
                 .into_any_element(),
         )
     }

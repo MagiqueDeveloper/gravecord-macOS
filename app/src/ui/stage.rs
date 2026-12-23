@@ -190,11 +190,13 @@ fn stage_header(
     audience_btn: Option<AnyElement>,
     requests: Option<AnyElement>,
     chat_btn: AnyElement,
+    padding_right: f32,
 ) -> gpui::Div {
     div()
         .flex_none()
         .h(px(49.))
-        .px(px(16.))
+        .pl(px(16.))
+        .pr(px(padding_right))
         .pt(px(8.))
         .border_b_1()
         .border_color(color("--border-subtle"))
@@ -327,6 +329,15 @@ impl Root {
             .all(|permission| self.can_in_channel(channel, permission))
     }
 
+    /// The bar ends clear of the title bar's buttons where those are over it; with the chat docked they are over the chat.
+    fn stage_header_padding(&self) -> f32 {
+        if self.voice_chat_docked() {
+            16.
+        } else {
+            self.title_clearance(16., 0.)
+        }
+    }
+
     fn stage_chat_button(&self, channel: Id, cx: &mut Context<Self>) -> AnyElement {
         let open = self.vv.chat_open.contains(&channel);
         let tip = if open { "Hide Chat" } else { "Open Chat" };
@@ -400,12 +411,13 @@ impl Root {
         let chat = self.vv.chat_open.contains(&channel.id);
         let (chat_room, chat_width) =
             super::voice_view::voice_chat_layout(self.call_column_width(0.), chat);
+        let layout = super::theme_layout();
         let mut container = div()
             .relative()
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .overflow_hidden()
+            .when(layout.is_none(), |stage| stage.overflow_hidden())
             .child(
                 div()
                     .absolute()
@@ -414,7 +426,12 @@ impl Root {
                     .bottom_0()
                     .right(px(chat_room))
                     .flex()
-                    .child(stage_body),
+                    .child(match layout {
+                        Some(layout) => super::voice_view::call_panel(layout, stage_body)
+                            .flex()
+                            .into_any_element(),
+                        None => stage_body,
+                    }),
             );
         if chat && let Some(guild) = self.guild {
             container = container.child(self.voice_chat_panel(guild, channel.id, chat_width, cx));
@@ -507,6 +524,7 @@ impl Root {
                         None,
                         None,
                         self.stage_chat_button(target, cx),
+                        self.stage_header_padding(),
                     )),
             )
             .child(
@@ -751,18 +769,12 @@ impl Root {
                 user_limit: 0,
                 bitrate: 64_000,
                 video_quality_mode: 1,
-                rtc_region: None,
+                extras: dc_state::Extras::default(),
                 topic: Some("Community Q&A & Roadmap".to_owned()),
                 rate_limit_per_user: 0,
                 flags: 0,
                 nsfw: false,
                 default_auto_archive_duration: None,
-                available_tags: Vec::new(),
-                default_sort_order: None,
-                default_forum_layout: 0,
-                default_reaction_emoji: None,
-                linked_lobby_application_id: None,
-                member_list_id: None,
                 application_id: None,
             });
         }
@@ -827,6 +839,7 @@ impl Root {
                         None,
                         None,
                         self.stage_chat_button(target, cx),
+                        self.stage_header_padding(),
                     )),
             )
             .child(
@@ -1326,6 +1339,7 @@ impl Root {
             Some(audience_btn),
             requests,
             self.stage_chat_button(target, cx),
+            self.stage_header_padding(),
         );
         let soundboard_disabled =
             !self.can_use_soundboard() || self.soundboard_disabled().is_some() || !in_call;
@@ -3179,18 +3193,12 @@ mod tests {
             user_limit: 0,
             bitrate: 64_000,
             video_quality_mode: 1,
-            rtc_region: None,
+            extras: dc_state::Extras::default(),
             topic: None,
             rate_limit_per_user: 0,
             flags: 0,
             nsfw: false,
             default_auto_archive_duration: None,
-            available_tags: Vec::new(),
-            default_sort_order: None,
-            default_forum_layout: 0,
-            default_reaction_emoji: None,
-            linked_lobby_application_id: None,
-            member_list_id: None,
             application_id: None,
         }
     }

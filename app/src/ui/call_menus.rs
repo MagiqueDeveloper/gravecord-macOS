@@ -2295,6 +2295,41 @@ impl Root {
     }
 }
 
+impl Root {
+    /// The cameras whose tile is out of view in the call's grid, the overlay's own videos left out, are not asked for.
+    pub(super) fn apply_offscreen_cameras(&self) {
+        if let Some(call) = &self.call {
+            let overlay = self.overlay_video_keys();
+            call.controls.set_offscreen_cameras(
+                self.vv
+                    .offscreen_cameras
+                    .iter()
+                    .copied()
+                    .filter(|user| !overlay.iter().any(|(shown, _)| shown == user)),
+            );
+        }
+    }
+
+    /// A grid that is on no screen (another channel is open) starts at its top when it comes back, and no camera is
+    /// out of its view.
+    pub(super) fn call_grid_frame(&mut self) {
+        let elsewhere = self.vv.fullscreen || self.call_popped_out();
+        for (outside, grid) in self.vv.grids.iter_mut().enumerate() {
+            if (outside == 1 || !elsewhere)
+                && grid
+                    .call
+                    .is_some_and(|(_, channel)| self.channel != Some(channel))
+            {
+                grid.call = None;
+            }
+        }
+        if self.vv.grids[0].call.is_none() && !self.vv.offscreen_cameras.is_empty() {
+            self.vv.offscreen_cameras.clear();
+            self.apply_offscreen_cameras();
+        }
+    }
+}
+
 pub(super) fn own_stream_hidden(channel: Id) -> bool {
     crate::storage::get(OWN_STREAM_HIDDEN)
         .is_some_and(|stored| stored[channel.to_string()].as_bool() == Some(true))

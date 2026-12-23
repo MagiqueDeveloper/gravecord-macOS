@@ -5,6 +5,8 @@
 //! publishing observations on the session's `watch` channel. Audio is modelled as segments: a play or seek
 //! issued at `t` lands at `t + latency` on its position and advances in real time from there. A cold device
 //! can ignore `position_ms` on its first play (starting at 0:00), and seeks can be dropped without a frame.
+//! A track can take time to load: Spotify then reports the asked position as playing at once, and corrects itself
+//! when the audio really starts.
 //!
 //! The host is a fake timeline: its presence says `timestamps.start = now - 52 s`. Each scenario reports the
 //! time from the Listen Along start until the listener's audio is within `TOLERANCE_MS` of the host for
@@ -46,6 +48,10 @@ struct Device {
     first_play_ignores_position: bool,
     /// How many seeks are accepted with 204 and then never happen.
     dropped_seeks: u32,
+    /// How long a track loads after it is reported as playing.
+    load_ms: i64,
+    /// Whether the end of the loading sends no dealer frame (only the player's answer knows it).
+    silent_load: bool,
 }
 
 const FAST_DESKTOP: Device = Device {
@@ -56,6 +62,8 @@ const FAST_DESKTOP: Device = Device {
     cold_ignores_position: false,
     first_play_ignores_position: false,
     dropped_seeks: 0,
+    load_ms: 0,
+    silent_load: false,
 };
 
 #[derive(Default)]
@@ -64,17 +72,29 @@ struct Player {
     track: Option<String>,
     /// `(wall ms the audio reaches the position, position)`, in order.
     segments: Vec<(i64, i64)>,
+    /// What Spotify says, in the same form.
+    reports: Vec<(i64, i64)>,
     dropped_seeks: u32,
     plays: u32,
 }
 
+fn running_at(segments: &[(i64, i64)], at: i64) -> Option<i64> {
+    segments
+        .iter()
+        .rev()
+        .find(|(start, _)| *start <= at)
+        .map(|(start, position)| position + (at - start))
+}
+
 impl Player {
     fn position_at(&self, at: i64) -> Option<i64> {
-        self.segments
-            .iter()
-            .rev()
-            .find(|(start, _)| *start <= at)
-            .map(|(start, position)| position + (at - start))
+        running_at(&self.segments, at)
+    }
+
+    /// The reported position, and when the report was made.
+    fn reported_at(&self, at: i64) -> Option<(i64, i64)> {
+        let made = self.reports.iter().rev().find(|(start, _)| *start <= at)?.0;
+        Some((running_at(&self.reports, at)?, made))
     }
 }
 
@@ -92,7 +112,7 @@ impl Sim {
             let now = wall_ms();
             let (track, position) = {
                 let player = sim.player.lock().unwrap();
-                (player.track.clone(), player.position_at(now))
+                (player.track.clone(), player.reported_at(now).map(|(position, _)| position))
             };
             let Some(position) = position else { return };
             let _ = sim.obs_tx.send(Some(ObservedPlayer {
@@ -104,6 +124,9 @@ impl Sim {
                 is_playing: true,
                 is_ad: false,
                 position_ms: position,
+                raw_progress_ms: position,
+                doubtful: false,
+                before: None,
             }));
         });
     }
@@ -140,11 +163,18 @@ impl Sim {
                 } else {
                     requested
                 };
-                player
-                    .segments
-                    .push((now + self.device.play_latency_ms, position));
+                let reported = now + self.device.play_latency_ms;
+                let heard = reported + self.device.load_ms;
+                player.segments.push((heard, position));
+                player.reports.push((reported, position));
+                if self.device.load_ms > 0 {
+                    player.reports.push((heard, position));
+                }
                 drop(player);
-                self.publish_after(self.device.play_latency_ms + self.device.dealer_delay_ms);
+                self.publish_after(reported - now + self.device.dealer_delay_ms);
+                if self.device.load_ms > 0 && !self.device.silent_load {
+                    self.publish_after(heard - now + self.device.dealer_delay_ms);
+                }
                 (204, String::new())
             }
             ("PUT", "/me/player/seek") => {
@@ -155,9 +185,9 @@ impl Sim {
                 let position = param("position_ms")
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(0);
-                player
-                    .segments
-                    .push((now + self.device.seek_latency_ms, position));
+                let heard = now + self.device.seek_latency_ms;
+                player.segments.push((heard, position));
+                player.reports.push((heard, position));
                 drop(player);
                 self.publish_after(self.device.seek_latency_ms + self.device.dealer_delay_ms);
                 (204, String::new())
@@ -168,10 +198,10 @@ impl Sim {
                     "is_active": player.active, "is_restricted": false, "volume_percent": 50}]})
                 .to_string(),
             ),
-            ("GET", "/me/player") => match (player.track.clone(), player.position_at(now)) {
-                (Some(track), Some(position)) => (
+            ("GET", "/me/player") => match (player.track.clone(), player.reported_at(now)) {
+                (Some(track), Some((position, changed_at))) => (
                     200,
-                    json!({"is_playing": true, "progress_ms": position, "timestamp": now,
+                    json!({"is_playing": true, "progress_ms": position, "timestamp": changed_at,
                         "currently_playing_type": "track", "repeat_state": "off", "shuffle_state": false,
                         "device": {"id": "pc", "name": "PC", "type": "Computer", "is_active": true,
                             "is_restricted": false, "volume_percent": 50},
@@ -448,6 +478,21 @@ async fn listen_along_reaches_the_hosts_live_position_on_a_simulated_player() {
             },
         ),
         (
+            "track that loads for 1.5 s",
+            Device {
+                load_ms: 1_500,
+                ..FAST_DESKTOP
+            },
+        ),
+        (
+            "track that loads for 1.5 s without saying so",
+            Device {
+                load_ms: 1_500,
+                silent_load: true,
+                ..FAST_DESKTOP
+            },
+        ),
+        (
             "device ignoring position_ms on its first play, first correction seek dropped",
             Device {
                 first_play_ignores_position: true,
@@ -515,6 +560,88 @@ async fn listen_along_reaches_the_hosts_live_position_on_a_simulated_player() {
     }
 }
 
+/// The host's album goes on to its next track. The listener's player is in the same album and does so too, a moment
+/// later: nothing is sent to it, so the track is heard from its first second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_track_of_a_shared_album_starts_by_itself() {
+    let mut run = start(FAST_DESKTOP).await;
+    let mut store = listener_store(true);
+    let album = |track: &str, start: i64, length: i64| {
+        let mut activity = host_activity(start);
+        activity["sync_id"] = json!(track);
+        activity["timestamps"]["end"] = json!(start + length);
+        activity["metadata"]["context_uri"] = json!("spotify:album:shared");
+        activity
+    };
+    let now = wall_ms();
+    let end = now + 4_000;
+    let plan = store
+        .start_sync(2, &album("one", end - TRACK_MS, TRACK_MS), run.api.server_now_ms())
+        .unwrap();
+    assert_eq!(plan.context_uri.as_deref(), Some("spotify:album:shared"));
+    assert!(!plan.expect_advance);
+    run.commands.send((1, Operation::SyncPlay(plan))).unwrap();
+    run.settle(1, now, end - TRACK_MS).await;
+    let plays = run.sim.player.lock().unwrap().plays;
+
+    let wait = (end - wall_ms()).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    // The host's presence is here before the listener's player has moved on.
+    let host_start = wall_ms();
+    let step = store.presence_step(
+        &json!({"user": {"id": "2"}, "activities": [album("two", host_start, TRACK_MS)]}),
+        run.api.server_now_ms(),
+    );
+    let SyncStep::Replay(plan) = step else {
+        panic!("a new track is a new command, got {step:?}");
+    };
+    assert!(plan.expect_advance);
+    run.commands.send((2, Operation::SyncPlay(plan))).unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    {
+        let mut player = run.sim.player.lock().unwrap();
+        player.track = Some("two".to_owned());
+        let at = wall_ms();
+        player.segments.push((at, 0));
+        player.reports.push((at, 0));
+    }
+    run.sim.publish_after(0);
+    let (_, drift) = run.settle(2, host_start, host_start).await;
+    assert!(drift.abs() <= TOLERANCE_MS, "listener {drift} ms from the host");
+    let player = run.sim.player.lock().unwrap();
+    assert_eq!(player.plays, plays, "the track was started a second time");
+    assert_eq!(player.segments.last().unwrap().1, 0, "the track was sought in");
+}
+
+/// Re-sync on a player that accepts seeks and ignores them: the track is started again at the host's position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_player_that_ignores_seeks_plays_the_track_again() {
+    let mut run = start(FAST_DESKTOP).await;
+    let mut store = listener_store(true);
+    let started = wall_ms();
+    let host_start = started - HOST_AT_MS;
+    run.join(&mut store).await;
+    store.dispatch(
+        "SPOTIFY_PLAYER_STATE",
+        &json!({"accountId": "spot", "isPlaying": true, "position": HOST_AT_MS,
+            "track": {"id": "trk", "duration": TRACK_MS}, "device": {"id": "pc", "type": "Computer", "is_active": true}}),
+        run.api.server_now_ms(),
+    );
+    {
+        let mut player = run.sim.player.lock().unwrap();
+        player.dropped_seeks = u32::MAX;
+        let at = wall_ms();
+        player.segments.push((at, 10_000));
+        player.reports.push((at, 10_000));
+    }
+    let Some(SyncStep::Seek(seek)) = store.prepare_resync(run.api.server_now_ms()) else {
+        panic!("the shared track is playing");
+    };
+    run.commands.send((3, Operation::SyncSeek(seek))).unwrap();
+    let (_, drift) = run.settle(3, started, host_start).await;
+    assert!(drift.abs() <= TOLERANCE_MS, "listener left {drift} ms from the host");
+}
+
 /// The port's worker (46e761d4) sent one `PUT /me/player/play` with the position computed at plan time and no
 /// pre-activation, verification or correction. Replayed on the same simulator as a baseline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -543,4 +670,216 @@ async fn the_unverified_single_play_baseline_stays_where_a_cold_device_starts() 
         line("single unverified play, cold device", (None, drift))
     );
     assert!(drift < -HOST_AT_MS + 2_000);
+}
+
+/// The host's side: a real `connection` with a dealer that sends the given frames `(at ms, track, progress, timestamp
+/// at ms)`, and a player that answers from the true timeline.
+async fn host_publishes(
+    frames: Vec<(i64, &'static str, i64, i64)>,
+    true_start: i64,
+    run_for: i64,
+) -> (i64, Vec<(i64, String, i64)>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let (obs_tx, _obs_rx) = watch::channel(None);
+    let sim = Arc::new(Sim {
+        device: FAST_DESKTOP,
+        player: Mutex::new(Player { active: true, ..Player::default() }),
+        obs_tx: obs_tx.clone(),
+    });
+    let zero = wall_ms();
+    {
+        let mut player = sim.player.lock().unwrap();
+        player.track = Some("one".into());
+        player.reports.push((zero, 28_000));
+    }
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dealer = format!("ws://{}/", socket.local_addr().unwrap());
+    let host = sim.clone();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = socket.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for (at, track, progress, changed) in frames {
+            tokio::time::sleep(Duration::from_millis((zero + at - wall_ms()).max(0) as u64)).await;
+            {
+                let mut player = host.player.lock().unwrap();
+                if player.track.as_deref() != Some(track) {
+                    player.track = Some(track.into());
+                    player.reports.push((zero + true_start, 0));
+                }
+            }
+            let frame = json!({"type": "message", "uri": "wss://event", "payloads": [{"events": [{
+                "type": "PLAYER_STATE_CHANGED", "event": {"state": {"is_playing": true, "progress_ms": progress,
+                    "timestamp": zero + changed, "currently_playing_type": "track", "repeat_state": "off",
+                    "shuffle_state": false, "device": {"id": "pc", "name": "PC", "type": "Computer", "is_active": true,
+                        "is_restricted": false, "volume_percent": 50},
+                    "item": {"type": "track", "id": track, "name": track, "duration_ms": TRACK_MS,
+                        "artists": [], "album": {"id": "album", "name": "Album", "images": []}}}}}]}]});
+            ws.send(Message::text(frame.to_string())).await.unwrap();
+        }
+        while ws.next().await.is_some() {}
+    });
+    let discord = Arc::new(
+        Client::new(
+            dc_proto::secrets::Token::new("fixture-discord"),
+            dc_proto::identity::Identity::new(),
+        )
+        .unwrap()
+        .with_api_base(token_stub().await),
+    );
+    let api = Arc::new(
+        Spotify::new(discord, "spot".into())
+            .unwrap()
+            .with_loopback_endpoints(serve(sim.clone()).await, dealer, Duration::from_millis(5))
+            .unwrap(),
+    );
+    let (updates_tx, mut updates) = mpsc::unbounded_channel();
+    let worker = OwnedTask(tokio::spawn(async move {
+        let mut delay = Duration::from_millis(500);
+        let _ = connection(
+            api,
+            &updates_tx,
+            "spot",
+            &mut delay,
+            LastContext::default(),
+            obs_tx,
+            Arc::new(Notify::new()),
+            SyncHint::default(),
+            ConnectionTiming::LIVE,
+        )
+        .await;
+    }));
+    let mut store = listener_store(true);
+    let mut published: Vec<(i64, String, i64)> = Vec::new();
+    let end = Instant::now() + Duration::from_millis((zero + run_for - wall_ms()).max(0) as u64);
+    while let Ok(Some(update)) = tokio::time::timeout_at(end, updates.recv()).await {
+        let Update::Dispatch { name, data } = update else { continue };
+        store.dispatch(&name, &data, wall_ms());
+        let Some(activity) = store.activity(2) else { continue };
+        let said = (
+            activity["sync_id"].as_str().unwrap_or_default().to_owned(),
+            activity["timestamps"]["start"].as_i64().unwrap() - zero,
+        );
+        if published.last().is_none_or(|(_, track, start)| (track, *start) != (&said.0, said.1)) {
+            published.push((wall_ms() - zero, said.0, said.1));
+        }
+    }
+    drop(worker);
+    peer.abort();
+    (zero, published)
+}
+
+/// The host starts another track at 1 s. The first frame still has the old position, and a frame at 11 s repeats the
+/// position of ten seconds before: the published start stays where the track really began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_track_change_is_published_with_one_right_start() {
+    let (_, published) = host_publishes(
+        vec![
+            (400, "one", 28_400, 400),
+            (1_000, "two", 29_000, 1_000),
+            (1_600, "two", 500, 1_600),
+            (11_000, "two", 500, 1_600),
+        ],
+        1_100,
+        12_500,
+    )
+    .await;
+    eprintln!("published (at, track, start): {published:?}");
+    let second: Vec<_> = published.iter().filter(|(_, track, _)| track == "two").collect();
+    assert!(!second.is_empty() && second.len() <= 2, "the start jumped: {published:?}");
+    for (_, _, start) in second {
+        assert!((start - 1_100).abs() <= 500, "a wrong start went out: {published:?}");
+    }
+}
+
+/// Only the frame with the old position comes. The player is asked and the start is right soon after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_track_change_with_only_the_old_position_is_corrected_by_asking() {
+    let (_, published) = host_publishes(
+        vec![(400, "one", 28_400, 400), (1_000, "two", 29_000, 1_000)],
+        2_600,
+        5_000,
+    )
+    .await;
+    eprintln!("published (at, track, start): {published:?}");
+    let (at, track, start) = published.last().unwrap();
+    assert_eq!(track, "two");
+    assert!(*at < 4_000 && (start - 2_600).abs() <= 500, "{published:?}");
+    assert!(
+        published.iter().all(|(_, track, start)| track == "one" || *start >= 500),
+        "{published:?}"
+    );
+}
+
+/// The whole way: the host's presence as `published`, the listener's store and its player, which loads for 1.5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listener_starts_the_hosts_next_track_at_its_beginning() {
+    // What an older client on the host's side sends: 28 s, then the truth, both again from a second server.
+    let mut run = start(Device { load_ms: 1_500, ..FAST_DESKTOP }).await;
+    let mut store = listener_store(true);
+    let activity = |track: &str, start: i64| {
+        let mut activity = host_activity(start);
+        activity["sync_id"] = json!(track);
+        json!({"user": {"id": "2"}, "activities": [activity]})
+    };
+    let joined = wall_ms();
+    let old_start = joined - 25_000;
+    let plan = store
+        .start_sync(2, &activity("one", old_start)["activities"][0], run.api.server_now_ms())
+        .unwrap();
+    run.commands.send((1, Operation::SyncPlay(plan))).unwrap();
+    run.settle(1, joined, old_start).await;
+    let changed = wall_ms();
+    let true_start = changed + 700;
+    let mut presences = vec![
+        (0, activity("two", old_start)),
+        (150, activity("two", old_start)),
+        (900, activity("two", true_start)),
+        (1_000, activity("two", old_start)),
+        (1_300, activity("two", true_start)),
+    ];
+    let mut obs_rx = run.sim.obs_tx.subscribe();
+    while wall_ms() < changed + 8_000 {
+        let now = run.api.server_now_ms();
+        while presences.first().is_some_and(|(at, _)| changed + at <= wall_ms()) {
+            match store.presence_step(&presences.remove(0).1, now) {
+                SyncStep::Replay(plan) => run.commands.send((0, Operation::SyncPlay(plan))).unwrap(),
+                SyncStep::Seek(plan) => run.commands.send((0, Operation::SyncSeek(plan))).unwrap(),
+                _ => {}
+            }
+        }
+        if obs_rx.has_changed().unwrap()
+            && let Some(obs) = obs_rx.borrow_and_update().clone()
+        {
+            store.dispatch(
+                "SPOTIFY_PLAYER_STATE",
+                &json!({"accountId": "spot", "isPlaying": true, "position": obs.position_ms,
+                    "capturedAtMs": obs.captured_server_ms, "track": {"id": obs.track_id, "duration": TRACK_MS},
+                    "device": {"id": "pc", "type": "Computer", "is_active": true}}),
+                now,
+            );
+        }
+        while let Ok(update) = run.updates.try_recv() {
+            if let Update::SpotifySyncConfirmed { generation, drift_ms } = update {
+                store.confirm_sync(generation, drift_ms, now);
+                if let Some(plan) = store.take_host_move(generation, now) {
+                    run.commands.send((0, Operation::SyncSeek(plan))).unwrap();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let now = wall_ms();
+    let player = run.sim.player.lock().unwrap();
+    let heard: Vec<_> = player
+        .segments
+        .iter()
+        .filter(|(at, _)| *at > changed)
+        .map(|(at, position)| (at - changed, *position))
+        .collect();
+    let drift = player.position_at(now).unwrap() - (now - true_start);
+    eprintln!("heard (at, position): {heard:?}, drift {drift} ms");
+    assert!(heard[0].1 < 1_500, "the track did not start at its beginning: {heard:?}");
+    assert!(heard.len() <= 3, "the listener was thrown around: {heard:?}");
+    assert!(drift.abs() <= TOLERANCE_MS, "drift {drift} ms, {heard:?}");
 }

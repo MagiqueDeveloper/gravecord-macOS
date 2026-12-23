@@ -301,7 +301,7 @@ fn status_banner(
                 .items_center()
                 .text_size(px(13.))
                 .font_weight(FontWeight(500.))
-                .text_color(color("--white"))
+                .text_color(color("--control-primary-text-default"))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     handler(this, cx);
@@ -1165,12 +1165,12 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(icon("clips_retry", 14., "--white"))
+                                .child(icon("clips_retry", 14., "--control-primary-text-default"))
                                 .child(
                                     div()
                                         .text_size(px(13.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(age_copy("hDvmYP", "Reload")),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {

@@ -206,6 +206,8 @@ pub struct FetchSpec {
     pub last_message_id: Option<Id>,
     /// When the request started, in Unix milliseconds (`requestStartTime`).
     pub started_ms: u64,
+    /// `avoidInitialScroll`: the page around `jump` replaces the window and the view stays where it is.
+    pub avoid_initial_scroll: bool,
 }
 
 impl FetchSpec {

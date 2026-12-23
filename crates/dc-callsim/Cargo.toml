@@ -21,7 +21,7 @@ openmls_basic_credential = "=0.5.0"
 openmls_rust_crypto = "=0.5.1"
 rand.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "net", "sync", "time", "macros"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 

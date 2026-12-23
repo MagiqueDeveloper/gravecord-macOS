@@ -1281,6 +1281,8 @@ with open(OUT, 'w', encoding='utf-8', newline='\n') as out:
     out.write('Status: **ported** works and has its proof; **native** is what gravecord already does without a plugin;\n')
     out.write('**planned** is not built yet (an import keeps its settings for when it is); **not applicable** has nothing to\n')
     out.write('port in a native client, or was removed upstream.\n\n')
+    out.write('gravecord\'s own plugins have no original and are not in the list: PasscodeLock (`app/src/plugins/passcode_lock.rs`\n')
+    out.write('and `app/src/ui/plugin_hooks/passcode_lock.rs`, tests in both) asks for a 6 digit PIN before the app can be used.\n\n')
     out.write('| plugin | status | source | authors | what it does (original) | here / what it needs | proof |\n')
     out.write('| - | - | - | - | - | - | - |\n')
     out.write('\n'.join(rows) + '\n\n')

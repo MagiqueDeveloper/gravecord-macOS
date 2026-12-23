@@ -146,7 +146,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(text(dc_intl::tr("Send a Gift"), 16., 20., 500., "--white"))
+                        .child(text(dc_intl::tr("Send a Gift"), 16., 20., 500., "--control-primary-text-default"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.close_settings(cx);
                             this.open_nitro(cx);
@@ -318,7 +318,7 @@ impl Root {
                             .items_center()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child("Generate Gift Link")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut body = json!({ "sku_id": sku_req });
@@ -461,7 +461,7 @@ impl Root {
                                             .items_center()
                                             .text_size(px(12.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(dc_intl::tr("Send"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.gift_ready_modal =
@@ -578,7 +578,7 @@ impl Root {
                             .items_center()
                             .text_size(px(12.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::tr("Claim"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.partner_reward_modal = Some(PartnerRewardState {
@@ -831,7 +831,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(text(dc_intl::t("DF68t7"), 14., 18., 600., "--white"))
+                            .child(text(dc_intl::t("DF68t7"), 14., 18., 600., "--control-primary-text-default"))
                             .on_click(move |_, _, cx| cx.open_url(&redemption_url)),
                     )
                     .into_any_element()
@@ -862,8 +862,8 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .gap(px(6.))
-                    .child(icon("access_lock", 16., "--white"))
-                    .child(text(dc_intl::t("vwASIl"), 14., 18., 600., "--white"))
+                    .child(icon("access_lock", 16., "--control-primary-text-default"))
+                    .child(text(dc_intl::t("vwASIl"), 14., 18., 600., "--control-primary-text-default"))
                     .when(reward.claiming, |d| d.opacity(0.65))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(m) = this.partner_reward_modal.as_mut() else {

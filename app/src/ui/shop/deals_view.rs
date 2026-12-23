@@ -137,7 +137,7 @@ fn overlay_md_button(id: SharedString, label: &str, primary: bool) -> gpui::Stat
         .h(px(40.))
         .min_w(px(100.))
         .px(px(15.))
-        .rounded(px(8.))
+        .rounded(px(crate::ui::theme_radius(8.)))
         .border_1()
         .border_color(color(border))
         .bg(color(bg))
@@ -211,7 +211,7 @@ impl Root {
                     div()
                         .w(px(22.))
                         .h(px(32.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme_radius(6.)))
                         .bg(color(look.tile))
                         .child(
                             gpui::canvas(
@@ -256,7 +256,7 @@ impl Root {
             .when(look.framed, |banner| {
                 banner
                     .p(px(16.))
-                    .rounded(px(16.))
+                    .rounded(px(crate::ui::theme_radius(16.)))
                     .border(px(2.))
                     .border_color(color(look.border))
                     .bg(look.background)
@@ -648,7 +648,7 @@ impl Root {
             .flex_none()
             .w(px(CARD))
             .h(px(CARD))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .on_hover(hover_listener);
         match tile.state {
             DayState::Openable => {
@@ -690,7 +690,7 @@ impl Root {
                         .flex_1()
                         .min_h(px(0.))
                         .overflow_hidden()
-                        .rounded_t(px(8.))
+                        .rounded_t(px(crate::ui::theme_radius(8.)))
                         .child(
                             div()
                                 .absolute()
@@ -770,7 +770,7 @@ impl Root {
                                     .min_h(px(40.))
                                     .px(px(15.))
                                     .py(px(7.))
-                                    .rounded(px(8.))
+                                    .rounded(px(crate::ui::theme_radius(8.)))
                                     .border_1()
                                     .border_color(color("--control-overlay-primary-border-default"))
                                     .bg(color("--control-overlay-primary-background-default"))

@@ -958,7 +958,7 @@ impl Root {
             .relative()
             .flex()
             .items_center()
-            .rounded(px(12.))
+            .rounded(px(crate::ui::theme_radius(12.)))
             .border_1()
             .bg(color(colors.background))
             .map(|this| match unseen_border {

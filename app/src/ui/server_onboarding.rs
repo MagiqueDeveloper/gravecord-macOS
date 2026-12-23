@@ -3359,6 +3359,7 @@ fn button(
         .items_center()
         .justify_center()
         .gap(px(4.))
+        .letter_spacing(px(0.))
         .text_size(px(if medium { 16. } else { 14. }))
         .line_height(px(if medium { 20. } else { 18. }))
         .font_weight(FontWeight(500.))
@@ -9085,16 +9086,10 @@ mod tests {
             user_limit: 0,
             bitrate: 64_000,
             video_quality_mode: 1,
-            rtc_region: None,
+            extras: dc_state::Extras::default(),
             flags: 0,
             default_auto_archive_duration: None,
             nsfw: false,
-            available_tags: Vec::new(),
-            default_sort_order: None,
-            default_forum_layout: 0,
-            default_reaction_emoji: None,
-            linked_lobby_application_id: None,
-            member_list_id: None,
             application_id: None,
         }
     }

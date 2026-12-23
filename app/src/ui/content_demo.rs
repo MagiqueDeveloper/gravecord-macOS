@@ -274,7 +274,7 @@ impl Root {
                     }]}),
                 );
             }
-            // A Spotify album link: Spotify's own player in a 352px frame (`web_frames.rs`).
+            // A Spotify album link (`spotify_card.rs`).
             "spotify" => {
                 push(
                     person(900, "ada"),

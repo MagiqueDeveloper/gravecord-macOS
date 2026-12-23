@@ -119,6 +119,32 @@ pub(super) fn check(
     Ok(())
 }
 
+/// The dialog of an upload the server refused (module 458914; the codes of module 652215): `None` for any other code.
+/// `limit` is the size a file may have here.
+pub(super) fn refused_by_server(code: u64, limit: u64) -> Option<UploadError> {
+    let failed = dc_intl::t("B3vFdU");
+    let (title, help) = match code {
+        // ENTITY_TOO_LARGE, TOO_MANY_ATTACHMENTS.
+        40005 => (
+            dc_intl::t("/tGlcj"),
+            dc_intl::t!("fxEKdS", maxSize = file_size(limit)),
+        ),
+        30015 => (
+            dc_intl::t("wOr6hB"),
+            dc_intl::t!("qqyp/e", limit = MAX_FILES),
+        ),
+        // ENTITY_EMPTY, INVALID_FILE_ASSET.
+        40006 => (failed, dc_intl::t("9ZpT2C").to_owned()),
+        50046 => (failed, dc_intl::t("zMEjJg").to_owned()),
+        // TOTAL_ATTACHMENT_SIZE_TOO_LARGE (`YK` of module 292348), CLOUD_UPLOAD_NOT_FOUND, INVALID_PERMISSIONS.
+        30053 => (failed, dc_intl::t!("DYFPg2", maxSizeMb = 500)),
+        50146 => (failed, dc_intl::t("bQldfH").to_owned()),
+        50013 => (failed, dc_intl::t("zl4Weq").to_owned()),
+        _ => return None,
+    };
+    Some(UploadError::Plain { title, help })
+}
+
 /// `.container_pmhtZL.nitro-pink`'s `::before`: `linear-gradient(270deg in oklab, end 0, start 100%)` at 40%,
 /// masked by `radial-gradient(100% 100% at 50% 100%, transparent 60%, #000 100%)`, as pixels. The ends are the
 /// capture's `oklab(0.395045 -0.0154365 -0.253271)` and `oklab(0.449387 0.167872 -0.086863)`.
@@ -266,6 +292,17 @@ mod tests {
 
     fn features(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_refused_upload_has_the_dialog_of_its_code_and_other_codes_none() {
+        for code in [40005, 30015, 40006, 50046, 30053, 50146, 50013] {
+            let Some(UploadError::Plain { title, help }) = refused_by_server(code, 20 * MIB) else {
+                panic!("no dialog for {code}");
+            };
+            assert!(!title.is_empty() && !help.is_empty(), "{code}");
+        }
+        assert!(refused_by_server(50035, 20 * MIB).is_none());
     }
 
     #[test]

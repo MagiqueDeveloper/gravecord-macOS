@@ -2021,6 +2021,9 @@ impl Render for RtcDebugWindow {
                 .bg(color("--background-base-lowest"))
                 .into_any_element();
         };
+        if crate::plugins::passcode_lock::locked() {
+            return super::super::plugin_hooks::passcode_lock::cover();
+        }
 
         let dpr = f64::from(window.scale_factor());
         let viewport_w = f32::from(window.viewport_size().width);

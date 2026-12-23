@@ -830,6 +830,12 @@ impl Root {
     }
 
     pub(super) fn notification_focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
+        let locked = crate::plugins::passcode_lock::locked();
+        if focused && locked {
+            self.notification_runtime.flash(false);
+        }
+        // What PasscodeLock's screen covers is not read.
+        let focused = focused && !locked;
         self.notification_focused = focused;
         self.window_blurred = !focused;
         if focused {

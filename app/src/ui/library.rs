@@ -719,11 +719,11 @@ impl Root {
         });
         div()
             .flex_none()
-            .h(px(49.))
+            .h(px(super::channel_header_height()))
             .border_b_1()
             .border_color(color("--background-mod-subtle"))
             .pl(px(22.))
-            .pr(px(8.))
+            .pr(px(self.title_clearance(8., 0.)))
             .flex()
             .items_center()
             .bg(color("--background-base-lower"))

@@ -21,6 +21,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{info, warn};
 
+/// The prefix of the hub key of a Spotify card's preview (`spotify_card.rs`): an audio file whose volume the
+/// FixSpotifyEmbeds plugin may lower.
+pub(super) const SPOTIFY_KEY: &str = "audio:spotify:";
+
 /// A clip fetched for a message.
 #[derive(Clone)]
 pub(super) enum Load {
@@ -156,6 +160,15 @@ pub(super) fn store_volume(volume: f32, muted: bool) {
     );
 }
 
+/// The players' `volume`, of which FixSpotifyEmbeds leaves a Spotify preview its `share`.
+fn level_of(key: &str, volume: f32, share: f32) -> f32 {
+    if key.starts_with(SPOTIFY_KEY) {
+        volume * share
+    } else {
+        volume
+    }
+}
+
 /// Everything the pills share.
 pub(super) struct Hub {
     loads: Arc<Mutex<HashMap<String, Load>>>,
@@ -167,6 +180,8 @@ pub(super) struct Hub {
     pub(super) volume: f32,
     pub(super) muted: bool,
     pub(super) volume_drag: Option<String>,
+    /// The volume the engine was last given for a clip of the hub.
+    sent_level: f32,
     /// The answer of the last send, for the harness: the new message's id or the failure.
     #[cfg(feature = "capture")]
     last_send: Option<String>,
@@ -183,6 +198,7 @@ impl Hub {
             volume,
             muted,
             volume_drag: None,
+            sent_level: volume,
             #[cfg(feature = "capture")]
             last_send: None,
         }
@@ -239,6 +255,36 @@ impl Hub {
             });
     }
 
+    /// Loads the file of `key` before play is pressed. One that failed is left to the next press.
+    pub(super) fn prepare(&mut self, key: &str, url: &str) {
+        if self.load(key).is_none() {
+            self.request(key, url);
+        }
+    }
+
+    /// The length of the loaded clip of `key`.
+    pub(super) fn clip_seconds(&self, key: &str) -> Option<f64> {
+        match self.load(key) {
+            Some(Load::Ready(clip)) => Some(clip.seconds()),
+            _ => None,
+        }
+    }
+
+    /// Lets go of the loaded clips whose key starts with `prefix`, but for the one of `keep`. The engine holds what
+    /// it plays itself.
+    pub(super) fn drop_clips(&mut self, prefix: &str, keep: &str) {
+        let Ok(mut loads) = self.loads.lock() else {
+            return;
+        };
+        loads.retain(|key, load| {
+            let kept = key == keep || !key.starts_with(prefix) || matches!(load, Load::Loading);
+            if !kept {
+                self.requested.remove(key);
+            }
+            kept
+        });
+    }
+
     pub(super) fn pill(&mut self, key: &str) -> &mut Pill {
         self.pills.entry(key.to_owned()).or_default()
     }
@@ -251,10 +297,34 @@ impl Hub {
         }
     }
 
-    fn apply_output(&self) {
+    fn apply_output(&mut self, key: &str) {
         let engine = crate::sounds::voice_player();
         engine.set_speed(self.speed);
-        engine.set_volume(self.volume);
+        self.sent_level = self.level(key);
+        engine.set_volume(self.sent_level);
+        engine.set_muted(self.muted);
+    }
+
+    /// The volume the clip of `key` plays at.
+    fn level(&self, key: &str) -> f32 {
+        level_of(key, self.volume, super::plugin_hooks::fix_spotify_embeds::share())
+    }
+
+    /// Gives the engine the volume of `key`, the clip it plays, when a setting changed it.
+    pub(super) fn sync_level(&mut self, key: &str) {
+        let level = self.level(key);
+        if level != self.sent_level && crate::sounds::voice_player().status().key.as_deref() == Some(key)
+        {
+            self.sent_level = level;
+            crate::sounds::voice_player().set_volume(level);
+        }
+    }
+
+    /// Gives the engine the hub's volume and mute, whichever clip it plays.
+    fn send_volume(&mut self) {
+        let engine = crate::sounds::voice_player();
+        self.sent_level = self.level(engine.status().key.as_deref().unwrap_or_default());
+        engine.set_volume(self.sent_level);
         engine.set_muted(self.muted);
     }
 
@@ -265,7 +335,7 @@ impl Hub {
         }
         match self.load(key) {
             Some(Load::Ready(clip)) => {
-                self.apply_output();
+                self.apply_output(key);
                 let effective_speed =
                     if let Some(cfg) = super::plugin_hooks::media_playback_speed::settings() {
                         let default_rate = if key.starts_with(super::audio_attachment::KEY) {
@@ -368,9 +438,7 @@ impl Hub {
         self.volume = volume.clamp(0., 1.);
         self.muted = self.volume <= 0.;
         store_volume(self.volume, self.muted);
-        let engine = crate::sounds::voice_player();
-        engine.set_volume(self.volume);
-        engine.set_muted(self.muted);
+        self.send_volume();
     }
 
     pub(super) fn toggle_mute(&mut self) {
@@ -380,9 +448,7 @@ impl Hub {
             self.volume = unmute_restore_volume();
         }
         store_volume(self.volume, self.muted);
-        let engine = crate::sounds::voice_player();
-        engine.set_volume(self.volume);
-        engine.set_muted(self.muted);
+        self.send_volume();
     }
 
     /// What this frame shows for `key`; also carries the pill through the end of a playback.
@@ -1085,6 +1151,7 @@ impl Root {
         // only seen while dragging (`transform: scale(0)` otherwise). Wrapped in a full-button-width zero-gap bridge.
         let pill = div()
             .id(("voice-slider", salt))
+            .touch_drag()
             .w(px(14.))
             .h(px(88.))
             .rounded(px(8.))
@@ -2555,6 +2622,31 @@ mod tests {
             }
             _ => panic!("the second request did not load the file"),
         }
+    }
+
+    #[test]
+    fn a_spotify_preview_alone_plays_at_the_plugins_share_of_the_volume() {
+        let spotify = format!("{SPOTIFY_KEY}track/abc:0");
+        assert_eq!(level_of(&spotify, 0.5, 0.1), 0.05);
+        assert_eq!(level_of("audio:1:2", 0.5, 0.1), 0.5);
+        assert_eq!(level_of("t:1", 0.5, 0.1), 0.5);
+    }
+
+    #[test]
+    fn the_previews_let_go_of_are_loaded_again_and_nothing_else_is_dropped() {
+        let bytes = include_bytes!("../../../tests/fixtures/voice_message.ogg");
+        let clip = Arc::new(Clip::from_ogg(bytes).expect("decodes"));
+        let mut hub = Hub::new();
+        for key in ["audio:spotify:a", "audio:spotify:b", "audio:1:2"] {
+            hub.preload(key, clip.clone());
+        }
+        hub.drop_clips(SPOTIFY_KEY, "audio:spotify:b");
+        assert!(hub.load("audio:spotify:a").is_none());
+        assert!(hub.clip_seconds("audio:spotify:b").is_some());
+        assert!(hub.clip_seconds("audio:1:2").is_some());
+        // The next play fetches it again.
+        hub.prepare("audio:spotify:a", "file:no-such-file");
+        assert!(hub.load("audio:spotify:a").is_some());
     }
 
     #[test]

@@ -216,28 +216,51 @@ pub fn save_cached_faces(family: &str, faces: &[Vec<u8>]) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    for path in face_files(&dir) {
+        let _ = std::fs::remove_file(path);
+    }
     for (idx, face) in faces.iter().enumerate() {
-        let _ = std::fs::write(dir.join(format!("face-{idx}.ttf")), face);
+        let _ = std::fs::write(dir.join(format!("{WHOLE}{idx}.ttf")), face);
     }
 }
 
-pub fn load_cached_faces(family: &str) -> Vec<Vec<u8>> {
-    let key = sanitized_family_key(family);
-    if key.is_empty() {
-        return Vec::new();
-    }
-    let dir = external_cache_dir().join(key);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
+/// The name of a kept file that has every script of its weight. Older versions kept `face-<n>.ttf`, a file for each
+/// script; a family that has only those is downloaded again.
+const WHOLE: &str = "whole-";
+
+fn face_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "ttf" || e == "otf"))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ttf" || ext == "otf"))
         .collect();
     paths.sort();
     paths
-        .into_iter()
+}
+
+/// The kept files of `family`, [`WHOLE`] ones only.
+fn cached_faces(family: &str) -> impl Iterator<Item = PathBuf> {
+    let key = sanitized_family_key(family);
+    let files = if key.is_empty() {
+        Vec::new()
+    } else {
+        face_files(&external_cache_dir().join(key))
+    };
+    files.into_iter().filter(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(WHOLE))
+    })
+}
+
+pub fn is_family_cached(family: &str) -> bool {
+    cached_faces(family).next().is_some()
+}
+
+pub fn load_cached_faces(family: &str) -> Vec<Vec<u8>> {
+    cached_faces(family)
         .filter_map(|p| std::fs::read(p).ok())
         .filter(|b| !b.is_empty())
         .collect()

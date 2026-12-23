@@ -311,7 +311,7 @@ impl Root {
         let images = &self.images;
         let missing = self
             .emoji_cells
-            .take_missing(candidates, |key| images.contains_key(key));
+            .take_missing(candidates, |key| images.peek_id(key).is_some());
         if !missing.is_empty() {
             let _ = self.requests.send(Request::EmojiCells(missing));
         }
@@ -2746,6 +2746,10 @@ impl Root {
                 f32::from(picker.anchor.x) - PICKER_WIDTH - 8.,
                 f32::from(picker.anchor.y).min(f32::from(viewport.height) - EDGE - height),
             )
+        } else if picker.target == Target::Field
+            && let Some(place) = self.post_picker_place(width, height, f32::from(viewport.height))
+        {
+            place
         } else {
             (right - width, f32::from(picker.anchor.y) - height)
         };

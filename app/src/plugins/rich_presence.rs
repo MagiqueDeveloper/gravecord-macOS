@@ -58,6 +58,21 @@ pub fn normalized_base_url(raw: &str) -> Option<String> {
     }
 }
 
+/// The Jellyfin server's address; one typed without a scheme is taken as https, as in the original.
+pub fn jellyfin_base_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains("://") {
+        return normalized_base_url(raw);
+    }
+    normalized_base_url(&format!("https://{raw}"))
+}
+
+/// The header Jellyfin reads an API key from. `X-Emby-Token` works only with its legacy authorization, which is off
+/// from Jellyfin 12.
+pub fn jellyfin_auth_header(api_key: &str) -> (String, String) {
+    ("Authorization".to_owned(), format!("MediaBrowser Token=\"{api_key}\""))
+}
+
 pub fn subsonic_now_playing_url(
     server_url: &str,
     username: &str,
@@ -73,9 +88,11 @@ pub fn subsonic_now_playing_url(
     ))
 }
 
-pub fn subsonic_cover_url(
+/// Asks for the album's public picture links. `getCoverArt` needs the login in its address, and an address in a
+/// presence is readable by everyone who sees the profile.
+pub fn subsonic_album_info_url(
     server_url: &str,
-    cover_art: &str,
+    album_id: &str,
     username: &str,
     password: &str,
     salt: &str,
@@ -83,11 +100,84 @@ pub fn subsonic_cover_url(
     let base = normalized_base_url(server_url)?;
     let token = md5_hex(&format!("{password}{salt}"));
     Some(format!(
-        "{base}/rest/getCoverArt?id={}&u={}&t={token}&s={}&v=1.12.0&c=gravecord-rpc",
-        percent_encode(cover_art),
+        "{base}/rest/getAlbumInfo2.view?id={}&u={}&t={token}&s={}&v=1.14.0&c=gravecord-rpc&f=json",
+        percent_encode(album_id),
         percent_encode(username),
         percent_encode(salt)
     ))
+}
+
+/// Last.fm's `album.getinfo`.
+pub fn lastfm_album_url(api_key: &str, artist: &str, album: &str) -> Option<String> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() || artist.is_empty() || album.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://ws.audioscrobbler.com/2.0/?method=album.getinfo&api_key={}&artist={}&album={}&format=json",
+        percent_encode(api_key),
+        percent_encode(artist),
+        percent_encode(album)
+    ))
+}
+
+/// The picture in an answer to [`subsonic_album_info_url`] or [`lastfm_album_url`]. A link into the Subsonic API is
+/// left out: it carries the login.
+pub fn album_cover_link(body: &Value) -> Option<String> {
+    let info = &body["subsonic-response"]["albumInfo"];
+    ["largeImageUrl", "mediumImageUrl", "smallImageUrl"]
+        .iter()
+        .filter_map(|size| info[*size].as_str())
+        .chain(
+            body["album"]["image"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .filter_map(|image| image["#text"].as_str()),
+        )
+        .find(|link| {
+            (link.starts_with("https://") || link.starts_with("http://"))
+                && !link.contains("/rest/")
+        })
+        .map(str::to_owned)
+}
+
+/// The account's entry in `getNowPlaying`.
+fn navidrome_entry<'a>(body: &'a Value, username: &str) -> Option<&'a Value> {
+    let entries = body["subsonic-response"]["nowPlaying"]["entry"].as_array()?;
+    let target_user = username.trim();
+    entries
+        .iter()
+        .find(|e| {
+            target_user.is_empty()
+                || e["username"]
+                    .as_str()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(target_user))
+        })
+        .or_else(|| entries.first())
+}
+
+/// Where the playing album's picture is asked for, by the Album Art Mode.
+pub fn navidrome_cover_request(body: &Value, salt: &str, opts: &Value) -> Option<String> {
+    let text = |key: &str| opts[key].as_str().unwrap_or("");
+    let username = text("nd_username");
+    let entry = navidrome_entry(body, username)?;
+    match text("nd_albumArtMode") {
+        "instance" => subsonic_album_info_url(
+            text("nd_serverUrl"),
+            entry["albumId"].as_str()?,
+            username,
+            text("nd_password"),
+            salt,
+        ),
+        "lastfm" => lastfm_album_url(
+            text("nd_lastfmApiKey"),
+            entry["artist"].as_str()?,
+            entry["album"].as_str()?,
+        ),
+        _ => None,
+    }
 }
 
 pub fn navidrome_format_template(
@@ -119,23 +209,11 @@ pub fn navidrome_format_template(
 pub fn parse_navidrome_activity(
     body: &Value,
     username: &str,
-    password: &str,
-    server_url: &str,
-    salt: &str,
+    cover: Option<&str>,
     opts: &Value,
     now_ms: i64,
 ) -> Option<Value> {
-    let entries = body["subsonic-response"]["nowPlaying"]["entry"].as_array()?;
-    let target_user = username.trim();
-    let entry = entries
-        .iter()
-        .find(|e| {
-            target_user.is_empty()
-                || e["username"]
-                    .as_str()
-                    .is_some_and(|u| u.eq_ignore_ascii_case(target_user))
-        })
-        .or_else(|| entries.first())?;
+    let entry = navidrome_entry(body, username)?;
     let title = entry["title"].as_str().unwrap_or("Unknown Track");
     let artist = entry["artist"].as_str().unwrap_or("Unknown Artist");
     let album = entry["album"].as_str().unwrap_or("");
@@ -199,11 +277,8 @@ pub fn parse_navidrome_activity(
     let end_ms = (duration_secs > 0 && !paused).then_some(start_ms + duration_secs * 1000);
 
     let mut assets = serde_json::Map::new();
-    if opts["nd_albumArtMode"].as_str() == Some("instance")
-        && let Some(cover_id) = entry["coverArt"].as_str()
-        && let Some(cover_url) = subsonic_cover_url(server_url, cover_id, username, password, salt)
-    {
-        assets.insert("large_image".to_owned(), json!(cover_url));
+    if let Some(cover) = cover {
+        assets.insert("large_image".to_owned(), json!(cover));
     }
     if opts["nd_showAlbum"].as_bool().unwrap_or(true) {
         let large_text = navidrome_format_template(
@@ -503,7 +578,7 @@ pub fn parse_jellyfin_activity(
 
     let mut assets = serde_json::Map::new();
     if !opts["jf_privacyMode"].as_bool().unwrap_or(false)
-        && let Some(base) = normalized_base_url(server_url)
+        && let Some(base) = jellyfin_base_url(server_url)
     {
         let cover_id = if opts["jf_coverType"].as_str() == Some("series") {
             item["SeriesId"].as_str().or_else(|| item["Id"].as_str())
@@ -749,6 +824,69 @@ mod tests {
     }
 
     #[test]
+    fn jellyfin_takes_a_bare_address_and_the_current_auth_header() {
+        for (typed, want) in [
+            ("https://media.example.com/jellyfin/", Some("https://media.example.com/jellyfin")),
+            ("http://192.168.1.5:8096", Some("http://192.168.1.5:8096")),
+            (" media.example.com ", Some("https://media.example.com")),
+            ("ftp://media.example.com", None),
+            ("", None),
+        ] {
+            assert_eq!(jellyfin_base_url(typed).as_deref(), want, "{typed:?}");
+        }
+        assert_eq!(
+            jellyfin_auth_header("abc"),
+            ("Authorization".to_owned(), "MediaBrowser Token=\"abc\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_album_cover_never_carries_the_login() {
+        let body = json!({"subsonic-response": {"nowPlaying": {"entry": [
+            {"username": "alice", "albumId": "al-1", "artist": "ZUN", "album": "A & B"}
+        ]}}});
+        let mut opts = json!({
+            "nd_serverUrl": "https://nd.local",
+            "nd_username": "alice",
+            "nd_password": "pw",
+            "nd_lastfmApiKey": "key",
+            "nd_albumArtMode": "none"
+        });
+        assert_eq!(navidrome_cover_request(&body, "salt", &opts), None);
+        opts["nd_albumArtMode"] = json!("instance");
+        assert!(
+            navidrome_cover_request(&body, "salt", &opts)
+                .unwrap()
+                .starts_with("https://nd.local/rest/getAlbumInfo2.view?id=al-1&u=alice&")
+        );
+        opts["nd_albumArtMode"] = json!("lastfm");
+        assert!(
+            navidrome_cover_request(&body, "salt", &opts)
+                .unwrap()
+                .contains("&artist=ZUN&album=A%20%26%20B&")
+        );
+
+        let private = "https://nd.local/rest/getCoverArt?id=al-1&u=alice&t=token&s=salt";
+        let info = |large: &str, small: &str| {
+            json!({"subsonic-response": {"albumInfo": {"largeImageUrl": large, "smallImageUrl": small}}})
+        };
+        assert_eq!(album_cover_link(&info(private, "")), None);
+        assert_eq!(
+            album_cover_link(&info(private, "https://nd.local/share/img/x?size=300")).as_deref(),
+            Some("https://nd.local/share/img/x?size=300")
+        );
+        let lastfm = json!({"album": {"image": [
+            {"#text": "https://lastfm.freetls.fastly.net/s.png", "size": "small"},
+            {"#text": "https://lastfm.freetls.fastly.net/l.png", "size": "large"},
+            {"#text": "", "size": "mega"}
+        ]}});
+        assert_eq!(
+            album_cover_link(&lastfm).as_deref(),
+            Some("https://lastfm.freetls.fastly.net/l.png")
+        );
+    }
+
+    #[test]
     fn parses_navidrome_statsfm_and_gensokyo_payloads() {
         let nd = json!({
             "subsonic-response": {
@@ -775,13 +913,12 @@ mod tests {
         let act = parse_navidrome_activity(
             &nd,
             "alice",
-            "pw",
-            "https://nd.local",
-            "salt",
+            Some("https://nd.local/share/img/abc"),
             &opts,
             1_000_000,
         )
         .unwrap();
+        assert_eq!(act["assets"]["large_image"], json!("https://nd.local/share/img/abc"));
         assert_eq!(act["details"], json!("Bad Apple!!"));
         assert_eq!(act["state"], json!("Alstroemeria Records"));
         assert_eq!(act["assets"]["large_text"], json!("Lovelight"));

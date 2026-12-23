@@ -365,7 +365,14 @@ impl Root {
                 ),
             };
         let rail_icon_radius = super::theme_radii().rail_icon_or(12.);
-        let glyph: AnyElement = match self.rail_app_icon() {
+        // Not in the pinned client: the picture chosen under Icon Set (`branding.rs`).
+        let custom = crate::branding::home_picture();
+        let glyph: AnyElement = match custom.clone().or_else(|| self.rail_app_icon()) {
+            Some(picture) if custom.is_some() => img(picture)
+                .size(px(40.))
+                .rounded(px(rail_icon_radius))
+                .flex_none()
+                .into_any_element(),
             Some(picture) => {
                 let source = RailIconSource(picture);
                 img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
@@ -1207,7 +1214,7 @@ impl Root {
             .child(
                 div()
                     .flex_none()
-                    .h(px(49.))
+                    .h(px(super::channel_header_height()))
                     .border_b_1()
                     .border_color(color("--border-subtle"))
                     .pl(px(1. + self.ui_density().space_xs()))
@@ -1239,6 +1246,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .letter_spacing(px(0.))
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -1832,7 +1840,7 @@ fn no_private_channels_art() -> impl IntoElement {
                         .top(px(6.))
                         .w(px(144.))
                         .h(px(20.))
-                        .rounded(px(10.))
+                        .rounded(px(crate::ui::theme_radius(10.)))
                         .bg(fill),
                 )
         }))

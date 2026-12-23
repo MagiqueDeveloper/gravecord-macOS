@@ -4,15 +4,19 @@
 //! wheel changes the zoom (`zoomSpeed` per notch, 1 at least) and Shift with the wheel the lens size (50 px at least),
 //! `invertScroll` turning the direction; with `saveZoomValues` both are kept.
 //!
-//! GAP: `nearestNeighbour` (the renderer samples pictures smoothly, with no pixelated mode), an animated picture's lens
-//! (it shows the still frame), and the image menu's rows (Square Lens, Nearest Neighbour and the three sliders), which
-//! the plugin's settings hold. Not part of the pinned client.
+//! `nearestNeighbour` shows the picture's own pixels instead of smoothing them.
+//!
+//! The lens is a bitmap cut out of the picture here: an element's rounded corners do not clip its children.
+//!
+//! GAP: an animated picture's lens (it shows the still frame), and the image menu's rows (Square Lens, Nearest Neighbour
+//! and the three sliders), which the plugin's settings hold. Not part of the pinned client.
 
 use super::super::Root;
 use crate::plugins::State;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Bounds, Context, IntoElement, ParentElement, Pixels, Point, Styled, div, img, px,
+    AnyElement, App, Bounds, Context, IntoElement, ParentElement, Pixels, Point, RenderImage,
+    Styled, Window, div, px,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -29,6 +33,7 @@ struct Lens {
     invert: bool,
     save: bool,
     square: bool,
+    nearest: bool,
 }
 
 fn lens_settings(state: &State) -> Option<Lens> {
@@ -45,6 +50,7 @@ fn lens_settings(state: &State) -> Option<Lens> {
         invert: flag("invertScroll"),
         save: flag("saveZoomValues"),
         square: flag("square"),
+        nearest: flag("nearestNeighbour"),
     })
 }
 
@@ -67,38 +73,157 @@ thread_local! {
     static HELD: Cell<Option<Held>> = const { Cell::new(None) };
     /// The picture's place on screen, drawn last frame.
     static PICTURE: RefCell<Option<Bounds<Pixels>>> = const { RefCell::new(None) };
+    /// The held picture's id and its pixels, once they are decoded.
+    static SOURCE: RefCell<Option<(u64, Option<Arc<RenderImage>>)>> = const { RefCell::new(None) };
+    /// The bitmap last drawn in the lens and what it shows.
+    static DRAWN: RefCell<Option<(Cut, Arc<RenderImage>)>> = const { RefCell::new(None) };
 }
 
-/// Exact lens box placement in viewport coordinates and zoomed image offsets inside the 2px border box.
+/// The part of a picture a lens shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LensGeometry {
-    outer_left: f32,
-    outer_top: f32,
-    img_left: f32,
-    img_top: f32,
-    img_width: f32,
-    img_height: f32,
+struct Cut {
+    /// The picture's id.
+    picture: u64,
+    /// The side of the bitmap, in device pixels.
+    side: u32,
+    /// The picture's pixel at the top left corner of the bitmap, and how many of them one device pixel covers.
+    origin: (f32, f32),
+    step: (f32, f32),
+    square: bool,
+    nearest: bool,
 }
 
-fn lens_geometry(
+/// The cut of a picture of `pixels` shown at `picture` for a bitmap whose top left corner is at `corner` and whose device
+/// pixels are `1 / scale` wide, `zoom` times magnified around the pointer `at`.
+fn cut_origin_and_step(
     at: (f32, f32),
-    bounds_origin: (f32, f32),
-    bounds_size: (f32, f32),
-    size: f32,
+    picture: ((f32, f32), (f32, f32)),
+    pixels: (u32, u32),
+    corner: (f32, f32),
+    scale: f32,
     zoom: f32,
-) -> LensGeometry {
-    let half = size / 2.;
-    let inner_half = (half - 2.).max(0.);
-    let local_x = at.0 - bounds_origin.0;
-    let local_y = at.1 - bounds_origin.1;
-    LensGeometry {
-        outer_left: at.0 - half,
-        outer_top: at.1 - half,
-        img_left: inner_half - local_x * zoom,
-        img_top: inner_half - local_y * zoom,
-        img_width: bounds_size.0.max(1.) * zoom,
-        img_height: bounds_size.1.max(1.) * zoom,
+) -> ((f32, f32), (f32, f32)) {
+    let (origin, size) = picture;
+    let per = (
+        pixels.0 as f32 / size.0.max(1.),
+        pixels.1 as f32 / size.1.max(1.),
+    );
+    (
+        (
+            (at.0 - origin.0 + (corner.0 - at.0) / zoom) * per.0,
+            (at.1 - origin.1 + (corner.1 - at.1) / zoom) * per.1,
+        ),
+        (per.0 / (zoom * scale), per.1 / (zoom * scale)),
+    )
+}
+
+/// The lens's bitmap out of the premultiplied four-channel `source`: transparent past the picture's edges and, unless
+/// the lens is square, outside the circle that fills it.
+fn cut_out(source: &[u8], (width, height): (u32, u32), cut: Cut) -> image::RgbaImage {
+    let mut out = image::RgbaImage::new(cut.side.max(1), cut.side.max(1));
+    if width == 0 || height == 0 || source.len() < width as usize * height as usize * 4 {
+        return out;
     }
+    let texel = |x: i64, y: i64| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+            return [0.; 4];
+        }
+        let at = (y as usize * width as usize + x as usize) * 4;
+        [0, 1, 2, 3].map(|channel| f32::from(source[at + channel]))
+    };
+    let sample = |x: f32, y: f32| -> [f32; 4] {
+        if cut.nearest {
+            return texel(x.floor() as i64, y.floor() as i64);
+        }
+        let (left, top) = ((x - 0.5).floor(), (y - 0.5).floor());
+        let (fx, fy) = (x - 0.5 - left, y - 0.5 - top);
+        let (left, top) = (left as i64, top as i64);
+        let corners = [
+            (texel(left, top), (1. - fx) * (1. - fy)),
+            (texel(left + 1, top), fx * (1. - fy)),
+            (texel(left, top + 1), (1. - fx) * fy),
+            (texel(left + 1, top + 1), fx * fy),
+        ];
+        [0, 1, 2, 3].map(|channel| {
+            corners
+                .iter()
+                .map(|(texel, weight)| texel[channel] * weight)
+                .sum()
+        })
+    };
+    // A picture larger than the lens shows it gives each device pixel several of its own.
+    let taps = if cut.nearest {
+        1
+    } else {
+        (cut.step.0.max(cut.step.1).ceil() as u32).clamp(1, 4)
+    };
+    let radius = cut.side as f32 / 2.;
+    for (x, y, pixel) in out.enumerate_pixels_mut() {
+        let coverage = if cut.square {
+            1.
+        } else {
+            let (dx, dy) = (x as f32 + 0.5 - radius, y as f32 + 0.5 - radius);
+            (radius - dx.hypot(dy) + 0.5).clamp(0., 1.)
+        };
+        if coverage <= 0. {
+            continue;
+        }
+        let mut sum = [0.; 4];
+        for tap_y in 0..taps {
+            for tap_x in 0..taps {
+                let inside = |tap: u32| (tap as f32 + 0.5) / taps as f32;
+                let found = sample(
+                    cut.origin.0 + (x as f32 + inside(tap_x)) * cut.step.0,
+                    cut.origin.1 + (y as f32 + inside(tap_y)) * cut.step.1,
+                );
+                for (sum, value) in sum.iter_mut().zip(found) {
+                    *sum += value;
+                }
+            }
+        }
+        let weight = coverage / (taps * taps) as f32;
+        pixel.0 = sum.map(|value| (value * weight).round().clamp(0., 255.) as u8);
+    }
+    out
+}
+
+/// The bitmap of `cut`, the last one again where nothing moved.
+fn lens_bitmap(
+    source: &RenderImage,
+    cut: Cut,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    let last = DRAWN.with(|cell| cell.borrow_mut().take());
+    if let Some((shown, image)) = &last
+        && *shown == cut
+    {
+        let image = image.clone();
+        DRAWN.with(|cell| *cell.borrow_mut() = last);
+        return Some(image);
+    }
+    let size = source.size(0);
+    let bitmap = cut_out(
+        source.as_bytes(0)?,
+        (size.width.0.max(0) as u32, size.height.0.max(0) as u32),
+        cut,
+    );
+    let frames = vec![image::Frame::new(bitmap)];
+    let image = match last {
+        Some((shown, image)) if shown.side == cut.side => {
+            let next = Arc::new(image.succeed(frames));
+            cx.replace_image(&next, Some(window));
+            next
+        }
+        last => {
+            if let Some((_, image)) = last {
+                cx.drop_image(image, Some(window));
+            }
+            Arc::new(RenderImage::new(frames).transient())
+        }
+    };
+    DRAWN.with(|cell| *cell.borrow_mut() = Some((cut, image.clone())));
+    Some(image)
 }
 
 /// `onWheel`: the zoom after a wheel step (`deltaY / 100 * speed`, never under 1).
@@ -118,6 +243,7 @@ impl Root {
     pub(in crate::ui) fn image_zoom_clear(&self) {
         HELD.with(|held| held.set(None));
         PICTURE.with(|cell| *cell.borrow_mut() = None);
+        SOURCE.with(|cell| *cell.borrow_mut() = None);
     }
 
     /// The left press on a picture: true when the lens took it (the viewer does not drag or zoom).
@@ -151,9 +277,7 @@ impl Root {
             return false;
         };
         if !pressed_left {
-            HELD.with(|cell| cell.set(None));
-            cx.notify();
-            return true;
+            return self.image_zoom_release(cx);
         }
         held.at = at;
         HELD.with(|cell| cell.set(Some(held)));
@@ -165,6 +289,10 @@ impl Root {
     pub(in crate::ui) fn image_zoom_release(&mut self, cx: &mut Context<Self>) -> bool {
         if HELD.with(|held| held.take()).is_none() {
             return false;
+        }
+        SOURCE.with(|cell| *cell.borrow_mut() = None);
+        if let Some((_, image)) = DRAWN.with(|cell| cell.borrow_mut().take()) {
+            cx.defer(move |cx| cx.drop_image(image, None));
         }
         cx.notify();
         true
@@ -213,33 +341,66 @@ impl Root {
         )
     }
 
+    /// The pixels of the held picture. The first call for a picture decodes it in the background.
+    fn image_zoom_source(
+        &self,
+        picture: &Arc<gpui::Image>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let id = picture.id();
+        if let Some((_, source)) = SOURCE
+            .with(|cell| cell.borrow().clone())
+            .filter(|(known, _)| *known == id)
+        {
+            return source;
+        }
+        SOURCE.with(|cell| *cell.borrow_mut() = Some((id, None)));
+        let (picture, renderer) = (picture.clone(), cx.svg_renderer());
+        let decoded = cx
+            .background_executor()
+            .spawn(async move { picture.to_image_data(renderer) });
+        cx.spawn(async move |this, cx| {
+            let Ok(decoded) = decoded.await else {
+                return;
+            };
+            let _ = this.update(cx, |_, cx| {
+                SOURCE.with(|cell| {
+                    if let Some((known, source)) = cell.borrow_mut().as_mut()
+                        && *known == id
+                    {
+                        *source = Some(decoded);
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        None
+    }
+
     /// Floating magnifying lens painted above the lightbox stage and controls while left-held on a picture.
-    pub(in crate::ui) fn image_zoom_overlay(&self, picture: Arc<gpui::Image>) -> Option<AnyElement> {
+    pub(in crate::ui) fn image_zoom_overlay(
+        &self,
+        picture: Arc<gpui::Image>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let lens = current()?;
         let (Some(held), Some(bounds)) =
             (HELD.with(Cell::get), PICTURE.with(|cell| *cell.borrow()))
         else {
             return None;
         };
-        let geom = lens_geometry(
-            (f32::from(held.at.x), f32::from(held.at.y)),
-            (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
-            (f32::from(bounds.size.width), f32::from(bounds.size.height)),
-            held.size,
-            held.zoom,
-        );
-        let grey = gpui::rgb(0x808080);
+        let source = self.image_zoom_source(&picture, cx);
+        let id = picture.id();
+        let half = px(held.size / 2.);
+        let shape = move |this: gpui::Div| this.when(!lens.square, |this| this.rounded_full());
         Some(
-            div()
+            shape(div())
                 .absolute()
-                .left(px(geom.outer_left))
-                .top(px(geom.outer_top))
+                .left(held.at.x - half)
+                .top(held.at.y - half)
                 .size(px(held.size))
                 .bg(gpui::rgba(0x000000eb))
-                .border_2()
-                .border_color(grey)
-                .when(!lens.square, |this| this.rounded_full())
-                .overflow_hidden()
                 .shadow(vec![gpui::BoxShadow {
                     color: gpui::hsla(0., 0., 0.5, 1.),
                     offset: gpui::point(px(0.), px(0.)),
@@ -247,13 +408,64 @@ impl Root {
                     spread_radius: px(0.),
                     inset: false,
                 }])
+                // One pixel under the border on every side, so nothing shows between the two.
                 .child(
-                    img(picture)
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |area, (), window, cx| {
+                            let Some(source) = source else {
+                                return;
+                            };
+                            let scale = window.scale_factor();
+                            let snap = |value: Pixels| (f32::from(value) * scale).round();
+                            let corner = (snap(area.origin.x) / scale, snap(area.origin.y) / scale);
+                            let side = snap(area.size.width).max(1.);
+                            let pixels = source.size(0);
+                            let (origin, step) = cut_origin_and_step(
+                                (f32::from(held.at.x), f32::from(held.at.y)),
+                                (
+                                    (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                                    (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                                ),
+                                (pixels.width.0.max(0) as u32, pixels.height.0.max(0) as u32),
+                                corner,
+                                scale,
+                                held.zoom,
+                            );
+                            let cut = Cut {
+                                picture: id,
+                                side: side as u32,
+                                origin,
+                                step,
+                                square: lens.square,
+                                nearest: lens.nearest,
+                            };
+                            let Some(bitmap) = lens_bitmap(&source, cut, window, cx) else {
+                                return;
+                            };
+                            let area = Bounds::new(
+                                gpui::point(px(corner.0), px(corner.1)),
+                                gpui::size(px(side / scale), px(side / scale)),
+                            );
+                            let _ = window.paint_image(
+                                area,
+                                area,
+                                gpui::Corners::default(),
+                                bitmap,
+                                0,
+                                false,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset(px(1.)),
+                )
+                .child(
+                    shape(div())
                         .absolute()
-                        .left(px(geom.img_left))
-                        .top(px(geom.img_top))
-                        .w(px(geom.img_width))
-                        .h(px(geom.img_height)),
+                        .inset_0()
+                        .border_2()
+                        .border_color(gpui::rgb(0x808080)),
                 )
                 .into_any_element(),
         )
@@ -279,18 +491,113 @@ mod tests {
         assert!((sized(60., 100., lens) - 50.).abs() < 1e-6);
     }
 
-    #[test]
-    fn lens_geometry_centers_zoomed_sample_under_cursor_including_edges() {
-        for &(at_x, at_y) in &[(340., 220.), (100., 50.), (500., 450.)] {
-            let zoom = 2.5;
-            let geom = lens_geometry((at_x, at_y), (100., 50.), (400., 400.), 100., zoom);
-            let local_x = at_x - 100.;
-            let local_y = at_y - 50.;
-            let sample_viewport_x = geom.outer_left + 2. + geom.img_left + local_x * zoom;
-            let sample_viewport_y = geom.outer_top + 2. + geom.img_top + local_y * zoom;
-            assert!((sample_viewport_x - at_x).abs() < 1e-4);
-            assert!((sample_viewport_y - at_y).abs() < 1e-4);
-            assert_eq!((geom.img_width, geom.img_height), (1000., 1000.));
+    fn cut(side: u32) -> Cut {
+        Cut {
+            picture: 1,
+            side,
+            origin: (0., 0.),
+            step: (1., 1.),
+            square: false,
+            nearest: false,
         }
+    }
+
+    #[test]
+    fn the_lens_keeps_the_pixel_under_the_pointer_in_its_place() {
+        for (at, zoom, scale) in [
+            ((340., 220.), 2.5, 1.),
+            ((100., 50.), 1., 1.5),
+            ((500., 450.), 4., 2.),
+        ] {
+            let corner = (at.0 - 49., at.1 - 49.);
+            let (origin, step) = cut_origin_and_step(
+                at,
+                ((100., 50.), (400., 400.)),
+                (800, 800),
+                corner,
+                scale,
+                zoom,
+            );
+            // The pointer is 49 layout pixels into the bitmap.
+            let under = (
+                origin.0 + 49. * scale * step.0,
+                origin.1 + 49. * scale * step.1,
+            );
+            assert!((under.0 - (at.0 - 100.) * 2.).abs() < 1e-3);
+            assert!((under.1 - (at.1 - 50.) * 2.).abs() < 1e-3);
+            assert!((step.0 * zoom * scale - 2.).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_round_lens_has_no_picture_in_its_corners() {
+        let white = vec![255u8; 100 * 100 * 4];
+        let round = cut_out(&white, (100, 100), cut(100));
+        for corner in [(0, 0), (99, 0), (0, 99), (99, 99), (13, 13)] {
+            assert_eq!(round.get_pixel(corner.0, corner.1).0[3], 0, "{corner:?}");
+        }
+        for inside in [(50, 50), (50, 1), (1, 50), (98, 50), (16, 16)] {
+            assert_eq!(
+                round.get_pixel(inside.0, inside.1).0,
+                [255; 4],
+                "{inside:?}"
+            );
+        }
+        let square = cut_out(
+            &white,
+            (100, 100),
+            Cut {
+                square: true,
+                nearest: true,
+                ..cut(100)
+            },
+        );
+        assert!(square.pixels().all(|pixel| pixel.0 == [255; 4]));
+    }
+
+    #[test]
+    fn a_lens_over_the_edge_is_clear_past_the_picture() {
+        let white = vec![255u8; 100 * 100 * 4];
+        let edge = cut_out(
+            &white,
+            (100, 100),
+            Cut {
+                origin: (-50., 0.),
+                ..cut(100)
+            },
+        );
+        assert_eq!(edge.get_pixel(20, 50).0, [0; 4]);
+        assert_eq!(edge.get_pixel(80, 50).0, [255; 4]);
+        // The part on the picture keeps the circle's edge.
+        assert_eq!(edge.get_pixel(99, 1).0, [0; 4]);
+        assert_eq!(edge.get_pixel(52, 3).0, [255; 4]);
+    }
+
+    #[test]
+    fn nearest_neighbour_keeps_the_pixels_hard() {
+        let source = [0, 0, 0, 255, 255, 255, 255, 255];
+        let zoomed = Cut {
+            origin: (0., 0.),
+            step: (0.25, 0.125),
+            square: true,
+            ..cut(8)
+        };
+        let hard = cut_out(
+            &source,
+            (2, 1),
+            Cut {
+                nearest: true,
+                ..zoomed
+            },
+        );
+        assert!(
+            hard.rows()
+                .next()
+                .unwrap()
+                .map(|p| p.0[0])
+                .eq([0, 0, 0, 0, 255, 255, 255, 255])
+        );
+        let smooth = cut_out(&source, (2, 1), zoomed);
+        assert!((1..255).contains(&smooth.get_pixel(4, 4).0[0]));
     }
 }

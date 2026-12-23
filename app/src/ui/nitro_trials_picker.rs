@@ -774,7 +774,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(cta_label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if no_search_results {
@@ -1317,7 +1317,7 @@ impl Root {
                                 .justify_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !can_send {
                                         return;
@@ -1350,7 +1350,7 @@ impl Root {
                                 .justify_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.single_share_trial_modal = None;
                                     cx.notify();

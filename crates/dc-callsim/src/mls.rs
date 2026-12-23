@@ -59,6 +59,8 @@ pub(crate) struct Group {
     detached: HashSet<Member>,
     next_transition: u16,
     skip_execute: HashSet<u16>,
+    /// Transitions that went on without the op 23 of a member, for the server's log.
+    pub unanswered: Vec<(u16, Member)>,
     pub commits: u64,
     pub welcomes: u64,
 }
@@ -86,6 +88,7 @@ impl Group {
             detached: HashSet::new(),
             next_transition: 1,
             skip_execute: HashSet::new(),
+            unanswered: Vec::new(),
             commits: 0,
             welcomes: 0,
         }
@@ -369,6 +372,8 @@ impl Group {
             return Vec::new();
         }
         let id = transition.id;
+        self.unanswered
+            .extend(transition.waiting.iter().map(|member| (id, *member)));
         self.transition = None;
         let mut out = if self.skip_execute.remove(&id) {
             Vec::new()

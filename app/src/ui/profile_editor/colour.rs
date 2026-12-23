@@ -158,7 +158,7 @@ fn hue_bar(cx: &mut Context<Root>, slider: Rc<Cell<Bounds<Pixels>>>, hue: f32) -
         .relative()
         .w(px(220.))
         .h(px(8.))
-        .rounded(px(4.))
+        .rounded(px(crate::ui::theme_radius(4.)))
         .flex()
         .child(
             canvas(move |area, _, _| slider.set(area), |_, _, _, _| {})
@@ -172,7 +172,7 @@ fn hue_bar(cx: &mut Context<Root>, slider: Rc<Cell<Bounds<Pixels>>>, hue: f32) -
                 .top(px(-3.))
                 .left(px(hue / 360. * 220. - 7.))
                 .size(px(14.))
-                .rounded_full()
+                .rounded(px(crate::ui::theme_radius(9999.)))
                 .border_2()
                 .border_color(rgba(0xffffffff))
                 .bg(rgba((from_hsv(hue, 1., 1.) << 8) | 0xff)),
@@ -239,10 +239,11 @@ impl Root {
         let pick_up = pick.clone();
         let saturation_box = div()
             .id("colour-box")
+            .touch_drag()
             .relative()
             .w(px(220.))
             .h(px(150.))
-            .rounded(px(4.))
+            .rounded(px(crate::ui::theme_radius(4.)))
             .overflow_hidden()
             .bg(linear_gradient(
                 90.,
@@ -265,7 +266,7 @@ impl Root {
                     .left(px(saturation * 220. - 4.))
                     .top(px((1. - value) * 150. - 4.))
                     .size(px(8.))
-                    .rounded_full()
+                    .rounded(px(crate::ui::theme_radius(9999.)))
                     .border_1()
                     .border_color(rgba(0xffffffff)),
             )
@@ -297,7 +298,7 @@ impl Root {
                     .relative()
                     // `suggestedColor_BorJ2C`: 32px inside a 1px `--primary-400` border.
                     .size(px(34.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .border_1()
                     .border_color(color("--primary-400"))
                     .bg(rgba((value << 8) | 0xff))
@@ -330,12 +331,12 @@ impl Root {
                 // `customColorPicker_BorJ2C` for the role editor: base-low, 4px corners, 16px gaps.
                 // GAP: the role popout's inner spacing is the profile capture's; it has no DOM capture of its own.
                 .when(role, |this| {
-                    this.rounded(px(4.))
+                    this.rounded(px(crate::ui::theme_radius(4.)))
                         .bg(solid("--background-base-low"))
                         .gap(px(16.))
                 })
                 .when(!role, |this| {
-                    this.rounded(px(8.))
+                    this.rounded(px(crate::ui::theme_radius(8.)))
                         .bg(solid("--background-surface-high"))
                         .gap(px(16.))
                 })
@@ -361,7 +362,7 @@ impl Root {
                         .when(role, |this| this.mt(px(12.)))
                         .h(px(40.))
                         .px(px(8.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .border_1()
                         .border_color(color("--input-border-active"))
                         .bg(color("--input-background-default"))

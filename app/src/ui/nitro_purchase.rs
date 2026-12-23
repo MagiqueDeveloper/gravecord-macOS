@@ -1798,7 +1798,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight(700.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(badge.label())
                             })),
                     )
@@ -3376,7 +3376,7 @@ impl Root {
             .text_size(px(16.))
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .child(dc_intl::tr("Select"));
         let footer = div()
             .flex_none()
@@ -3872,7 +3872,7 @@ impl Root {
             .text_size(px(16.))
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .child(dc_intl::tr("Select"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.nitro_enter_review_or_payment(cx);
@@ -4239,7 +4239,7 @@ impl Root {
                     .justify_center()
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .child(if provider == PaymentProviderStep::BrowserHandoff {
                         dc_intl::t("4Qvmmj")
                     } else {
@@ -4562,7 +4562,7 @@ impl Root {
                     .justify_center()
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .child(dc_intl::t("hnRau6"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let Some(p) = this.nitro.purchase.as_mut() else {
@@ -4727,7 +4727,7 @@ impl Root {
                     .justify_center()
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .child(primary_label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_purchase();
@@ -6421,7 +6421,7 @@ impl Root {
                     .items_center()
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .child(dc_intl::t("g8vPzy")),
             )
             .into_any_element();

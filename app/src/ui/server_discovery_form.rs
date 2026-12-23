@@ -77,6 +77,7 @@ fn small_button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Di
         .flex()
         .flex_none()
         .items_center()
+        .letter_spacing(px(0.))
         .text_size(px(14.))
         .line_height(px(18.))
         .font_weight(FontWeight(500.))

@@ -242,6 +242,8 @@ pub enum Completion {
     Messages,
     /// A picture's bytes were applied.
     Image,
+    /// The answer of a request (a profile, a page of older messages, search results).
+    Answer,
     /// Any other update from the network side.
     Update,
     /// The decoded-picture cache put a picture's pixels back.
@@ -261,6 +263,7 @@ impl Completion {
         match self {
             Self::Messages => "messages",
             Self::Image => "image",
+            Self::Answer => "answer",
             Self::Update => "update",
             Self::Refill => "refill",
             Self::Decode => "decode",
@@ -270,9 +273,18 @@ impl Completion {
         }
     }
 
-    const ALL: [Self; 8] = [
+    /// Whether it brings something the user waits for on the opened surface, not the account's live traffic.
+    fn is_content(self) -> bool {
+        matches!(
+            self,
+            Self::Messages | Self::Image | Self::Answer | Self::Refill | Self::Decode
+        )
+    }
+
+    const ALL: [Self; 9] = [
         Self::Messages,
         Self::Image,
+        Self::Answer,
         Self::Update,
         Self::Refill,
         Self::Decode,
@@ -461,6 +473,36 @@ pub struct FrameRecord {
     pub by: Option<&'static Location<'static>>,
 }
 
+/// What the harness opened (`latency open <name>`), from the step that opened it: its first frame, then every frame
+/// that showed something that came in after it.
+#[derive(Clone, Debug)]
+struct OpeningSpan {
+    #[cfg(any(test, feature = "capture"))]
+    name: String,
+    #[cfg(any(test, feature = "capture"))]
+    began: Instant,
+    /// The frame being drawn began after the opening.
+    drawing: bool,
+    first: Option<Instant>,
+    /// The frames that showed late content: when each was painted, and what it showed.
+    content: Vec<(Instant, Vec<Completion>)>,
+    /// When the pictures a view had left a place for were painted.
+    pictures: Vec<Instant>,
+}
+
+/// An opening that ended: milliseconds to its first frame, to its last late content, and each frame of late content.
+/// `seen_ms`: to the last late content a view showed or had left a place for, so without the pictures loaded ahead.
+#[derive(Clone, Debug)]
+pub struct OpeningRecord {
+    pub name: String,
+    pub first_ms: Option<f64>,
+    pub complete_ms: Option<f64>,
+    pub seen_ms: Option<f64>,
+    #[cfg(any(test, feature = "capture"))]
+    pub pictures: usize,
+    pub content: Vec<(f64, String)>,
+}
+
 /// An asynchronous result and the frame that first showed it.
 #[derive(Clone, Copy, Debug)]
 pub struct WaitRecord {
@@ -492,6 +534,8 @@ pub struct Recorder {
     clip: Option<ClipSpan>,
     clips: Vec<ClipRecord>,
     videos: Vec<VideoRecord>,
+    opening: Option<OpeningSpan>,
+    openings: Vec<OpeningRecord>,
     /// The recent triggers, oldest first.
     triggers: std::collections::VecDeque<(Instant, Trigger)>,
     /// The frame being drawn: when it began, when the window turned dirty for it, and what it is counted from.
@@ -547,6 +591,8 @@ impl Recorder {
             clip: None,
             clips: Vec::new(),
             videos: Vec::new(),
+            opening: None,
+            openings: Vec::new(),
             triggers: std::collections::VecDeque::new(),
             frame_start: None,
             frame_dirty: None,
@@ -586,6 +632,7 @@ impl Recorder {
         self.navs.clear();
         self.clips.clear();
         self.videos.clear();
+        self.openings.clear();
         self.frames.clear();
         self.waits.clear();
         self.present_gaps.clear();
@@ -750,6 +797,11 @@ impl Recorder {
                 pixels = record.pixels,
                 "picture painted"
             );
+            if record.wanted
+                && let Some(opening) = self.opening.as_mut()
+            {
+                opening.pictures.push(now);
+            }
             self.images.push(record);
         }
     }
@@ -973,6 +1025,72 @@ impl Recorder {
         self.videos.push(record);
     }
 
+    // Named openings of the harness.
+
+    /// What is called `name` is being opened now. Ends the opening before it.
+    #[cfg(any(test, feature = "capture"))]
+    pub fn opening_begin(&mut self, name: &str, now: Instant) {
+        self.opening_end();
+        // What came in before is not this opening's.
+        self.pending.clear();
+        self.opening = Some(OpeningSpan {
+            name: name.to_owned(),
+            began: now,
+            drawing: false,
+            first: None,
+            content: Vec::new(),
+            pictures: Vec::new(),
+        });
+    }
+
+    /// The opening ends with what it showed so far.
+    #[cfg(any(test, feature = "capture"))]
+    pub fn opening_end(&mut self) {
+        let Some(span) = self.opening.take() else {
+            return;
+        };
+        let since = |at: Instant| ms(span.began, at);
+        self.openings.push(OpeningRecord {
+            first_ms: span.first.map(since),
+            complete_ms: span
+                .content
+                .last()
+                .map(|(at, _)| *at)
+                .or(span.first)
+                .map(since),
+            seen_ms: span
+                .content
+                .iter()
+                .filter(|(_, kinds)| {
+                    kinds
+                        .iter()
+                        .any(|kind| matches!(kind, Completion::Messages | Completion::Answer))
+                })
+                .map(|(at, _)| *at)
+                .chain(span.pictures.iter().copied())
+                .chain(span.first)
+                .max()
+                .map(since),
+            pictures: span.pictures.len(),
+            content: span
+                .content
+                .iter()
+                .map(|(at, kinds)| {
+                    let mut counts = std::collections::BTreeMap::<&str, u32>::new();
+                    for kind in kinds {
+                        *counts.entry(kind.name()).or_default() += 1;
+                    }
+                    let kinds: Vec<String> = counts
+                        .iter()
+                        .map(|(kind, count)| format!("{kind}*{count}"))
+                        .collect();
+                    (since(*at), kinds.join("+"))
+                })
+                .collect(),
+            name: span.name,
+        });
+    }
+
     // Frames.
 
     /// Something that asks for a frame happened.
@@ -1028,6 +1146,9 @@ impl Recorder {
             (Some(dirty), None) => (dirty, Trigger::Other),
             (None, _) => (now, Trigger::Other),
         });
+        if let Some(opening) = self.opening.as_mut() {
+            opening.drawing = true;
+        }
         if let Some(nav) = self.nav.as_mut()
             && nav.routed.is_some()
         {
@@ -1073,9 +1194,13 @@ impl Recorder {
         }
         let interval_ms = self.interval_ms;
         let mut waiting = Vec::new();
+        let mut shown = Vec::new();
         for (at, completion) in std::mem::take(&mut self.pending) {
             if at <= start {
                 let to_start_ms = ms(at, start);
+                if completion.is_content() {
+                    shown.push(completion);
+                }
                 self.waits.push(WaitRecord {
                     completion,
                     to_start_ms,
@@ -1087,6 +1212,16 @@ impl Recorder {
             }
         }
         self.pending = waiting;
+        if let Some(opening) = self.opening.as_mut()
+            && opening.drawing
+        {
+            if opening.first.is_none() {
+                opening.first = Some(now);
+            }
+            if !shown.is_empty() {
+                opening.content.push((now, shown));
+            }
+        }
         let mut nav_done = false;
         if let Some(nav) = self.nav.as_mut() {
             if std::mem::take(&mut nav.frame_view) {
@@ -1170,6 +1305,7 @@ impl Recorder {
         let complete = self.nav.as_ref().is_some_and(|nav| nav.messages.is_some());
         self.nav_finish(complete);
         self.clip_finish();
+        self.opening_end();
     }
 
     /// gpui presented a frame of `window`; `presented`: when the present returned.
@@ -1405,6 +1541,34 @@ impl Recorder {
                     );
                 }
             }
+        }
+        // The harness's named openings: the first frame, the last late content, and how many frames brought some.
+        let mut names: Vec<&str> = self.openings.iter().map(|o| o.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let picked: Vec<&OpeningRecord> =
+                self.openings.iter().filter(|o| o.name == name).collect();
+            line(
+                &mut lines,
+                format!("open.{name}.first"),
+                picked.iter().filter_map(|o| o.first_ms).collect(),
+            );
+            line(
+                &mut lines,
+                format!("open.{name}.complete"),
+                picked.iter().filter_map(|o| o.complete_ms).collect(),
+            );
+            line(
+                &mut lines,
+                format!("open.{name}.seen"),
+                picked.iter().filter_map(|o| o.seen_ms).collect(),
+            );
+            line(
+                &mut lines,
+                format!("open.{name}.late_frames"),
+                picked.iter().map(|o| o.content.len() as f64).collect(),
+            );
         }
         let clip_stage = |pick: fn(&ClipRecord) -> Option<f64>| -> Vec<f64> {
             self.clips.iter().filter_map(pick).collect()
@@ -1664,6 +1828,22 @@ impl Recorder {
                 opt(nav.messages_ms),
                 opt(nav.avatars_ms),
                 nav.avatars,
+            ));
+        }
+        for opening in &self.openings {
+            let content: Vec<String> = opening
+                .content
+                .iter()
+                .map(|(at, kinds)| format!("{at:.0}:{kinds}"))
+                .collect();
+            lines.push(format!(
+                "latency opening name={} first_ms={} seen_ms={} complete_ms={} pictures={} late=[{}]",
+                opening.name,
+                opt(opening.first_ms),
+                opt(opening.seen_ms),
+                opt(opening.complete_ms),
+                opening.pictures,
+                content.join(" "),
             ));
         }
         for clip in &self.clips {
@@ -1929,8 +2109,8 @@ fn input_queue_delay_ms() -> Option<f64> {
 }
 
 /// An update from the network side was applied; `messages`: the open channel's page of messages, `image`: a
-/// picture's bytes.
-pub fn update_applied(messages: bool, image: bool) {
+/// picture's bytes, `answer`: the answer of another request.
+pub fn update_applied(messages: bool, image: bool, answer: bool) {
     let now = Instant::now();
     with(|recorder| {
         let kind = if messages {
@@ -1938,6 +2118,8 @@ pub fn update_applied(messages: bool, image: bool) {
             Completion::Messages
         } else if image {
             Completion::Image
+        } else if answer {
+            Completion::Answer
         } else {
             Completion::Update
         };
@@ -2033,6 +2215,20 @@ pub fn dump() -> Vec<String> {
     lines
 }
 
+/// The harness's `latency open <name>`: what its next step opens is timed under `name` until `latency shut`, the next
+/// `latency open` or the report.
+#[cfg(feature = "capture")]
+pub fn opening_begin(name: &str) {
+    let now = Instant::now();
+    with(|recorder| recorder.opening_begin(name, now));
+}
+
+/// The harness's `latency shut`.
+#[cfg(feature = "capture")]
+pub fn opening_end() {
+    with(Recorder::opening_end);
+}
+
 /// The harness's `latency reset`.
 #[cfg(feature = "capture")]
 pub fn reset() {
@@ -2073,7 +2269,7 @@ mod tests {
         nav_routed(false);
         clip_open();
         trigger(Trigger::Input);
-        update_applied(true, false);
+        update_applied(true, false, false);
         frame_begin(true, None, None);
         frame_end(0, None, true, false);
         flush();
@@ -2310,6 +2506,51 @@ mod tests {
         assert_eq!(recorder.frames[0].inputs, 1);
         assert_eq!(recorder.frames[1].dirty_to_start_ms, None);
         assert_eq!(recorder.frames[1].to_paint_ms, 3.);
+    }
+
+    #[test]
+    fn a_named_opening_runs_from_its_step_to_its_last_late_content() {
+        let origin = Instant::now();
+        let mut recorder = Recorder::new(origin);
+        recorder.completion(Completion::Image, at(origin, 1));
+        recorder.opening_begin("profile", at(origin, 10));
+        recorder.frame_begin(false, None, at(origin, 12));
+        recorder.frame_end(1, None, at(origin, 20));
+        // Live traffic of the account is not the opening's content.
+        recorder.completion(Completion::Update, at(origin, 30));
+        recorder.frame_begin(false, None, at(origin, 32));
+        recorder.frame_end(1, None, at(origin, 40));
+        recorder.completion(Completion::Answer, at(origin, 100));
+        recorder.completion(Completion::Image, at(origin, 101));
+        recorder.frame_begin(false, None, at(origin, 102));
+        recorder.frame_end(1, None, at(origin, 110));
+        // One picture a view waits for, then one loaded ahead of being shown.
+        recorder.image_requested("avatar:1:a", at(origin, 111));
+        recorder.image_wanted("avatar:1:a");
+        recorder.image_arrived("avatar:1:a", 7, at(origin, 112));
+        recorder.image_painted(7, at(origin, 130));
+        recorder.image_requested("avatar:2:b", at(origin, 131));
+        recorder.image_arrived("avatar:2:b", 8, at(origin, 132));
+        recorder.image_painted(8, at(origin, 140));
+        recorder.opening_end();
+        // Nothing late: complete with its first frame.
+        recorder.opening_begin("profile", at(origin, 200));
+        recorder.frame_begin(false, None, at(origin, 202));
+        recorder.frame_end(1, None, at(origin, 206));
+        recorder.finish_open();
+        let report = recorder.report().join("\n");
+        for line in [
+            "latency open.profile.first: n=2 p50_ms=6.0 p90_ms=10.0",
+            "latency open.profile.complete: n=2 p50_ms=6.0 p90_ms=100.0",
+            "latency open.profile.seen: n=2 p50_ms=6.0 p90_ms=120.0",
+            "latency open.profile.late_frames: n=2 p50_ms=0.0 p90_ms=1.0",
+        ] {
+            assert!(report.contains(line), "{line} in {report}");
+        }
+        assert!(recorder.dump().contains(
+            &"latency opening name=profile first_ms=10.0 seen_ms=120.0 complete_ms=100.0 pictures=1 late=[100:answer*1+image*1]"
+                .to_owned()
+        ));
     }
 
     #[test]

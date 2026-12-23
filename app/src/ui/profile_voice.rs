@@ -4,7 +4,9 @@
 
 use super::{Root, dm_profile::Palette, icon, voice_user_popout::StreamOf};
 use dc_state::{ChannelKind, Id};
-use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, relative,
+};
 
 impl Root {
     /// Prefer the current server, then a voice channel this account can see in another server.
@@ -86,6 +88,10 @@ impl Root {
             self.my_permission(guild_id, Some(channel), dc_state::permissions::CONNECT);
         let strong = palette.token("--text-strong");
         let subtle = palette.token("--text-subtle");
+        let light = palette.theme.as_ref().map_or_else(
+            || super::theme() == dc_tokens::Theme::Light,
+            super::profile_theme::ProfileTheme::light,
+        );
         let preview = (streaming && can_connect).then(|| {
             let stream = StreamOf {
                 guild: guild_id,
@@ -118,12 +124,39 @@ impl Root {
                         .rounded(px(6.))
                         .object_fit(gpui::ObjectFit::Contain)
                         .into_any_element(),
-                    None => div()
-                        .px(px(6.))
-                        .text_size(px(12.))
-                        .text_color(palette.text)
-                        .child(dc_intl::t("uQZTBV"))
-                        .into_any_element(),
+                    // Module 607407 without a picture: the art over its line. The full profile's small tile has no
+                    // room for the line, and nobody knows yet that a stream just started while its picture loads.
+                    None => {
+                        let line = !activity_tab && !self.stream_previews.is_coming(&key.to_string());
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .child(
+                                div().w(relative(0.8)).h(relative(0.6)).child(
+                                    img(super::active_now::preview_art_on(light))
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                ),
+                            )
+                            .when(line, |empty| {
+                                empty.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(6.))
+                                        .text_center()
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(palette.text)
+                                        .child(dc_intl::t("uQZTBV")),
+                                )
+                            })
+                            .into_any_element()
+                    }
                 })
                 .when(can_watch, |tile| {
                     tile.cursor_pointer()
@@ -185,15 +218,18 @@ impl Root {
                     .h(px(18.))
                     .line_height(px(18.))
                     .gap(px(4.))
-                    .child(icon(
-                        if stage {
-                            "stage_channel"
-                        } else {
-                            "channel_type_voice"
-                        },
-                        12.,
-                        "--text-strong",
-                    ))
+                    .child(
+                        icon(
+                            if stage {
+                                "stage_channel"
+                            } else {
+                                "channel_type_voice"
+                            },
+                            12.,
+                            "--text-strong",
+                        )
+                        .text_color(strong),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -254,7 +290,10 @@ impl Root {
                             .text_size(px(12.))
                             .text_color(subtle)
                             .child(dc_intl::t("Mgpxiw"))
-                            .child(icon("channel_status_pencil", 12., "--text-subtle")),
+                            .child(
+                                icon("channel_status_pencil", 12., "--text-subtle")
+                                    .text_color(subtle),
+                            ),
                     )
                 } else {
                     details
@@ -394,10 +433,13 @@ impl Root {
                                 })
                                 .when(streaming, |row| row.child(super::voice_invite::live_pill()))
                                 .when(!streaming, |row| {
-                                    row.child(icon("circle_info", 12., "--text-subtle"))
+                                    row.child(
+                                        icon("circle_info", 12., "--text-subtle")
+                                            .text_color(subtle),
+                                    )
                                 }),
                         )
-                        .child(icon("more_horizontal", 16., "--text-subtle")),
+                        .child(icon("more_horizontal", 16., "--text-subtle").text_color(subtle)),
                 )
                 .child(
                     div()

@@ -484,10 +484,10 @@ impl Root {
                                                 div()
                                                     .text_size(px(14.))
                                                     .font_weight(FontWeight(600.))
-                                                    .text_color(color("--white"))
+                                                    .text_color(color("--control-primary-text-default"))
                                                     .child(dc_intl::t("SJMnkX")),
                                             )
-                                            .child(icon("link_external_small", 14., "--white"))
+                                            .child(icon("link_external_small", 14., "--control-primary-text-default"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(m) =
                                                     this.age_verification_modal.as_mut()
@@ -774,7 +774,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("/nicWo"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(st) = this.incode_age_verify.as_mut() {
@@ -824,7 +824,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(av_copy("eVjNWp", "Continue with ID scan"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(st) = this.incode_age_verify.as_mut() {
@@ -1119,7 +1119,7 @@ impl Root {
                                             .justify_center()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(dc_intl::t("NX+WJN"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.age_verify_aux = None;

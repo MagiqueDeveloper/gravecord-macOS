@@ -12,7 +12,7 @@ use super::pages;
 use super::search_terms::TERMS;
 
 /// Module 91871: every character of `query` appears in `text` in order.
-pub(super) fn fuzzy(query: &str, text: &str) -> bool {
+pub(in crate::ui) fn fuzzy(query: &str, text: &str) -> bool {
     let mut rest = text.chars();
     query
         .chars()

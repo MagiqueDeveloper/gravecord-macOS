@@ -200,7 +200,7 @@ pub fn resolve_against(chosen: &Path, protected: &Protected) -> Result<PathBuf, 
 }
 
 /// What to do, from the command line.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub silent: bool,
     pub uninstall: bool,

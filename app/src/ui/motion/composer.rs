@@ -4,7 +4,7 @@
 //! 1.14 on a react-spring `{tension: 800, friction: 24}`. The swap has no transition; reduced motion does not
 //! change the spring.
 
-use super::{SpringConfig, hovered, key, spring_from};
+use super::{SpringConfig, hovered, key, over_regions, spring_from};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -63,12 +63,15 @@ pub fn emoji_button_at(name: &str, open: bool) -> (bool, f32, usize) {
         index
     };
     STATE.with(|state| state.borrow_mut().insert(probe, (over, index)));
-    let grown = spring_from(
-        key(&(name, "scale")),
-        0.,
-        if shown { 1. } else { 0. },
-        SPRING,
-    );
+    // Only the button reads it: the composer and the popout of the main view move without its regions.
+    let grown = over_regions(|| {
+        spring_from(
+            key(&(name, "scale")),
+            0.,
+            if shown { 1. } else { 0. },
+            SPRING,
+        )
+    });
     (shown, 1. + 0.14 * grown, index)
 }
 

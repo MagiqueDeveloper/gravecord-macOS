@@ -26,6 +26,7 @@ const COMBO_MILESTONES: &[u32] = &[100, 200, 366, 513, 789, 1_000, 5_000, 10_000
 #[derive(Clone, Debug)]
 pub(crate) struct EchoEntry {
     pub sound_id: String,
+    /// Empty while the sound is not known yet: the pill shows once its name is.
     pub sound_name: String,
     pub source_guild_id: String,
     pub emoji_id: Option<String>,
@@ -213,6 +214,8 @@ impl SoundboardEchoState {
         } else {
             self.active.values().cloned().collect()
         };
+        // `null == soundName` of module 120246: a play without a name shows nothing.
+        items.retain(|echo| !echo.sound_name.is_empty());
         items.sort_by_key(|e| e.started_at);
         if items.len() > 3 {
             items = items.split_off(items.len() - 3);
@@ -248,11 +251,7 @@ impl Root {
             .as_str()
             .and_then(|s| s.parse::<Id>().ok())
             .unwrap_or(user_id);
-        let sound_name = payload["sound_name"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| self.soundboard_sound_name(&sound_id))
-            .unwrap_or_else(|| sound_id.clone());
+        let sound_name = payload["sound_name"].as_str().unwrap_or_default().to_owned();
         let source_guild_id = payload["source_guild_id"]
             .as_str()
             .unwrap_or("0")
@@ -282,6 +281,9 @@ impl Root {
             is_echo,
             Instant::now(),
         );
+        if self.name_soundboard_echoes() {
+            self.soundboard_request_for(channel_id);
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(ECHO_TTL).await;
             let _ = this.update(cx, |this, cx| {
@@ -294,13 +296,30 @@ impl Root {
         cx.notify();
     }
 
-    fn soundboard_sound_name(&self, sound_id: &str) -> Option<String> {
-        self.soundboard
-            .defaults
-            .iter()
-            .chain(self.soundboard.guilds.values().flatten())
-            .find(|s| s.id == sound_id)
-            .map(|s| s.name.clone())
+    /// Names the echoes whose event carried no name from the sounds known by now, with their emoji. True while one is
+    /// left without a name.
+    pub(super) fn name_soundboard_echoes(&mut self) -> bool {
+        let mut left = false;
+        let mut pictures = Vec::new();
+        let echoes = &mut self.soundboard_echo;
+        for echo in echoes.active.values_mut().chain(echoes.expired.values_mut()) {
+            if !echo.sound_name.is_empty() {
+                continue;
+            }
+            let known = self.soundboard.defaults.iter().chain(self.soundboard.guilds.values().flatten());
+            let Some(sound) = known.into_iter().find(|sound| sound.id == echo.sound_id) else {
+                left = true;
+                continue;
+            };
+            echo.sound_name.clone_from(&sound.name);
+            if echo.emoji_id.is_none() && echo.emoji_name.is_none() {
+                echo.emoji_id.clone_from(&sound.emoji_id);
+                echo.emoji_name.clone_from(&sound.emoji_name);
+                pictures.push(sound.clone());
+            }
+        }
+        self.request_sound_images(&pictures);
+        left
     }
 
     /// Resolves `SourceGuildState` (`eu` of module 120246).
@@ -1108,5 +1127,63 @@ mod tests {
         for &m in COMBO_MILESTONES {
             assert!(!combo_milestone_text(m).is_empty(), "milestone {m} empty");
         }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod name_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A play whose event names no sound: the server's list is asked for, and the pill shows with the name it gives,
+    /// never with the sound's id.
+    #[test]
+    fn a_play_without_a_name_waits_for_the_sound_list() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, mut queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "me"},
+                            "guilds": [{
+                                "id": "10", "owner_id": "1",
+                                "properties": {"name": "Room"},
+                                "roles": [{"id": "10", "permissions": "1024"}],
+                                "channels": [{"id": "20", "type": 2, "name": "voice"}],
+                            }],
+                            "private_channels": [],
+                        }),
+                    );
+                    let play = json!({"channel_id": "20", "user_id": "4", "sound_id": "77"});
+                    root.soundboard_echo_event(&play, cx);
+                    root.soundboard_echo_event(&play, cx);
+                    assert!(root.soundboard_echo.visible_echoes().is_empty());
+                });
+                let asked = std::iter::from_fn(|| queue.try_recv())
+                    .filter(|request| {
+                        matches!(request, Request::SoundboardSounds { guilds } if guilds == &[10])
+                    })
+                    .count();
+                assert_eq!(asked, 1);
+                root.update(cx, |root, cx| {
+                    let list = json!({"guild_id": "10", "soundboard_sounds": [
+                        {"sound_id": "77", "name": "airhorn", "volume": 1.0, "emoji_name": "\u{1f4ef}", "available": true}
+                    ]});
+                    root.soundboard_dispatch("SOUNDBOARD_SOUNDS", &list, cx);
+                    let shown = root.soundboard_echo.visible_echoes();
+                    assert_eq!(shown.len(), 1);
+                    assert_eq!((shown[0].sound_name.as_str(), shown[0].count), ("airhorn", 2));
+                    assert_eq!(shown[0].emoji_name.as_deref(), Some("\u{1f4ef}"));
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

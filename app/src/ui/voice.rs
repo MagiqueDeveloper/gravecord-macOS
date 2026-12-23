@@ -357,7 +357,8 @@ impl Root {
 
     /// The voice connection of the call starts over, in the same channel: the service named another voice server
     /// (a region change, a failover), or the gateway session is a new one and the voice state has to be sent again
-    /// (`tell`). Active Go Live streams remain running, and the camera is off until it is turned on again.
+    /// (`tell`). Active Go Live streams remain running, and a camera that is on stays on: `CONNECTION_OPEN` and a new
+    /// voice server leave the video state of module 754712 alone, and the new connection opens the camera again.
     fn restart_call(&mut self, tell: bool, cx: &mut Context<Self>) {
         let Some(call) = self.call.take() else {
             return;
@@ -370,6 +371,7 @@ impl Root {
         let ever_connected = call.ever_connected;
         let ever_multi = call.ever_multi;
         let used_background = call.used_background;
+        let camera = call.camera;
         let controls = call.controls.rejoin();
         call.controls.disconnect();
         self.speaking.clear();
@@ -384,12 +386,12 @@ impl Root {
             restarted.ever_connected = ever_connected;
             restarted.ever_multi = ever_multi;
             restarted.used_background = used_background;
+            restarted.camera = camera;
         }
         if !tell {
             self.stores.voice_server = server;
         }
-        // The new connection sends no camera: the service hears it, whoever asked for the restart.
-        if tell || call.camera {
+        if tell {
             self.send_voice_state(call.guild, Some(call.channel));
         }
         self.video_call_started(cx);
@@ -1222,9 +1224,18 @@ impl Root {
             if parse(&data["guild_id"]) == Some(guild)
                 && let Some(to) = to.filter(|_| super::voice_sounds::was_moved(channel, to))
             {
+                // Module 754712 turns video off when this session's voice state names another channel.
+                let mut had_camera = false;
                 if let Some(call) = self.call.as_mut() {
                     call.channel = to;
                     call.tracker = Default::default();
+                    if call.controls.camera_wanted() {
+                        call.controls.set_camera(None);
+                    }
+                    had_camera = std::mem::take(&mut call.camera);
+                }
+                if had_camera {
+                    self.send_voice_state(guild, Some(to));
                 }
                 self.video.clear_watched_owners();
                 crate::sounds::play_event("user_moved");
@@ -2297,6 +2308,9 @@ impl Root {
             .into_iter()
             .map(|state| {
                 let member = state.user_id;
+                if !popout {
+                    self.voice_hover_row_built(guild, channel, member);
+                }
                 let member_info = scope.and_then(|id| self.stores.members.get(id, member));
                 let user = self.voice_user_identity(scope, member);
                 let (key, url) = self.guild_avatar_source_in(&user, scope);
@@ -3081,7 +3095,7 @@ mod member_rows_tests {
 /// A server with a crowded voice channel: its channel list and its call.
 #[cfg(all(test, feature = "capture"))]
 mod crowded_voice_tests {
-    use crate::net::request_channel;
+    use crate::net::{Request, RequestQueue, request_channel};
     use crate::ui::Root;
     use dc_state::{Id, permissions};
     use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -3110,7 +3124,14 @@ mod crowded_voice_tests {
     }
 
     fn crowded(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
-        let (requests, _queue) = request_channel();
+        let (root, _, cx) = crowded_with_requests(cx);
+        (root, cx)
+    }
+
+    fn crowded_with_requests(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+        let (requests, queue) = request_channel();
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
         let everyone = (permissions::VIEW_CHANNEL | permissions::CONNECT).to_string();
@@ -3147,7 +3168,91 @@ mod crowded_voice_tests {
             cx.notify();
         });
         cx.run_until_parked();
-        (root, cx)
+        (root, queue, cx)
+    }
+
+    /// In the call with the camera on.
+    fn on_camera(root: &Entity<Root>, cx: &mut VisualTestContext) {
+        root.update(cx, |root, _| {
+            root.open_call(GUILD, VOICE);
+            if let Some(call) = root.call.as_mut() {
+                call.controls.set_camera(Some("camera".to_owned()));
+                call.camera = true;
+            }
+        });
+    }
+
+    /// Channel and `self_video` of every voice state sent since the last look.
+    fn voice_states(queue: &mut RequestQueue) -> Vec<(Option<Id>, bool)> {
+        std::iter::from_fn(|| queue.try_recv())
+            .filter_map(|request| match request {
+                Request::VoiceState {
+                    channel,
+                    self_video,
+                    ..
+                } => Some((channel, self_video)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// (shown on, wanted from the connection)
+    fn camera(root: &Entity<Root>, cx: &mut VisualTestContext) -> (bool, bool) {
+        root.read_with(cx, |root, _| {
+            let call = root.call.as_ref().unwrap();
+            (call.camera, call.controls.camera_wanted())
+        })
+    }
+
+    /// A lost voice connection, another voice server and a new gateway session leave the camera on.
+    #[test]
+    fn the_camera_stays_on_when_the_voice_connection_starts_over() {
+        window_test(|cx| {
+            let (root, mut queue, cx) = crowded_with_requests(cx);
+            on_camera(&root, cx);
+            voice_states(&mut queue);
+            root.update(cx, |root, cx| root.restart_call(false, cx));
+            assert_eq!(camera(&root, cx), (true, true));
+            assert_eq!(voice_states(&mut queue), []);
+            root.update(cx, |root, cx| root.restart_call(true, cx));
+            assert_eq!(camera(&root, cx), (true, true));
+            assert_eq!(voice_states(&mut queue), [(Some(VOICE), true)]);
+        });
+    }
+
+    /// Moved to another channel by the server, the camera goes off.
+    #[test]
+    fn being_moved_turns_the_camera_off() {
+        window_test(|cx| {
+            let (root, mut queue, cx) = crowded_with_requests(cx);
+            on_camera(&root, cx);
+            voice_states(&mut queue);
+            root.update(cx, |root, _| {
+                root.after_voice_state(
+                    None,
+                    None,
+                    &json!({
+                        "guild_id": GUILD.to_string(), "channel_id": "21", "user_id": ME.to_string(),
+                    }),
+                );
+            });
+            assert_eq!(camera(&root, cx), (false, false));
+            assert_eq!(voice_states(&mut queue), [(Some(21), false)]);
+        });
+    }
+
+    /// The camera button works while the voice connection is away: no connection answers it then.
+    #[test]
+    fn the_camera_turns_off_between_connections() {
+        window_test(|cx| {
+            let (root, mut queue, cx) = crowded_with_requests(cx);
+            on_camera(&root, cx);
+            root.update(cx, |root, cx| root.restart_call(false, cx));
+            voice_states(&mut queue);
+            root.update(cx, |root, cx| root.voice_camera_toggle(cx));
+            assert_eq!(camera(&root, cx), (false, false));
+            assert_eq!(voice_states(&mut queue), [(Some(VOICE), false)]);
+        });
     }
 
     /// The voice user rows the last frame built.
@@ -3198,6 +3303,80 @@ mod crowded_voice_tests {
         });
     }
 
+    /// The person whose hover card is open after the pointer came to the row of `FIRST` and the card's delay ended,
+    /// with `between` run before the delay ended and `after` once it had.
+    fn card_after(
+        between: fn(&mut Root, &mut gpui::Context<Root>),
+        after: fn(&mut Root, &mut gpui::Context<Root>),
+        cx: &mut TestAppContext,
+    ) -> Option<Id> {
+        let (root, cx) = crowded(cx);
+        for _ in 0..3 {
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        let target = crate::ui::voice_user_popout::VoiceUserTarget {
+            guild: GUILD,
+            channel: VOICE,
+            user: FIRST,
+        };
+        root.update(cx, |root, cx| root.voice_row_hover(target, true, cx));
+        let step = |change: fn(&mut Root, &mut gpui::Context<Root>), cx: &mut VisualTestContext| {
+            for _ in 0..2 {
+                root.update(cx, |root, cx| {
+                    change(root, cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+        };
+        step(between, cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1000));
+        cx.run_until_parked();
+        step(after, cx);
+        root.read_with(cx, |root, _| root.voice_popout_user())
+    }
+
+    fn scroll_far(root: &mut Root, _: &mut gpui::Context<Root>) {
+        root.sidebar_scroll
+            .handle
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-7000.)));
+    }
+
+    /// The hover card of a voice user goes with their row: scrolled far away, the person gone to another channel,
+    /// another server opened. A row that is still there keeps it.
+    #[test]
+    fn a_voice_users_hover_card_closes_with_their_row() {
+        window_test(|cx| assert_eq!(card_after(|_, _| {}, |_, _| {}, cx), Some(FIRST)));
+        window_test(|cx| assert_eq!(card_after(|_, _| {}, scroll_far, cx), None));
+        window_test(|cx| {
+            let leave = |root: &mut Root, _: &mut gpui::Context<Root>| {
+                root.stores.dispatch(
+                    "VOICE_STATE_UPDATE",
+                    &json!({
+                        "guild_id": GUILD.to_string(), "channel_id": null, "user_id": FIRST.to_string(),
+                        "session_id": "s0",
+                    }),
+                );
+            };
+            assert_eq!(card_after(|_, _| {}, leave, cx), None);
+        });
+        window_test(|cx| {
+            let home = |root: &mut Root, _: &mut gpui::Context<Root>| {
+                root.guild = None;
+                root.channel = None;
+            };
+            assert_eq!(card_after(|_, _| {}, home, cx), None);
+        });
+    }
+
+    /// A row that goes before its card opened never opens it.
+    #[test]
+    fn a_voice_user_row_that_is_gone_opens_no_hover_card() {
+        window_test(|cx| assert_eq!(card_after(scroll_far, |_, _| {}, cx), None));
+    }
+
     /// Leaving voice puts out the speaking rings of the people left in the channel: nothing tells us who speaks
     /// there once our connection is gone.
     #[test]
@@ -3230,6 +3409,88 @@ mod crowded_voice_tests {
                 })
                 .count();
             assert!(tiles > 0 && tiles < 60, "{tiles} of {PEOPLE} tiles built");
+        });
+    }
+
+    /// The people whose tile is in the grid now.
+    fn call_tiles(cx: &mut VisualTestContext) -> Vec<Id> {
+        (FIRST..FIRST + PEOPLE)
+            .filter(|id| {
+                let selector = Box::leak(format!("vtile-{id}").into_boxed_str());
+                cx.debug_bounds(selector).is_some()
+            })
+            .collect()
+    }
+
+    /// The grid of a call of 300 people scrolls to the last of them. Only the tiles in view are built and keep their
+    /// camera; another channel takes the grid away, and it comes back at its top.
+    #[test]
+    fn the_grid_of_a_big_call_scrolls_to_everyone() {
+        window_test(|cx| {
+            let (root, cx) = crowded(cx);
+            root.update(cx, |root, cx| {
+                for person in 0..PEOPLE {
+                    root.stores.dispatch(
+                        "VOICE_STATE_UPDATE",
+                        &json!({
+                            "guild_id": GUILD.to_string(), "channel_id": VOICE.to_string(),
+                            "user_id": (FIRST + person).to_string(), "session_id": format!("s{person}"),
+                            "self_video": true,
+                        }),
+                    );
+                }
+                root.open_call(GUILD, VOICE);
+                root.channel = Some(VOICE);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let offscreen = |cx: &mut VisualTestContext| {
+                root.read_with(cx, |root, _| root.vv.offscreen_cameras.clone())
+            };
+            let show = |channel: Id, cx: &mut VisualTestContext| {
+                root.update(cx, |root, cx| {
+                    root.channel = Some(channel);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut last = f32::MAX;
+            loop {
+                let tiles = call_tiles(cx);
+                assert!(
+                    !tiles.is_empty() && tiles.len() < 60,
+                    "{} tiles",
+                    tiles.len()
+                );
+                let hidden = offscreen(cx);
+                assert!(tiles.iter().all(|id| !hidden.contains(id)));
+                assert_eq!(tiles.len() + hidden.len(), PEOPLE as usize);
+                seen.extend(tiles);
+                let at =
+                    root.read_with(cx, |root, _| f32::from(root.vv.grids[0].scroll.offset().y));
+                if at == last {
+                    break;
+                }
+                last = at;
+                root.update(cx, |root, cx| {
+                    let next = gpui::point(gpui::px(0.), gpui::px(at - 200.));
+                    root.vv.grids[0].scroll.set_offset(next);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            assert!(last < -1000., "scrolled to {last}");
+            assert_eq!(seen.len(), PEOPLE as usize, "everyone was in view once");
+            assert!(offscreen(cx).contains(&FIRST));
+            show(TEXT, cx);
+            assert!(offscreen(cx).is_empty());
+            show(VOICE, cx);
+            assert_eq!(
+                root.read_with(cx, |root, _| f32::from(root.vv.grids[0].scroll.offset().y)),
+                0.
+            );
+            assert!(call_tiles(cx).contains(&FIRST));
         });
     }
 

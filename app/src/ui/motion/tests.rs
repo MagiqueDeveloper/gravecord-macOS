@@ -857,6 +857,46 @@ fn an_animation_in_a_region_marks_only_that_region_active() {
     leave_view();
 }
 
+/// A button's hover colour runs while the button is painted, after the render of its view ended: it redraws that view,
+/// not the window.
+#[test]
+fn a_transition_of_a_painted_element_asks_for_its_own_view_only() {
+    let (root, region) = (gpui::EntityId::from(1), gpui::EntityId::from(2));
+    reset_for_tests();
+    begin_frame(false);
+    begin_view(root);
+    begin_view(region);
+    leave_view();
+    let paint = |view, id, opacity| {
+        let mut style = gpui::Style {
+            opacity: Some(opacity),
+            ..Default::default()
+        };
+        painted_in(view, || {
+            step_style(&mut style, id, Props::OPACITY, css(60_000., Ease::Linear));
+        });
+    };
+    paint(region, 9, 0.);
+    with(|motion| assert!(motion.painted.is_empty(), "at rest"));
+    paint(region, 9, 1.);
+    with(|motion| {
+        assert!(!motion.active, "not the whole window");
+        assert_eq!(motion.painted, [region]);
+        assert!(motion.wants_frame(region));
+        assert!(!motion.wants_frame(root));
+        assert!(motion.active_views.is_empty());
+    });
+    // One in the main view leaves its regions alone.
+    begin_view(region);
+    leave_view();
+    paint(root, 10, 0.);
+    paint(root, 10, 1.);
+    with(|motion| {
+        assert!(motion.local_views.contains(&root));
+        assert_eq!(root_wake(true, motion.active, false, true), RootWake::Main);
+    });
+}
+
 /// The popped-out call window draws less often than the main one. An open menu there (Pop Out's More menu) read its
 /// entrance between main-window draws; counted against those, it looked unmounted and faded in again: it blinked.
 /// Read under the window's own view, it stays at rest however many main draws pass.
@@ -935,6 +975,185 @@ fn unmounted_hover_probes_clear_after_two_frames() {
     begin_frame(false);
     begin_frame(false);
     assert!(!hovered(k));
+}
+
+#[test]
+fn a_hover_change_redraws_the_views_that_read_it_and_not_the_window() {
+    reset_for_tests();
+    freeze(Some(0.));
+    let (rail, root) = (gpui::EntityId::from(21u64), gpui::EntityId::from(22u64));
+    let k = key("rail-row-hover");
+    begin_frame(false);
+    begin_view(rail);
+    touch_hover(k);
+    // Nothing read it yet: the probe's own view is redrawn.
+    assert_eq!(change_hover(k, true, Some(rail)), Some(vec![rail]));
+    // The pill reads it in the rail, a layer in the main view.
+    assert!(hovered(k));
+    begin_view(root);
+    assert!(hovered(k));
+    assert_eq!(change_hover(k, false, Some(rail)), Some(vec![rail, root]));
+    // A read outside any known view can only be reached by redrawing everything, and so can a probe in one.
+    leave_view();
+    assert_eq!(change_hover(k, true, None), None);
+    assert!(hovered(k));
+    assert_eq!(change_hover(k, false, Some(rail)), None);
+    freeze(None);
+}
+
+#[test]
+fn a_hover_lasts_while_its_region_reuses_its_frame() {
+    reset_for_tests();
+    freeze(Some(0.));
+    let rail = gpui::EntityId::from(31u64);
+    let (row, listed) = (key("cached-rail-hover"), key("cached-list-hover"));
+    super::super::regions::place_for_tests(&[rail]);
+    begin_frame(false);
+    begin_view(rail);
+    let _ = change_hover(row, true, Some(rail));
+    leave_view();
+    // A row a list built while it was laid out learns its view then.
+    set_hover(listed, true);
+    hover_built_in(listed, rail);
+    // The main view draws on (a tooltip springs in) while the rail reuses its frame.
+    for _ in 0..10 {
+        begin_frame(false);
+    }
+    assert!(hover_state(row) && hover_state(listed));
+    // The rail is built again with one probe and without the other.
+    begin_view(rail);
+    touch_hover(row);
+    leave_view();
+    begin_frame(false);
+    assert!(hover_state(row));
+    assert!(!hover_state(listed));
+    super::super::regions::place_for_tests(&[]);
+    freeze(None);
+}
+
+#[test]
+fn a_hover_ends_when_its_region_leaves_the_window() {
+    reset_for_tests();
+    freeze(Some(0.));
+    let members = gpui::EntityId::from(33u64);
+    let k = key("member-row-hover");
+    super::super::regions::place_for_tests(&[members]);
+    begin_frame(false);
+    begin_view(members);
+    let _ = change_hover(k, true, Some(members));
+    leave_view();
+    // Another page takes the region's place: nothing builds it again, and no pointer leaves its rows.
+    super::super::regions::place_for_tests(&[]);
+    for _ in 0..3 {
+        begin_frame(false);
+    }
+    assert!(!hover_state(k));
+    freeze(None);
+}
+
+#[test]
+fn a_layer_over_the_regions_moves_the_main_view_alone() {
+    reset_for_tests();
+    let (root, region) = (gpui::EntityId::from(41u64), gpui::EntityId::from(42u64));
+    set_main_view(root);
+    begin_view(root);
+    over_regions(keep_animating);
+    with(|motion| {
+        assert!(motion.local_views.contains(&root));
+        assert!(!motion.active_views.contains(&root));
+    });
+    // Outside the layer a moving value counts for the main view and everything it prepares for its regions again.
+    keep_animating();
+    with(|motion| assert!(motion.active_views.contains(&root)));
+    // In a region, or where no view is known, nothing is taken for a layer.
+    begin_view(region);
+    over_regions(keep_animating);
+    with(|motion| assert!(motion.active_views.contains(&region) && !motion.active));
+    leave_view();
+    over_regions(keep_animating);
+    assert!(is_active());
+}
+
+#[test]
+fn the_emoji_button_of_the_main_view_grows_without_the_regions() {
+    reset_for_tests();
+    let root = gpui::EntityId::from(43u64);
+    set_main_view(root);
+    begin_frame(false);
+    begin_view(root);
+    composer::emoji_button(false);
+    set_hover(composer::hover_key(), true);
+    composer::emoji_button(false);
+    with(|motion| {
+        assert!(motion.local_views.contains(&root), "it moves");
+        assert!(!motion.active_views.contains(&root) && !motion.active);
+    });
+    leave_view();
+}
+
+#[test]
+fn an_icon_of_the_main_view_plays_without_the_regions() {
+    use super::super::lottie_icon::{Anim, hover, icon};
+    reset_for_tests();
+    let root = gpui::EntityId::from(44u64);
+    set_main_view(root);
+    begin_frame(false);
+    begin_view(root);
+    let draw = || {
+        drop(icon(
+            "test-gift",
+            Anim::Gift,
+            None,
+            20.,
+            gpui::rgba(0xffffffff),
+        ))
+    };
+    draw();
+    with(|motion| assert!(!motion.local_views.contains(&root), "it rests"));
+    hover("test-gift", true);
+    draw();
+    with(|motion| {
+        assert!(motion.local_views.contains(&root), "it plays");
+        assert!(!motion.active_views.contains(&root) && !motion.active);
+    });
+    leave_view();
+}
+
+#[test]
+fn a_popout_and_a_dialog_of_the_main_view_leave_the_regions_alone() {
+    for open in [
+        || popout_pose("layer", PopKind::Fade, PopSide::Right).opacity,
+        || modal_pose("layer").scrim,
+        || legacy_modal_pose("layer", "LAYER", false).scrim,
+    ] {
+        reset_for_tests();
+        freeze(Some(0.));
+        let root = gpui::EntityId::from(43u64);
+        set_main_view(root);
+        begin_frame(false);
+        begin_view(root);
+        assert!(open() < 1.);
+        with(|motion| {
+            assert!(motion.local_views.contains(&root));
+            assert!(motion.active_views.is_empty() && !motion.active);
+        });
+        leave_view();
+        freeze(None);
+    }
+}
+
+#[test]
+fn a_dialog_around_cached_views_redraws_them_while_it_scales() {
+    reset_for_tests();
+    freeze(Some(0.));
+    let root = gpui::EntityId::from(44u64);
+    set_main_view(root);
+    begin_frame(false);
+    begin_view(root);
+    assert!(modal_pose_around_views("settings").scale < 1.);
+    with(|motion| assert!(motion.active_views.contains(&root)));
+    leave_view();
+    freeze(None);
 }
 
 #[test]

@@ -550,6 +550,7 @@ impl Root {
         let bounds = self.stream_zoom.minimap.clone();
         div()
             .id("vstream-zoom-minimap")
+            .touch_drag()
             .relative()
             .flex_none()
             .w(px(width))

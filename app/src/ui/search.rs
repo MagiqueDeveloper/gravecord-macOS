@@ -926,8 +926,9 @@ impl Root {
     /// A message's text with the searched words on the highlight colour.
     fn highlighted(&self, text: &str, words: &[String], size: f32, weight: f32) -> AnyElement {
         let needles: Vec<&str> = words.iter().map(String::as_str).collect();
-        let mut base = gpui::font(super::SANS);
+        let mut base = gpui::font(super::ui_font());
         base.weight = FontWeight(weight);
+        base.letter_spacing = super::ui_letter_spacing();
         let run = |len: usize, marked: bool| TextRun {
             len,
             font: base.clone(),

@@ -1407,6 +1407,7 @@ mod tests {
         let prefs = crate::video::camera_wants::Preferences {
             disabled: [2].into_iter().collect(),
             focus: Some(3),
+            ..Default::default()
         };
         let wants = prefs.wants([(1, 10), (2, 20), (3, 30)].into_iter());
         let body = parsed(&camera_sink_wants(&wants));

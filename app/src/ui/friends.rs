@@ -519,12 +519,14 @@ impl Root {
     }
 
     /// A route change only cancels the jump or the call. Text the user
-    /// already submitted and a separate SidebarChat request still belong to
-    /// their original recipient.
+    /// already submitted, a separate SidebarChat request and the overlay's
+    /// own chat still belong to their original recipient.
     pub(super) fn cancel_pending_dm_navigation(&mut self) {
         self.pending_dms.retain_mut(|dm| {
-            dm.main = None;
-            dm.sidebar_popout.is_some() || !dm.messages.is_empty()
+            if !matches!(dm.main, Some(DmRoute::OverlayChat { .. })) {
+                dm.main = None;
+            }
+            dm.main.is_some() || dm.sidebar_popout.is_some() || !dm.messages.is_empty()
         });
     }
 
@@ -653,7 +655,12 @@ impl Root {
         if let Some(channel) = self.dm_channel_for_user(user) {
             self.enter_person_dm(channel, route, cx);
         } else if let Some(pending) = self.request_person_dm(user) {
-            pending.main = Some(route);
+            // Another click on the same person takes over: the notification of the first one ends here.
+            if let Some(DmRoute::OverlayChat { notice: before }) = pending.main.replace(route)
+                && !matches!(route, DmRoute::OverlayChat { notice } if notice == before)
+            {
+                self.overlay_dm_click_done(before, cx);
+            }
         } else if let DmRoute::OverlayChat { notice } = route {
             self.overlay_dm_click_done(notice, cx);
         }
@@ -1129,7 +1136,7 @@ impl Root {
         div()
             .parity_below("chat-header", 1.)
             .flex_none()
-            .h(px(49.))
+            .h(px(super::channel_header_height()))
             .overflow_hidden()
             .when(super::theme_layout().is_none(), |header| {
                 header
@@ -1378,7 +1385,7 @@ impl Root {
             .text_size(px(14.))
             .line_height(px(18.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .on_click(cx.listener(|this, _, _, cx| this.send_friend_request(cx)))
             .child(dc_intl::tr("Send Friend Request"));
         let wrapper = div()

@@ -1051,6 +1051,14 @@ impl Root {
             .into_any_element()
     }
 
+    /// The activity's page goes out of sight until the stage is drawn again; it keeps running.
+    pub(super) fn activity_host_hide(&mut self) {
+        if let Some(host) = self.activities.host.as_mut() {
+            host.web.set_visible(false);
+            host.visible = false;
+        }
+    }
+
     /// Makes the page match `activities.running`: created once its URL is known and the stage has been painted,
     /// placed on the stage, hidden under overlays, dropped when the activity ends. Called every frame.
     pub(super) fn activity_host_frame(&mut self, window: &Window, cx: &mut Context<Self>) {

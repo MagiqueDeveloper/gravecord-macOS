@@ -2313,7 +2313,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                                 // Not in the pinned client: BetterForwards reads Shift on Send (`setShift`).
                                 super::plugin_hooks::better_forwards_send_pressed(
@@ -2327,7 +2327,7 @@ impl Root {
                                 svg()
                                     .path("icons/forward_send.svg")
                                     .size(px(20.))
-                                    .text_color(color("--white")),
+                                    .text_color(color("--control-primary-text-default")),
                             ),
                     ),
             );

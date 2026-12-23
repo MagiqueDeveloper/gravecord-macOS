@@ -8,6 +8,7 @@
 
 use super::tooltip::{Body, Side, Tip};
 use super::voice_invite::{ButtonLook, VoicePerson, ds_button};
+use super::voice_user_popout::VoiceUserTarget;
 use super::{Root, color, icon};
 use crate::parity::Parity;
 use dc_state::{Channel, ChannelKind, Guild, Id, Message, permissions};
@@ -15,6 +16,7 @@ use gpui::{
     AnyElement, Bounds, BoxShadow, Context, FontWeight, IntoElement, MouseButton, ObjectFit,
     Pixels, SharedString, anchored, deferred, div, hsla, img, point, prelude::*, px, relative,
 };
+use std::cell::Cell;
 use std::time::Duration;
 
 /// Module 593643: treatment 1 (`enabled: true`) shows the badge; the default is off.
@@ -60,6 +62,10 @@ pub(super) struct VoiceHover {
     list: Option<Id>,
     /// Refcounted op 37 presence subscription held while hovering a sidebar voice user row (module 772800).
     subscribed_member: Option<(Id, Id)>,
+    /// The channel list's row whose card is open or about to open.
+    row: Option<VoiceUserTarget>,
+    /// The channel list being built has `row`.
+    row_built: Cell<bool>,
 }
 
 /// Module 342952 (`661248` `*_NbMTpy`): official avatar stack sizes (`16/20/24/32px`).
@@ -279,6 +285,10 @@ impl Root {
             self.sync_voice_hover_subscription(None);
         }
         let hover = &mut self.voice_hover;
+        hover.row = match card {
+            HoverCard::User(row) => Some(row),
+            HoverCard::Channel { .. } => None,
+        };
         hover.over_target = Some(target.clone());
         hover.opening += 1;
         hover.closing += 1;
@@ -334,6 +344,7 @@ impl Root {
                 if hover.closing == generation && hover.over_target.is_none() && !hover.over_card {
                     let had_open = hover.open.take().is_some();
                     hover.list = None;
+                    hover.row = None;
                     this.sync_voice_hover_subscription(None);
                     if had_open {
                         cx.notify();
@@ -359,8 +370,39 @@ impl Root {
         self.voice_hover.open = None;
         self.voice_hover.list = None;
         self.voice_hover.over_card = false;
+        self.voice_hover.row = None;
         self.sync_voice_hover_subscription(None);
         cx.notify();
+    }
+
+    /// The channel list is building the row of `user` in `channel`.
+    pub(super) fn voice_hover_row_built(&self, guild: Id, channel: Id, user: Id) {
+        let row = VoiceUserTarget {
+            guild,
+            channel,
+            user,
+        };
+        if self.voice_hover.row == Some(row) {
+            self.voice_hover.row_built.set(true);
+        }
+    }
+
+    /// The channel list was built. A row it left out (scrolled far away, the person gone, another server) no longer
+    /// reports that the pointer left it: its card goes with it, as the popout of 340851 unmounts with its row.
+    pub(super) fn voice_hover_rows_done(&self, cx: &mut Context<Self>) {
+        let built = self.voice_hover.row_built.take();
+        let Some(row) = self.voice_hover.row.filter(|_| !built) else {
+            return;
+        };
+        let root = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = root.update(cx, |root, cx| {
+                if root.voice_hover.row == Some(row) {
+                    root.voice_hover.over_target = None;
+                    root.voice_hover_dismiss(cx);
+                }
+            });
+        });
     }
 
     /// The card a hover opened, if any.

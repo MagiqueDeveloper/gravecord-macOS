@@ -125,7 +125,7 @@ pub(crate) struct Process {
     pub private_working_set: u64,
     pub private: u64,
     pub peak_private: u64,
-    /// Bytes the process heaps have committed and handed out (`HeapSummary`), the Rust heap among them.
+    /// Bytes the process heaps and the spans of small blocks (`dc_proto::scratch`) have committed and handed out.
     pub heap_committed: u64,
     pub heap_allocated: u64,
     pub heaps: usize,
@@ -266,7 +266,7 @@ pub(crate) fn render(
             .map(|(committed, allocated)| format!("{}/{}", mib(*allocated), mib(*committed)))
             .collect();
         out.push_str(&format!(
-            "heaps allocated/committed, the process heap first: {}\n",
+            "heaps allocated/committed, the process heap first, the small blocks last: {}\n",
             listed.join(", ")
         ));
     }
@@ -537,6 +537,16 @@ pub(crate) fn process() -> Process {
                 process.heap_list.push(entry);
             }
         }
+    }
+    // The spans of small blocks count as one more heap.
+    let small = dc_proto::scratch::small_blocks();
+    if small.base != 0 {
+        heap_bases.insert(small.base);
+        process.heap_committed += small.committed as u64;
+        process.heap_allocated += small.allocated as u64;
+        process
+            .heap_list
+            .push((small.committed as u64, small.allocated as u64));
     }
     // The default heap (the Rust heap) is walked for its further segments and the large blocks it took straight from
     // the system. Nothing may be allocated during the walk, so the addresses go into room set aside before it.

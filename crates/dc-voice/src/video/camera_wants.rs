@@ -20,6 +20,10 @@ impl Offscreen {
         }
     }
 
+    pub(crate) fn grace(&self) -> Duration {
+        self.grace
+    }
+
     pub(crate) fn expired(&mut self, hidden: bool, now: Instant) -> bool {
         if !hidden {
             self.since = None;
@@ -68,7 +72,16 @@ pub(crate) fn encoder_limit(level: u8, floor: u32, maximum: u32) -> u32 {
 pub(crate) struct Preferences {
     pub(crate) disabled: BTreeSet<u64>,
     pub(crate) focus: Option<u64>,
+    /// People whose camera's tile is scrolled out of view while the rest of the call shows.
+    pub(crate) offscreen: BTreeSet<u64>,
+    /// Since when each of them is out of view (`offscreenUsers`).
+    pub(crate) since: BTreeMap<u64, Instant>,
+    /// Those not asked for any more (`offscreenDisabledUsers`).
+    pub(crate) resting: BTreeSet<u64>,
 }
+
+/// How many cameras out of view stay subscribed for a short scroll back (`addLru`, module 921747).
+const KEPT_OFFSCREEN: usize = 3;
 
 /// Op 15 carries one default level and numeric SSRC overrides. User
 /// preferences are keyed by user ID, even when the sender changes SSRC.
@@ -113,6 +126,30 @@ impl Wants {
 }
 
 impl Preferences {
+    /// `updateOffscreenUsers` of module 921747: a camera out of view rests after `grace`, or at once while more than
+    /// three wait, the one out of view the longest first; back in view it is asked for at once.
+    pub(crate) fn rest_offscreen(&mut self, grace: Duration, now: Instant) {
+        let offscreen = &self.offscreen;
+        self.since.retain(|user, _| offscreen.contains(user));
+        self.resting.retain(|user| offscreen.contains(user));
+        let mut waiting = Vec::new();
+        for &user in offscreen {
+            let since = *self.since.entry(user).or_insert(now);
+            if self.resting.contains(&user) {
+                continue;
+            }
+            if now.saturating_duration_since(since) >= grace {
+                self.resting.insert(user);
+            } else {
+                waiting.push((since, user));
+            }
+        }
+        waiting.sort_unstable();
+        let over = waiting.len().saturating_sub(KEPT_OFFSCREEN);
+        self.resting
+            .extend(waiting.into_iter().take(over).map(|(_, user)| user));
+    }
+
     pub(crate) fn wants(&self, sources: impl Iterator<Item = (u64, u32)> + Clone) -> Wants {
         let count = sources
             .clone()
@@ -121,7 +158,7 @@ impl Preferences {
         let any = grid_level(count);
         let mut overrides = BTreeMap::new();
         for (user, ssrc) in sources {
-            if self.disabled.contains(&user) {
+            if self.disabled.contains(&user) || self.resting.contains(&user) {
                 overrides.insert(ssrc, 0);
             } else if self.focus == Some(user) && any != 100 {
                 overrides.insert(ssrc, 100);
@@ -148,6 +185,41 @@ mod tests {
             assert!(timer.expired(true, at(grace * 2 + 1)));
             assert!(!timer.expired(false, at(grace * 2 + 1)));
         }
+    }
+
+    #[test]
+    fn cameras_out_of_view_rest_and_come_back_at_once() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(30);
+        let mut prefs = Preferences::default();
+        let sources = || (1..=6).map(|user| (user, user as u32 * 10));
+        let off = |prefs: &Preferences| -> Vec<u32> {
+            prefs.wants(sources()).overrides.into_keys().collect()
+        };
+        prefs.offscreen = BTreeSet::from([5]);
+        prefs.rest_offscreen(grace, start);
+        assert!(off(&prefs).is_empty(), "a short scroll keeps the camera");
+        // More than three out of view: the one gone the longest rests at once.
+        let later = start + Duration::from_secs(1);
+        prefs.offscreen = BTreeSet::from([2, 3, 4, 5]);
+        prefs.rest_offscreen(grace, later);
+        assert_eq!(off(&prefs), [50]);
+        let wants = prefs.wants(sources());
+        assert_eq!(wants.level(50), 0);
+        assert_eq!(
+            wants.any,
+            grid_level(6),
+            "the level counts the resting ones too"
+        );
+        // Back in view.
+        prefs.offscreen = BTreeSet::from([2, 3, 4]);
+        prefs.rest_offscreen(grace, later);
+        assert!(off(&prefs).is_empty());
+        prefs.rest_offscreen(grace, later + grace);
+        assert_eq!(off(&prefs), [20, 30, 40]);
+        prefs.offscreen.clear();
+        prefs.rest_offscreen(grace, later + grace);
+        assert!(off(&prefs).is_empty());
     }
 
     #[test]

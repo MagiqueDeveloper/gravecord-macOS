@@ -48,6 +48,8 @@ enum Does {
     /// SaveFavoriteGIFs' `/savegifs` and `/saveworkinggifs`.
     SaveGifs,
     SaveWorkingGifs,
+    /// PasscodeLock's `/lock`.
+    Lock,
 }
 
 struct Command {
@@ -111,6 +113,12 @@ const COMMANDS: &[Command] = &[
         name: "petpet",
         description: "Create a petpet gif from an image!",
         does: Does::PetPet,
+    },
+    Command {
+        plugin: "PasscodeLock",
+        name: "lock",
+        description: "Lock gravecord until the PIN is typed",
+        does: Does::Lock,
     },
     Command {
         plugin: "SaveFavoriteGIFs",
@@ -438,6 +446,7 @@ impl Root {
                 }
             }
             Does::PetPet => self.petpet_run(filled, channel, cx),
+            Does::Lock => self.passcode_lock_now(cx),
             Does::SaveGifs => self.save_favorite_gifs_export(cx),
             Does::SaveWorkingGifs => self.save_working_favorite_gifs_export(cx),
             Does::Refresh => {

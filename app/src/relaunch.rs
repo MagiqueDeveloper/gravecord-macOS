@@ -2,6 +2,8 @@
 //! client has no page to reload, so the process starts over: a new copy is launched and waits for this one to exit
 //! before it claims the single instance, as the updater's `--launch` does.
 use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 /// The environment variable that tells a relaunched copy which process to wait for.
@@ -25,7 +27,11 @@ pub fn start_successor() -> std::io::Result<()> {
     }
     let exe = std::env::current_exe()?;
     let args = successor_args(std::env::args_os().skip(1));
-    let mut command = std::process::Command::new(exe);
+    successor_command(&exe, args).spawn().map(drop)
+}
+
+fn successor_command(exe: &Path, args: Vec<OsString>) -> Command {
+    let mut command = Command::new(exe);
     command
         .args(args)
         .env(WAIT_FOR_PID, std::process::id().to_string());
@@ -33,9 +39,9 @@ pub fn start_successor() -> std::io::Result<()> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | crate::power::START_PRIORITY);
     }
-    command.spawn().map(drop)
+    command
 }
 
 /// A relaunched copy blocks here, before the instance claim, until the process that started it has exited.
@@ -114,6 +120,15 @@ mod tests {
     fn a_restart_after_a_minimized_start_shows_the_window() {
         let args = ["--start-inactive", "--start-minimized", "--profile", "a b"].map(OsString::from);
         assert_eq!(successor_args(args.into_iter()), ["--profile", "a b"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_restart_from_the_background_starts_at_normal_priority() {
+        let args = ["-n", "30", "127.0.0.1"].map(OsString::from).to_vec();
+        let class =
+            crate::power::class_started_from_idle(successor_command(Path::new("ping"), args));
+        assert_eq!(class, crate::power::START_PRIORITY);
     }
 
     #[test]

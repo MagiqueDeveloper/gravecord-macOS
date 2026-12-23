@@ -63,6 +63,11 @@ impl Previews {
         self.known.get(key).and_then(|(url, _)| url.as_deref())
     }
 
+    /// Whether a picture is on its way: asked for, or its address is known and the picture itself is being loaded.
+    pub fn is_coming(&self, key: &str) -> bool {
+        self.loading.contains(key) || self.url(key).is_some()
+    }
+
     /// A voice state without `self_stream` forgets the stream.
     pub fn forget(&mut self, key: &str) {
         self.known.remove(key);
@@ -171,8 +176,10 @@ mod tests {
         assert!(store.should_fetch("k", 0.));
         store.start("k");
         assert!(!store.should_fetch("k", 0.));
+        assert!(store.is_coming("k"));
         store.success("k", "https://x/p.jpg".to_owned(), 1000.);
         assert_eq!(store.url("k"), Some("https://x/p.jpg"));
+        assert!(store.is_coming("k"));
         assert!(!store.should_fetch("k", 120_999.));
         assert!(store.should_fetch("k", 121_001.));
     }
@@ -206,6 +213,7 @@ mod tests {
         let mut store = Previews::default();
         store.start("k");
         store.fail("k", retry_after_ms(&failure), 1_000.);
+        assert!(!store.is_coming("k"));
         assert!(!store.should_fetch("k", 43_499.));
         assert!(store.should_fetch("k", 43_501.));
         // Without a wait in the answer the ten seconds per failure apply.

@@ -30,6 +30,8 @@ export DESKTOP="$STAGED"/gravecord.desktop
 export ICON="$STAGED"/gravecord.png
 # gpui draws through Vulkan, which is loaded at run time.
 export DEPLOY_VULKAN=1
+# Screen capture on niri imports the desktop's GPU buffers through OpenGL, whose driver is loaded at run time too.
+export DEPLOY_OPENGL=1
 # Screen capture (pipewiresrc), the hardware encoders and decoders (va, nvcodec, libav) and the parsers are GStreamer
 # plugins; the camera and voice need PipeWire's and PulseAudio's client libraries.
 export DEPLOY_GSTREAMER=1

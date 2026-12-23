@@ -225,7 +225,7 @@ impl Root {
                 .borrow_mut()
                 .start(f64::from(current), f64::from(to));
         }
-        if !regions::wake_kinds(cx, &[regions::Kind::Rail]) {
+        if !regions::move_kinds(cx, &[regions::Kind::Rail]) {
             cx.notify();
         }
     }

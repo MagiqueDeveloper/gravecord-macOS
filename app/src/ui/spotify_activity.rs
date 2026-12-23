@@ -25,6 +25,8 @@ use std::{
 pub(super) const ICON_KEY: &str = "text:spotify-user-play-icon";
 const METADATA_KEY: &str = "spotify-activity-metadata:";
 const SYNC_METADATA_KEY: &str = "spotify-sync-metadata:";
+/// How long a track change waits for the host's album or playlist before the track is played alone.
+const CONTEXT_WAIT: Duration = Duration::from_millis(400);
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const DEVICE_POLL_MAX_ATTEMPTS: usize = 36;
 /// Support article opened by the host's "What is this?" (`U7N2Hs`) icon in Phoenix (`596339.js` `pX`).
@@ -40,6 +42,8 @@ pub(super) struct Actions {
     pub device_picker_open: bool,
     /// Tracks initial Listen Along start request -> sync generation so failures roll back cleanly.
     initial_sync_generations: HashMap<u64, u64>,
+    /// The play command that waits for the host's album or playlist (`CONTEXT_WAIT`).
+    held_play: Option<dc_state::spotify::Play>,
     /// Active refcounted op 37 non-friend member subscription `(guild_id, user_id)`.
     pub(super) subscribed_member: Option<(Id, Id)>,
     /// When the listened-to host's Spotify activity went away (`j`, the five-minute grace of module 655116).
@@ -97,7 +101,7 @@ enum BadgeTone {
     Warning,
 }
 
-fn failure_toast_message(reason: FailureReason) -> String {
+pub(super) fn failure_toast_message(reason: FailureReason) -> String {
     match reason {
         FailureReason::NoActiveDevice => {
             "No active Spotify device found — open Spotify and try again.".to_owned()
@@ -530,6 +534,14 @@ impl Root {
             .initial_sync_generations
             .retain(|_, tracked| *tracked != generation);
         self.spotify_loading_changed();
+        // The host's start moved while the command ran.
+        if let Some(plan) = self
+            .stores
+            .spotify
+            .take_host_move(generation, dc_http::spotify::server_now_ms())
+        {
+            self.spotify_perform(0, Operation::SyncSeek(plan));
+        }
         cx.notify();
     }
 
@@ -611,6 +623,7 @@ impl Root {
                 cx.notify();
             }
             SyncStep::Seek(plan) => {
+                tracing::info!("Spotify listen along: the host moved to {} ms", plan.position_ms);
                 self.spotify_actions.host_gone_at = None;
                 self.spotify_perform(0, Operation::SyncSeek(plan));
                 self.spotify_sync_hint();
@@ -618,18 +631,42 @@ impl Root {
                 cx.notify();
             }
             SyncStep::Replay(plan) => {
+                tracing::info!(
+                    "Spotify listen along: the host plays another track, at {} ms",
+                    plan.position_ms
+                );
                 self.spotify_actions.host_gone_at = None;
-                if plan.allow_episode_fallback
-                    && let Some(sync) = self.stores.spotify.syncing_with()
+                self.spotify_actions.held_play = None;
+                let mut hold = false;
+                if let Some(sync) = self.stores.spotify.syncing_with()
                     && let Some((_, act)) = self.stores.presence.spotify_activity_merged(sync.user_id)
-                    && let Some(route) = metadata_route(sync.user_id, act)
                 {
-                    let _ = self.requests.send(Request::Fetch {
-                        key: format!("{SYNC_METADATA_KEY}{}", plan.generation),
-                        route,
-                    });
+                    let wants_context = !plan.expect_advance
+                        && sync.follows_context()
+                        && act["metadata"].get("type").is_none_or(Value::is_null);
+                    if (wants_context || plan.allow_episode_fallback)
+                        && let Some(route) = metadata_route(sync.user_id, act)
+                    {
+                        hold = wants_context;
+                        let _ = self.requests.send(Request::Fetch {
+                            key: format!("{SYNC_METADATA_KEY}{}", plan.generation),
+                            route,
+                        });
+                    }
                 }
-                self.spotify_perform(0, Operation::SyncPlay(plan));
+                if hold {
+                    let generation = plan.generation;
+                    self.spotify_actions.held_play = Some(plan);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(CONTEXT_WAIT).await;
+                        let _ = this.update(cx, |this, _| {
+                            this.release_held_play(generation, &Value::Null);
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.spotify_perform(0, Operation::SyncPlay(plan));
+                }
                 self.update_spotify_member_subscription();
                 self.spotify_sync_hint();
                 self.spotify_presence_changed(cx);
@@ -657,6 +694,27 @@ impl Root {
                 }
                 cx.notify();
             }
+        }
+    }
+
+    /// Sends the play command that waited for the host's album or playlist, inside it when `metadata` names one.
+    fn release_held_play(&mut self, generation: u64, metadata: &Value) {
+        let Some(mut plan) = self
+            .spotify_actions
+            .held_play
+            .take_if(|plan| plan.generation == generation)
+        else {
+            return;
+        };
+        let wanted = self.stores.spotify.syncing_with().is_some_and(|sync| {
+            sync.generation == generation && !matches!(sync.phase, SyncPhase::HostPaused { .. })
+        });
+        if wanted {
+            if let Some(context) = self.stores.spotify.take_sync_context(generation, metadata) {
+                plan.context_uri = Some(context);
+            }
+            self.stores.spotify.retarget_play(&mut plan);
+            self.spotify_perform(0, Operation::SyncPlay(plan));
         }
     }
 
@@ -696,6 +754,7 @@ impl Root {
     /// mode if changed, aborting in-flight sync work, and releasing any non-friend member subscription.
     pub(super) fn stop_listen_along(&mut self, cx: &mut Context<Self>) {
         self.spotify_actions.host_gone_at = None;
+        self.spotify_actions.held_play = None;
         self.spotify_actions.device_picker_open = false;
         self.spotify_actions.initial_sync_generations.clear();
         if let Some(action) = self.stores.spotify.stop_sync_with_restore() {
@@ -753,12 +812,30 @@ impl Root {
 
     /// Triggers an immediate precision Re-sync (bypassing drift cooldown and seek budget).
     pub(super) fn resync_listen_along(&mut self, cx: &mut Context<Self>) {
+        let generation = |this: &Self| this.stores.spotify.syncing_with().map(|sync| sync.generation);
+        // The host may have moved since the last step: then following it is the re-sync.
+        let before = generation(self);
+        self.listen_along_recheck(cx);
+        if generation(self) != before {
+            return;
+        }
+        self.spotify_actions.held_play = None;
         if let Some(step) = self
             .stores
             .spotify
             .prepare_resync(dc_http::spotify::server_now_ms())
         {
+            tracing::info!("Spotify listen along: re-sync asked for");
             self.handle_sync_step(step, cx);
+        } else if self.stores.spotify.active_device().is_none() {
+            for account in self.stores.spotify.connected_account_ids() {
+                self.spotify_perform(0, Operation::RefreshDevices(account));
+            }
+            self.put_app_toast(
+                "Spotify isn't active on any device. Play something in Spotify, then sync again.".to_owned(),
+                false,
+                cx,
+            );
         }
     }
 
@@ -1401,10 +1478,12 @@ impl Root {
                     scope.or(sync.host_guild_id),
                     dc_http::spotify::server_now_ms(),
                 ) {
+                    self.spotify_actions.held_play = None;
                     self.spotify_perform(0, Operation::SyncPlay(plan));
                     cx.notify();
                 }
             }
+            self.release_held_play(generation, body);
             return true;
         }
         let Some(request) = key
@@ -1435,6 +1514,9 @@ impl Root {
             // device refreshes, player controls). Their replies never move the Listen Along session: a failed sync
             // command arrives separately with its generation (`spotify_sync_failed`).
             cx.notify();
+            return;
+        }
+        if self.spotify_whole_answered(request, &reply, cx) {
             return;
         }
         if !self.spotify_actions.pending.contains_key(&request) {

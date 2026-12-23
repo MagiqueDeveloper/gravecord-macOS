@@ -497,7 +497,7 @@ impl Root {
                                         .items_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(if has_redeem {
                                             dc_intl::t("+zx47d")
                                         } else {
@@ -642,7 +642,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("cpT0Cq"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.quest_reward_modal = None;
@@ -1622,7 +1622,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(popout.primary_cta())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.member_quest_popout = None;

@@ -1230,7 +1230,7 @@ impl crate::ui::Root {
                         .justify_center()
                         .text_size(px(14.))
                         .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child(dc_intl::t("VAqBoE"))
                         .on_click(cx.listener({
                             let pid = payment_id.clone();
@@ -1266,7 +1266,7 @@ impl crate::ui::Root {
                         .justify_center()
                         .text_size(px(14.))
                         .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child(dc_intl::t("cpT0Cq"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.payment_auth_modal = None;
@@ -1811,7 +1811,7 @@ impl crate::ui::Root {
                             .justify_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(primary_label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 match step {

@@ -245,7 +245,7 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("shop_gift", 24., "--white")),
+                                    .child(icon("shop_gift", 24., "--control-primary-text-default")),
                             )
                             .child(
                                 div()
@@ -350,13 +350,13 @@ impl Root {
                             .justify_center()
                             .gap(px(8.))
                             .when(!modal.busy, |btn| {
-                                btn.when_some(cta_icon, |btn, ic| btn.child(icon(ic, 16., "--white")))
+                                btn.when_some(cta_icon, |btn, ic| btn.child(icon(ic, 16., "--control-primary-text-default")))
                             })
                             .child(
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(if modal.busy { "Redeeming..." } else { cta_label }),
                             ),
                     )
@@ -408,7 +408,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon("shop_gift", 32., "--white")),
+                            .child(icon("shop_gift", 32., "--control-primary-text-default")),
                     )
                     .child(
                         div()
@@ -474,12 +474,12 @@ impl Root {
                             .items_center()
                             .justify_center()
                             .gap(px(8.))
-                            .when_some(cta_icon, |btn, ic| btn.child(icon(ic, 16., "--white")))
+                            .when_some(cta_icon, |btn, ic| btn.child(icon(ic, 16., "--control-primary-text-default")))
                             .child(
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(cta_label),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -545,7 +545,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("WAI6xu"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_game_gift_redeem();

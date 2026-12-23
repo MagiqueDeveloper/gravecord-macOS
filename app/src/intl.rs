@@ -438,6 +438,22 @@ mod guard {
 
     /// Literals that read like a message but are not shown as written, with why: (file, text, reason).
     pub(super) const ALLOWED: &[(&str, &str, &str)] = &[
+        // The input profiles are saved under their en-US names; the page draws them through `Profile::label`.
+        (
+            "ui/settings/voice.rs",
+            "Voice Isolation",
+            "saved name, shown through Profile::label",
+        ),
+        (
+            "ui/settings/voice.rs",
+            "Studio",
+            "saved name, shown through Profile::label",
+        ),
+        (
+            "ui/settings/voice.rs",
+            "Custom",
+            "saved name, shown through Profile::label",
+        ),
         // The System page's General rows sit in the `system_general!` macro, which the guard does not read as an item;
         // the page draws their labels through `tr` like every other row.
         (

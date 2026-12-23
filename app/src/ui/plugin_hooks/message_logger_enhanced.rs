@@ -149,7 +149,7 @@ fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugin_on!("MessageLoggerEnhanced")
 }
 
-fn show_logs_button() -> bool {
+pub(in crate::ui) fn show_logs_button() -> bool {
     on() && crate::plugins::with(|state| state.value(ID, "ShowLogsButton") == Value::Bool(true))
 }
 
@@ -2207,6 +2207,7 @@ fn small_button(
         .cursor_pointer()
         .bg(color(background))
         .hover(move |style| style.bg(color(hover)))
+        .letter_spacing(px(0.))
         .text_size(px(14.))
         .font_weight(FontWeight(500.))
         .text_color(color(foreground))

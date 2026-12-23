@@ -35,7 +35,8 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+    GetAsyncKeyState, GetKeyState, GetLastInputInfo, LASTINPUTINFO, MAPVK_VSC_TO_VK_EX,
+    MapVirtualKeyW,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -43,19 +44,22 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageTime, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    GetMessageTime, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
     PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
     RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
     RI_MOUSE_MIDDLE_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
-    RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+    RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
 };
 
 const WM_SYNC_DEVICES: u32 = WM_APP + 1;
+/// How often the hook thread looks whether Windows may have dropped its keyboard hook ([`renewal_due`]).
+const RENEW_CHECK_MS: u32 = 15_000;
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
 const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
@@ -563,6 +567,8 @@ static RING: Ring = Ring::new();
 /// The auto-reset event the worker waits on, as an `isize` so the callbacks can signal it without a lock.
 static WAKE: AtomicIsize = AtomicIsize::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The keyboard hook was called since the last look at it.
+static KEYBOARD_HEARD: AtomicBool = AtomicBool::new(false);
 /// Some keybind or mouse recorder tap wants mouse events.
 static WANT_MOUSE: AtomicBool = AtomicBool::new(false);
 static MOUSE_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -845,6 +851,7 @@ fn wake() {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    KEYBOARD_HEARD.store(true, Ordering::Relaxed);
     if code == HC_ACTION as i32
         && lparam != 0
         && let Some(down) = key_event(wparam as u32)
@@ -1351,6 +1358,45 @@ fn register_raw_keyboard(hwnd_target: HWND, enable: bool) -> bool {
     unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
+fn install_keyboard_hook() -> HHOOK {
+    // SAFETY: a null name asks for this process's own module handle, which hooks in this process need;
+    // `keyboard_proc` matches HOOKPROC and lives as long as the process.
+    unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0)
+    }
+}
+
+/// Windows removes a low-level hook that answered too late (a machine under full load, one waking from sleep) and
+/// tells nobody: the keybinds then only work in the focused window. Input that the hook heard nothing of can be the
+/// mouse or a removed hook, so the hook is put in again. A new hook costs two system calls, and none are made while
+/// the person is away or the hook is being called.
+fn renewal_due(heard: bool, input_before: u32, input_now: u32) -> bool {
+    !heard && input_before != input_now
+}
+
+/// The time of the last input of this session, in milliseconds since the start of Windows.
+fn last_input() -> u32 {
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `input` is a valid LASTINPUTINFO with its size set.
+    unsafe { GetLastInputInfo(&mut input) };
+    input.dwTime
+}
+
+/// A new keyboard hook in place of `old`, which stays when Windows refuses another. The new one is in before the old
+/// one goes, so no key is missed; one seen by both changes nothing the second time.
+fn renew_keyboard_hook(old: HHOOK) -> HHOOK {
+    let new = install_keyboard_hook();
+    if new.is_null() {
+        return old;
+    }
+    unhook(old);
+    new
+}
+
 /// The hook thread: install the keyboard hook (and the mouse hook + Raw Input sink when asked), pump messages until
 /// `WM_QUIT`, then remove them cleanly. It never runs keybind callbacks, so highest priority cannot starve anything.
 fn run_hooks(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>) {
@@ -1359,8 +1405,7 @@ fn run_hooks(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>) {
     exempt_from_power_throttling();
     // SAFETY: a null name asks for this process's own module handle, which hooks in this process need.
     let module = unsafe { GetModuleHandleW(ptr::null()) };
-    // SAFETY: both procedures match HOOKPROC and live as long as the process.
-    let keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) };
+    let mut keyboard = install_keyboard_hook();
     if keyboard.is_null() {
         let _ = ready.send(Err("Windows refused the keyboard hook"));
         return;
@@ -1461,16 +1506,30 @@ fn run_hooks(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>) {
     unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
     // The mouse hook and Raw Input sinks are optional: without them, keyboard hooks still work.
     reconcile(&mut mouse, &mut raw_registered, &mut raw_kb_registered);
+    // SAFETY: a timer of this thread's queue, without a window or a procedure.
+    let renew_timer = unsafe { SetTimer(ptr::null_mut(), 0, RENEW_CHECK_MS, None) };
+    let mut input_seen = last_input();
     // SAFETY: plain call.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     // SAFETY: `message` is a valid MSG; GetMessageW returns 0 on WM_QUIT and -1 on error.
     while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {
         if message.hwnd.is_null() && message.message == WM_SYNC_DEVICES {
             reconcile(&mut mouse, &mut raw_registered, &mut raw_kb_registered);
+        } else if message.hwnd.is_null() && message.message == WM_TIMER {
+            let heard = KEYBOARD_HEARD.swap(false, Ordering::Relaxed);
+            let input_now = last_input();
+            if renewal_due(heard, input_seen, input_now) {
+                keyboard = renew_keyboard_hook(keyboard);
+            }
+            input_seen = input_now;
         } else {
             // SAFETY: dispatches `WM_INPUT` and other window messages to `raw_mouse_wnd_proc`.
             unsafe { DispatchMessageW(&message) };
         }
+    }
+    if renew_timer != 0 {
+        // SAFETY: the timer was set on this thread.
+        unsafe { KillTimer(ptr::null_mut(), renew_timer) };
     }
     if raw_registered {
         register_raw_mouse(ptr::null_mut(), false);
@@ -2241,6 +2300,28 @@ mod tests {
         start(Vec::new(), |_| {})
             .expect("a fresh start works")
             .stop();
+    }
+
+    /// A hook Windows removed is replaced; the check does nothing while the hook is called or nobody is there.
+    #[test]
+    fn a_silent_keyboard_hook_is_put_in_again() {
+        assert!(renewal_due(false, 100, 900));
+        assert!(!renewal_due(true, 100, 900), "the hook works");
+        assert!(!renewal_due(false, 100, 100), "nobody is there");
+
+        let removed = |hook: HHOOK| {
+            // SAFETY: a handle this thread installed, or one already removed, which Windows refuses.
+            unsafe { UnhookWindowsHookEx(hook) == 0 }
+        };
+        let first = install_keyboard_hook();
+        assert!(!first.is_null(), "the hook installs");
+        // As Windows does behind our back.
+        assert!(!removed(first));
+        let second = renew_keyboard_hook(first);
+        assert!(!second.is_null() && second != first);
+        let third = renew_keyboard_hook(second);
+        assert!(removed(second), "the old one is gone");
+        assert!(!removed(third), "the new one was in");
     }
 
     #[test]

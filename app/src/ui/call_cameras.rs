@@ -322,6 +322,7 @@ impl Root {
             .child(
                 div()
                     .id("call-cameras")
+                    .touch_drag()
                     // The tile under it takes neither its clicks nor its wheel.
                     .occlude()
                     .absolute()

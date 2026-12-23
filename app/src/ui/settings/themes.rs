@@ -344,6 +344,8 @@ impl Root {
         let fallback = gpui::rgba(base.color("--background-base-lowest"));
         let surface = if super::client_theme::active().is_some() || themes::has_backdrop() {
             fallback
+        } else if let Some(fill) = themes::active_window_fill(base) {
+            crate::ui::with_saturation(fill)
         } else if let Some(frame) = crate::ui::theme_layout()
             .and_then(|_| themes::color_override("--app-frame-background", base))
         {
@@ -409,7 +411,8 @@ struct ThemesUiState {
     installing_ids: HashSet<String>,
     last_hot_reload: Instant,
     fallback_fonts_requested: HashSet<String>,
-    fallback_fonts_registered: HashSet<String>,
+    /// Fonts a theme names without an `@font-face` whose files were looked for on disk ([`cached_theme_faces`]).
+    fallback_fonts_looked: HashSet<String>,
     font_wait_timer_armed: bool,
 }
 
@@ -432,7 +435,7 @@ impl Default for ThemesUiState {
             installing_ids: HashSet::new(),
             last_hot_reload: Instant::now() - Duration::from_secs(10),
             fallback_fonts_requested: HashSet::new(),
-            fallback_fonts_registered: HashSet::new(),
+            fallback_fonts_looked: HashSet::new(),
             font_wait_timer_armed: false,
         }
     }
@@ -440,6 +443,24 @@ impl Default for ThemesUiState {
 
 thread_local! {
     static UI_STATE: RefCell<ThemesUiState> = RefCell::new(ThemesUiState::default());
+}
+
+/// The files `look` finds for a font that a theme names without an `@font-face`; none once they were looked for, until
+/// a download of the font ends ([`forget_theme_faces`]). Called on every render, so it must not reach the disk each time.
+fn cached_theme_faces(
+    family: &str,
+    look: impl FnOnce(&str) -> Vec<Vec<u8>>,
+) -> Option<Vec<Vec<u8>>> {
+    if UI_STATE.with(|s| s.borrow().fallback_fonts_looked.contains(family)) {
+        return None;
+    }
+    UI_STATE.with(|s| s.borrow_mut().fallback_fonts_looked.insert(family.to_owned()));
+    Some(look(family))
+}
+
+/// The files of `family` were downloaded: the next render looks for them again.
+fn forget_theme_faces(family: &str) {
+    UI_STATE.with(|s| s.borrow_mut().fallback_fonts_looked.remove(family));
 }
 
 fn open_themes_folder() {
@@ -669,17 +690,14 @@ impl Root {
             if themes::has_font_faces_for(base_theme, &family) {
                 continue;
             }
-            let already_reg = UI_STATE.with(|s| s.borrow().fallback_fonts_registered.contains(&family));
-            if already_reg {
+            let Some(cached) =
+                cached_theme_faces(&family, crate::plugins::font_loader::load_cached_faces)
+            else {
                 continue;
-            }
-            let cached = crate::plugins::font_loader::load_cached_faces(&family);
+            };
             if !cached.is_empty() {
                 let cows: Vec<Cow<'static, [u8]>> = cached.into_iter().map(Cow::Owned).collect();
                 let _ = window.text_system().add_fonts(cows);
-                UI_STATE.with(|s| {
-                    s.borrow_mut().fallback_fonts_registered.insert(family);
-                });
                 continue;
             }
             let should_req = UI_STATE.with(|s| {
@@ -737,9 +755,7 @@ impl Root {
         }
         if let Some(family) = key.strip_prefix("theme:gfont:") {
             if body["ok"].as_bool() == Some(true) {
-                UI_STATE.with(|s| {
-                    s.borrow_mut().fallback_fonts_registered.remove(family);
-                });
+                forget_theme_faces(family);
                 cx.notify();
             }
             return true;
@@ -1472,6 +1488,32 @@ fn decode_b64_field(body: &Value) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let b64 = body["b64"].as_str()?;
     base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::{cached_theme_faces, forget_theme_faces};
+
+    #[test]
+    fn a_theme_font_is_looked_for_once_until_its_download_ends() {
+        let looks = std::cell::Cell::new(0);
+        let render = |found: &[Vec<u8>]| {
+            cached_theme_faces("Figtree", |_| {
+                looks.set(looks.get() + 1);
+                found.to_vec()
+            })
+        };
+        assert_eq!(render(&[]), Some(Vec::new()), "nothing on disk: asks for a download");
+        for _ in 0..50 {
+            assert_eq!(render(&[]), None);
+        }
+        assert_eq!(looks.get(), 1);
+
+        forget_theme_faces("Figtree");
+        assert_eq!(render(&[vec![1]]), Some(vec![vec![1]]), "the downloaded file is registered");
+        assert_eq!(render(&[vec![1]]), None, "and only once");
+        assert_eq!(looks.get(), 2);
+    }
 }
 
 #[cfg(test)]

@@ -4,10 +4,10 @@
 //! Twitch's `parent` list and `autoplay=true`), framed in a `discord.com` page as the official list frames it so the
 //! provider sees `https://discord.com/` as the referrer (`dc_webhost::player_page`). The player is a system web view
 //! (`dc_webhost::WebHost::player_with_youtube`) laid
-//! over the box as `web_frames.rs` lays the Spotify frames: it follows the box as the chat scrolls, cut to the chat's
+//! over the box as `web_frames.rs` lays its frames: it follows the box as the chat scrolls, cut to the chat's
 //! visible part, hides while a layer of the app is drawn over it, and closes when the
 //! box is no longer drawn (the message scrolled out of the list or the channel changed), as the official list unmounts
-//! the frame. One player plays at a time; Play on another embed moves it there.
+//! the frame. One player plays at a time; Play on another embed moves it there, and a Spotify card's preview closes it.
 use super::Root;
 use dc_webhost::WebHost;
 use gpui::{Context, Window};
@@ -92,9 +92,8 @@ impl Root {
         if url.is_empty() {
             return;
         }
-        // Another embed's player closes: its view no longer follows the box, its picture goes.
-        self.web_frames.painted.borrow_mut().unlink(ANCHOR);
-        self.web_frames.stills.forget(ANCHOR);
+        self.provider_player_close();
+        self.spotify_quiet();
         self.provider_player = Some(ProviderPlayer {
             key,
             url,
@@ -103,6 +102,23 @@ impl Root {
             unseen: 0,
         });
         cx.notify();
+    }
+
+    /// The player closes: its view no longer follows the box, its picture goes.
+    pub(super) fn provider_player_close(&mut self) {
+        self.web_frames.painted.borrow_mut().unlink(ANCHOR);
+        self.web_frames.stills.forget(ANCHOR);
+        self.provider_player = None;
+    }
+
+    /// The player's view goes out of sight until the box is drawn again.
+    pub(super) fn provider_player_hide(&mut self) {
+        if let Some(player) = self.provider_player.as_mut()
+            && let Some(web) = player.web.as_ref()
+        {
+            web.set_visible(false);
+            player.visible = false;
+        }
     }
 
     pub(super) fn provider_playing(&self, key: &str) -> bool {

@@ -590,7 +590,7 @@ impl Root {
                     .hover(|style| style.bg(color("--control-primary-background-hover")))
                     .text_size(px(14.))
                     .font_weight(FontWeight(500.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .child("Create Tag")
                     .on_click(cx.listener(|this, _, _, cx| this.open_tag_dialog(None, cx))),
             )

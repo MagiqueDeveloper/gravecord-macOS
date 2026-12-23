@@ -105,7 +105,7 @@ impl Root {
         div()
             .px(px(10.))
             .py(px(6.))
-            .rounded(px(6.))
+            .rounded(px(crate::ui::theme_radius(6.)))
             .bg(rgba(0x2b2d31b8))
             .border_1()
             .border_color(color("--border-subtle"))
@@ -142,7 +142,7 @@ impl Root {
                 .min_w(px(280.))
                 .h(px(156.))
                 .p(px(20.))
-                .rounded(px(16.))
+                .rounded(px(crate::ui::theme_radius(16.)))
                 .bg(linear_gradient(
                     135.,
                     linear_color_stop(rgb(c0), 0.),
@@ -176,7 +176,7 @@ impl Root {
                         .self_start()
                         .h(px(34.))
                         .px(px(14.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .bg(color("--white"))
                         .hover(|s| s.opacity(0.9))
                         .cursor_pointer()
@@ -260,7 +260,7 @@ impl Root {
                 div()
                     .w_full()
                     .p(px(20.))
-                    .rounded(px(16.))
+                    .rounded(px(crate::ui::theme_radius(16.)))
                     .bg(linear_gradient(
                         90.,
                         linear_color_stop(rgb(0x1e1f29), 0.),
@@ -305,7 +305,7 @@ impl Root {
                             .id("shop-vault-browse")
                             .h(px(38.))
                             .px(px(16.))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .bg(color("--white"))
                             .cursor_pointer()
                             .flex()
@@ -342,7 +342,7 @@ impl Root {
                 .id(SharedString::from(format!("shop-footer-pill-{item_type}")))
                 .h(px(36.))
                 .px(px(14.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .bg(color("--control-secondary-background-default"))
                 .hover(|s| s.bg(color("--control-secondary-background-hover")))
                 .cursor_pointer()
@@ -427,7 +427,7 @@ impl Root {
                             .id("shop-collections-showcase")
                             .w(px((self.viewport.0 - 48.).clamp(320., 980.)))
                             .max_h(px((self.viewport.1 - 96.).clamp(280., 650.)))
-                            .rounded(px(14.))
+                            .rounded(px(crate::ui::theme_radius(14.)))
                             .bg(color("--background-base-lower"))
                             .border_1()
                             .border_color(color("--border-subtle"))
@@ -448,7 +448,7 @@ impl Root {
                                         div()
                                             .id("shop-collections-close")
                                             .size(px(28.))
-                                            .rounded(px(6.))
+                                            .rounded(px(crate::ui::theme_radius(6.)))
                                             .flex()
                                             .items_center()
                                             .justify_center()

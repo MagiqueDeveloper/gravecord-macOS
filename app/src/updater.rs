@@ -345,6 +345,8 @@ fn redirect_allowed(feed: &Url, target: &Url, policy: Policy) -> bool {
 pub const SETUP_ASSET_WINDOWS: &str = "gravecord-setup.exe";
 /// The macOS release asset: the signed app archive (`gravecord.app` inside).
 pub const SETUP_ASSET_MACOS: &str = "gravecord-aarch64-macos.zip";
+/// A smaller setup that only updates the version it names: `gravecord-update-<version>.exe` (`dc-setup`'s `payload`).
+const UPDATE_PREFIX: &str = "gravecord-update-";
 
 /// The release asset this build installs from. A release may list assets for every platform; only this name is taken.
 pub fn setup_asset() -> &'static str {
@@ -393,6 +395,8 @@ pub struct Manifest {
     pub prerelease: bool,
     /// For an AppImage, its control file and signed manifest.
     pub appimage: Option<AppImageAssets>,
+    /// The smaller setups the release has for some earlier versions.
+    pub updates: Vec<SmallUpdate>,
     /// The release's markdown body from the GitHub API answer, if present.
     pub body: Option<String>,
 }
@@ -407,6 +411,16 @@ fn asset_matches(name: Option<&str>) -> bool {
         return true;
     }
     cfg!(target_os = "macos") && name.ends_with("-aarch64-macos.zip")
+}
+
+/// A setup that updates only one version, as the release lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmallUpdate {
+    pub from: Version,
+    pub name: String,
+    pub url: Url,
+    pub size: u64,
+    pub sha256: [u8; 32],
 }
 
 fn decode_hash(text: &str) -> Result<[u8; 32]> {
@@ -465,24 +479,25 @@ impl Manifest {
                 .context("the release has no AppImage")?,
         };
         let name = asset["name"].as_str().unwrap_or_default().to_owned();
-        let text = |key: &str| {
-            asset
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .with_context(|| format!("the setup file has no {key}"))
+        let measure = |asset: &serde_json::Value| -> Result<(u64, [u8; 32])> {
+            let size = asset
+                .get("size")
+                .and_then(serde_json::Value::as_u64)
+                .context("the setup file has no size")?;
+            if size == 0 || size > MAX_SETUP_BYTES {
+                bail!("the setup file's size is out of range");
+            }
+            let sha256 = decode_hash(
+                asset
+                    .get("digest")
+                    .and_then(serde_json::Value::as_str)
+                    .context("the setup file has no digest")?
+                    .strip_prefix("sha256:")
+                    .context("the setup file's digest is not SHA-256")?,
+            )?;
+            Ok((size, sha256))
         };
-        let size = asset
-            .get("size")
-            .and_then(serde_json::Value::as_u64)
-            .context("the setup file has no size")?;
-        if size == 0 || size > MAX_SETUP_BYTES {
-            bail!("the setup file's size is out of range");
-        }
-        let sha256 = decode_hash(
-            text("digest")?
-                .strip_prefix("sha256:")
-                .context("the setup file's digest is not SHA-256")?,
-        )?;
+        let (size, sha256) = measure(asset)?;
         let address = |asset: &serde_json::Value| -> Result<Url> {
             let url = feed
                 .join(
@@ -525,6 +540,23 @@ impl Manifest {
                 })
             }
         };
+        // One that does not parse is left out: the whole setup is there.
+        let update = |asset: &serde_json::Value| -> Option<SmallUpdate> {
+            let name = asset["name"].as_str()?;
+            let from = name.strip_prefix(UPDATE_PREFIX)?.strip_suffix(".exe")?;
+            let (size, sha256) = measure(asset).ok()?;
+            Some(SmallUpdate {
+                from: Version::parse(from).ok()?,
+                name: name.to_owned(),
+                url: address(asset).ok()?,
+                size,
+                sha256,
+            })
+        };
+        let updates = match kind {
+            Asset::Setup => assets().filter_map(update).collect(),
+            Asset::AppImage => Vec::new(),
+        };
         Ok(Self {
             version,
             name,
@@ -533,7 +565,21 @@ impl Manifest {
             sha256,
             prerelease,
             appimage,
+            updates,
             body,
+        })
+    }
+
+    /// This release with the small update for `current` as its setup, when it has one.
+    fn small_update(&self, current: &Version) -> Option<Self> {
+        let update = self.updates.iter().find(|update| &update.from == current)?;
+        Some(Self {
+            name: update.name.clone(),
+            url: update.url.clone(),
+            size: update.size,
+            sha256: update.sha256,
+            updates: Vec::new(),
+            ..self.clone()
         })
     }
 }
@@ -718,6 +764,7 @@ fn final_name(version: &Version) -> String {
     }
 }
 
+/// Where the bytes of `done` are kept while it downloads.
 fn partial_name(done: &Path) -> PathBuf {
     done.with_extension(format!("{}.part", package_extension()))
 }
@@ -897,6 +944,37 @@ async fn read_range_body(
     Ok(buf)
 }
 
+/// Asks for bytes `start..=end` of the setup file, again a little later when the connection or the server fails.
+async fn ask_range(client: &reqwest::Client, url: &Url, start: u64, end: u64) -> Result<reqwest::Response> {
+    let mut failure = anyhow::anyhow!("could not connect to download the setup file");
+    for attempt in 0..CHUNK_RETRIES {
+        wait_to_retry(attempt).await;
+        let asked = client
+            .get(url.clone())
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .send()
+            .await;
+        failure = match asked {
+            Ok(response)
+                if response.status().is_server_error()
+                    || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+            {
+                anyhow::anyhow!("the setup file answered {}", response.status())
+            }
+            Ok(response) => return Ok(response),
+            Err(error) => error.into(),
+        };
+    }
+    Err(failure)
+}
+
+/// A second before the first retry, one more before each after it.
+async fn wait_to_retry(attempt: usize) {
+    if attempt > 0 {
+        tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+    }
+}
+
 struct RangeFetch<'a> {
     client: &'a reqwest::Client,
     url: &'a Url,
@@ -914,42 +992,21 @@ async fn fetch_range_chunk(
 ) -> Result<(usize, Vec<u8>), Fetch> {
     let expected_len = (end - start + 1) as usize;
     let mut initial = initial_response;
-    let mut last_error: Option<anyhow::Error> = None;
+    let mut failure = anyhow::anyhow!("failed to download setup chunk");
     for attempt in 0..CHUNK_RETRIES {
+        wait_to_retry(attempt).await;
         let response = match initial.take() {
-            Some(resp) => resp,
-            None => match ctx
-                .client
-                .get(ctx.url.clone())
-                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-                .send()
-                .await
-            {
-                Ok(resp) => resp,
-                Err(error) => {
-                    last_error = Some(error.into());
-                    if attempt + 1 < CHUNK_RETRIES {
-                        tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
-                    }
-                    continue;
-                }
-            },
+            Some(response) => response,
+            None => ask_range(ctx.client, ctx.url, start, end).await?,
         };
-        let status = response.status();
-        if status != reqwest::StatusCode::PARTIAL_CONTENT {
-            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-                return Err(Fetch::Restart);
+        match response.status() {
+            reqwest::StatusCode::PARTIAL_CONTENT => {}
+            reqwest::StatusCode::RANGE_NOT_SATISFIABLE => return Err(Fetch::Restart),
+            status => {
+                return Err(Fetch::Failed(anyhow::anyhow!(
+                    "the setup file answered {status}"
+                )));
             }
-            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                last_error = Some(anyhow::anyhow!("range chunk answered {status}"));
-                if attempt + 1 < CHUNK_RETRIES {
-                    tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
-                }
-                continue;
-            }
-            return Err(Fetch::Failed(anyhow::anyhow!(
-                "the setup file answered {status}"
-            )));
         }
         if !content_range_matches(&response, start, end, ctx.total_size) {
             return Err(Fetch::Restart);
@@ -964,17 +1021,10 @@ async fn fetch_range_chunk(
         .await
         {
             Ok(buf) => return Ok((idx, buf)),
-            Err(error) => {
-                last_error = Some(error);
-                if attempt + 1 < CHUNK_RETRIES {
-                    tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
-                }
-            }
+            Err(error) => failure = error,
         }
     }
-    Err(Fetch::Failed(last_error.unwrap_or_else(|| {
-        anyhow::anyhow!("failed to download setup chunk")
-    })))
+    Err(Fetch::Failed(failure))
 }
 
 async fn fetch_parallel(
@@ -996,49 +1046,7 @@ async fn fetch_parallel(
         offset = end + 1;
     }
     let (first_start, first_end) = ranges[0];
-    let first_resp = {
-        let mut resp = None;
-        let mut last_error: Option<anyhow::Error> = None;
-        for attempt in 0..CHUNK_RETRIES {
-            match client
-                .get(manifest.url.clone())
-                .header(
-                    reqwest::header::RANGE,
-                    format!("bytes={first_start}-{first_end}"),
-                )
-                .send()
-                .await
-            {
-                Ok(r)
-                    if r.status().is_server_error()
-                        || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
-                {
-                    last_error = Some(anyhow::anyhow!("the setup file answered {}", r.status()));
-                    if attempt + 1 < CHUNK_RETRIES {
-                        tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
-                    }
-                }
-                Ok(r) => {
-                    resp = Some(r);
-                    break;
-                }
-                Err(error) => {
-                    last_error = Some(error.into());
-                    if attempt + 1 < CHUNK_RETRIES {
-                        tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
-                    }
-                }
-            }
-        }
-        match resp {
-            Some(r) => r,
-            None => {
-                return Err(Fetch::Failed(last_error.unwrap_or_else(|| {
-                    anyhow::anyhow!("could not connect to download the setup file")
-                })));
-            }
-        }
-    };
+    let first_resp = ask_range(client, &manifest.url, first_start, first_end).await?;
     let status = first_resp.status();
     if status == reqwest::StatusCode::OK {
         // Server ignored Range: stream the already-open 200 response from byte 0 with zero wasted requests.
@@ -1226,33 +1234,50 @@ pub fn apply_with(
     run(&ready.path, &setup_args(install_dir)).context("could not start the setup file")
 }
 
+/// What the setup's window does while it installs.
+#[derive(Clone, Copy, Debug, Default)]
+struct SetupWindow {
+    /// Not shown: the app was started minimized.
+    hidden: bool,
+    /// Shown without taking the focus.
+    inactive: bool,
+    /// The app's window is in use: it is closed only once the files are ready to be swapped in.
+    app_in_use: bool,
+}
+
 #[cfg(windows)]
 fn spawn_detached_launch(
     path: &Path,
     args: &[OsString],
-    hidden: bool,
-    inactive: bool,
+    window: SetupWindow,
 ) -> std::io::Result<()> {
+    detached_launch(path, args, window).spawn().map(drop)
+}
+
+#[cfg(windows)]
+fn detached_launch(path: &Path, args: &[OsString], window: SetupWindow) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new(path)
+    let flag = |on: bool| if on { "1" } else { "0" };
+    let mut command = std::process::Command::new(path);
+    command
         .args(args)
-        .env("GRAVECORD_SETUP_SPLASH", if hidden { "0" } else { "1" })
-        .env("GRAVECORD_SETUP_INACTIVE", if inactive { "1" } else { "0" })
-        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW)
-        .spawn()
-        .map(drop)
+        .env("GRAVECORD_SETUP_SPLASH", flag(!window.hidden))
+        .env("GRAVECORD_SETUP_INACTIVE", flag(window.inactive))
+        .env("GRAVECORD_SETUP_APP_IN_USE", flag(window.app_in_use))
+        .creation_flags(
+            CREATE_NEW_PROCESS_GROUP
+                | DETACHED_PROCESS
+                | CREATE_NO_WINDOW
+                | crate::power::START_PRIORITY,
+        );
+    command
 }
 
 #[cfg(not(windows))]
-fn spawn_detached_launch(
-    path: &Path,
-    args: &[OsString],
-    _hidden: bool,
-    _inactive: bool,
-) -> std::io::Result<()> {
+fn spawn_detached_launch(path: &Path, args: &[OsString], _: SetupWindow) -> std::io::Result<()> {
     std::process::Command::new(path)
         .args(args)
         .spawn()
@@ -1385,9 +1410,31 @@ fn apply_macos(_ready: &Ready, _install_app: &Path) -> Result<()> {
     bail!("macOS updates are not supported in this build")
 }
 
-fn spawn_detached(path: &Path, args: &[OsString]) -> std::io::Result<()> {
-    spawn_detached_launch(path, args, false, false)
+/// Tells a setup that waits for it that this copy's window is on screen (`dc_release::app_drawn_event_name`).
+#[cfg(windows)]
+pub fn tell_setup_drawn() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::core::HSTRING;
+    let Some(install_dir) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(installed_dir)
+    else {
+        return;
+    };
+    let canonical = install_dir.canonicalize().unwrap_or(install_dir);
+    let name = HSTRING::from(dc_release::app_drawn_event_name(&canonical));
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &name) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
 }
+
+#[cfg(not(windows))]
+pub fn tell_setup_drawn() {}
 
 /// Checks whether `gravecord-setup` is already installing into the current executable's folder.
 /// If so, brings its live progress splash to the foreground and returns `true` so this second launch
@@ -1651,9 +1698,9 @@ pub fn configured_feed() -> Result<Url> {
     Policy::STRICT.feed_url(&text)
 }
 
-/// The title bar button was clicked while "Update Ready!" showed: starts the verified update. The caller quits the
-/// app afterwards. On Windows the setup waits for it to close and starts the new one (`--launch`); on macOS a helper
-/// swaps the `.app` after exit and opens it.
+/// The title bar button was clicked while "Update Ready!" showed: starts the verified update. On Windows the setup
+/// closes the app when it is ready to replace it and starts the new one (`--launch`); on macOS a helper swaps the
+/// `.app` after exit and opens it; an AppImage is replaced here. On macOS and Linux the caller quits immediately.
 pub fn quit_and_install() -> Result<()> {
     let ready = READY
         .lock()
@@ -1679,7 +1726,16 @@ pub fn quit_and_install() -> Result<()> {
         verify_file(&ready.path, ready.manifest.size, &ready.manifest.sha256)?;
         apply_macos(&ready, &dir)
     } else {
-        apply_with(&ready, &dir, capture, spawn_detached)
+        apply_with(&ready, &dir, capture, |path, args| {
+            spawn_detached_launch(
+                path,
+                args,
+                SetupWindow {
+                    app_in_use: true,
+                    ..Default::default()
+                },
+            )
+        })
     }
 }
 
@@ -1861,7 +1917,7 @@ fn report_progress(done: u64, total: u64) {
     }
 }
 
-/// What this copy updates from, and for an AppImage the running file: a Windows install takes the setup, a Linux
+/// What this copy updates from, and the running file: a Windows install takes the setup, a Linux
 /// AppImage the release's AppImage. Anything else is not updated here.
 fn updatable() -> Option<(Asset, Option<PathBuf>)> {
     #[cfg(target_os = "linux")]
@@ -1871,7 +1927,7 @@ fn updatable() -> Option<(Asset, Option<PathBuf>)> {
     #[cfg(not(target_os = "linux"))]
     {
         let exe = std::env::current_exe().ok()?;
-        installed_dir(&exe).map(|_| (Asset::Setup, None))
+        installed_dir(&exe).map(|_| (Asset::Setup, Some(exe)))
     }
 }
 
@@ -1895,7 +1951,7 @@ struct Source<'a> {
     public_key: &'a [u8; 32],
     dir: &'a Path,
     kind: Asset,
-    /// The running AppImage, whose blocks an AppImage update reuses.
+    /// The running file an update builds on: an AppImage's blocks are reused, a small update patches the exe.
     running: Option<&'a Path>,
 }
 
@@ -1986,6 +2042,9 @@ async fn refresh_with_notes(
         return Ok(None);
     };
     let manifest = *manifest;
+    let small = source
+        .running
+        .and_then(|exe| Some((manifest.small_update(current)?, exe)));
     let wanted = match source.kind {
         Asset::Setup => source.dir.join(final_name(&manifest.version)),
         Asset::AppImage => source.dir.join(&manifest.name),
@@ -1996,6 +2055,26 @@ async fn refresh_with_notes(
         PathBuf::from(format!("{}.zsync-tmp", wanted.display())),
     ]);
     sweep(source.dir, &keep);
+    if let Some((small, exe)) = small {
+        (hooks.begin)(&small);
+        match fetch_small_update(source, &small, exe, hooks.progress).await {
+            Ok(path) => {
+                return Ok(Some(Ready {
+                    manifest: small,
+                    path,
+                }));
+            }
+            // Offline: the whole setup would not arrive either. What did stays for the next try.
+            Err(error) if error.downcast_ref::<reqwest::Error>().is_some() => return Err(error),
+            Err(error) => {
+                tracing::info!(
+                    error = %format!("{error:#}"),
+                    "the small update does not fit; downloading the whole setup"
+                );
+                let _ = std::fs::remove_file(partial_name(&wanted));
+            }
+        }
+    }
     (hooks.begin)(&manifest);
     let path = match (source.kind, source.running) {
         #[cfg(target_os = "linux")]
@@ -2029,6 +2108,51 @@ async fn refresh_with_notes(
     Ok(Some(Ready { manifest, path }))
 }
 
+/// The build a small update patches, from its signed manifest: the version and the SHA-256 of its exe. `None` for a whole
+/// setup.
+fn patched_build(setup: &Path) -> Result<Option<(Version, [u8; 32])>> {
+    let file = std::fs::read(setup)?;
+    let (_, manifest, _) =
+        dc_release::split_signed(&file).context("the setup carries no signed update manifest")?;
+    let manifest: serde_json::Value = serde_json::from_slice(manifest)?;
+    let from = &manifest["from"];
+    if from.is_null() {
+        return Ok(None);
+    }
+    Ok(Some((
+        Version::parse(from["version"].as_str().unwrap_or_default())?,
+        decode_hash(from["sha256"].as_str().unwrap_or_default())?,
+    )))
+}
+
+/// [`fetch_verified`] for a small update, which must be made for the running `exe`: its signed manifest names that file's
+/// SHA-256. Another build of the same version is refused here, before anything is closed for it.
+async fn fetch_small_update(
+    source: &Source<'_>,
+    small: &Manifest,
+    exe: &Path,
+    progress: &dyn Fn(u64, u64),
+) -> Result<PathBuf> {
+    let path = fetch_verified(
+        source.client,
+        small,
+        source.dir,
+        source.public_key,
+        progress,
+    )
+    .await?;
+    let fits = (|| -> Result<bool> {
+        let (_, wanted) = patched_build(&path)?.context("the update names no earlier build")?;
+        Ok(Sha256::digest(std::fs::read(exe)?).as_slice() == wanted)
+    })();
+    if !matches!(fits, Ok(true)) {
+        let _ = std::fs::remove_file(&path);
+        fits?;
+        bail!("the update was made for another build of this version");
+    }
+    Ok(path)
+}
+
 /// [`download`], then [`verify_signed`] against `public_key`: the setup the app may run. The digest came from the same
 /// answer as the address; the signature did not. A setup whose signed manifest does not name this version and these
 /// bytes is deleted and never run.
@@ -2045,6 +2169,15 @@ pub async fn fetch_verified(
         return Err(error);
     }
     Ok(path)
+}
+
+/// Fails when a signed file is newer than the release that offers it: its version is going up and the release is not
+/// renamed yet. The file is not installed under the other name; the next check finds both the same.
+fn not_uploading(file: &Version, release: &Version) -> Result<()> {
+    if file > release {
+        bail!("{file} is being uploaded right now, try again in a few minutes");
+    }
+    Ok(())
 }
 
 /// Checks the update manifest a setup carries after its payload (`dc_release`), written and signed by
@@ -2072,6 +2205,7 @@ pub fn verify_signed(path: &Path, version: &Version, public_key: &[u8; 32]) -> R
         .as_str()
         .and_then(|text| Version::parse(text).ok())
         .context("the signed update manifest names no version")?;
+    not_uploading(&named, version)?;
     if &named != version {
         bail!("the setup is version {named}, not the {version} the release names");
     }
@@ -2146,6 +2280,7 @@ pub fn verify_appimage_manifest(
         .as_str()
         .and_then(|text| Version::parse(text).ok())
         .context("the signed update manifest names no version")?;
+    not_uploading(&named, &release.version)?;
     if named != release.version {
         bail!("the AppImage is version {named}, not the {} the release names", release.version);
     }

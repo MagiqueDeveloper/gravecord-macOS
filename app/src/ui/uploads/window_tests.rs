@@ -52,6 +52,7 @@ fn the_action_bar_does_not_open_the_picture_under_it() {
                 blurred: None,
                 description: None,
                 anonymise: None,
+                thumbnail: false,
             });
         });
         let shown = root.clone();

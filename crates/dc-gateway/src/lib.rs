@@ -11,7 +11,7 @@ use dc_proto::identity::{IdentifyState, Identity};
 use dc_proto::op::Op;
 use dc_proto::qos::Qos;
 use dc_proto::secrets::Token;
-use dc_proto::{etf, pin};
+use dc_proto::{etf, pin, scratch};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde_json::{Value, json};
@@ -800,7 +800,7 @@ impl Session {
                     }
                     let decoding = Instant::now();
                     let mut inflated = None;
-                    let (payload, frame_bytes): (Value, usize) = match frame {
+                    let (mut payload, frame_bytes): (Value, usize) = match frame {
                         Some(Ok(Message::Binary(bytes))) => {
                             let frame_len = bytes.len();
                             let raw = match inflater.feed(&bytes) {
@@ -812,11 +812,13 @@ impl Session {
                                 }
                             };
                             inflated = Some(Instant::now());
-                            let parsed = if self.socket_json {
-                                serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())
-                            } else {
-                                etf::unpack(&raw).map_err(|e| e.to_string())
-                            };
+                            let parsed = scratch::scope_for(raw.len(), || {
+                                if self.socket_json {
+                                    serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())
+                                } else {
+                                    etf::unpack(&raw).map_err(|e| e.to_string())
+                                }
+                            });
                             match parsed {
                                 Ok(payload) => (payload, frame_len),
                                 Err(error) => {
@@ -827,7 +829,7 @@ impl Session {
                         }
                         Some(Ok(Message::Text(text))) if self.socket_json => {
                             let frame_len = text.len();
-                            match serde_json::from_str::<Value>(&text) {
+                            match scratch::scope_for(frame_len, || serde_json::from_str::<Value>(&text)) {
                                 Ok(payload) => (payload, frame_len),
                                 Err(error) => {
                                     warn!("gateway json text payload did not decode: {error}");
@@ -916,7 +918,7 @@ impl Session {
                                 self.seq = seq;
                             }
                             let name = payload["t"].as_str().unwrap_or_default().to_owned();
-                            let data = payload.get("d").cloned().unwrap_or(Value::Null);
+                            let data = take_data(&mut payload);
                             let decode_ms = decoding.elapsed().as_millis();
                             if decode_ms >= 5 {
                                 debug!(
@@ -959,6 +961,14 @@ async fn close(socket: &mut Socket, code: u16) -> Result<(), tungstenite::Error>
             reason: "".into(),
         }))
         .await
+}
+
+/// The `d` of a payload, moved out of it: a READY is tens of megabytes as a tree, so it is never held twice.
+fn take_data(payload: &mut Value) -> Value {
+    payload
+        .get_mut("d")
+        .map(Value::take)
+        .unwrap_or_default()
 }
 
 fn enqueue_pending_send(queue: &mut VecDeque<(Op, Value)>, op: Op, data: Value) {
@@ -1260,6 +1270,16 @@ mod tests {
             }
         }
         (drive, commands_tx)
+    }
+
+    #[test]
+    fn a_dispatch_hands_on_the_parsed_tree_and_not_a_copy() {
+        let mut payload = json!({"op": 0, "t": "READY", "d": {"guilds": ["1", "2"]}});
+        let parsed = payload["d"]["guilds"].as_array().unwrap().as_ptr();
+        let data = take_data(&mut payload);
+        assert_eq!(data["guilds"].as_array().unwrap().as_ptr(), parsed);
+        assert_eq!(payload["d"], Value::Null);
+        assert_eq!(take_data(&mut json!({"op": 0})), Value::Null);
     }
 
     #[tokio::test]

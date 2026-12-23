@@ -20,7 +20,7 @@ struct Persisted {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Settings {
+pub(in crate::ui) struct Settings {
     pub delay_secs: u64,
     pub timeout_secs: u64,
     pub prevent_mode: String,
@@ -148,6 +148,20 @@ impl Root {
         let Some(saved) = persisted.saved.clone() else {
             return;
         };
+        if !self.rejoin_saved_call(&saved, persisted.session, &cfg, cx) {
+            persisted.session = false;
+            save_persisted(&persisted);
+        }
+    }
+
+    /// Joins the call in `saved` again when it still exists and `cfg` allows it. False when it was not joined.
+    pub(in crate::ui) fn rejoin_saved_call(
+        &mut self,
+        saved: &SavedVoiceState,
+        was_in_vc: bool,
+        cfg: &Settings,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let me = self.stores.current_user.as_ref().map(|u| u.id);
         let is_dm = self
             .stores
@@ -160,9 +174,7 @@ impl Root {
                 .and_then(|gid| self.stores.guild(gid))
                 .is_some_and(|g| g.channels.iter().any(|c| c.id == saved.channel_id));
         if !is_dm && !guild_exists {
-            persisted.session = false;
-            save_persisted(&persisted);
-            return;
+            return false;
         }
         let lookup_guild = if is_dm {
             0
@@ -183,30 +195,27 @@ impl Root {
                     .flatten()
                     .any(|vs| vs.user_id == own && vs.channel_id != 0)
             });
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        match evaluate_rejoin(
-            Some(&saved),
-            persisted.session,
-            now_ms,
+        let decision = evaluate_rejoin(
+            Some(saved),
+            was_in_vc,
+            chrono::Utc::now().timestamp_millis(),
             cfg.timeout_secs,
             cfg.apply_only_to_dms,
             &cfg.prevent_mode,
             is_dm,
             others,
             already_in_voice,
-        ) {
-            ReconnectDecision::Rejoin {
-                guild_id,
-                channel_id,
-            } => {
-                self.join_voice(guild_id, channel_id, cx);
-                cx.notify();
-            }
-            ReconnectDecision::ClearSession => {
-                persisted.session = false;
-                save_persisted(&persisted);
-            }
-        }
+        );
+        let ReconnectDecision::Rejoin {
+            guild_id,
+            channel_id,
+        } = decision
+        else {
+            return false;
+        };
+        self.join_voice(guild_id, channel_id, cx);
+        cx.notify();
+        true
     }
 }
 

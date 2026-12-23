@@ -11,6 +11,20 @@ pub fn version_label(version: &str) -> Option<String> {
     }
 }
 
+/// The longest version line that fits the update window.
+const VERSION_LINE: usize = 30;
+
+/// The update window's version line: from the installed version to the new one, or only the new one when the old one is
+/// unknown, the same, or too long to stand beside it (two nightly numbers).
+pub fn version_line(old: Option<&str>, new: &str) -> String {
+    match old {
+        Some(old) if old != new && old.len() + new.len() <= VERSION_LINE => {
+            format!("{old} \u{2192} {new}")
+        }
+        _ => new.to_owned(),
+    }
+}
+
 /// The step in plain words for a label the installer reports.
 pub fn step_words(label: &str) -> &str {
     match label {
@@ -48,6 +62,18 @@ mod tests {
         assert_eq!(
             version_label("1.0.0-beta.2").as_deref(),
             Some("1.0.0-beta.2")
+        );
+    }
+
+    #[test]
+    fn the_version_line_names_both_versions_when_they_fit() {
+        assert_eq!(version_line(Some("0.6.1"), "0.7.0"), "0.6.1 \u{2192} 0.7.0");
+        assert_eq!(version_line(Some("0.7.0"), "0.7.0"), "0.7.0");
+        assert_eq!(version_line(None, "0.7.0"), "0.7.0");
+        let nightly = "0.6.1-nightly.202612221404";
+        assert_eq!(
+            version_line(Some("0.6.1-nightly.202612221235"), nightly),
+            nightly
         );
     }
 

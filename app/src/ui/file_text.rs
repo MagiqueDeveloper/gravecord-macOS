@@ -158,6 +158,7 @@ impl LineStyle {
             plugin_hooks::font_loader::active_code_font().unwrap_or_else(|| MONO.to_owned());
         let mut code_font: Font = font(family);
         code_font.features = kerning();
+        code_font.letter_spacing = super::ui_letter_spacing();
         Self {
             font: code_font,
             theme: plugin_hooks::shiki_codeblocks::shiki_code_theme(language),

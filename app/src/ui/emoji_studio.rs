@@ -1284,6 +1284,7 @@ impl Root {
                     container = container.child(
                         div()
                             .id("emoji-studio-image")
+                            .touch_drag()
                             .debug_selector(|| "emoji-studio-image".to_owned())
                             .absolute()
                             .left(px(left as f32))

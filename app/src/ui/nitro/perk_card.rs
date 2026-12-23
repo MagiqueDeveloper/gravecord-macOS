@@ -10,7 +10,7 @@
 //! Not drawn: the Rive glow of a deep-linked card, the featured layout (no card here is featured) and keyboard focus
 //! (`:focus-within`).
 
-use super::super::{Root, SANS, color, icon, kerning, motion};
+use super::super::{Root, color, icon, kerning, motion, ui_font};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ObjectFit, SharedString, TextRun, Window, canvas,
     div, font, img, linear_color_stop, linear_gradient, prelude::*, px,
@@ -126,7 +126,7 @@ pub(super) fn description_lines(window: &mut Window, text: &str, width: f32) -> 
     if text.is_empty() {
         return 1;
     }
-    let mut face = font(SANS);
+    let mut face = font(ui_font());
     face.weight = FontWeight(400.);
     face.features = kerning();
     let run = TextRun {

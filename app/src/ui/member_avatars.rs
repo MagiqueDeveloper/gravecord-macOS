@@ -273,6 +273,8 @@ pub(super) struct Cache {
     frames: HashMap<FrameKey, CachedFrame>,
     /// When each cached frame was last painted.
     touched: HashMap<FrameKey, Instant>,
+    /// When `keep_painted` was last asked.
+    passed: Option<Instant>,
     expiry: Option<f64>,
     generation: u64,
 }
@@ -293,6 +295,15 @@ impl Cache {
                     .map(|image| Arc::new(image.to_rgba8()))
             })
             .clone()
+    }
+
+    /// Adds to `users` whoever was painted since this was last asked: an avatar the main view draws again with every
+    /// frame (a call's tile, a popout's rows) is on screen, whether or not a list names its person.
+    fn keep_painted(&mut self, users: &mut HashSet<(Id, Size)>) {
+        if let Some(since) = self.passed.replace(Instant::now()) {
+            let painted = self.touched.iter().filter(|(_, at)| **at >= since);
+            users.extend(painted.map(|((user, size, ..), _)| (*user, *size)));
+        }
     }
 
     fn retain(&mut self, users: &HashSet<(Id, Size)>) -> Vec<Arc<RenderImage>> {
@@ -1151,6 +1162,7 @@ impl Root {
                 ));
             }
         }
+        self.member_avatars.borrow_mut().keep_painted(&mut users);
         for image in self.member_avatars.borrow_mut().retain(&users) {
             cx.drop_image(image, Some(window));
         }
@@ -1439,7 +1451,7 @@ impl Root {
         tile_key: String,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if message.webhook_id.is_some() {
+        if message.webhook_id.is_some() || super::theme_hides_decorations(true) {
             return None;
         }
         let decor = super::plugin_hooks::decor_decoration(message.author.id);
@@ -1630,12 +1642,14 @@ impl Root {
                 }
             }
         };
-        let decor = if opts.decoration_override.is_some() {
+        let hidden = super::theme_hides_decorations(false);
+        let decor = if hidden || opts.decoration_override.is_some() {
             None
         } else {
             super::plugin_hooks::decor_decoration(user.id)
         };
         let equipped = match opts.decoration_override {
+            _ if hidden => None,
             Some(override_deco) => override_deco,
             None if decor.is_none() => self.equipped_decoration_in(user, guild),
             None => None,
@@ -2200,6 +2214,45 @@ mod tests {
         assert_eq!(retired.len(), 100 - KEEP_RECENT);
         assert_eq!(cache.frames.len(), KEEP_RECENT);
         assert_eq!(cache.touched.len(), KEEP_RECENT);
+    }
+
+    #[test]
+    fn an_avatar_no_list_names_is_composed_once_while_it_is_painted() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let source = Image::from_bytes(gpui::ImageFormat::Png, bytes.into_inner());
+        let spec = Spec {
+            size: Size::Profile,
+            pixels: 8,
+            pad_pixels: None,
+            status: Status::Hidden,
+            tint: [0; 4],
+            ring: None,
+            square_avatar: false,
+            square_status_border: None,
+        };
+        let mut cache = Cache::default();
+        let mut pass = |paint: bool| {
+            let mut users = HashSet::new();
+            cache.keep_painted(&mut users);
+            let retired = cache.retain(&users).len();
+            let image = paint.then(|| {
+                let painted = cache.frame(1, "call-tile", &source, None, spec, false);
+                painted.expect("the picture decodes").0
+            });
+            (retired, image)
+        };
+        let (_, first) = pass(true);
+        for _ in 0..5 {
+            let (retired, image) = pass(true);
+            assert_eq!(retired, 0);
+            assert!(Arc::ptr_eq(&image.unwrap(), first.as_ref().unwrap()));
+        }
+        // The call is left: the avatar goes one pass after the last that painted it.
+        assert_eq!(pass(false).0, 0);
+        assert_eq!(pass(false).0, 1);
     }
 
     #[test]
@@ -3197,6 +3250,16 @@ mod chat_decoration_tests {
                 assert!(root.chat_avatar_decoration(&msg_a, false, "chat-deco-5001".into(), cx).is_some());
                 assert!(root.message_equipped_decoration(&hook_a).is_none());
                 assert!(root.chat_avatar_decoration(&hook_a, false, "chat-deco-5009".into(), cx).is_none());
+
+                // A CSS theme that hides decorations: `.avatarDecoration_2i8Bfm { display: none }`.
+                {
+                    let _theme = crate::themes::TestQuickCssGuard::install(
+                        ".avatarDecoration_2i8Bfm { display: none !important; }",
+                    );
+                    assert!(super::super::theme_hides_decorations(true));
+                    assert!(!super::super::theme_hides_decorations(false));
+                    assert!(root.chat_avatar_decoration(&msg_a, false, "chat-deco-5001".into(), cx).is_none());
+                }
 
                 root.guild = Some(guild_b);
                 root.channel = Some(ch_b);

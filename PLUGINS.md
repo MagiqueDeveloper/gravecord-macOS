@@ -19,6 +19,9 @@ Status: **ported** works and has its proof; **native** is what gravecord-macOS a
 **planned** is not built yet (an import keeps its settings for when it is); **not applicable** has nothing to
 port in a native client, or was removed upstream.
 
+gravecord's own plugins have no original and are not in the list: PasscodeLock (`app/src/plugins/passcode_lock.rs`
+and `app/src/ui/plugin_hooks/passcode_lock.rs`, tests in both) asks for a 6 digit PIN before the app can be used.
+
 | plugin | status | source | authors | what it does (original) | here / what it needs | proof |
 | - | - | - | - | - | - | - |
 | AccountPanelServerProfile | ported | plugins/accountPanelServerProfile/index.tsx | Nuckyz, Relitrix | Right click your account panel in the bottom left to view your profile in the current server | plugin_hooks/account_panel.rs: a right click on the account panel opens View Server Profile (your profile popout in the open server, disabled outside one) and the Prioritize Server Profile check; checked, a left click shows the server profile and the row reads View Account Profile. | `the_menu_names_the_other_popout_and_shows_the_check`; frames apsp-menu/apsp-profile; plugins-off account-panel |

@@ -425,6 +425,7 @@ impl Root {
     }
 
     fn clips_mic_situation(&self) -> ClipMicSituation {
+        #[cfg(any(windows, target_os = "macos"))]
         let own_stream = self.own_stream_active() && dc_clips::recorder().is_stream_attached();
         #[cfg(any(windows, target_os = "macos"))]
         let game_capture_running = !own_stream
@@ -1027,7 +1028,10 @@ impl Root {
 
     /// The keybind went down (`[H.hCu.SAVE_CLIP]`): ignored unless `T()` is true, then the manual signal and the save.
     pub(in crate::ui) fn clips_save_key(&mut self, cx: &mut Context<Self>) {
-        if self.clips.recording || !self.clips_enabled() {
+        if self.clips.recording
+            || !self.clips_enabled()
+            || crate::plugins::passcode_lock::locked()
+        {
             return;
         }
         self.clips_save(cx);

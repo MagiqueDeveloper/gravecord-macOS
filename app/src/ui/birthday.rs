@@ -1292,7 +1292,7 @@ impl Root {
             .when(!ready, |this| this.opacity(0.5))
             .when(ready && !submitting, |this| this.cursor_pointer())
             .when(submitting, |this| {
-                this.child(super::components::dots("birthday-nuf-next", "--white"))
+                this.child(super::components::dots("birthday-nuf-next", "--control-primary-text-default"))
             })
             .when(!submitting, |this| this.child(dc_intl::t("PDTjLN")))
             .on_click(cx.listener(|this, _, _, cx| this.birthday_nuf_next(cx)));
@@ -1315,7 +1315,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon("sb_discord", 28., "--white")),
+                        .child(icon("sb_discord", 28., "--control-primary-text-default")),
                 ),
             )
             .child(

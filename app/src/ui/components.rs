@@ -670,7 +670,7 @@ impl Root {
                 let picture = self.picture_with_kind(
                     message,
                     id,
-                    (0, Some(&media.url)),
+                    (0, media),
                     (THUMBNAIL as f32, THUMBNAIL as f32, true),
                     [8.; 4],
                     description.as_deref(),
@@ -728,7 +728,7 @@ impl Root {
                     .gap(px(8.))
                     .p(px(16.))
                     .overflow_hidden()
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-surface-high"))
@@ -788,7 +788,7 @@ impl Root {
             .flex()
             .flex_col()
             .when(fit, |this| this.self_start())
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .bg(color("--spoiler-hidden-background"))
             .child(content)
@@ -911,7 +911,7 @@ impl Root {
         &self,
         message: &Message,
         id: &str,
-        (index, url): (usize, Option<&str>),
+        (index, media): (usize, &dc_state::components::Media),
         (width, height, cover): (f32, f32, bool),
         corners: [f32; 4],
         description: Option<&str>,
@@ -920,8 +920,11 @@ impl Root {
         menu_kind: PictureMenu,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let url = Some(media.url.as_str());
         let key = media_key(message.id, id, index);
         let shown = self.images.get(&key).cloned();
+        let loading = !obscured && shown.is_none() && !self.image_has_failed(&key);
+        let layer = self.picture_loading(&key, loading, media.placeholder.as_deref(), corners, cx);
         let [tl, tr, br, bl] = corners.map(px);
         let interactive = !obscured && !self.components.inert.get() && url.is_some();
         let alt = interactive
@@ -1011,6 +1014,7 @@ impl Root {
             .when(shown.is_none() || video, |this| {
                 this.bg(color("--background-base-low"))
             })
+            .children(layer)
             .when_some(shown, |this, image| {
                 this.child(
                     img(image)
@@ -1224,7 +1228,7 @@ impl Root {
         let tile = self.picture_with_kind(
             message,
             id,
-            (index, Some(&item.media.url)),
+            (index, &item.media),
             (w, h, cover),
             corners,
             item.description.as_deref(),
@@ -1298,7 +1302,7 @@ impl Root {
             .w(px(432.))
             .max_w_full()
             .p(px(16.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-high"))
@@ -1474,7 +1478,7 @@ impl Root {
             .min_w(px(60.))
             .px(px(11.))
             .py(px(3.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .border_color(color(colors.border))
             .bg(color(colors.background))
@@ -1605,7 +1609,7 @@ impl Root {
                         .h(px(20.))
                         .px(px(8.))
                         .py(px(6.))
-                        .rounded(px(3.))
+                        .rounded(px(crate::ui::theme_radius(3.)))
                         .max_w(px(230.))
                         .bg(color("--background-base-low"))
                         .text_color(color("--interactive-text-active"))
@@ -1638,7 +1642,7 @@ impl Root {
             .pl(px(12.))
             .pr(px(8.))
             .gap(px(8.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .border_color(if list_open {
                 color("--text-brand")
@@ -1786,7 +1790,7 @@ impl Root {
                                 .flex_none()
                                 .mr(px(8.))
                                 .size(px(20.))
-                                .rounded(px(6.))
+                                .rounded(px(crate::ui::theme_radius(6.)))
                                 .border_1()
                                 .border_color(color("--interactive-text-default"))
                                 .when(picked, |this| {
@@ -1879,8 +1883,12 @@ impl Root {
             )
             .occlude()
             .absolute()
-            .when(!flip_up, |d| d.top(px(48.)).rounded_b(px(4.)))
-            .when(flip_up, |d| d.bottom(px(48.)).rounded_t(px(4.)))
+            .when(!flip_up, |d| {
+                d.top(px(48.)).rounded_b(px(crate::ui::theme_radius(4.)))
+            })
+            .when(flip_up, |d| {
+                d.bottom(px(48.)).rounded_t(px(crate::ui::theme_radius(4.)))
+            })
             .left_0()
             .right_0()
             .border_1()
@@ -2095,6 +2103,7 @@ mod tests {
             width,
             height,
             content_type: Some("image/jpeg".to_owned()),
+            placeholder: None,
         }
     }
 

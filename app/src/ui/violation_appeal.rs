@@ -574,7 +574,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("PDTjLN"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(m) = this.violation_appeal_modal.as_mut() {
@@ -785,7 +785,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("PDTjLN"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(m) = this.violation_appeal_modal.as_mut()
@@ -1071,7 +1071,7 @@ impl Root {
                             .items_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("i4jeWR"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_violation_appeal();

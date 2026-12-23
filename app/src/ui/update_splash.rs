@@ -8,20 +8,19 @@
 //! stays until the setup closes it (`winsys::ask_to_close` posts `WM_CLOSE` to the app's windows once the setup has
 //! checked itself), at most [`HOLD_FOR_SETUP`]; the copy itself happens after the app has quit, with nothing on screen.
 //!
-//! Not as the official one: the 200 x 200 picture is `videos/connecting.webp`, a file of the official host that is not
-//! bundled here. The slot shows the connecting screen's spinner (`crate::spinner`, the web client's `AppSpinner`, kept
-//! from the CDN by an earlier session) when it is on disk, and stays empty otherwise. There is no `update-failure`
-//! state with its retry countdown: a failed launch update opens the main window and leaves the update to the hourly
-//! check. The status line has no `update-manually` layout (Linux only in the official host).
+//! Not as the official one: the picture is the gravecord mark, which fills up with the download while its eyes follow
+//! it (`dc_release::update_mark`, shared with the setup's window `dc-setup/src/update_ui.rs`), so there is no bar. There
+//! is no `update-failure` state with its retry countdown: a failed launch update opens the main window and leaves the
+//! update to the hourly check. The status line has no `update-manually` layout (Linux only in the official host).
 
 use super::SANS;
 use crate::parity::Parity;
-use crate::spinner::{self, Clip};
 use crate::updater::launch::{Phase, Progress};
+use dc_release::update_mark::{Mood, Motion, OUTLINE, START, Segment, VIEW};
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, FontWeight, IntoElement, MouseButton,
-    Render, RenderImage, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowHandle,
-    WindowOptions, div, img, prelude::*, px, rgb, rgba, size, svg,
+    App, AppContext as _, Bounds, ContentMask, Context, FontWeight, IntoElement, MouseButton,
+    PathBuilder, Pixels, Render, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowHandle, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -42,24 +41,23 @@ pub const HOLD_FOR_SETUP: Duration = Duration::from_secs(8);
 /// Seconds with no incoming download bytes before offering an explicit "Open anyway" escape hatch.
 const STALL_AFTER: Duration = Duration::from_secs(6);
 const SUBTLE_TEXT: u32 = 0xb5bac1;
-const BRAND_RING: u32 = 0x5865f22e;
 
 /// `--account-grey`, the window and `#splash`.
 const ACCOUNT_GREY: u32 = 0x282b30;
 /// `--white`, `.splash-status`.
 const WHITE: u32 = 0xffffff;
-/// `--grey-3`, `.progress-bar .complete`.
-const GREY_3: u32 = 0x737f8d;
-/// `.progress-bar { background-color: rgba(255, 255, 255, 0.1) }`.
-const BAR_TRACK: u32 = 0xffffff1a;
+/// The "Open anyway" button.
+const BUTTON: u32 = 0xffffff1a;
+/// The mark: the part the progress has not reached, and the filled part.
+const MARK_TRACK: u32 = 0x3c4046;
+const MARK_FILL: u32 = 0x5865f2;
 
-/// Status line height (`gg sans` 16px, `line-height: normal`: 21px) and breathing room below the
-/// 200 x 200 gravestone animation so the status text never collides with the soil mound at the
-/// bottom of the artwork (matching `crates/dc-setup/src/update_ui.rs`).
-const IMAGE_STATUS_GAP: f32 = 10.;
+/// The mark's size in pixels per unit of [`VIEW`], and where its box starts (as in the setup's window).
+const MARK_UNIT: f32 = 12.;
+const MARK_TOP: f32 = 58.;
+/// Where the status line starts, and its height (`gg sans` 16px, `line-height: normal`: 21px).
+const STATUS_TOP: f32 = 226.;
 const STATUS_LINE: f32 = 21.;
-/// `.splash-inner`'s width: the picture's, which every line of it is centred in.
-const INNER_WIDTH: f32 = 200.;
 
 /// `SPLASH_UPDATE_STATE`'s status with its numbers, as the host sends them for one download and one install.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,12 +119,24 @@ impl Status {
         }
     }
 
-    /// `getProgressRows` for a single update: one bar while a download reports its percent, else none (the
-    /// `progress-placeholder` keeps its place).
+    /// The percent done while a download reports it, else none.
     pub fn progress(&self) -> Option<f32> {
         match *self {
             Self::Downloading { progress, .. } => progress.map(|value| value.clamp(0., 100.)),
             _ => None,
+        }
+    }
+
+    /// What the mark shows: it fills with the download, stays full while the downloaded setup starts, and looks around
+    /// while nothing is known.
+    pub fn mood(&self) -> Mood {
+        match *self {
+            Self::Checking | Self::Installing { current: 0, .. } => Mood::Searching,
+            Self::Downloading { .. } => self
+                .progress()
+                .map_or(Mood::Searching, |percent| Mood::Working(percent / 100.)),
+            Self::Installing { .. } => Mood::Working(1.),
+            Self::Launching => Mood::Done,
         }
     }
 
@@ -158,13 +168,16 @@ pub struct UpdateSplash {
     last_byte_change: Instant,
     stalled: bool,
     progress_handle: Option<Arc<Progress>>,
-    clip: Option<Arc<Clip>>,
-    shown: Option<(usize, Arc<RenderImage>)>,
     started: Instant,
+    motion: Motion,
+    /// Seconds since [`Self::started`] the mark was last drawn at.
+    drawn_at: f32,
+    /// A capture preview: the mark rests and asks for no frames.
+    still: bool,
 }
 
 impl UpdateSplash {
-    fn new(status: Status, progress_handle: Option<Arc<Progress>>) -> Self {
+    fn new(status: Status, progress_handle: Option<Arc<Progress>>, still: bool) -> Self {
         let now = Instant::now();
         Self {
             status,
@@ -174,9 +187,10 @@ impl UpdateSplash {
             last_byte_change: now,
             stalled: false,
             progress_handle,
-            clip: None,
-            shown: None,
             started: now,
+            motion: Motion::default(),
+            drawn_at: 0.,
+            still,
         }
     }
 
@@ -276,113 +290,89 @@ impl UpdateSplash {
         None
     }
 
-    /// The spinner's frame for now, made into a picture when it changes; the one before is released.
-    fn frame(&mut self, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
-        let clip = self.clip.clone()?;
-        let at = (self.started.elapsed().as_secs_f32() * spinner::FPS) as usize % clip.len();
-        if let Some((shown, image)) = &self.shown
-            && *shown == at
-        {
-            return Some(image.clone());
+    /// The mark's filled part and its eyes for now.
+    fn pose(&mut self) -> (Motion, [[f32; 4]; 2]) {
+        let mood = self.status.mood();
+        if self.still {
+            let motion = self.motion.settled(mood, 1.);
+            return (motion, motion.eyes(mood, 1.));
         }
-        let buffer = clip.bgra(at)?;
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-        if let Some((_, old)) = self.shown.replace((at, image.clone())) {
-            cx.drop_image(old, Some(window));
-        }
-        Some(image)
+        let clock = self.started.elapsed().as_secs_f32();
+        self.motion.step(mood, clock, clock - self.drawn_at);
+        self.drawn_at = clock;
+        (self.motion, self.motion.eyes(mood, clock))
     }
 }
 
+/// The update mark filled from its foot up to `motion`'s level, with its eyes.
+fn mark(motion: Motion, eyes: [[f32; 4]; 2]) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let at = |(x, y): (f32, f32)| {
+                bounds.origin + point(px((x - VIEW[0]) * MARK_UNIT), px((y - VIEW[1]) * MARK_UNIT))
+            };
+            // Each part is drawn only on its side of the level, on a whole device pixel: one over the other would let
+            // the lower colour through along the outline.
+            let scale = window.scale_factor();
+            let level = px((f32::from(at((0., motion.fill_top())).y) * scale).round() / scale);
+            let parts = [
+                (bounds.origin.y, level, MARK_TRACK),
+                (level, bounds.bottom(), MARK_FILL),
+            ];
+            for (top, bottom, color) in parts {
+                if bottom <= top {
+                    continue;
+                }
+                let Some(path) = outline(at) else { continue };
+                let part = Bounds::from_corners(
+                    point(bounds.origin.x, top),
+                    point(bounds.right(), bottom),
+                );
+                window.with_content_mask(Some(ContentMask { bounds: part }), |window| {
+                    window.paint_path(path, rgb(color));
+                });
+            }
+            for [left, top, right, bottom] in eyes {
+                let eye = Bounds::from_corners(at((left, top)), at((right, bottom)));
+                window.paint_quad(fill(eye, rgb(WHITE)));
+            }
+        },
+    )
+    .w(px(VIEW[2] * MARK_UNIT))
+    .h(px(VIEW[3] * MARK_UNIT))
+}
+
+fn outline(at: impl Fn((f32, f32)) -> gpui::Point<Pixels>) -> Option<gpui::Path<Pixels>> {
+    let mut path = PathBuilder::fill();
+    path.move_to(at(START));
+    for segment in OUTLINE {
+        match segment {
+            Segment::Line(to) => path.line_to(at(to)),
+            Segment::Curve(control, to) => path.curve_to(at(to), at(control)),
+        }
+    }
+    path.close();
+    path.build().ok()
+}
+
 impl Render for UpdateSplash {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let frame = self.frame(window, cx);
-        if frame.is_some() {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (motion, eyes) = self.pose();
+        if !self.still {
             window.request_animation_frame();
         }
-        let progress: AnyElement = match self.status.progress() {
-            // `.progress`: the 180 x 8 bar, centred, 10px below the status.
-            Some(percent) => div()
-                .parity("update-splash-progress")
-                .w_full()
-                .mt(px(10.))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .parity("update-splash-progress-bar")
-                        .w(px(180.))
-                        .h(px(8.))
-                        .rounded(px(4.))
-                        .bg(rgba(BAR_TRACK))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(percent / 100.))
-                                .rounded(px(4.))
-                                .bg(rgb(GREY_3))
-                                .shadow(vec![
-                                    gpui::BoxShadow {
-                                        color: gpui::rgba(0x0000001a).into(),
-                                        offset: gpui::point(px(0.), px(2.)),
-                                        blur_radius: px(4.),
-                                        spread_radius: px(0.),
-                                        inset: false,
-                                    },
-                                    gpui::BoxShadow {
-                                        color: gpui::rgba(0xffffff1a).into(),
-                                        offset: gpui::point(px(0.), px(1.)),
-                                        blur_radius: px(0.),
-                                        spread_radius: px(0.),
-                                        inset: true,
-                                    },
-                                ]),
-                        ),
-                )
-                .into_any_element(),
-            // `.progress-placeholder`: 8px tall, 10px below the status.
-            None => div()
-                .parity("update-splash-placeholder")
-                .w_full()
-                .mt(px(10.))
-                .h(px(8.))
-                .into_any_element(),
-        };
-        let artwork: AnyElement = match frame {
-            Some(frame) => img(frame).size(px(200.)).into_any_element(),
-            None => div()
-                .size(px(200.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(96.))
-                        .rounded_full()
-                        .bg(rgba(BRAND_RING))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path("icons/gravecord_mark.svg")
-                                .size(px(52.))
-                                .text_color(rgb(WHITE)),
-                        ),
-                )
-                .into_any_element(),
-        };
         let detail = self.detail_line();
         let skip_button = (self.stalled && self.progress_handle.is_some()).then(|| {
             let handle = self.progress_handle.clone();
             div()
                 .id("update-splash-skip")
                 .occlude()
-                .mt(px(8.))
+                .mt(px(14.))
                 .px(px(12.))
                 .py(px(4.))
                 .rounded(px(6.))
-                .bg(rgba(BAR_TRACK))
+                .bg(rgba(BUTTON))
                 .hover(|s| s.bg(rgba(0xffffff2e)))
                 .cursor_pointer()
                 .font_family(SANS)
@@ -403,64 +393,47 @@ impl Render for UpdateSplash {
             .size_full()
             .bg(rgb(ACCOUNT_GREY))
             .flex()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .pb(px(10.))
+            .pt(px(MARK_TOP))
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(
                 div()
-                    .parity("update-splash-inner")
-                    .w(px(INNER_WIDTH))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .parity("update-splash-image")
-                            .size(px(200.))
-                            .flex_none()
-                            .child(artwork),
-                    )
-                    .child(
-                        div()
-                            .mt(px(IMAGE_STATUS_GAP))
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .child(
-                                div()
-                                    .parity("update-splash-status")
-                                    .w(px(260.))
-                                    .h(px(STATUS_LINE))
-                                    .font_family(SANS)
-                                    .text_size(px(16.))
-                                    .line_height(px(STATUS_LINE))
-                                    .font_weight(FontWeight(500.))
-                                    .font_features(super::voice_message::tnum())
-                                    .text_color(rgb(WHITE))
-                                    .text_center()
-                                    .whitespace_nowrap()
-                                    .child(self.status.text()),
-                            )
-                            .child(progress)
-                            .children(detail.map(|text| {
-                                div()
-                                    .mt(px(8.))
-                                    .w(px(260.))
-                                    .font_family(SANS)
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .font_features(super::voice_message::tnum())
-                                    .text_color(rgb(SUBTLE_TEXT))
-                                    .text_center()
-                                    .whitespace_nowrap()
-                                    .child(text)
-                            }))
-                            .children(skip_button),
-                    ),
+                    .parity("update-splash-image")
+                    .flex_none()
+                    .h(px(STATUS_TOP - MARK_TOP))
+                    .child(mark(motion, eyes)),
             )
+            .child(
+                div()
+                    .parity("update-splash-status")
+                    .w(px(260.))
+                    .h(px(STATUS_LINE))
+                    .font_family(SANS)
+                    .text_size(px(16.))
+                    .line_height(px(STATUS_LINE))
+                    .font_weight(FontWeight(600.))
+                    .font_features(super::voice_message::tnum())
+                    .text_color(rgb(WHITE))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .child(self.status.text()),
+            )
+            .children(detail.map(|text| {
+                div()
+                    .mt(px(4.))
+                    .w(px(280.))
+                    .font_family(SANS)
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_features(super::voice_message::tnum())
+                    .text_color(rgb(SUBTLE_TEXT))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .child(text)
+            }))
+            .children(skip_button)
     }
 }
 
@@ -472,7 +445,7 @@ fn open(
     show: bool,
     focus: bool,
     fonts: &RefCell<Option<std::thread::JoinHandle<anyhow::Result<()>>>>,
-    spinner_clip: bool,
+    still: bool,
 ) -> Option<WindowHandle<UpdateSplash>> {
     let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
     let opened = cx.open_window(
@@ -492,32 +465,16 @@ fn open(
         },
         |_, cx| {
             crate::join_fonts(fonts);
-            cx.new(|_| UpdateSplash::new(status, progress_handle))
+            cx.new(|_| UpdateSplash::new(status, progress_handle, still))
         },
     );
-    let window = match opened {
-        Ok(window) => window,
+    match opened {
+        Ok(window) => Some(window),
         Err(error) => {
             tracing::warn!(%error, "the update splash did not open");
-            return None;
+            None
         }
-    };
-    if spinner_clip {
-        let task = cx
-            .background_executor()
-            .spawn(async { spinner::load_cached() });
-        cx.spawn(async move |cx| {
-            if let Some(clip) = task.await {
-                let clip = Arc::new(clip);
-                let _ = window.update(cx, |view, _, cx| {
-                    view.clip = Some(clip);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
-    Some(window)
 }
 
 /// What the splash does at a reading of the launch's progress.
@@ -588,7 +545,7 @@ pub(crate) fn run_with_focus(
         show,
         focus && show,
         fonts,
-        true,
+        false,
     ) else {
         // No splash: the update goes on without one.
         wait_without_window(cx, progress, open_main, quit);
@@ -714,7 +671,7 @@ pub(crate) fn preview(
     capture: Option<(std::path::PathBuf, u64)>,
     fonts: &RefCell<Option<std::thread::JoinHandle<anyhow::Result<()>>>>,
 ) {
-    let Some(window) = open(cx, status, None, true, false, fonts, false) else {
+    let Some(window) = open(cx, status, None, true, false, fonts, true) else {
         cx.quit();
         return;
     };
@@ -772,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn the_launchs_phases_map_to_the_splash_states_with_a_bar_only_while_downloading() {
+    fn the_launchs_phases_map_to_the_splash_states_with_with_a_percent_only_while_downloading() {
         assert_eq!(Status::from_phase(Phase::Checking), Status::Checking);
         let half = Status::from_phase(Phase::Downloading {
             done: 50,
@@ -796,6 +753,16 @@ mod tests {
         );
         assert_eq!(Status::from_phase(Phase::Start), Status::Launching);
         assert_eq!(Status::Checking.progress(), None);
+        // The mark fills with the download, stays full for the setup that follows it, and is empty for a staged one.
+        for (phase, mood) in [
+            (Phase::Checking, Mood::Searching),
+            (Phase::Downloading { done: 1, total: 4 }, Mood::Working(0.25)),
+            (Phase::Quit, Mood::Working(1.)),
+            (Phase::Handover, Mood::Searching),
+            (Phase::Start, Mood::Done),
+        ] {
+            assert_eq!(Status::from_phase(phase).mood(), mood);
+        }
     }
 
     #[test]
@@ -1011,6 +978,7 @@ mod run_tests {
                 progress: Some(42.),
             },
             None,
+            false,
         );
         splash.bytes = Some((18_900_000, 44_600_000));
         splash.speed_bps = Some(95_000.);

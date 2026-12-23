@@ -191,6 +191,7 @@ fn small_button(
     };
     let mut btn = div()
         .id(id)
+        .letter_spacing(px(0.))
         .h(px(38.))
         .px(px(16.))
         .rounded(px(8.))

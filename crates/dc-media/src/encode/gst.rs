@@ -251,9 +251,7 @@ impl Encoder {
             .map_err(|_| unavailable("pipeline"))?;
         gst::Element::link_many(chain.iter().copied())
             .map_err(|_| unavailable("does not take NV12 at this size or profile"))?;
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| unavailable("did not start"))?;
+        crate::gst_state::play(&pipeline).map_err(|_| unavailable("did not start"))?;
         let encoder_ok = Self {
             pipeline,
             source,

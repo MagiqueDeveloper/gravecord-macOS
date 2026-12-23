@@ -1,8 +1,8 @@
 //! The thin draggable scrollbar shared by the guild channel list and the DM list.
 use super::color;
 use gpui::{
-    Bounds, DispatchPhase, HitboxBehavior, IntoElement, MouseButton, ScrollHandle, Styled, canvas,
-    fill, point, px, size,
+    Bounds, DispatchPhase, HitboxBehavior, IntoElement, MouseButton, ScrollHandle, Styled,
+    TouchRegion, canvas, fill, point, px, size,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -91,6 +91,7 @@ impl SidebarScrollbar {
                     grab.set(None);
                     return;
                 };
+                window.insert_touch_region(TouchRegion::Drag, hit.clone());
                 let inside = list.is_hovered(window);
                 if inside || grab.get().is_some() {
                     let area = Bounds::new(

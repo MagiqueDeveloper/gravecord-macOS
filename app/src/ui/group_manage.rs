@@ -766,7 +766,7 @@ impl Root {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child("NEW"),
                 )
                 .child(
@@ -806,7 +806,7 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child("Got It")
                         .on_click(cx.listener(move |this, _, _, cx| dismiss(this, cx))),
                 )

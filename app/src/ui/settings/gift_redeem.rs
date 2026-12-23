@@ -862,7 +862,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(badge_icon, 36., "--white")),
+                        .child(icon(badge_icon, 36., "--control-primary-text-default")),
                 );
             }
             if let Some(msg) = custom_msg {
@@ -1080,9 +1080,9 @@ impl Root {
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .when(gift.submitting, |this| {
-                        this.child(crate::ui::components::dots("gift-redeem", "--white"))
+                        this.child(crate::ui::components::dots("gift-redeem", "--control-primary-text-default"))
                     })
                     .when(!gift.submitting, |this| this.child(dc_intl::tr("Redeem")))
                     .on_click(cx.listener(|this, _, _, cx| {

@@ -445,23 +445,28 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let blocks = dc_markdown::parse(text);
+        // The text itself names its spoilers: a title and a body carry no id of their own.
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(text, &mut hasher);
+        let id = std::hash::Hasher::finish(&hasher);
         div()
             .flex()
             .flex_col()
-            .children(blocks.iter().map(|block| {
+            .children(blocks.iter().enumerate().map(|(at, block)| {
                 // `.description h1, h2, h3`: 15px, 4px under. Emoji are `1.375em` square.
                 let heading = matches!(block, dc_markdown::Block::Heading { .. });
                 let (size, weight) = if heading { (15., 700.) } else { (size, weight) };
                 let spans = super::block_spans(block).to_vec();
-                let pieces = spans
-                    .iter()
-                    .map(|span| self.piece(span, tint, size, weight, size * 1.375))
-                    .collect();
+                let key = (id, crate::inline::ANNOUNCEMENT_BLOCK + at as u32);
+                let (pieces, covered) =
+                    self.spoiler_pieces(&spans, key, tint, (size, weight, size * 1.375));
                 let links = super::link_runs(&spans);
                 let root = cx.weak_entity();
                 div().when(heading, |this| this.mb(px(4.))).child(
                     crate::inline::inline(pieces, px(line)).on_piece_click(move |piece, _, cx| {
-                        if let Some(Some((url, label))) = links.get(piece).cloned() {
+                        if let Some(spoiler) = covered.get(piece).copied().flatten() {
+                            let _ = root.update(cx, |this, cx| this.reveal_spoiler(spoiler, cx));
+                        } else if let Some(Some((url, label))) = links.get(piece).cloned() {
                             let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
                         }
                     }),

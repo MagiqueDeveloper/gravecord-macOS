@@ -568,6 +568,8 @@ fn a_now_playing_click_waits_for_the_dm_before_it_unlocks_and_dismisses() {
             assert_eq!(root.overlay.text_chat.selected(), None);
         });
         assert!(listed(cx, notice), "the toast stays until the DM is there");
+        // The main window going elsewhere meanwhile does not take the click away.
+        root.update(cx, |root, _| root.cancel_pending_dm_navigation());
         // The DM comes: it opens in the Chat widget, then the overlay unlocks and the toast goes.
         root.update(cx, |root, cx| {
             let report = serde_json::json!({

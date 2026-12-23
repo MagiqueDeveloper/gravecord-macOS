@@ -347,7 +347,7 @@ impl Root {
         } else {
             String::new()
         };
-        let mut run_font = font(super::SANS);
+        let mut run_font = font(super::ui_font());
         run_font.features = kerning();
         let link = link && part == Part::Main;
         Piece {
@@ -375,7 +375,7 @@ impl Root {
     /// (`.wrapper_NDaLCQ`), `--mention-background` behind `--mention-foreground` at the medium weight; the brand
     /// colour behind white while the pointer is over the mention (`interactive`).
     fn chunk_piece(&self, chunk: &Chunk, size: f32, group: u64, joins: (bool, bool)) -> Piece {
-        let mut run_font = font(super::SANS);
+        let mut run_font = font(super::ui_font());
         run_font.features = kerning();
         run_font.weight = FontWeight(500.);
         let mut boxed = super::pill(2., 3., "--mention-background");

@@ -1,10 +1,11 @@
 //! Gives the free pages of the process heaps back to the system. Rust's allocator here is `System`, which is the
-//! process heap (`HeapAlloc`); the C and C++ libraries and the system DLLs allocate from the same heap or from heaps of
-//! their own. A heap keeps the pages it once committed after the blocks on them are freed, so memory used for a moment
-//! (a decode, a parse, a screen that was left) stays counted against the process. The official client runs a thread
-//! named `malloc-trim` that asks every heap of the process to decommit its free pages, `HeapSetInformation(NULL,
-//! HeapOptimizeResources)`, every 5 seconds, unconditionally; this is the same thread. A release of caches
-//! ([`wake`]) runs the call at once, so what was just freed leaves without waiting for the next tick.
+//! process heap (`HeapAlloc`) on Windows, below the small blocks and large trees `dc_proto::scratch` serves, and glibc
+//! malloc on Linux; the C and C++ libraries may keep their own heaps.
+//! A heap keeps pages it once committed after the blocks on them are freed, so memory used for a moment (a decode, a
+//! parse, a screen that was left) stays counted against the process. The official client runs a thread named
+//! `malloc-trim` that asks every heap of the process to decommit its free pages every 5 seconds, unconditionally; this
+//! is the same thread. A release of caches ([`wake`]) runs the call at once, so what was just freed leaves without
+//! waiting for the next tick.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -17,7 +18,7 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
 static THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
 /// Starts the thread, once.
@@ -41,10 +42,40 @@ pub(crate) fn start() {
                     std::thread::park_timeout(INTERVAL);
                     let started = std::time::Instant::now();
                     windows_impl::optimize_heaps();
-                    let us = started.elapsed().as_micros() as u64;
-                    CALLS.fetch_add(1, Ordering::Relaxed);
-                    TOTAL_US.fetch_add(us, Ordering::Relaxed);
-                    LONGEST_US.fetch_max(us, Ordering::Relaxed);
+                    dc_proto::scratch::release_empty();
+                    record(started.elapsed());
+                }
+            });
+        if let Ok(handle) = spawned {
+            let _ = THREAD.set(handle.thread().clone());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if THREAD.get().is_some() {
+            return;
+        }
+        // Limit glibc malloc arenas. The default (8 * cores) can retain a lot of fragmented
+        // heap across gravecord's many threads; a smaller cap trades a bit of allocator
+        // contention for much lower steady-state RSS.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+        let spawned = std::thread::Builder::new()
+            .name("malloc-trim".to_owned())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                loop {
+                    // An early `wake` ends the wait; a spurious wake-up only trims sooner.
+                    std::thread::park_timeout(INTERVAL);
+                    let started = std::time::Instant::now();
+                    // Return free heap pages to the OS. This is the glibc analogue of Windows'
+                    // HeapOptimizeResources used above; it is a no-op on allocators that do not support it.
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                    record(started.elapsed());
                 }
             });
         if let Ok(handle) = spawned {
@@ -55,10 +86,18 @@ pub(crate) fn start() {
 
 /// Runs the call now on the thread, not on the caller's.
 pub(crate) fn wake() {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
     if let Some(thread) = THREAD.get() {
         thread.unpark();
     }
+}
+
+#[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
+fn record(elapsed: Duration) {
+    let us = elapsed.as_micros() as u64;
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    TOTAL_US.fetch_add(us, Ordering::Relaxed);
+    LONGEST_US.fetch_max(us, Ordering::Relaxed);
 }
 
 /// The calls so far, for the perf harness.

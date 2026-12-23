@@ -230,7 +230,8 @@ struct Deep {
     /// The gain the model's input is brought up by, and the microphone's speech level it follows.
     level: ModelLevel,
     /// The microphone is too quiet for the model (`QUIET_ENTER_DBFS`): the standard suppressor carries the voice while
-    /// the model keeps running beside it. `None` until the level has settled; the standard suppressor carries it then.
+    /// the model keeps running beside it. `None` until the level has settled; the standard suppressor carries the
+    /// voice then, and the model what is heard before the first words (typing, the room).
     quiet: Option<bool>,
     /// The frame of the last hand-over between the model and the standard suppressor for the microphone's level.
     switched_at: u64,
@@ -241,6 +242,8 @@ struct Deep {
     standard: AudioProcessing,
     state: DeepState,
     reset_pending: bool,
+    /// The last frame out was the model's.
+    heard: bool,
     /// Frames since the model started.
     frame: u64,
     /// When the model last fell behind, and the hold it got then.
@@ -700,6 +703,7 @@ impl Deep {
             standard: webrtc(standard_config()),
             state: DeepState::Warming { left: WARM_FRAMES },
             reset_pending: false,
+            heard: false,
             frame: 0,
             last_behind: None,
             took_max: 0,
@@ -729,6 +733,7 @@ impl Deep {
         }
         let captured = *frame;
         *frame = self.line.shift(&captured);
+        let known = self.level.confident();
         let (captured, gains) = self.level.fit(&captured);
         #[cfg(test)]
         {
@@ -746,6 +751,11 @@ impl Deep {
             self.count_standard();
             return;
         }
+        // The talker's level is known from this frame on (400 ms of speech): the model starts afresh at it.
+        if !known && self.level.confident() && !matches!(self.state, DeepState::Held { .. }) {
+            self.reset_pending = true;
+            self.state = DeepState::Warming { left: WARM_FRAMES };
+        }
         // The model's frame, and how much of it was heard at the end of the last frame (0: the standard suppressor's).
         let mut model: Option<(Frame, f32)> = None;
         match self.state {
@@ -755,10 +765,6 @@ impl Deep {
                     self.state = DeepState::Warming { left: WARM_FRAMES };
                 }
             }
-            // Until the microphone's speech level is known (400 ms of speech), the model's input could not be brought
-            // to its level and a quiet microphone would come out of it at the attenuation limit: the standard
-            // suppressor carries the voice, and the model starts afresh once the level is known.
-            DeepState::Warming { .. } if !self.level.confident() => self.reset_pending = true,
             DeepState::Warming { left } => match self.enhance(captured) {
                 Some(mut enhanced) if left == 0 => {
                     unfit(&mut enhanced, &gains);
@@ -774,18 +780,26 @@ impl Deep {
             DeepState::Model => match self.enhance(captured) {
                 Some(mut enhanced) => {
                     unfit(&mut enhanced, &gains);
-                    let heard = if self.quiet == Some(false) { 1.0 } else { 0.0 };
-                    model = Some((enhanced, heard));
+                    model = Some((enhanced, if self.heard { 1.0 } else { 0.0 }));
                 }
                 None => self.fall_behind(),
             },
         }
         let Some((enhanced, from)) = model else {
+            self.heard = false;
             self.count_standard();
             return;
         };
         self.follow_level();
-        let to = if self.quiet == Some(false) { 1.0 } else { 0.0 };
+        self.heard = match self.quiet {
+            Some(quiet) => !quiet,
+            // Nobody has talked yet, so the model's input could not be brought to the talker's level and quiet words
+            // would come out of it at the attenuation limit: the standard suppressor carries whatever may be speech,
+            // the model everything else. The voice detector runs ahead of the delayed frames by more than the
+            // cross-fade takes.
+            None => !self.level.confident() && self.level.paused(),
+        };
+        let to = if self.heard { 1.0 } else { 0.0 };
         #[cfg(test)]
         {
             self.last_used_model = to > 0.0;
@@ -1280,7 +1294,7 @@ mod tests {
     fn a_late_denoiser_hands_over_to_the_standard_suppressor_for_a_hold() {
         let (send, requests) = mpsc::sync_channel(64);
         let (_results, receive) = mpsc::sync_channel(1);
-        // A restarted model is fed once the microphone's speech level is known.
+        // The talker's level is known.
         let mut level = ModelLevel::new(0);
         let talk = crate::level_lab::scaled(&crate::level_lab::speech(2.0), -26.0);
         for chunk in talk.as_chunks::<960>().0 {
@@ -1303,6 +1317,7 @@ mod tests {
             standard: webrtc(standard_config()),
             state: DeepState::Model,
             reset_pending: false,
+            heard: false,
             frame: 0,
             last_behind: None,
             took_max: 0,

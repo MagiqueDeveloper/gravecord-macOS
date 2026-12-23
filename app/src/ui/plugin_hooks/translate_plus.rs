@@ -24,6 +24,19 @@ struct Shown {
     text: String,
 }
 
+/// What [`Root::translation_under`] draws, for Translate+ and for Translate (`plugin_hooks/translate.rs`).
+pub(super) struct Translation<'a> {
+    pub text: &'a str,
+    /// The name of the language it was translated from.
+    pub language: &'a str,
+    /// The original breaks the line before "(translated from" (Translate).
+    pub note_below: bool,
+    /// The line height.
+    pub line: f32,
+    /// Forgets the translation of a message.
+    pub dismiss: fn(Id),
+}
+
 thread_local! {
     /// The translations shown, by message: the channel, language found, and translated text.
     static SHOWN: RefCell<HashMap<Id, Shown>> = RefCell::new(HashMap::new());
@@ -123,8 +136,6 @@ impl Root {
         message: &Message,
         cx: &mut gpui::Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        use crate::inline::{BoxStyle, Piece};
-        use gpui::{IntoElement, ParentElement, Styled, div, px};
         let on = !crate::plugins::bypassed() && crate::plugin_on!("Translate+");
         if !on {
             SHOWN.with(|shown| shown.borrow_mut().clear());
@@ -140,7 +151,30 @@ impl Root {
         }
         let Shown { src, text, .. } = SHOWN.with(|shown| shown.borrow().get(&message.id).cloned())?;
         let size = self.chat_font_size();
-        let line = (size * 1.375).round();
+        let translation = Translation {
+            text: &text,
+            language: crate::plugins::translate_plus::language_name(&src),
+            note_below: false,
+            line: (size * 1.375).round(),
+            dismiss: |id| {
+                SHOWN.with(|shown| shown.borrow_mut().remove(&id));
+            },
+        };
+        Some(self.translation_under(message.id, &translation, cx))
+    }
+
+    /// A translation under message `id`, after its other accessories: the plugin's icon, the text read as markdown,
+    /// then where it was translated from and Dismiss, in muted italic at the chat's text size.
+    pub(super) fn translation_under(
+        &self,
+        id: Id,
+        translation: &Translation,
+        cx: &gpui::Context<Self>,
+    ) -> gpui::AnyElement {
+        use crate::inline::{BoxStyle, Piece};
+        use gpui::{IntoElement, ParentElement, Styled, div, px};
+        let size = self.chat_font_size();
+        let line = translation.line;
         let emoji = (22. * size / 16.).round();
         let muted: gpui::Hsla = super::super::color("--text-muted").into();
         let plain = |text: String| dc_markdown::Span {
@@ -152,7 +186,7 @@ impl Root {
             kind: dc_markdown::Kind::Text,
         };
         let mut spans: Vec<dc_markdown::Span> = Vec::new();
-        for (index, block) in dc_markdown::parse(&text).iter().enumerate() {
+        for (index, block) in dc_markdown::parse(translation.text).iter().enumerate() {
             if index > 0 {
                 spans.push(plain("\n".to_owned()));
             }
@@ -188,14 +222,16 @@ impl Root {
             ..BoxStyle::default()
         });
         pieces.push(icon);
-        pieces.extend(
-            spans
-                .iter()
-                .map(|span| self.piece(span, muted, size, 400., emoji)),
-        );
-        let name = crate::plugins::translate_plus::language_name(&src);
+        let key = (id, crate::inline::TRANSLATION_BLOCK);
+        let (translated, covered) = self.spoiler_pieces(&spans, key, muted, (size, 400., emoji));
+        pieces.extend(translated);
+        if translation.note_below {
+            pieces.push(self.piece(&plain("\n".to_owned()), muted, size, 400., emoji));
+        }
+        let gap = if translation.note_below { "" } else { " " };
+        let name = translation.language;
         pieces.push(self.piece(
-            &plain(format!(" (translated from {name} - ")),
+            &plain(format!("{gap}(translated from {name} - ")),
             muted,
             size,
             400.,
@@ -213,32 +249,34 @@ impl Root {
         dismiss.hover_underline = true;
         pieces.push(dismiss);
         pieces.push(self.piece(&plain(")".to_owned()), muted, size, 400., emoji));
-        let id = message.id;
+        let dismiss = translation.dismiss;
         let root = cx.weak_entity();
-        Some(
-            div()
-                .mt(px(size / 2.))
-                .child(
-                    crate::inline::inline(pieces, px(line))
-                        .direction(crate::inline::Direction::AutoLeft)
-                        .on_piece_click(
-                            move |piece, _, cx| {
-                                if piece == dismiss_at {
-                                    SHOWN.with(|shown| shown.borrow_mut().remove(&id));
-                                    let _ = root.update(cx, |this, cx| {
-                                        this.invalidate_message_row_height(id);
-                                        cx.notify();
-                                    });
-                                } else if let Some(Some((url, label))) =
-                                    piece.checked_sub(1).and_then(|at| links.get(at)).cloned()
-                                {
-                                    let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
-                                }
-                            },
-                        ),
-                )
-                .into_any_element(),
-        )
+        div()
+            .mt(px(size / 2.))
+            .child(
+                crate::inline::inline(pieces, px(line))
+                    .direction(crate::inline::Direction::AutoLeft)
+                    .on_piece_click(
+                        move |piece, _, cx| {
+                            if piece == dismiss_at {
+                                dismiss(id);
+                                let _ = root.update(cx, |this, cx| {
+                                    this.invalidate_message_row_height(id);
+                                    cx.notify();
+                                });
+                            } else if let Some(spoiler) =
+                                piece.checked_sub(1).and_then(|at| covered.get(at)).copied().flatten()
+                            {
+                                let _ = root.update(cx, |this, cx| this.reveal_spoiler(spoiler, cx));
+                            } else if let Some(Some((url, label))) =
+                                piece.checked_sub(1).and_then(|at| links.get(at)).cloned()
+                            {
+                                let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
+                            }
+                        },
+                    ),
+            )
+            .into_any_element()
     }
 }
 

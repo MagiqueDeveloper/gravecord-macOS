@@ -84,6 +84,8 @@ pub struct Media {
     pub width: u32,
     pub height: u32,
     pub content_type: Option<String>,
+    /// The ThumbHash drawn while the picture loads.
+    pub placeholder: Option<String>,
 }
 
 impl Media {
@@ -94,6 +96,7 @@ impl Media {
             width: value["width"].as_u64().unwrap_or(0) as u32,
             height: value["height"].as_u64().unwrap_or(0) as u32,
             content_type: text(&value["content_type"]),
+            placeholder: crate::placeholder(value),
         }
     }
 

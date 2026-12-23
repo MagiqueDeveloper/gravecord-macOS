@@ -1206,7 +1206,8 @@ pub(crate) fn icon_with_panel_mask(
         return div().size(px(size)).flex_none().into_any_element();
     };
     if playing {
-        motion::keep_animating();
+        // Only the icon shows its frames: the gift button of the main view's composer plays without the regions.
+        motion::keep_animating_here();
     }
     let tint = tint_bytes(tint);
     gpui::canvas(

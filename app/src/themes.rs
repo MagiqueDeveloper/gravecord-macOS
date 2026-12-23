@@ -451,11 +451,31 @@ pub fn generation() -> u64 {
 }
 
 pub fn is_active() -> bool {
+    #[cfg(test)]
+    if TEST_THEME_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some_and(|owner| owner != std::thread::current().id())
+    {
+        return false;
+    }
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// The thread of the test whose stylesheet is installed ([`TestQuickCssGuard`]): window tests on other threads keep the
+/// stock look, which the stylesheet would otherwise move under them.
+#[cfg(test)]
+static TEST_THEME_OWNER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+#[cfg(test)]
+fn set_test_theme_owner(owner: Option<std::thread::ThreadId>) {
+    *TEST_THEME_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = owner;
+}
+
 pub fn has_backdrop() -> bool {
-    ACTIVE.load(Ordering::Relaxed) && HAS_BACKDROP.load(Ordering::Relaxed)
+    is_active() && HAS_BACKDROP.load(Ordering::Relaxed)
 }
 
 pub fn config_snapshot() -> ThemesConfig {
@@ -1193,7 +1213,7 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
 
 /// Fast-path color override consulted by `ui::color(name)` on every styled element.
 pub fn color_override(name: &str, base_theme: Theme) -> Option<Rgba> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1223,7 +1243,7 @@ pub fn color_override(name: &str, base_theme: Theme) -> Option<Rgba> {
 /// The colour the active CSS theme declares for `name` itself: neither a legacy variable mapped onto it nor the
 /// opened surface of a wallpaper theme, so it reads as the official stylesheet's `var(name)` would.
 pub fn declared_color(name: &str, base_theme: Theme) -> Option<Rgba> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1236,7 +1256,7 @@ pub fn declared_color(name: &str, base_theme: Theme) -> Option<Rgba> {
 
 /// Active UI font override from CSS themes (`--font-primary`, `--font`, `body { font-family }`).
 pub fn active_ui_font(base_theme: Theme) -> Option<String> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1246,7 +1266,7 @@ pub fn active_ui_font(base_theme: Theme) -> Option<String> {
 
 /// Active base UI font weight override from CSS themes (`body { font-weight }`).
 pub fn active_ui_font_weight(base_theme: Theme) -> Option<u16> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1254,9 +1274,27 @@ pub fn active_ui_font_weight(base_theme: Theme) -> Option<u16> {
     resolved.ui_font_weight
 }
 
+/// The letter spacing the active CSS themes give the page (`body { letter-spacing }`).
+pub fn active_ui_letter_spacing(base_theme: Theme) -> Option<dc_themes::LetterSpacing> {
+    if !is_active() {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).ui_letter_spacing
+}
+
+/// What the active CSS themes make of the loading screen (module 805955).
+pub fn active_loader(base_theme: Theme) -> Option<dc_themes::ThemeLoader> {
+    if !is_active() {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).loader.clone()
+}
+
 /// Active code/monospace font override from CSS themes (`--font-code`, `--code-font`).
 pub fn active_code_font(base_theme: Theme) -> Option<String> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1267,7 +1305,7 @@ pub fn active_code_font(base_theme: Theme) -> Option<String> {
 /// Whether the active theme defines at least one usable `@font-face` rule for `family`
 /// (safe `https://` URL that has not failed to fetch or decode).
 pub fn has_font_faces_for(base_theme: Theme, family: &str) -> bool {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return false;
     }
     let mut rt = lock_rt();
@@ -1292,7 +1330,7 @@ fn has_usable_font_face(
 
 /// Active corner radius overrides (`--radius-*`, universal `border-radius`, avatar/rail masks).
 pub fn active_radii(base_theme: Theme) -> ThemeRadii {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return ThemeRadii::default();
     }
     let mut rt = lock_rt();
@@ -1301,7 +1339,7 @@ pub fn active_radii(base_theme: Theme) -> ThemeRadii {
 
 /// Active component-level surface and text colour overrides (settings sidebar/search/nav, DM list items).
 pub fn active_surfaces(base_theme: Theme) -> ThemeSurfaces {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return ThemeSurfaces::default();
     }
     let mut rt = lock_rt();
@@ -1310,16 +1348,34 @@ pub fn active_surfaces(base_theme: Theme) -> ThemeSurfaces {
 
 /// Fill, corner and border the active theme gives the server list, channel list and account panel.
 pub fn active_frame(base_theme: Theme) -> dc_themes::ThemeFrame {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return dc_themes::ThemeFrame::default();
     }
     let mut rt = lock_rt();
     ensure_compiled_locked(&mut rt, base_theme).frame
 }
 
+/// The surfaces, frame and icon colours of the active theme that hold while a colour theme draws the window.
+pub fn active_under_colour_theme(base_theme: Theme) -> dc_themes::UnderColourTheme {
+    if !is_active() {
+        return dc_themes::UnderColourTheme::default();
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).colour_theme
+}
+
+/// The title the active theme writes over the member list's column in the chat header.
+pub fn active_members_title(base_theme: Theme) -> Option<String> {
+    if !is_active() {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).members_title.clone()
+}
+
 /// The card the active theme draws a message's text on (`.messageContent_2i8Bfm`, 738015).
 pub fn active_message_card(base_theme: Theme) -> Option<dc_themes::MessageCard> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1328,7 +1384,7 @@ pub fn active_message_card(base_theme: Theme) -> Option<dc_themes::MessageCard> 
 
 /// An inset rounded chat panel painted behind messages (`chatContent_*::before`).
 pub fn active_chat_card(base_theme: Theme) -> Option<dc_themes::ChatCard> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1337,7 +1393,7 @@ pub fn active_chat_card(base_theme: Theme) -> Option<dc_themes::ChatCard> {
 
 /// Floating user-controls dock (`panels_*` transparent/borderless with pill `.buttons_*`).
 pub fn active_user_dock(base_theme: Theme) -> Option<dc_themes::UserDock> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1346,7 +1402,7 @@ pub fn active_user_dock(base_theme: Theme) -> Option<dc_themes::UserDock> {
 
 /// The icon colours the active CSS theme gives inside the boxes of [`dc_themes::IconBox`].
 pub fn active_icon_tints(base_theme: Theme) -> dc_themes::IconTints {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return dc_themes::IconTints::default();
     }
     let mut rt = lock_rt();
@@ -1355,7 +1411,7 @@ pub fn active_icon_tints(base_theme: Theme) -> dc_themes::IconTints {
 
 /// Active border label for a main-window panel slot (`::before`/`::after { content }`), if any.
 pub fn active_panel_label(base_theme: Theme, slot: PanelLabelSlot) -> Option<PanelLabel> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1365,7 +1421,7 @@ pub fn active_panel_label(base_theme: Theme, slot: PanelLabelSlot) -> Option<Pan
 
 /// Whether the active theme defines any panel border labels.
 pub fn has_panel_labels(base_theme: Theme) -> bool {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return false;
     }
     let mut rt = lock_rt();
@@ -1376,7 +1432,7 @@ pub fn has_panel_labels(base_theme: Theme) -> bool {
 
 /// Active wallpaper/gradient backdrop specification for `theme_backdrop`.
 pub fn active_background(base_theme: Theme) -> Option<ThemeBackground> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1389,16 +1445,46 @@ pub fn active_background(base_theme: Theme) -> Option<ThemeBackground> {
 
 /// Floating-panel geometry of the active CSS themes (`dc_themes::layout`), when they space the panels apart.
 pub fn active_layout(base_theme: Theme) -> Option<ThemeLayout> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
     ensure_compiled_locked(&mut rt, base_theme).layout
 }
 
+/// The opaque colour the active CSS themes give the window's own background boxes.
+pub fn active_window_fill(base_theme: Theme) -> Option<Rgba> {
+    if !is_active() {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme)
+        .background
+        .fill
+        .map(rgba)
+}
+
+/// The page header height the active CSS themes set with `--custom-channel-header-height`.
+pub fn active_channel_header_height(base_theme: Theme) -> Option<f32> {
+    if !is_active() {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).channel_header_height
+}
+
+/// The space the active CSS themes keep round the settings window with `--custom-viewport-padding`.
+pub fn active_viewport_padding(base_theme: Theme) -> Option<f32> {
+    if !is_active() {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).viewport_padding
+}
+
 /// The title bar height the active CSS themes set with `--custom-app-top-bar-height`.
 pub fn active_top_bar_height(base_theme: Theme) -> Option<f32> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1408,7 +1494,7 @@ pub fn active_top_bar_height(base_theme: Theme) -> Option<f32> {
 pub(crate) fn horizontal_server_list(
     base_theme: Theme,
 ) -> Option<dc_themes::layout::HorizontalServerList> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1417,7 +1503,7 @@ pub(crate) fn horizontal_server_list(
 }
 
 fn panel_fill<T>(base_theme: Theme, get: impl FnOnce(&PanelFills) -> Option<T>) -> Option<T> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -1447,7 +1533,7 @@ pub fn diagnostics(base_theme: Theme) -> ThemeDiagnostics {
 
 /// Returns newly-needed remote fetches (deduped against `in_flight`) and marks them in-flight.
 pub fn take_pending_fetches(base_theme: Theme) -> Vec<PendingFetch> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return Vec::new();
     }
     let mut rt = lock_rt();
@@ -1546,7 +1632,7 @@ fn select_ready_family_faces<F: std::borrow::Borrow<FontFaceSpec> + Clone>(
 /// Waits up to `FONT_FAMILY_WAIT_TIMEOUT` for remaining faces so Basic Latin upright faces register
 /// before non-Latin and italic subsets, then registers whatever has arrived in that order.
 pub fn take_unregistered_font_bytes(base_theme: Theme) -> (Vec<Vec<u8>>, Option<Duration>) {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return (Vec::new(), None);
     }
     let mut guard = lock_rt();
@@ -1782,7 +1868,7 @@ fn handle_fetched_bytes_locked(rt: &mut ThemeRuntime, key: &str, bytes: Option<&
 
 /// Builds or returns the cached `RenderImage` for the active CSS wallpaper or `linear-gradient(...)`.
 pub fn backdrop_image(base_theme: Theme) -> Option<Backdrop> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut guard = lock_rt();
@@ -2291,7 +2377,7 @@ pub(crate) fn dump_tokens(base_theme: Theme) -> std::collections::BTreeMap<Strin
     for &(name, packed) in base_theme.all() {
         out.insert(name.to_owned(), format_hex(packed));
     }
-    if ACTIVE.load(Ordering::Relaxed) {
+    if is_active() {
         let mut rt = lock_rt();
         let resolved = ensure_compiled_locked(&mut rt, base_theme);
         for (name, &packed) in &resolved.tokens {
@@ -2304,7 +2390,7 @@ pub(crate) fn dump_tokens(base_theme: Theme) -> std::collections::BTreeMap<Strin
 /// Capture-only: returns a CSS-like `background-image` description if the active theme paints a backdrop.
 #[cfg(feature = "capture")]
 pub(crate) fn active_backdrop_css(base_theme: Theme) -> Option<String> {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !is_active() {
         return None;
     }
     let mut rt = lock_rt();
@@ -2350,6 +2436,7 @@ impl TestQuickCssGuard {
     /// Installs an in-memory QuickCSS stylesheet for the guard's lifetime without reading or writing storage.
     pub(crate) fn install(css: &str) -> Self {
         let lock = test_theme_lock();
+        set_test_theme_owner(Some(std::thread::current().id()));
         let mut rt = lock_rt();
         let prev_config = rt.config.clone();
         let prev_loaded = rt.loaded_from_storage;
@@ -2388,6 +2475,7 @@ impl Drop for TestQuickCssGuard {
         rt.in_flight = std::mem::take(&mut self.prev_in_flight);
         rt.font_wait_started = std::mem::take(&mut self.prev_font_wait);
         bump_generation_locked(&mut rt);
+        set_test_theme_owner(None);
     }
 }
 

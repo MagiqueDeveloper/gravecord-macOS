@@ -21,6 +21,10 @@ use std::sync::{Mutex, OnceLock};
 
 /// Win32 `NORMAL_PRIORITY_CLASS`.
 const NORMAL_PRIORITY_CLASS_RAW: u32 = 0x20;
+/// Creation flag for a new copy of the client or its setup. Without one Windows hands `IDLE_PRIORITY_CLASS` down from a
+/// client in the background, and the new copy takes that for the user's choice and keeps it while focused.
+#[cfg(windows)]
+pub(crate) const START_PRIORITY: u32 = NORMAL_PRIORITY_CLASS_RAW;
 /// Win32 `IDLE_PRIORITY_CLASS`.
 const IDLE_PRIORITY_CLASS_RAW: u32 = 0x40;
 /// Win32 `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` / `THREAD_POWER_THROTTLING_EXECUTION_SPEED`.
@@ -714,8 +718,16 @@ fn start_rescan_timer(cx: &gpui::App) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The mode last given to [`apply`], which leaves a test's process alone.
+    pub(crate) static ASKED: std::cell::Cell<Option<Mode>> = const { std::cell::Cell::new(None) };
+}
+
 /// Applies `mode` to the process unless it already is (or latched off). Called on the UI thread.
 pub(crate) fn apply(mode: Mode, cx: &gpui::App) {
+    #[cfg(test)]
+    ASKED.set(Some(mode));
     if skipped() || EXTERNALLY_OVERRIDDEN.load(Ordering::Acquire) {
         return;
     }
@@ -771,6 +783,26 @@ pub(crate) fn describe() -> String {
     }
     #[cfg(not(windows))]
     format!("applied={applied:?} overridden={overridden} tracked={tracked}")
+}
+
+/// The priority class `command` starts with when this process runs at `IDLE_PRIORITY_CLASS`. The child is ended.
+#[cfg(all(windows, test))]
+pub(crate) fn class_started_from_idle(mut command: std::process::Command) -> u32 {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::GetPriorityClass;
+    static OWN_CLASS: Mutex<()> = Mutex::new(());
+    let _guard = OWN_CLASS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ops = windows_impl::WinOps;
+    let before = ops.read_process_state().priority_class;
+    assert!(ops.set_priority_class(IDLE_PRIORITY_CLASS_RAW));
+    let child = command.stdout(std::process::Stdio::null()).spawn();
+    ops.set_priority_class(before);
+    let mut child = child.unwrap();
+    let class = unsafe { GetPriorityClass(HANDLE(child.as_raw_handle())) };
+    let _ = child.kill();
+    let _ = child.wait();
+    class
 }
 
 #[cfg(windows)]

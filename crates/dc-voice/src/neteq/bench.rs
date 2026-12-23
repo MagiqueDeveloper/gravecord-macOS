@@ -861,3 +861,94 @@ fn late_receive_ticks_has_zero_underruns_with_decoupled_playout() {
     assert_eq!(m.discontinuities, 0, "{m:?}");
     assert!(m.similarity > 0.97, "{m:?}");
 }
+
+/// Continuous speech as 20 ms packets, at the settings of the call's own encoder. `channels` 1 sends mono packets, 2 the
+/// same samples on both channels (what a Discord client sends for a microphone); `width` turns the right channel down
+/// against the left, for real stereo.
+fn speech_packets(channels: Channels, width: f32) -> Vec<Vec<u8>> {
+    let source = source();
+    let mut encoder = Encoder::new(48_000, channels, Application::Voip).unwrap();
+    encoder.set_bitrate(Bitrate::Bits(64_000)).unwrap();
+    encoder.set_vbr(true).unwrap();
+    encoder.set_complexity(10).unwrap();
+    encoder.set_signal(opus2::Signal::Voice).unwrap();
+    encoder.set_inband_fec(true).unwrap();
+    encoder.set_packet_loss_perc(30).unwrap();
+    source
+        .pcm
+        .as_chunks::<FRAME>()
+        .0
+        .iter()
+        .zip(&source.talking)
+        .filter(|(_, talking)| **talking)
+        .take(1000)
+        .map(|(frame, _)| {
+            let mut out = [0u8; 1275];
+            let n = if channels == Channels::Mono {
+                encoder.encode_float(frame, &mut out).unwrap()
+            } else {
+                let pairs: Vec<f32> = frame.iter().flat_map(|s| [*s, *s * width]).collect();
+                encoder.encode_float(&pairs, &mut out).unwrap()
+            };
+            out[..n].to_vec()
+        })
+        .collect()
+}
+
+/// What ten people talking at once cost the speaker callback (decoding, NetEq and the mix), decoded to one channel and
+/// to two. `cargo test -p dc-voice ten_talkers_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "prints timings"]
+fn ten_talkers_cost() {
+    use crate::mixer::Mixer;
+    for (name, packets) in [
+        ("mono packets", speech_packets(Channels::Mono, 1.0)),
+        (
+            "same on both channels",
+            speech_packets(Channels::Stereo, 1.0),
+        ),
+        ("real stereo", speech_packets(Channels::Stereo, 0.3)),
+    ] {
+        let two_channel = packets
+            .iter()
+            .filter(|p| matches!(opus2::packet::get_nb_channels(p), Ok(Channels::Stereo)))
+            .count();
+        println!(
+            "{name}: {two_channel} of {} packets are coded in stereo",
+            packets.len()
+        );
+        let mut best = [f64::MAX; 2];
+        for _ in 0..7 {
+            for (stereo, best) in best.iter_mut().enumerate() {
+                let mut mixer = if stereo == 1 {
+                    Mixer::stereo()
+                } else {
+                    Mixer::default()
+                };
+                mixer.preallocate();
+                for n in 0..10u32 {
+                    mixer.announce(u64::from(n) + 1, n + 1).unwrap();
+                }
+                let mut out = [0.0f32; OUTPUT_SIZE * 2];
+                let out = &mut out[..OUTPUT_SIZE * (stereo + 1)];
+                let start = std::time::Instant::now();
+                for (k, packet) in packets.iter().enumerate() {
+                    for n in 0..10u32 {
+                        mixer.push(n + 1, k as u16, (k * FRAME) as u32, packet);
+                    }
+                    mixer.mix_10ms(out);
+                    mixer.mix_10ms(out);
+                }
+                let spent = start.elapsed().as_secs_f64();
+                *best = best.min(spent * 1e6 / (packets.len() * 2) as f64);
+            }
+        }
+        for (channels, us) in best.iter().enumerate() {
+            println!(
+                "  {} out: {us:.1} us per 10 ms block, {:.2} % of one core",
+                channels + 1,
+                us / 100.0
+            );
+        }
+    }
+}

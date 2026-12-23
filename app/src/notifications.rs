@@ -145,19 +145,6 @@ pub fn restore_window_if_hidden(window: &gpui::Window) {
         macos::restore_if_hidden(&window);
     }
 }
-
-/// Hides the main window without destroying it (used when a background launch update check discovers an
-/// available update and hands off to the update splash window).
-pub fn hide_window(window: &gpui::Window) {
-    if storage::is_capture_run() {
-        return;
-    }
-    #[cfg(windows)]
-    window_hook::hide(window);
-    #[cfg(not(windows))]
-    window.minimize_window();
-}
-
 pub struct Notice {
     pub channel: Id,
     pub message: Id,
@@ -169,6 +156,7 @@ pub(super) enum Command {
     /// can read.
     Show(Notice, Option<std::path::PathBuf>),
     Clear(Id),
+    ClearAll,
     Window(usize),
     Badge(i64, crate::branding::IconSet),
     Flash(bool),
@@ -197,7 +185,8 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(updates: UnboundedSender<Update>) -> Self {
-        let capture = storage::is_capture_run();
+        // Tests make many roots: none may start the worker, which clears the user's own notifications.
+        let capture = storage::is_capture_run() || cfg!(test);
         #[cfg(windows)]
         let taskbar_generation = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(windows)]
@@ -376,6 +365,11 @@ impl Runtime {
         self.show_with_icon(notice, None);
     }
     pub fn show_with_icon(&self, notice: Notice, icon: Option<std::path::PathBuf>) {
+        let (notice, icon) = if crate::plugins::passcode_lock::locked() {
+            (without_content(notice), None)
+        } else {
+            (notice, icon)
+        };
         if self.capture {
             record("toast");
             return;
@@ -394,6 +388,26 @@ impl Runtime {
         if let Some(sender) = &self.sender {
             let _ = sender.try_send(Command::Clear(channel));
         }
+    }
+    /// Takes back every notification shown.
+    pub fn clear_all(&self) {
+        if self.capture {
+            record("clear-all");
+            return;
+        }
+        if let Some(sender) = &self.sender {
+            let _ = sender.try_send(Command::ClearAll);
+        }
+    }
+}
+
+/// What a notification says while PasscodeLock covers the app: that there is one. A click still leads to its place,
+/// once the PIN was typed.
+fn without_content(notice: Notice) -> Notice {
+    Notice {
+        title: "gravecord".to_owned(),
+        body: "New notification".to_owned(),
+        ..notice
     }
 }
 
@@ -552,6 +566,19 @@ pub(super) fn toast_xml(title: &str, body: &str, icon: Option<&std::path::Path>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_behind_the_lock_says_only_that_there_is_one() {
+        let shown = without_content(Notice {
+            channel: 7,
+            message: 9,
+            title: "Ada (#plans)".to_owned(),
+            body: "see you at eight".to_owned(),
+        });
+        assert_eq!((shown.channel, shown.message), (7, 9), "a click finds it");
+        assert_eq!(shown.title, "gravecord");
+        assert_eq!(shown.body, "New notification");
+    }
     #[test]
     fn the_notifier_and_the_shortcut_use_the_same_pinned_identity() {
         assert_eq!(APP_ID, "gravecord.desktop");

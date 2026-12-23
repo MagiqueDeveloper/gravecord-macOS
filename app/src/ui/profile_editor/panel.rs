@@ -48,7 +48,7 @@ pub(super) fn customization_tile(
         .w(px(width))
         .h(px(height))
         .flex_none()
-        .rounded(px(8.))
+        .rounded(px(crate::ui::theme_radius(8.)))
         .overflow_hidden()
         .border_1()
         .border_color(if state.has_error {
@@ -98,7 +98,7 @@ fn new_pill() -> Div {
         .h(px(16.))
         .px(px(8.))
         .ml(px(4.))
-        .rounded(px(8.))
+        .rounded(px(crate::ui::theme_radius(8.)))
         .bg(color("--brand-500"))
         .flex()
         .items_center()
@@ -236,7 +236,7 @@ impl Root {
             .tab_index(0)
             .aria_label(label)
             .size(px(28.))
-            .rounded_full()
+            .rounded(px(crate::ui::theme_radius(9999.)))
             .bg(color("--control-overlay-secondary-background-default"))
             .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
             .cursor_pointer()
@@ -352,11 +352,11 @@ impl Root {
             let tile = div()
                 .size(px(24.))
                 .flex_none()
-                .rounded(px(4.))
+                .rounded(px(crate::ui::theme_radius(4.)))
                 .overflow_hidden()
                 .bg(color("--background-surface-highest"));
             match image {
-                Some(image) => tile.child(img(image).size(px(24.)).rounded(px(4.))),
+                Some(image) => tile.child(img(image).size(px(24.)).rounded(px(crate::ui::theme_radius(4.)))),
                 None => tile,
             }
         });
@@ -377,7 +377,7 @@ impl Root {
                         .h(px(32.))
                         .pl(px(8.))
                         .pr(px(4.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -420,7 +420,7 @@ impl Root {
                             .is_some_and(|open| open.geometry.panel_over),
                         |this| this.mr(px(36.)),
                     )
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .hover(|style| style.bg(color("--background-mod-subtle")))
                     .cursor_pointer()
                     .flex()
@@ -473,15 +473,15 @@ impl Root {
                 .on_click(
                     cx.listener(|this, _, _, cx| this.profile_editor_pick(Kind::Nameplate, cx)),
                 );
-        let plain_avatar = div().relative().size(px(72.)).rounded_full().child(
+        let plain_avatar = div().relative().size(px(72.)).rounded(px(crate::ui::theme_radius(9999.))).child(
             div()
                 .size(px(72.))
-                .rounded_full()
+                .rounded(px(crate::ui::theme_radius(9999.)))
                 .overflow_hidden()
                 .children(
                     avatar_image
                         .clone()
-                        .map(|image| img(image).size(px(72.)).rounded_full()),
+                        .map(|image| img(image).size(px(72.)).rounded(px(crate::ui::theme_radius(9999.)))),
                 ),
         );
         let affordance = self.profile_tile_button(EditableTile::Avatar, cx);
@@ -507,7 +507,7 @@ impl Root {
             div()
                 .relative()
                 .size(px(72.))
-                .rounded_full()
+                .rounded(px(crate::ui::theme_radius(9999.)))
                 .bg(rgba(0x46494fff))
                 .flex()
                 .items_center()
@@ -571,7 +571,7 @@ impl Root {
                                 .top(px(-8.))
                                 .left(px(-8.))
                                 .size(px(88.))
-                                .rounded_full()
+                                .rounded(px(crate::ui::theme_radius(9999.)))
                                 .border_2()
                                 .border_dashed()
                                 .border_color(rgba(0x97979f33)),
@@ -605,13 +605,13 @@ impl Root {
                     .top(px(12.))
                     .w(px(60.))
                     .h(px(88.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .bg(solid("--background-base-low"))
                     .overflow_hidden()
                     .children(skeleton.clone().map(|image| {
                         img(image)
                             .size_full()
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
                     .children(self.profile_editor_art(effect, Kind::Effect, 60., 88.)),
@@ -631,13 +631,13 @@ impl Root {
                     .left(px(20.))
                     .top(px(20.))
                     .size(px(60.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .bg(solid("--background-base-low"))
                     .overflow_hidden()
                     .children(skeleton.map(|image| {
                         img(image)
                             .size_full()
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
                     .children(self.profile_editor_art(frame, Kind::Frame, 60., 60.)),
@@ -648,7 +648,7 @@ impl Root {
                     .left(px(20.))
                     .top(px(20.))
                     .size(px(60.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .border_2()
                     .border_dashed()
                     .border_color(rgba(0x97979f33))
@@ -718,7 +718,7 @@ impl Root {
                             .left(px(20.))
                             .px(px(6.))
                             .py(px(2.))
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .bg(rgba(0x0000_00aa))
                             .text_size(px(10.))
                             .font_weight(FontWeight(700.))
@@ -745,7 +745,7 @@ impl Root {
                 img(image)
                     .w(px(100.))
                     .h(px(100.))
-                    .rounded(px(7.))
+                    .rounded(px(crate::ui::theme_radius(7.)))
                     .object_fit(gpui::ObjectFit::Cover)
             }))
             .children(banner_image.is_none().then(plus_badge))
@@ -877,7 +877,7 @@ impl Root {
                     .top(px(-14.))
                     .left(px(106.))
                     .size(px(28.))
-                    .rounded_full()
+                    .rounded(px(crate::ui::theme_radius(9999.)))
                     .bg(color("--background-surface-highest"))
                     .flex()
                     .items_center()
@@ -903,7 +903,7 @@ impl Root {
                 div()
                     .id("profile-editor-preview-nitro")
                     .h(px(32.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .bg(color("--control-primary-background-default"))
                     .flex()
                     .items_center()
@@ -1000,7 +1000,7 @@ impl Root {
                 img(image)
                     .w(px(208.))
                     .h(px(100.))
-                    .rounded(px(7.))
+                    .rounded(px(crate::ui::theme_radius(7.)))
                     .object_fit(gpui::ObjectFit::Cover)
             }))
             .child(div().absolute().inset_0().bg(rgba(0x00000066)));
@@ -1012,14 +1012,14 @@ impl Root {
             .child(
                 div()
                     .size(px(72.))
-                    .rounded_full()
+                    .rounded(px(crate::ui::theme_radius(9999.)))
                     .overflow_hidden()
-                    .children(avatar.map(|image| img(image).size(px(72.)).rounded_full())),
+                    .children(avatar.map(|image| img(image).size(px(72.)).rounded(px(crate::ui::theme_radius(9999.))))),
             );
         let surprise = div()
             .id("profile-editor-surprise")
             .h(px(32.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--control-secondary-background-default"))
             .flex()
             .items_center()
@@ -1150,7 +1150,7 @@ impl Root {
             let low_contrast = swatch_low_contrast(value);
             let inner = div()
                 .size(px(24.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .border_2()
                 .border_color(color("--white"))
                 .bg(rgba((value << 8) | 0xff))
@@ -1181,7 +1181,7 @@ impl Root {
                 .id(swatch_id)
                 .relative()
                 .size(px(32.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1220,7 +1220,7 @@ impl Root {
             .w(px(width))
             .h(px(100.))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .border_1()
             .border_color(color("--border-muted"))

@@ -85,7 +85,7 @@ pub(crate) struct Mixer {
     mix: Vec<(u64, f32, bool)>,
     /// Users whose client announced `ALLOW_VOICE_RECORDING`; fixed-capacity table so RT updates never reallocate.
     clips_allowed: Vec<u64>,
-    /// Decodes and mixes in stereo (a watched stream's soundshare), else mono (the call's voices).
+    /// Decodes and mixes in stereo, as every call does, else mono.
     stereo: bool,
     /// Counters of speakers that left, and the totals at the last report.
     retired: Stats,
@@ -146,8 +146,9 @@ fn since(now: Stats, then: Stats) -> Stats {
 }
 
 impl Mixer {
-    /// A mixer whose frames are interleaved stereo, for stream audio: the sender encodes its system audio in stereo
-    /// and a mono decoder folded it down.
+    /// A mixer whose frames are interleaved stereo, as the official engine decodes every speaker (`channels: 2`,
+    /// `stereo: "1"` in the audio decoders of module 31595): a soundshare and a music bot send two channels, and a
+    /// microphone comes out the same on both.
     pub fn stereo() -> Self {
         Self {
             stereo: true,
@@ -473,8 +474,8 @@ impl Mixer {
     pub fn mix_10ms(&mut self, output: &mut [f32]) -> bool {
         self.mix_10ms_with_clips(output, None).0
     }
-    /// Mixes one 10 ms block into `output`, and when `clips_out` is provided for mono voices,
-    /// mixes unmuted consented speakers (`allow_clips && gain > 0.0`) into `clips_out`.
+    /// Mixes one 10 ms block into `output`, and when `clips_out` is provided, mixes unmuted consented speakers
+    /// (`allow_clips && gain > 0.0`) into it in mono: the mean of a speaker's channels.
     pub fn mix_10ms_with_clips(
         &mut self,
         output: &mut [f32],
@@ -503,13 +504,12 @@ impl Mixer {
         let mut clips_active = false;
         let mut block = [0.0f32; OUTPUT_SIZE * 2];
         let block = &mut block[..OUTPUT_SIZE * channels];
-        let samples_per_20ms = (OUTPUT_SIZE * 2 * channels) as f32;
+        let samples_per_20ms = (OUTPUT_SIZE * 2) as f32;
         let half_start = (clips_half & 1) * OUTPUT_SIZE;
         for speaker in &mut self.speakers {
             speaker.neteq.get_audio(block);
             let mut energy = 0.0f32;
-            let user_record =
-                collect_user_clips && !self.stereo && speaker.allow_clips && speaker.gain > 0.0;
+            let user_record = collect_user_clips && speaker.allow_clips && speaker.gain > 0.0;
             if user_record {
                 speaker.clips_buf[half_start..half_start + OUTPUT_SIZE].fill(0.0);
             } else {
@@ -518,7 +518,7 @@ impl Mixer {
             if !speaker.neteq.is_muted() {
                 active = true;
                 let gain = speaker.gain;
-                let record_clips = !self.stereo && speaker.allow_clips && gain > 0.0;
+                let record_clips = speaker.allow_clips && gain > 0.0;
                 let mut clip_slot = clips_out.as_deref_mut().filter(|_| record_clips);
                 if clip_slot.is_some() {
                     clips_active = true;
@@ -526,20 +526,25 @@ impl Mixer {
                 if user_record {
                     speaker.clips_active_half = true;
                 }
-                for (i, (mixed, sample)) in output.iter_mut().zip(block.iter()).enumerate() {
-                    if sample.is_finite() {
-                        let weighted = *sample * gain;
-                        *mixed += weighted;
-                        if let Some(clips) = clip_slot.as_deref_mut()
-                            && let Some(clip) = clips.get_mut(i)
-                        {
-                            *clip += weighted;
+                for (mixed, sample) in output.iter_mut().zip(block.iter_mut()) {
+                    if !sample.is_finite() {
+                        *sample = 0.0;
+                    }
+                    *mixed += *sample * gain;
+                    // Speaking indicators follow the voice itself, not the local volume.
+                    energy += *sample * *sample;
+                }
+                // The energy of one channel: a voice reads the same decoded to one channel or to two.
+                energy /= channels as f32;
+                if clip_slot.is_some() || user_record {
+                    for (i, frame) in block.chunks_exact(channels).enumerate() {
+                        let weighted = frame.iter().sum::<f32>() / channels as f32 * gain;
+                        if let Some(clips) = clip_slot.as_deref_mut() {
+                            clips[i] += weighted;
                         }
-                        if user_record && i < OUTPUT_SIZE {
+                        if user_record {
                             speaker.clips_buf[half_start + i] = weighted.clamp(-1.0, 1.0);
                         }
-                        // Speaking indicators follow the voice itself, not the local volume.
-                        energy += *sample * *sample;
                     }
                 }
             }
@@ -798,6 +803,129 @@ mod tests {
             }
             assert_eq!(frames, packets * samples / 960);
         }
+    }
+
+    /// The same voice decoded to one channel and to two: as loud in each ear, in the recorded clip and on the meter,
+    /// at a volume under and over 100 %. The microphone comes as one channel, or as the same samples on both.
+    #[test]
+    fn a_mono_voice_is_as_loud_in_stereo_as_in_mono() {
+        for (channels, volume) in [
+            (Channels::Mono, 1.0),
+            (Channels::Mono, 1.8),
+            (Channels::Stereo, 1.0),
+            (Channels::Stereo, 0.4),
+        ] {
+            let mut encoder = Encoder::new(48_000, channels, Application::Voip).unwrap();
+            encoder.set_bitrate(opus2::Bitrate::Bits(64_000)).unwrap();
+            let sides = if channels == Channels::Mono { 1 } else { 2 };
+            let mut mono = Mixer::default();
+            let mut stereo = Mixer::stereo();
+            for mixer in [&mut mono, &mut stereo] {
+                mixer.announce(1, 11).unwrap();
+                mixer.set_user_mix(1, volume, false);
+                mixer.set_user_clips(1, true);
+            }
+            // [mono mix, left, right, mono's clip, stereo's clip, mono's own clip, stereo's own clip]
+            let mut energy = [0.0f64; 7];
+            let mut add = |at: usize, samples: &mut dyn Iterator<Item = f32>| {
+                energy[at] += samples.map(|s| f64::from(s) * f64::from(s)).sum::<f64>();
+            };
+            for k in 0..50usize {
+                let pcm: Vec<f32> = (0..960 * sides)
+                    .map(|i| ((k * 960 + i / sides) as f32 * 0.05).sin() * 0.2)
+                    .collect();
+                let mut encoded = [0; 1275];
+                let n = encoder.encode_float(&pcm, &mut encoded).unwrap();
+                for half in 0..2 {
+                    if half == 0 {
+                        mono.push(11, k as u16, (k * 960) as u32, &encoded[..n]);
+                        stereo.push(11, k as u16, (k * 960) as u32, &encoded[..n]);
+                    }
+                    let mut one = [0.0f32; OUTPUT_SIZE];
+                    let mut two = [0.0f32; OUTPUT_SIZE * 2];
+                    let mut clip = [0.0f32; OUTPUT_SIZE];
+                    let mut own = [0.0f32; 960];
+                    mono.mix_10ms_with_user_clips(&mut one, Some(&mut clip), half, true, |_, f| {
+                        own = *f
+                    });
+                    add(0, &mut one.into_iter());
+                    add(3, &mut clip.into_iter());
+                    add(5, &mut own.into_iter());
+                    own.fill(0.0);
+                    stereo.mix_10ms_with_user_clips(
+                        &mut two,
+                        Some(&mut clip),
+                        half,
+                        true,
+                        |_, f| own = *f,
+                    );
+                    add(1, &mut two.into_iter().step_by(2));
+                    add(2, &mut two.into_iter().skip(1).step_by(2));
+                    add(4, &mut clip.into_iter());
+                    add(6, &mut own.into_iter());
+                }
+            }
+            assert!(energy[0] > 10.0);
+            for (at, value) in energy.iter().enumerate() {
+                let db = 10.0 * (value / energy[0]).log10();
+                assert!(
+                    db.abs() < 0.05,
+                    "{channels:?} at {volume}: level {at} is {db:+.3} dB off"
+                );
+            }
+            let level = |mixer: &Mixer| {
+                let mut speakers = Vec::new();
+                mixer.snapshot_speakers(&mut speakers);
+                speakers[0].audio_level
+            };
+            assert!((level(&mono) - level(&stereo)).abs() < 0.001);
+            let (mono, stereo) = (mono.report().mix.db(), stereo.report().mix.db());
+            assert!((mono - stereo).abs() < 0.05, "{mono} against {stereo} dBFS");
+        }
+    }
+
+    /// A voice with sound on the left only: the clip gets the mean of both sides, once.
+    #[test]
+    fn a_stereo_voice_is_recorded_as_the_mean_of_its_channels() {
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio).unwrap();
+        let mut mixer = Mixer::stereo();
+        mixer.announce(1, 11).unwrap();
+        mixer.set_user_clips(1, true);
+        let mut heard = 0.0f32;
+        for k in 0..20usize {
+            let pcm: crate::Stereo = std::array::from_fn(|i| {
+                if i % 2 == 0 {
+                    ((k * 960 + i / 2) as f32 * 0.05).sin() * 0.4
+                } else {
+                    0.0
+                }
+            });
+            let mut encoded = [0; 1275];
+            let n = encoder.encode_float(&pcm, &mut encoded).unwrap();
+            mixer.push(11, k as u16, (k * 960) as u32, &encoded[..n]);
+            let mut played = [0.0f32; 1920];
+            let mut own: Option<Frame> = None;
+            for (half, out) in played
+                .as_chunks_mut::<{ OUTPUT_SIZE * 2 }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let mut clip = [0.0f32; OUTPUT_SIZE];
+                mixer.mix_10ms_with_user_clips(out, Some(&mut clip), half, true, |_, f| {
+                    own = Some(*f)
+                });
+                for (pair, sample) in out.as_chunks::<2>().0.iter().zip(clip) {
+                    assert!(((pair[0] + pair[1]) * 0.5 - sample).abs() < 1e-6);
+                }
+            }
+            let own = own.expect("a 20 ms frame of the voice alone");
+            for (pair, sample) in played.as_chunks::<2>().0.iter().zip(own) {
+                assert!(((pair[0] + pair[1]) * 0.5 - sample).abs() < 1e-6);
+                heard = heard.max(sample.abs());
+            }
+        }
+        assert!(heard > 0.15, "{heard}");
     }
 
     #[test]

@@ -436,7 +436,10 @@ impl Root {
         dialog_width: f32,
     ) -> AnyElement {
         let key = super::files::text_key(attachment);
-        let text = self.texts.get(&key).cloned().unwrap_or_default();
+        let text = self.texts.get(&key).cloned().unwrap_or_else(|| {
+            self.want_text(&key, &attachment.url);
+            String::new()
+        });
         let notice = super::file_text::bytes_left_notice(
             self.text_bytes_left.get(&key).copied().unwrap_or(0),
         );

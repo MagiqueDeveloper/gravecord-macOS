@@ -443,14 +443,14 @@ impl PlayoutCore {
         }
         self.last_playing = true;
 
-        let mut voices_mono = [0.0f32; OUTPUT_SIZE];
+        let mut voices = [0.0f32; OUTPUT_SIZE * 2];
         let clips_enabled = dc_clips::recorder().is_enabled();
         let clip_dst =
             &mut self.clips_frame[self.clips_half * OUTPUT_SIZE..(self.clips_half + 1) * OUTPUT_SIZE];
         let (voice_active, clips_active) = if clips_enabled {
             let user_clips_tap = &mut self.user_clips_tap;
             self.voice_mixer.mix_10ms_with_user_clips(
-                &mut voices_mono,
+                &mut voices,
                 Some(clip_dst),
                 self.clips_half,
                 true,
@@ -460,7 +460,7 @@ impl PlayoutCore {
             )
         } else {
             clip_dst.fill(0.0);
-            (self.voice_mixer.mix_10ms(&mut voices_mono), false)
+            (self.voice_mixer.mix_10ms(&mut voices), false)
         };
         self.clips_half_active |= clips_active;
         self.speaking_mask
@@ -474,8 +474,8 @@ impl PlayoutCore {
             if strength == 0 {
                 1.0
             } else {
-                let energy: f32 = voices_mono.iter().map(|s| s * s).sum();
-                if (energy / OUTPUT_SIZE as f32).sqrt() > VOICE_AUDIBLE {
+                let energy: f32 = voices.iter().map(|s| s * s).sum();
+                if (energy / voices.len() as f32).sqrt() > VOICE_AUDIBLE {
                     (100 - strength) as f32 / 100.0
                 } else {
                     1.0
@@ -486,9 +486,8 @@ impl PlayoutCore {
         };
 
         for i in 0..OUTPUT_SIZE {
-            let voice = voices_mono[i];
-            let left = (voice + stream_stereo[i * 2] * duck).clamp(-1.0, 1.0);
-            let right = (voice + stream_stereo[i * 2 + 1] * duck).clamp(-1.0, 1.0);
+            let left = (voices[i * 2] + stream_stereo[i * 2] * duck).clamp(-1.0, 1.0);
+            let right = (voices[i * 2 + 1] + stream_stereo[i * 2 + 1] * duck).clamp(-1.0, 1.0);
             out[i * 2] = left;
             out[i * 2 + 1] = right;
             self.ref_frame[self.ref_half * OUTPUT_SIZE + i] = (left + right) * 0.5;
@@ -576,7 +575,7 @@ impl CallPlayout {
         let slot_users = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
         let stats_cache = Arc::new(Mutex::new(PlayoutStatsCache::default()));
 
-        let mut voice_mixer = Mixer::default();
+        let mut voice_mixer = Mixer::stereo();
         voice_mixer.preallocate();
         let mut stream_mixer = Mixer::stereo();
         stream_mixer.preallocate();
@@ -692,7 +691,7 @@ impl CallPlayout {
         {
             return Err("Voice decoder budget exceeded");
         }
-        let decoder = PreparedDecoder(Mixer::new_speaker_decoder(false)?);
+        let decoder = PreparedDecoder(Mixer::new_speaker_decoder(true)?);
         if let Some(old_ssrc) = roster.user_to_ssrc.insert(user, ssrc) {
             roster.ssrc_to_user.remove(&old_ssrc);
         }
@@ -1252,6 +1251,101 @@ mod tests {
         assert_eq!(report.since.packets_received, 50);
         let level = report.mix.db();
         assert!((-18.0..-10.0).contains(&level), "mix level {level}");
+    }
+
+    /// 20 ms packets of a tone of `left` and one of `right` radians per sample, coded in stereo.
+    fn opus_two_tones(left: f32, right: f32, count: usize) -> Vec<Vec<u8>> {
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio).unwrap();
+        encoder.set_bitrate(opus2::Bitrate::Bits(128_000)).unwrap();
+        (0..count)
+            .map(|k| {
+                let pcm: Stereo = std::array::from_fn(|i| {
+                    let step = if i % 2 == 0 { left } else { right };
+                    ((k * 960 + i / 2) as f32 * step).sin() * 0.25
+                });
+                let mut out = [0u8; 1275];
+                let n = encoder.encode_float(&pcm, &mut out).unwrap();
+                out[..n].to_vec()
+            })
+            .collect()
+    }
+
+    /// What user 1 plays of `packets`, left and right, once the first 100 ms are over.
+    fn played(packets: &[Vec<u8>]) -> (Vec<f32>, Vec<f32>) {
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        playout.announce(1, 11).unwrap();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for (n, packet) in packets.iter().enumerate() {
+            playout.push_packet(11, n as u16, (n * 960) as u32, packet);
+            let frame = playout.pull_20ms(true).expect("one frame per packet");
+            if n >= 5 {
+                for pair in frame.as_chunks::<2>().0 {
+                    left.push(pair[0]);
+                    right.push(pair[1]);
+                }
+            }
+        }
+        (left, right)
+    }
+
+    /// The amplitude of the tone of `step` radians per sample in `signal`, the mean of its 20 ms pieces: the playout
+    /// buffer may stretch the tone in between.
+    fn tone(signal: &[f32], step: f32) -> f32 {
+        let pieces = signal.as_chunks::<960>().0;
+        let amplitude = |piece: &[f32; 960]| {
+            let (mut cos, mut sin) = (0.0f64, 0.0f64);
+            for (n, sample) in piece.iter().enumerate() {
+                let phase = n as f64 * f64::from(step);
+                cos += f64::from(*sample) * phase.cos();
+                sin += f64::from(*sample) * phase.sin();
+            }
+            2.0 * cos.hypot(sin) / 960.0
+        };
+        (pieces.iter().map(amplitude).sum::<f64>() / pieces.len() as f64) as f32
+    }
+
+    /// A music bot sends stereo as an ordinary voice: what it has on the left stays on the left.
+    #[test]
+    fn a_stereo_voice_keeps_its_two_channels() {
+        let (low, high) = (0.05, 0.13);
+        let (left, right) = played(&opus_two_tones(low, high, 60));
+        assert!(
+            (tone(&left, low) - 0.25).abs() < 0.03,
+            "{}",
+            tone(&left, low)
+        );
+        assert!(
+            (tone(&right, high) - 0.25).abs() < 0.03,
+            "{}",
+            tone(&right, high)
+        );
+        assert!(
+            tone(&left, high) < 0.02,
+            "right leaks left: {}",
+            tone(&left, high)
+        );
+        assert!(
+            tone(&right, low) < 0.02,
+            "left leaks right: {}",
+            tone(&right, low)
+        );
+    }
+
+    /// A microphone, sent as one channel or as the same samples on both, plays the same in both ears.
+    #[test]
+    fn a_mono_voice_is_identical_in_both_ears() {
+        for (name, packets) in [
+            ("one channel", opus_sine(0.05, 60)),
+            ("the same on both", opus_two_tones(0.05, 0.05, 60)),
+        ] {
+            let (left, right) = played(&packets);
+            assert_eq!(left, right, "{name}");
+            assert!(
+                (tone(&left, 0.05) - 0.25).abs() < 0.03,
+                "{name}: {}",
+                tone(&left, 0.05)
+            );
+        }
     }
 
     #[test]

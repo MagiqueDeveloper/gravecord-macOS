@@ -1489,7 +1489,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
-                            .text_color(super::color("--white"))
+                            .text_color(super::color("--control-primary-text-default"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(u) = link.as_deref() {
                                     cx.open_url(u);

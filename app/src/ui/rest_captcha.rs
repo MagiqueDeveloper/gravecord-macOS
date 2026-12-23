@@ -468,6 +468,13 @@ impl Root {
         cx.notify();
     }
 
+    /// The captcha's surface out of sight, or back.
+    pub(super) fn rest_captcha_show(&self, shown: bool) {
+        if let Some(host) = self.rest_captcha.as_ref().and_then(|state| state.host.as_ref()) {
+            host.set_visible(shown);
+        }
+    }
+
     /// Called every frame: makes the widget's surface while the captcha is solved in the app, keeps it over the
     /// modal's slot (the whole window while hCaptcha's challenge is open), and drops it with the modal.
     pub(super) fn rest_captcha_frame(&mut self, window: &Window, cx: &mut Context<Self>) {

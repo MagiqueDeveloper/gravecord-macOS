@@ -5,7 +5,7 @@ use super::super::{Root, color, editor_style};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::plugins::font_loader::{
-    ID, METADATA_URL, catalog_snapshot, is_family_loaded, last_error, load_cached_faces,
+    ID, METADATA_URL, catalog_snapshot, is_family_cached, is_family_loaded, last_error, load_cached_faces,
     loading_family, mark_family_loaded, parse_google_metadata, search_catalog, set_catalog,
     set_last_error, set_loading_family,
 };
@@ -92,7 +92,8 @@ impl Root {
             });
             return;
         }
-        if loading_family().as_deref() != Some(family.as_str()) {
+        // One that failed is not asked for again at every draw, only when it is picked again.
+        if loading_family().as_deref() != Some(family.as_str()) && last_error().is_none() {
             set_loading_family(Some(family.clone()));
             let _ = self.requests.send(Request::PluginFontLoad {
                 key: format!("font-loader:load:{family}"),
@@ -155,7 +156,8 @@ impl Root {
         REGISTERED_WINDOWS.with(|set| {
             set.borrow_mut().remove(&fam);
         });
-        if !fam.is_empty() && load_cached_faces(&fam).is_empty() {
+        set_last_error(None);
+        if !fam.is_empty() && !is_family_cached(&fam) {
             set_loading_family(Some(fam.clone()));
             let _ = self.requests.send(Request::PluginFontLoad {
                 key: format!("font-loader:load:{fam}"),
@@ -239,7 +241,7 @@ impl Root {
         for (idx, entry) in results.into_iter().enumerate() {
             let is_selected = active.eq_ignore_ascii_case(&entry.family);
             let loaded =
-                is_family_loaded(&entry.family) || !load_cached_faces(&entry.family).is_empty();
+                is_family_loaded(&entry.family) || is_family_cached(&entry.family);
             let fam_click = entry.family.clone();
             let status_text = if is_loading.as_deref() == Some(entry.family.as_str()) {
                 "Loading...".to_owned()

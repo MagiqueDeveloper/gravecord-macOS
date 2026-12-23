@@ -165,7 +165,7 @@ fn clipboard_inputs(item: &ClipboardItem) -> ClipboardInputs {
     }
 }
 
-fn clipboard_files(item: &ClipboardItem) -> Vec<PathBuf> {
+pub(super) fn clipboard_files(item: &ClipboardItem) -> Vec<PathBuf> {
     let ClipboardInputs {
         listed,
         decoded,

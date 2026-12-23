@@ -52,6 +52,8 @@ png = "0.18"
 md-5 = "0.10"
 # The update setup file is verified against the SHA-256 in the feed (updater.rs).
 sha2 = "0.10"
+# The PasscodeLock plugin keeps its PIN as a scrypt hash (plugins/passcode_lock.rs); the crate is already in the tree.
+scrypt = { version = "0.11", default-features = false }
 # Standard stickers are Lottie JSON (module 148355 draws them with lottie-web); rasterlottie (MIT OR Apache-2.0) draws
 # them on the CPU, as Serein does.
 rasterlottie = { version = "=0.2.2", default-features = false }
@@ -104,6 +106,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 # The desktop's light or dark preference from the Settings portal (`ui/settings/controls.rs`), over the zbus gpui_linux
 # already links.
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }

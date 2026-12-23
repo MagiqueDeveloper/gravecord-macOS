@@ -359,6 +359,8 @@ fn number_value(number: f64) -> Value {
 pub(crate) enum Origin {
     Vencord,
     Equicord,
+    /// Written for gravecord, not a port.
+    Gravecord,
 }
 
 impl Origin {
@@ -366,6 +368,7 @@ impl Origin {
         match self {
             Origin::Vencord => "Vencord",
             Origin::Equicord => "Equicord",
+            Origin::Gravecord => "gravecord",
         }
     }
 }
@@ -377,7 +380,7 @@ pub(crate) struct Def {
     pub name: &'static str,
     pub description: &'static str,
     pub origin: Origin,
-    /// Where the original lives in its repository.
+    /// Where the original lives in its repository; empty for a plugin of gravecord's own.
     pub source: &'static str,
     /// Who the original credits (its `authors`), for the plugin's card.
     pub authors: &'static [&'static str],
@@ -845,12 +848,6 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "MoreCommands",
         "uwuEverything",
         "it uwuifies every text node of the interface (a patch of React's element creation); the app's text is drawn          by each view itself and has no single place to pass it through yet",
-    ),
-    (
-        "ImageZoom",
-        "nearestNeighbour",
-        "the renderer samples pictures smoothly and has no pixelated mode yet, so the lens cannot switch to nearest \
-         neighbour",
     ),
     (
         "BetterCommands",
@@ -9095,6 +9092,34 @@ pub(crate) const DEFS: &[Def] = &[
                 default: 0,
             },
         }],
+    },
+    Def {
+        id: "PasscodeLock",
+        name: "PasscodeLock",
+        description: "Asks for a 6 digit PIN before the app can be seen or used: at the start, from a lock button in the title bar, with /lock, and after a while without input. Calls keep running and notifications say only that something arrived. It hides the app from someone at your PC and does not encrypt anything on the disk. Forgot the PIN? Sign out on the lock screen, which removes the PIN and every account saved here, and sign in again.",
+        origin: Origin::Gravecord,
+        source: "",
+        authors: &["gravecord"],
+        default_on: false,
+        settings: &[
+            Setting {
+                key: "lockOnStart",
+                label: "Lock on Start",
+                description: "Ask for the PIN every time the app starts",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "idleMinutes",
+                label: "Lock When Idle",
+                description: "Minutes without keyboard or mouse input on this PC before the app locks (0 never locks)",
+                kind: Kind::Number {
+                    default: 0.,
+                    min: 0.,
+                    max: 240.,
+                    step: 5.,
+                },
+            },
+        ],
     },
     Def {
         id: "PauseInvitesForever",

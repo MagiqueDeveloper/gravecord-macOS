@@ -400,7 +400,7 @@ impl Root {
                                     .cursor_pointer()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("PDTjLN"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(m) = this.boost_cancel_modal.as_mut() {
@@ -616,7 +616,7 @@ impl Root {
                                 .cursor_pointer()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(500.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("BddRzS"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_boost_cancel_modal();

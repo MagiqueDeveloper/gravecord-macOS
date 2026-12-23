@@ -261,7 +261,7 @@ impl Root {
                                 b.child(img(pic).size(px(20.)).rounded(px(4.)))
                             })
                             .when(row.application_icon_url.is_none(), |b| {
-                                b.child(icon("bot_game_controller", 12., "--white"))
+                                b.child(icon("bot_game_controller", 12., "--control-primary-text-default"))
                             }),
                     )
                     .child(
@@ -396,7 +396,7 @@ impl Root {
                                 b.child(img(pic).size(px(56.)).rounded(px(12.)))
                             })
                             .when(row.application_icon_url.is_none(), |b| {
-                                b.child(icon("bot_game_controller", 28., "--white"))
+                                b.child(icon("bot_game_controller", 28., "--control-primary-text-default"))
                             }),
                     )
                     .child(
@@ -577,7 +577,7 @@ impl Root {
                             .cursor_pointer()
                             .text_size(px(14.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("cY+Oob"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(ChannelLinkModal::ConfirmRemove {
@@ -623,7 +623,7 @@ impl Root {
                             .cursor_pointer()
                             .text_size(px(14.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("BddRzS"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_channel_link_modal();

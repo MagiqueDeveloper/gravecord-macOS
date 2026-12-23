@@ -7,6 +7,7 @@
 use super::SourceId;
 use super::black_frame::{self, FrameClass, GPU_SAMPLE_HEIGHT, GPU_SAMPLE_WIDTH, ProbeOutcome};
 use super::duplication::{self, Acquired, Duplicator, Method, Pointer};
+use super::exclusive;
 use super::gdi;
 use super::worker::{ClosePolicy, SourceState, classify_source_state};
 use crate::picture::pack_plane;
@@ -14,7 +15,7 @@ use crate::{Error, Layout, Picture, Result};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::{
-    Arc, Condvar, Mutex, Weak,
+    Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
@@ -3841,6 +3842,12 @@ enum Backend {
         stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     },
+    /// A thread duplicating the monitor a window owns, until `stop` is set or the window stops owning it.
+    ExclusiveWindow {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+        ended: Arc<OnceLock<exclusive::Why>>,
+    },
     /// Test-only stand-in for a WGC session on a hidden desktop (where DWM cannot open real WGC).
     #[cfg(test)]
     SimulatedWgc {
@@ -4099,6 +4106,12 @@ impl Capture {
                     callbacks.deliver,
                     Arc::clone(&callbacks.on_closed),
                 ),
+                Method::ExclusiveWindow => Self::start_exclusive_window(
+                    params,
+                    expected_identity,
+                    Arc::clone(&callbacks.want),
+                    callbacks.deliver,
+                ),
             },
         )
     }
@@ -4128,7 +4141,8 @@ impl Capture {
             }
             Backend::Duplication { stop, thread }
             | Backend::GdiDisplay { stop, thread }
-            | Backend::WindowFallback { stop, thread } => {
+            | Backend::WindowFallback { stop, thread }
+            | Backend::ExclusiveWindow { stop, thread, .. } => {
                 stop.store(true, Ordering::Release);
                 if let Some(thread) = thread.take() {
                     let _ = thread.join();
@@ -4158,6 +4172,43 @@ impl Capture {
         &mut self,
         params: StartParams,
         reason: &'static str,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<()> {
+        let initial = match params.source {
+            SourceId::Display(_) => Method::Duplication,
+            SourceId::Window(_) => Method::WindowFallback,
+        };
+        let policy = CapturePolicy {
+            deny_wgc: true,
+            stale_wgc: false,
+            #[cfg(test)]
+            simulate_wgc_silent: false,
+            #[cfg(test)]
+            simulate_wgc_one_frame: false,
+            #[cfg(test)]
+            simulate_wgc_black_cursor: false,
+            #[cfg(test)]
+            simulate_wgc_refresh_fail: false,
+            ..params.policy
+        };
+        let params = StartParams { policy, ..params };
+        let switch = exclusive::Switch {
+            to: initial,
+            graphics_capture: false,
+            reason,
+        };
+        self.replace(switch, params, cancel, want, deliver, on_closed)
+    }
+
+    /// Tears down the running capture and switches in place to the chain starting at `switch.to`. The same rules as for
+    /// [`Self::replace_with_fallback`] apply before the call.
+    pub(crate) fn replace(
+        &mut self,
+        switch: exclusive::Switch,
+        params: StartParams,
         cancel: &AtomicBool,
         want: impl Fn() -> bool + Send + Sync + 'static,
         deliver: impl FnMut(Frame) + Send + 'static,
@@ -4200,35 +4251,17 @@ impl Capture {
             }
         };
         self.teardown();
-        let fallback_policy = CapturePolicy {
-            deny_wgc: true,
-            stale_wgc: false,
-            #[cfg(test)]
-            simulate_wgc_silent: false,
-            #[cfg(test)]
-            simulate_wgc_one_frame: false,
-            #[cfg(test)]
-            simulate_wgc_black_cursor: false,
-            #[cfg(test)]
-            simulate_wgc_refresh_fail: false,
-            ..params.policy
-        };
-        let fallback_params = StartParams {
+        let params = StartParams {
             source: resolved_source,
-            policy: fallback_policy,
             ..params
-        };
-        let initial = match resolved_source {
-            SourceId::Display(_) => Method::Duplication,
-            SourceId::Window(_) => Method::WindowFallback,
         };
         let want: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(want);
         let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(on_closed);
         let mut deliver: Option<Box<dyn FnMut(Frame) + Send>> = Some(Box::new(deliver));
         let replacement = Self::prepare_chain_with_identity(
-            initial,
-            false,
-            fallback_params,
+            switch.to,
+            switch.graphics_capture,
+            params,
             expected_identity,
             expected_device_name.as_deref(),
             cancel,
@@ -4243,7 +4276,7 @@ impl Capture {
             from = ?from_method,
             to = ?replacement.method(),
             source = source_label(resolved_source),
-            reason,
+            reason = switch.reason,
             "switched screen capture method mid-stream"
         );
         *self = replacement;
@@ -4268,6 +4301,23 @@ impl Capture {
             Backend::Duplication { .. } => Method::Duplication,
             Backend::GdiDisplay { .. } => Method::GdiDisplay,
             Backend::WindowFallback { .. } => Method::WindowFallback,
+            Backend::ExclusiveWindow { .. } => Method::ExclusiveWindow,
+        }
+    }
+
+    /// Whether the shared window owns its monitor right now (never for a display).
+    pub(crate) fn exclusive_gate(&self) -> exclusive::Gate {
+        match self.source {
+            TrackedSource::Window { handle, identity } => exclusive::window_gate(handle, identity),
+            TrackedSource::Display { .. } => Err(exclusive::Blocked::Gone),
+        }
+    }
+
+    /// Why the duplication of the window's monitor ended by itself, once it did.
+    pub(crate) fn exclusive_ended(&self) -> Option<exclusive::Why> {
+        match &self.backend {
+            Backend::ExclusiveWindow { ended, .. } => ended.get().copied(),
+            _ => None,
         }
     }
 
@@ -4293,36 +4343,7 @@ impl Capture {
         } = prepared;
         let dxgi: IDXGIDevice = device.cast().map_err(|e| failed("dxgi device", &e))?;
         let (adapter_luid, adapter_vendor) = adapter_identity(&dxgi);
-        // SAFETY: `dxgi` is a live DXGI device on the D3D11 device above.
-        let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
-            .and_then(|inspectable| inspectable.cast())
-            .map_err(|e| failed("WinRT device", &e))?;
-        let close_sync = CaptureCloseSync::new(&device, &context);
-        let deliver_fn = deliver
-            .take()
-            .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
-        let reader: SharedReader = Arc::new(Mutex::new(Locked((
-            Reader {
-                device,
-                context,
-                d3d,
-                staging: None,
-                nv12_staging: None,
-                preview_vpe: None,
-                black_sample: None,
-                close_sync,
-                close_queue: WgcCloseQueue::start(POOL_BUFFERS as usize),
-                window: None,
-                last_size: SizeInt32::default(),
-                pool_format: DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                sdr_white_scrgb: 1.0,
-                tonemapper: None,
-                gpu_pipeline: None,
-                buffers: BufferPool::new(),
-                stopped: false,
-            },
-            Some(deliver_fn),
-        ))));
+        let reader = duplication_reader(device, context, &dxgi, deliver)?;
         let closed_flag = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -4541,6 +4562,136 @@ impl Capture {
             backend: Backend::WindowFallback {
                 stop,
                 thread: Some(thread),
+            },
+            border_required: None,
+            _unthrottled: crate::throttle::Guard::acquire(),
+        })
+    }
+
+    /// Duplicates the monitor `params.source` owns in exclusive fullscreen. Refuses unless the window owns it now.
+    fn start_exclusive_window(
+        params: StartParams,
+        expected_identity: Option<gdi::WindowIdentity>,
+        want: Arc<dyn Fn() -> bool + Send + Sync>,
+        deliver: &mut Option<Box<dyn FnMut(Frame) + Send>>,
+    ) -> Result<Self> {
+        let (SourceId::Window(handle), Some(identity)) = (params.source, expected_identity) else {
+            return Err(Error::unavailable(
+                "exclusive fullscreen capture requires a window",
+            ));
+        };
+        let owned = exclusive::window_gate(handle, identity).map_err(|blocked| {
+            Error::unavailable(format!("the monitor is not used: {}", blocked.label()))
+        })?;
+        #[cfg(test)]
+        if exclusive::simulated_gate(handle).is_some() {
+            let deliver = deliver
+                .take()
+                .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
+            let desk = SimulatedMonitor { owned, deliver };
+            return Self::spawn_exclusive_window(
+                Locked(desk),
+                owned,
+                (handle, identity),
+                want,
+                (None, None, None),
+            );
+        }
+        if cfg!(test) || params.policy.fail_duplication {
+            return Err(Error::unavailable(
+                "desktop duplication disabled by fallback policy",
+            ));
+        }
+        let PreparedDuplication {
+            device,
+            context,
+            duplicator,
+            ..
+        } = prepare_duplication(SourceId::Display(owned.monitor as u64), None)?;
+        if duplicator.origin != (owned.rect.left, owned.rect.top) {
+            return Err(Error::unavailable("the display is changing its mode"));
+        }
+        let dxgi: IDXGIDevice = device.cast().map_err(|e| failed("dxgi device", &e))?;
+        let (adapter_luid, adapter_vendor) = adapter_identity(&dxgi);
+        let reader = duplication_reader(device, context, &dxgi, deliver)?;
+        let desk = DuplicatedMonitor {
+            reader: Arc::clone(&reader),
+            duplicator,
+            held: None,
+            composed: None,
+            cursor: params.cursor,
+        };
+        let started = Self::spawn_exclusive_window(
+            Locked(desk),
+            owned,
+            (handle, identity),
+            want,
+            (Some(Arc::clone(&reader)), adapter_luid, adapter_vendor),
+        );
+        if started.is_err() {
+            *deliver = reader.lock().unwrap_or_else(|e| e.into_inner()).0.1.take();
+        }
+        started
+    }
+
+    fn spawn_exclusive_window(
+        desk: Locked<impl exclusive::Desk + 'static>,
+        owned: exclusive::Owned,
+        (handle, identity): (u64, gdi::WindowIdentity),
+        want: Arc<dyn Fn() -> bool + Send + Sync>,
+        (reader, adapter_luid, adapter_vendor): (Option<SharedReader>, Option<u64>, Option<u32>),
+    ) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(OnceLock::new());
+        let desktop = gdi::ThreadDesktop::current();
+        let thread = {
+            let stop = Arc::clone(&stop);
+            let ended = Arc::clone(&ended);
+            std::thread::Builder::new()
+                .name("screen-exclusive".into())
+                .spawn(move || {
+                    let _desktop = desktop.attach();
+                    let _unthrottled = crate::throttle::Guard::acquire();
+                    // Moves the whole `Locked`, not just the value in it, to this thread.
+                    let desk = desk;
+                    let Locked(mut desk) = desk;
+                    let why = exclusive::run(
+                        &mut desk,
+                        owned,
+                        exclusive::present_clock(),
+                        || exclusive::window_gate(handle, identity),
+                        &*want,
+                        &stop,
+                    );
+                    // The monitor is let go before anyone hears about the end.
+                    drop(desk);
+                    if let Some(why) = why {
+                        let _ = ended.set(why);
+                    }
+                })
+                .map_err(|e| {
+                    Error::unavailable(format!("Screen capture could not be started: {e}"))
+                })?
+        };
+        Ok(Self {
+            id: next_capture_id(),
+            reader,
+            adapter_luid,
+            adapter_vendor,
+            encode_bridge: None,
+            local_staging_active: AtomicBool::new(false),
+            black_sample_active: AtomicBool::new(false),
+            dxgi_manager: None,
+            _mf_runtime: None,
+            source: TrackedSource::Window { handle, identity },
+            hdr_capable: false,
+            closed_flag: Arc::new(AtomicBool::new(false)),
+            closed_since: None,
+            dispatcher_queue: None,
+            backend: Backend::ExclusiveWindow {
+                stop,
+                thread: Some(thread),
+                ended,
             },
             border_required: None,
             _unthrottled: crate::throttle::Guard::acquire(),
@@ -5518,7 +5669,8 @@ impl Capture {
             },
             (TrackedSource::Display { .. }, Backend::Duplication { .. })
             | (TrackedSource::Display { .. }, Backend::GdiDisplay { .. })
-            | (TrackedSource::Display { .. }, Backend::WindowFallback { .. }) => ClosePolicy {
+            | (TrackedSource::Display { .. }, Backend::WindowFallback { .. })
+            | (TrackedSource::Display { .. }, Backend::ExclusiveWindow { .. }) => ClosePolicy {
                 close_confirms_gone: true,
                 poll_source_while_open: false,
             },
@@ -6305,6 +6457,147 @@ fn read_frame(
     }
 }
 
+/// The reader of a duplicated display, holding the callback taken from `deliver`.
+fn duplication_reader(
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    dxgi: &IDXGIDevice,
+    deliver: &mut Option<Box<dyn FnMut(Frame) + Send>>,
+) -> Result<SharedReader> {
+    // SAFETY: `dxgi` is the live DXGI device of `device`.
+    let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi) }
+        .and_then(|inspectable| inspectable.cast())
+        .map_err(|e| failed("WinRT device", &e))?;
+    let close_sync = CaptureCloseSync::new(&device, &context);
+    let deliver_fn = deliver
+        .take()
+        .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
+    Ok(Arc::new(Mutex::new(Locked((
+        Reader {
+            device,
+            context,
+            d3d,
+            staging: None,
+            nv12_staging: None,
+            preview_vpe: None,
+            black_sample: None,
+            close_sync,
+            close_queue: WgcCloseQueue::start(POOL_BUFFERS as usize),
+            window: None,
+            last_size: SizeInt32::default(),
+            pool_format: DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            sdr_white_scrgb: 1.0,
+            tonemapper: None,
+            gpu_pipeline: None,
+            buffers: BufferPool::new(),
+            stopped: false,
+        },
+        Some(deliver_fn),
+    )))))
+}
+
+/// The monitor a fullscreen window owns, read through desktop duplication.
+struct DuplicatedMonitor {
+    reader: SharedReader,
+    /// The picture `duplicator` holds, dropped before it is handed back.
+    held: Option<ID3D11Texture2D>,
+    duplicator: Duplicator,
+    composed: Option<ID3D11Texture2D>,
+    cursor: bool,
+}
+
+/// How long one wait for a picture of a fullscreen window may take before the window is checked again.
+const EXCLUSIVE_WAIT_MS: u32 = 10;
+
+impl exclusive::Desk for DuplicatedMonitor {
+    fn next(&mut self) -> exclusive::Next {
+        self.held = None;
+        match self.duplicator.acquire(EXCLUSIVE_WAIT_MS) {
+            Acquired::Timeout => exclusive::Next::Nothing,
+            Acquired::Lost => exclusive::Next::Lost,
+            Acquired::Frame {
+                texture,
+                last_present_time,
+            } => {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                // SAFETY: read-only descriptor query.
+                unsafe { texture.GetDesc(&mut desc) };
+                self.held = Some(texture);
+                exclusive::Next::Picture {
+                    presented: last_present_time,
+                    size: (desc.Width, desc.Height),
+                }
+            }
+        }
+    }
+
+    fn deliver(&mut self) {
+        let Some(texture) = self.held.take() else {
+            return;
+        };
+        let at = Instant::now();
+        let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let Locked((state, deliver_slot)) = &mut *guard;
+        if state.stopped {
+            return;
+        }
+        let origin = self.duplicator.origin;
+        // SAFETY: the reader lock serializes the immediate context; `texture` is the frame `duplicator` holds, and
+        // `composed` was made on `state.device` and is not bound to the pipeline.
+        let read = unsafe {
+            copy_desktop(state, &mut self.composed, &mut self.duplicator, texture).and_then(|()| {
+                let Some(target) = self.composed.as_ref() else {
+                    return Ok(None);
+                };
+                if self.cursor && duplication::draw_pointer(target, origin) == Pointer::Failed {
+                    tracing::debug!("the pointer could not be painted onto the fullscreen window");
+                }
+                read_composed(state, target, at)
+            })
+        };
+        match read {
+            Ok(Some(frame)) => {
+                if let Some(deliver) = deliver_slot.as_mut() {
+                    deliver(frame);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => tracing::debug!("fullscreen window frame dropped: {err}"),
+        }
+    }
+}
+
+/// Stands in for the monitor of a test window, so no test duplicates a real display.
+#[cfg(test)]
+struct SimulatedMonitor {
+    owned: exclusive::Owned,
+    deliver: Box<dyn FnMut(Frame) + Send>,
+}
+
+#[cfg(test)]
+impl exclusive::Desk for SimulatedMonitor {
+    fn next(&mut self) -> exclusive::Next {
+        std::thread::sleep(Duration::from_millis(10));
+        exclusive::Next::Picture {
+            presented: exclusive::present_clock(),
+            size: (self.owned.rect.width(), self.owned.rect.height()),
+        }
+    }
+
+    fn deliver(&mut self) {
+        let (width, height) = (self.owned.rect.width(), self.owned.rect.height());
+        (self.deliver)(Frame {
+            width,
+            height,
+            data: [40, 200, 20, 255].repeat((width * height) as usize),
+            at: Instant::now(),
+            hdr: false,
+            gpu: None,
+            pool: None,
+        });
+    }
+}
+
 /// Duplicates the display `source` on a device of the adapter that shows it.
 fn prepare_duplication(
     source: SourceId,
@@ -6868,13 +7161,21 @@ pub(crate) fn fallback_chain(
             ],
             Method::Duplication => vec![Method::Duplication, Method::GdiDisplay],
             Method::GdiDisplay => vec![Method::GdiDisplay],
-            Method::WindowFallback => vec![Method::Duplication, Method::GdiDisplay],
+            Method::WindowFallback | Method::ExclusiveWindow => {
+                vec![Method::Duplication, Method::GdiDisplay]
+            }
         },
         SourceId::Window(_) => match initial {
             Method::GraphicsCapture => vec![Method::GraphicsCapture, Method::WindowFallback],
             Method::WindowFallback | Method::Duplication | Method::GdiDisplay => {
                 vec![Method::WindowFallback]
             }
+            Method::ExclusiveWindow if wgc_supported => vec![
+                Method::ExclusiveWindow,
+                Method::GraphicsCapture,
+                Method::WindowFallback,
+            ],
+            Method::ExclusiveWindow => vec![Method::ExclusiveWindow, Method::WindowFallback],
         },
     }
 }
@@ -6953,6 +7254,7 @@ pub(crate) fn run_fallback_chain<T>(
                     Method::Duplication => "duplication_unavailable",
                     Method::GdiDisplay => "gdi_display_unavailable",
                     Method::WindowFallback => "window_fallback_unavailable",
+                    Method::ExclusiveWindow => "exclusive_window_unavailable",
                 };
                 reason = Some(next_reason);
                 tracing::info!(
@@ -9688,7 +9990,8 @@ mod tests {
                 let first = unsafe { vpe.step_nonblocking(&context, &gpu) }.expect("prime preview");
                 assert!(first.is_none(), "initial prime must not block");
                 let mut preview = None;
-                for _ in 0..40 {
+                // Seconds, not one frame: another program may be keeping the GPU busy.
+                for _ in 0..1000 {
                     if let Some(pic) =
                         unsafe { vpe.step_nonblocking(&context, &gpu) }.expect("poll preview")
                     {

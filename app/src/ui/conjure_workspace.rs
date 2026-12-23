@@ -594,7 +594,7 @@ impl Root {
                                                 .justify_center()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight(600.))
-                                                .text_color(color("--white"))
+                                                .text_color(color("--control-primary-text-default"))
                                                 .child(cj_copy("6S+wRM", "Build it")),
                                         )
                                 })),
@@ -627,7 +627,7 @@ impl Root {
                                         .items_center()
                                         .justify_center()
                                         .aria_label(cj_copy("rxW2cl", "Send message"))
-                                        .child(icon("send_message", 14., "--white")),
+                                        .child(icon("send_message", 14., "--control-primary-text-default")),
                                 ),
                         )
                         .into_any_element()
@@ -1519,7 +1519,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("69aIG4"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !can_send || is_sending {
@@ -1824,7 +1824,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t(title_key))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !can_submit {
@@ -2232,7 +2232,7 @@ impl Root {
                                                 .justify_center()
                                                 .text_size(px(14.))
                                                 .font_weight(FontWeight(600.))
-                                                .text_color(color("--white"))
+                                                .text_color(color("--control-primary-text-default"))
                                                 .child(dc_intl::t("UsUa/c"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let guilds: Vec<(String, String)> = this

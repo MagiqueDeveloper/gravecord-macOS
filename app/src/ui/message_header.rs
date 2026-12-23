@@ -334,7 +334,7 @@ impl Root {
                 .ml(px(6.))
                 .h(px(17.9375))
                 .px(px(4.))
-                .rounded(px(4.))
+                .rounded(px(crate::ui::theme_radius(4.)))
                 .bg(color("--background-mod-strong"))
                 .flex()
                 .flex_none()
@@ -513,7 +513,7 @@ impl Root {
             .mt(px(if op { 4.1 } else { 3.6 }))
             .h(px(15.))
             .px(px(4.4))
-            .rounded(px(if op { 8. } else { 4. }))
+            .rounded(px(crate::ui::theme_radius(if op { 8. } else { 4. })))
             .flex()
             .flex_none()
             .items_center()
@@ -617,7 +617,7 @@ impl Root {
         div()
             .h(px(16.))
             .px(px(4.))
-            .rounded(px(4.))
+            .rounded(px(crate::ui::theme_radius(4.)))
             .flex()
             .flex_none()
             .items_center()
@@ -885,7 +885,7 @@ impl Root {
             .w(px(240.))
             .px(px(16.))
             .py(px(24.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--background-base-lower"))
             .border_1()
             .border_color(color("--border-subtle"))
@@ -897,12 +897,12 @@ impl Root {
             .child(
                 div()
                     .size(px(100.))
-                    .rounded(px(16.))
+                    .rounded(px(crate::ui::theme_radius(16.)))
                     .bg(color("--control-primary-background-default"))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("community_info", 48., "--white")),
+                    .child(icon("community_info", 48., "--control-primary-text-default")),
             )
             .child(
                 div()
@@ -917,12 +917,12 @@ impl Root {
                             Tip::text(dc_intl::t("oMx98L"), Side::Top),
                             div()
                                 .size(px(18.))
-                                .rounded(px(4.))
+                                .rounded(px(crate::ui::theme_radius(4.)))
                                 .bg(color("--control-primary-background-default"))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon("mod_info_verified", 12., "--white")),
+                                .child(icon("mod_info_verified", 12., "--control-primary-text-default")),
                             cx,
                         ),
                     )
@@ -1164,7 +1164,7 @@ impl Root {
                     .id("guild-profile-loading")
                     .w(px(300.))
                     .h(px(160.))
-                    .rounded(px(16.))
+                    .rounded(px(crate::ui::theme_radius(16.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-surface-highest"))
@@ -1197,7 +1197,7 @@ impl Root {
             return div()
                 .id("guild-profile-card-error")
                 .w(px(300.))
-                .rounded(px(16.))
+                .rounded(px(crate::ui::theme_radius(16.)))
                 .border_1()
                 .border_color(color("--border-subtle"))
                 .bg(color("--background-surface-highest"))
@@ -1210,14 +1210,14 @@ impl Root {
                     img(banner_picture)
                         .h(px(120.))
                         .w_full()
-                        .rounded_t(px(15.))
+                        .rounded_t(px(crate::ui::theme_radius(15.)))
                         .object_fit(gpui::ObjectFit::Cover),
                 )
                 .child(
                     div().mt(px(-34.)).px(px(16.)).flex().child(
                         div()
                             .size(px(70.))
-                            .rounded(px(20.))
+                            .rounded(px(crate::ui::theme_radius(20.)))
                             .bg(color("--background-surface-highest"))
                             .flex()
                             .items_center()
@@ -1225,7 +1225,7 @@ impl Root {
                             .child(
                                 div()
                                     .size(px(64.))
-                                    .rounded(px(16.))
+                                    .rounded(px(crate::ui::theme_radius(16.)))
                                     .overflow_hidden()
                                     .flex()
                                     .items_center()
@@ -1234,11 +1234,11 @@ impl Root {
                                     .text_size(px(16.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .children(
-                                        icon_image
-                                            .clone()
-                                            .map(|image| img(image).size(px(64.)).rounded(px(16.))),
-                                    )
+                                    .children(icon_image.clone().map(|image| {
+                                        img(image)
+                                            .size(px(64.))
+                                            .rounded(px(crate::ui::theme_radius(16.)))
+                                    }))
                                     .when(icon_image.is_none(), |this| this.child(acronym)),
                             ),
                     ),
@@ -1339,7 +1339,7 @@ impl Root {
         div()
             .id("guild-profile-card")
             .w(px(300.))
-            .rounded(px(16.))
+            .rounded(px(crate::ui::theme_radius(16.)))
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-highest"))
@@ -1353,14 +1353,14 @@ impl Root {
                     .h(px(120.))
                     .w_full()
                     // gpui does not clip a picture to its parent's corners: the banner takes the card's top radius.
-                    .rounded_t(px(15.))
+                    .rounded_t(px(crate::ui::theme_radius(15.)))
                     .object_fit(gpui::ObjectFit::Cover),
             )
             .child(
                 div().mt(px(-34.)).px(px(16.)).flex().child(
                     div()
                         .size(px(70.))
-                        .rounded(px(20.))
+                        .rounded(px(crate::ui::theme_radius(20.)))
                         .bg(color("--background-surface-highest"))
                         .flex()
                         .items_center()
@@ -1368,7 +1368,7 @@ impl Root {
                         .child(
                             div()
                                 .size(px(64.))
-                                .rounded(px(16.))
+                                .rounded(px(crate::ui::theme_radius(16.)))
                                 .overflow_hidden()
                                 .flex()
                                 .items_center()
@@ -1377,11 +1377,11 @@ impl Root {
                                 .text_size(px(16.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .children(
-                                    icon_image
-                                        .clone()
-                                        .map(|image| img(image).size(px(64.)).rounded(px(16.))),
-                                )
+                                .children(icon_image.clone().map(|image| {
+                                    img(image)
+                                        .size(px(64.))
+                                        .rounded(px(crate::ui::theme_radius(16.)))
+                                }))
                                 .when(icon_image.is_none(), |this| this.child(acronym)),
                         ),
                 ),
@@ -1429,7 +1429,7 @@ impl Root {
                                     .flex_none()
                                     .h(px(16.))
                                     .px(px(4.))
-                                    .rounded(px(4.))
+                                    .rounded(px(crate::ui::theme_radius(4.)))
                                     .bg(color("--background-mod-strong"))
                                     .flex()
                                     .items_center()

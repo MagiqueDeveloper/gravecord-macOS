@@ -11,6 +11,8 @@ pub mod elide;
 pub mod icon_gen;
 #[cfg(windows)]
 pub mod install;
+#[cfg(windows)]
+mod mark;
 pub mod paths;
 pub mod payload;
 #[cfg(windows)]
@@ -130,10 +132,18 @@ fn setup(options: Options, exe: &Path) -> anyhow::Result<i32> {
         let desktop = winsys::desktop_dir().ok();
         let plan = install::Plan::silent(dir, old.as_ref(), desktop.as_deref(), &options);
         close_running(&plan.dir.join("gravecord.exe"), true)?;
+        let archive = archive.resolve(&plan.dir)?;
         install::install(&archive, &stub, &plan, &mut |_, _| {})?;
         return Ok(0);
     }
 
+    // The app starts an update setup itself; opened by hand it could only fail halfway.
+    anyhow::ensure!(
+        archive
+            .as_ref()
+            .is_none_or(|archive| archive.patch.is_none()),
+        "This file only updates gravecord from inside the app. Download gravecord-setup.exe instead."
+    );
     let shot = options.screenshot.map(|path| ui::Shot {
         path,
         page: options.screenshot_page.unwrap_or(paths::ShotPage::Welcome),

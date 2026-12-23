@@ -811,6 +811,7 @@ impl Root {
         let wrapper = if live {
             let origin = card.origin;
             wrapper
+                .touch_drag()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {

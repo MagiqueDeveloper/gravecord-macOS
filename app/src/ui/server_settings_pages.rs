@@ -524,7 +524,7 @@ impl Root {
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
-                .text_color(color("--white"))
+                .text_color(color("--control-primary-text-default"))
                 .child(label)
         };
         let card =
@@ -1149,10 +1149,11 @@ impl Root {
             .cursor_pointer()
             .flex()
             .items_center()
+            .letter_spacing(px(0.))
             .text_size(px(16.))
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .child(label)
     }
 

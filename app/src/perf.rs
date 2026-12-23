@@ -1,7 +1,8 @@
 //! Capture-only performance counters for the perf harness steps: process memory, CPU time, thread count, the moments the
 //! first content showed, frame-time statistics and cache sizes. Nothing here is built into a normal build.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use dc_proto::scratch::Alloc as Inner;
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use windows::Win32::Foundation::{FILETIME, HANDLE};
@@ -146,7 +147,7 @@ fn untrack_big(pointer: *mut u8, _size: usize) {
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
+        let pointer = unsafe { Inner.alloc(layout) };
         if !pointer.is_null() {
             let now = HEAP_LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             HEAP_PEAK.fetch_max(now, Ordering::Relaxed);
@@ -157,7 +158,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
+        let pointer = unsafe { Inner.alloc_zeroed(layout) };
         if !pointer.is_null() {
             let now = HEAP_LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             HEAP_PEAK.fetch_max(now, Ordering::Relaxed);
@@ -169,13 +170,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         untrack_big(pointer, layout.size());
-        unsafe { System.dealloc(pointer, layout) };
+        unsafe { Inner.dealloc(pointer, layout) };
         HEAP_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         untrack_big(pointer, layout.size());
-        let moved = unsafe { System.realloc(pointer, layout, new_size) };
+        let moved = unsafe { Inner.realloc(pointer, layout, new_size) };
         if moved.is_null() {
             track_big(pointer, layout.size());
         } else {

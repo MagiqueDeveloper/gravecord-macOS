@@ -705,7 +705,7 @@ impl Root {
                                             },
                                         ))
                                     })
-                                    .child(text(14., 18., 600., "--white").child(
+                                    .child(text(14., 18., 600., "--control-primary-text-default").child(
                                         if is_waking {
                                             "Starting...".to_owned()
                                         } else {
@@ -812,7 +812,7 @@ impl Root {
                                         cx.notify();
                                     }))
                                     .child(
-                                        text(14., 18., 600., "--white")
+                                        text(14., 18., 600., "--control-primary-text-default")
                                             .child(dc_intl::t("NurDjc")),
                                     ),
                             ),

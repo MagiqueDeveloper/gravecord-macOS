@@ -5,6 +5,9 @@
 //! second, ranged `GET` of the file's end as soon as the head shows where the media data ends. Readers wait for the
 //! bytes they need; the store never holds more than the file (at most [`crate::video_vod::MAX_VIDEO_BYTES`]) and the
 //! end piece (at most [`MAX_TAIL`]).
+//!
+//! A request that breaks is sent again for what is still missing ([`Attempts`]), and a signed address that expired is
+//! replaced. Pieces go together only when their answers name the same length and `ETag`.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -18,8 +21,12 @@ pub(crate) const MAX_TAIL: usize = 16 * 1024 * 1024;
 /// For a shorter mdat the front reaches the start of this tail within
 /// one buffer of media. Nothing in this path fabricates sample bytes.
 const TAIL_LEAD: usize = dc_voice::sound::STREAM_READ_AHEAD;
-/// How long a fetch may wait for its answer or for the next piece of the body before it fails.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request may wait for its answer, and for the next piece of the body, before it counts as broken.
+const IDLE_TIMEOUT: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(10));
+/// How often a broken request is sent again before the video fails, counted anew when bytes arrive.
+const TRIES: u32 = 6;
+/// The wait before the first of these; each next one is twice as long.
+const FIRST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 250 });
 /// How often a waiting reader looks at its cancel flag when not explicitly woken via [`Source::wake`].
 const WAIT_SLICE: Duration = Duration::from_millis(250);
 /// Forward seeks within this distance of the active download cursor keep the existing stream rather than opening a
@@ -217,6 +224,7 @@ struct State {
     tail: Option<(usize, Vec<u8>)>,
     tail_asked: bool,
     total: Option<usize>,
+    etag: Option<String>,
     /// The server answered the front's range (206).
     ranges: bool,
     complete: bool,
@@ -230,6 +238,17 @@ struct State {
 }
 
 impl State {
+    /// Whether an answer is about the file this holds pieces of, as far as both say.
+    fn same_file(&self, head: &dc_http::download::Head) -> bool {
+        let total = head.total.and_then(|total| usize::try_from(total).ok());
+        let lengths = self.total.zip(total);
+        let etags = self.etag.as_deref().zip(head.etag.as_deref());
+        lengths.is_none_or(|(ours, theirs)| ours == theirs)
+            && etags.is_none_or(|(ours, theirs)| {
+                ours.trim_start_matches("W/") == theirs.trim_start_matches("W/")
+            })
+    }
+
     /// Length of the contiguous prefix starting at byte 0.
     fn prefix_len(&self) -> usize {
         if self.complete {
@@ -546,10 +565,6 @@ impl Source {
         }
     }
 
-    fn is_closed(&self) -> bool {
-        self.state.lock().map_or(true, |state| state.closed)
-    }
-
     fn should_interrupt(&self) -> bool {
         self.state
             .lock()
@@ -754,6 +769,7 @@ impl Source {
         }
         let total = head.total.and_then(|total| usize::try_from(total).ok());
         state.total = total;
+        state.etag.clone_from(&head.etag);
         self.expected.store(total.unwrap_or(0), Ordering::Relaxed);
         state.ranges = head.partial;
         if let Some(front) = Arc::get_mut(&mut state.front) {
@@ -805,7 +821,22 @@ impl Source {
         let Ok(state) = self.state.lock() else {
             return false;
         };
-        head.partial && head.start as usize == from && !state.closed && !state.complete
+        head.partial
+            && head.start as usize == from
+            && state.same_file(head)
+            && !state.closed
+            && !state.complete
+    }
+
+    fn asks_ranges(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.ranges && !state.closed)
+    }
+
+    /// After a range broke at `offset`: the next one starts there, unless a seek asked for another place.
+    fn go_on_from(&self, offset: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            state.seek_target.get_or_insert(offset);
+        }
     }
 
     /// Stops asking for ranges: where the in-order rest starts (the end of the downloaded start) and the file's
@@ -819,14 +850,14 @@ impl Source {
         }
         let from = state.prefix_len();
         state.active_cursor = from;
-        Some((from, state.total?))
+        state.total.filter(|total| from < *total).map(|total| (from, total))
     }
 
     /// The answer to the in-order rest from `from`: where its body starts in the file, for a 206 from `from` or the
     /// whole file (200); `None` drops it.
     fn resume_head(&self, head: &dc_http::download::Head, from: usize) -> Option<usize> {
         let state = self.state.lock().ok()?;
-        if state.closed || state.complete {
+        if state.closed || state.complete || !state.same_file(head) {
             return None;
         }
         let start = usize::try_from(head.start).ok()?;
@@ -924,7 +955,11 @@ impl Source {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        let usable = head.partial && head.start as usize == from && !state.closed && !state.complete;
+        let usable = head.partial
+            && head.start as usize == from
+            && state.same_file(head)
+            && !state.closed
+            && !state.complete;
         if !usable {
             state.tail = None;
         }
@@ -1043,147 +1078,283 @@ fn fetch_options(max: usize) -> dc_http::download::Fetch {
     }
 }
 
+/// Asks for a new address for an expired one: `None` when there is none.
+type SignAgain = fn(String) -> NewAddress;
+type NewAddress = std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
+
+/// The file's address, shared by the requests for it, and whether a new one was asked for in its place.
+struct Address {
+    now: tokio::sync::Mutex<(String, bool)>,
+    sign_again: SignAgain,
+}
+
+impl Address {
+    /// The address to use after `refused` was: the one another request got meanwhile, or a new one. Asked for once
+    /// for each address.
+    async fn after(&self, refused: &str) -> Option<String> {
+        let mut now = self.now.lock().await;
+        if now.0 == refused {
+            if std::mem::replace(&mut now.1, true) {
+                return None;
+            }
+            let new = (self.sign_again)(refused.to_owned()).await?;
+            if new == refused || !allowed(&new) {
+                return None;
+            }
+            *now = (new, false);
+        }
+        Some(now.0.clone())
+    }
+}
+
+/// What a request for a piece of the file may still try when it fails.
+struct Attempts {
+    address: Arc<Address>,
+    source: Arc<Source>,
+    url: String,
+    /// How often the request broke since bytes last arrived.
+    broken: u32,
+    /// The address was replaced since bytes last arrived.
+    signed: bool,
+}
+
+impl Attempts {
+    fn new(address: &Arc<Address>, source: &Arc<Source>, url: &str) -> Self {
+        Self {
+            address: Arc::clone(address),
+            source: Arc::clone(source),
+            url: url.to_owned(),
+            broken: 0,
+            signed: false,
+        }
+    }
+
+    fn bytes_arrived(&mut self) {
+        self.broken = 0;
+        self.signed = false;
+    }
+
+    /// Whether to ask again after `failure`, at `url`: after a growing wait when the connection or the server broke,
+    /// at a new address when the server refused this one. A seek ends the wait.
+    async fn again(&mut self, failure: &dc_http::download::Failure) -> bool {
+        use dc_http::download::Failure;
+        match failure {
+            Failure::Status(403 | 404) if !self.signed => {
+                self.signed = true;
+                match self.address.after(&self.url).await {
+                    Some(url) => {
+                        self.url = url;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Failure::Transport(_) | Failure::Status(408 | 429 | 500..=599)
+                if self.broken < TRIES =>
+            {
+                let wait = FIRST_WAIT * (1 << self.broken);
+                self.broken += 1;
+                tracing::debug!("video download broke ({failure}), going on in {wait:?}");
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = self.source.wait_seek_or_close() => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn allowed(url: &str) -> bool {
+    url.starts_with("https://") || (cfg!(test) && url.starts_with("http://127.0.0.1:"))
+}
+
 /// Starts fetching `url` into `source` on the video fetch runtime: the front at once, the end piece when the head
 /// shows it is needed. `max` caps the file's size.
 pub(crate) fn fetch(url: &str, source: &Arc<Source>, max: usize) -> Result<(), String> {
+    fetch_signed(url, source, max, |url| Box::pin(crate::net::sign_again(url)))
+}
+
+fn fetch_signed(
+    url: &str,
+    source: &Arc<Source>,
+    max: usize,
+    sign_again: SignAgain,
+) -> Result<(), String> {
     if url.is_empty() {
         return Err("empty video URL".to_owned());
     }
-    let local_test = cfg!(test) && url.starts_with("http://127.0.0.1:");
-    if !url.starts_with("https://") && !local_test {
+    if !allowed(url) {
         return Err("refusing non-HTTPS video URL".to_owned());
     }
     let runtime = runtime().ok_or("no HTTP runtime")?;
-    let url = url.to_owned();
+    let address = Arc::new(Address {
+        now: tokio::sync::Mutex::new((url.to_owned(), false)),
+        sign_again,
+    });
+    let mut attempts = Attempts::new(&address, source, url);
     let source = Arc::clone(source);
     runtime.spawn(async move {
-        let result = front(&url, &source, max).await;
+        let mut tails = Vec::new();
+        let result = front(&mut attempts, &source, max, &mut tails).await;
+        for tail in tails {
+            tail.abort();
+        }
         source.front_done(result);
     });
     Ok(())
 }
 
-async fn front(url: &str, source: &Arc<Source>, max: usize) -> Result<(), String> {
-    let mut tails = Vec::new();
-    let initial = dc_http::download::stream(
-        url,
-        fetch_options(max),
-        Some((0, None)),
-        IDLE_TIMEOUT,
-        |head| source.front_head(head, max),
-        |piece| {
-            let (more, tail) = source.front_piece(piece);
-            if let Some((from, to)) = tail {
-                let url = url.to_owned();
-                let source = Arc::clone(source);
-                tails.push(tokio::spawn(async move {
-                    end_piece(&url, &source, from, to).await;
-                }));
-            }
-            more
-        },
-    );
-    let interrupted = tokio::select! {
-        res = initial => {
-            if let Err(err) = res {
-                for tail in tails {
-                    tail.abort();
+/// The whole file: from its start, and after a seek or a broken connection the ranges still missing.
+async fn front(
+    attempts: &mut Attempts,
+    source: &Arc<Source>,
+    max: usize,
+    tails: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> Result<(), String> {
+    loop {
+        let url = attempts.url.clone();
+        let address = Arc::clone(&attempts.address);
+        let initial = dc_http::download::stream(
+            &url,
+            fetch_options(max),
+            Some((0, None)),
+            IDLE_TIMEOUT,
+            |head| source.front_head(head, max),
+            |piece| {
+                let (more, tail) = source.front_piece(piece);
+                if let Some((from, to)) = tail {
+                    let attempts = Attempts::new(&address, source, &url);
+                    tails.push(tokio::spawn(end_piece(attempts, from, to)));
                 }
-                return Err(failure_text(err));
-            }
-            false
+                more
+            },
+        );
+        let failure = tokio::select! {
+            result = initial => match result {
+                Ok(()) => return Ok(()),
+                Err(failure) => failure,
+            },
+            () = source.wait_seek_or_close() => break,
+        };
+        let begun = source.received.load(Ordering::Relaxed) > 0;
+        if begun {
+            attempts.bytes_arrived();
         }
-        () = source.wait_seek_or_close() => true,
-    };
-    let mut result = Ok(());
-    if interrupted {
-        let mut refused = false;
-        while !source.is_closed() {
-            let Some((from, to)) = source.next_range() else {
-                break;
-            };
-            let mut cursor = from;
-            let expected_len = to + 1 - from;
-            let ranged = dc_http::download::stream(
-                url,
-                fetch_options(expected_len),
-                Some((from as u64, Some(to as u64))),
-                IDLE_TIMEOUT,
-                |head| source.range_head(head, from),
-                |piece| {
-                    let ok = source.range_piece(cursor, piece);
-                    cursor += piece.len();
-                    ok
-                },
-            );
-            tokio::select! {
-                res = ranged => {
-                    if res.is_err() || (cursor <= to && !source.is_closed()) {
-                        refused = true;
-                        break;
-                    }
-                }
-                () = source.wait_seek_or_close() => {}
-            }
+        // Without its length, nothing tells whether the rest belongs to the same file.
+        if (begun && source.total().is_none()) || !attempts.again(&failure).await {
+            return Err(failure_text(failure));
         }
-        if refused {
-            // A range that failed, or was answered with the whole file: the rest comes in order.
-            tokio::select! {
-                res = in_order(url, source) => result = res,
-                () = source.wait_seek_or_close() => {}
-            }
+        if begun {
+            break;
         }
     }
-    for tail in tails {
-        tail.abort();
+    while source.asks_ranges() {
+        let Some((from, to)) = source.next_range() else {
+            return Ok(());
+        };
+        let mut cursor = from;
+        let ranged = dc_http::download::stream(
+            &attempts.url,
+            fetch_options(to + 1 - from),
+            Some((from as u64, Some(to as u64))),
+            IDLE_TIMEOUT,
+            |head| source.range_head(head, from),
+            |piece| {
+                let ok = source.range_piece(cursor, piece);
+                cursor += piece.len();
+                ok
+            },
+        );
+        let result = tokio::select! {
+            result = ranged => result,
+            () = source.wait_seek_or_close() => continue,
+        };
+        if cursor > from {
+            attempts.bytes_arrived();
+        }
+        match result {
+            Ok(()) if cursor > to => {}
+            Err(failure) if attempts.again(&failure).await => source.go_on_from(cursor),
+            _ => break,
+        }
     }
-    result
+    // No ranges, or one that failed or was answered with the whole file: the rest comes in order.
+    tokio::select! {
+        result = in_order(attempts, source) => result,
+        () = source.wait_seek_or_close() => Ok(()),
+    }
 }
 
-/// After a range failed: stops asking for ranges and fetches the rest of the file in order from the end of its
-/// downloaded start, keeping only what is past it when the server answers with the whole file.
-async fn in_order(url: &str, source: &Arc<Source>) -> Result<(), String> {
-    let Some((from, total)) = source.stop_ranges() else {
-        return Ok(());
-    };
-    // Where the next piece of the body goes in the file (`usize::MAX` until the answer is known to be usable).
-    let at = AtomicUsize::new(usize::MAX);
-    dc_http::download::stream(
-        url,
-        fetch_options(total),
-        Some((from as u64, None)),
-        IDLE_TIMEOUT,
-        |head| {
-            let start = source.resume_head(head, from);
-            at.store(start.unwrap_or(usize::MAX), Ordering::Relaxed);
-            start.is_some()
-        },
-        |piece| {
-            let offset = at.load(Ordering::Relaxed);
-            if offset == usize::MAX {
-                return false;
-            }
-            at.store(offset + piece.len(), Ordering::Relaxed);
-            let skip = from.saturating_sub(offset).min(piece.len());
-            skip == piece.len() || source.range_piece(offset + skip, &piece[skip..])
-        },
-    )
-    .await
-    .map_err(failure_text)
+/// Stops asking for ranges and fetches the rest of the file in order from the end of its downloaded start, keeping
+/// only what is past it when the server answers with the whole file.
+async fn in_order(attempts: &mut Attempts, source: &Arc<Source>) -> Result<(), String> {
+    while let Some((from, total)) = source.stop_ranges() {
+        // Where the next piece of the body goes in the file (`usize::MAX` until the answer is known to be usable).
+        let at = AtomicUsize::new(usize::MAX);
+        let result = dc_http::download::stream(
+            &attempts.url,
+            fetch_options(total),
+            Some((from as u64, None)),
+            IDLE_TIMEOUT,
+            |head| {
+                let start = source.resume_head(head, from);
+                at.store(start.unwrap_or(usize::MAX), Ordering::Relaxed);
+                start.is_some()
+            },
+            |piece| {
+                let offset = at.load(Ordering::Relaxed);
+                if offset == usize::MAX {
+                    return false;
+                }
+                at.store(offset + piece.len(), Ordering::Relaxed);
+                let skip = from.saturating_sub(offset).min(piece.len());
+                skip == piece.len() || source.range_piece(offset + skip, &piece[skip..])
+            },
+        )
+        .await;
+        let Err(failure) = result else {
+            break;
+        };
+        let at = at.into_inner();
+        if at != usize::MAX && at > from {
+            attempts.bytes_arrived();
+        }
+        if !attempts.again(&failure).await {
+            return Err(failure_text(failure));
+        }
+    }
+    Ok(())
 }
 
-async fn end_piece(url: &str, source: &Arc<Source>, from: usize, to: usize) {
-    let result = dc_http::download::stream(
-        url,
-        fetch_options(MAX_TAIL + TAIL_LEAD),
-        Some((from as u64, Some(to as u64))),
-        IDLE_TIMEOUT,
-        |head| source.tail_head(head, from),
-        |piece| source.tail_piece(piece),
-    )
-    .await;
-    if result.is_err() {
-        source.tail_failed();
+async fn end_piece(mut attempts: Attempts, from: usize, to: usize) {
+    let source = Arc::clone(&attempts.source);
+    let mut at = from;
+    while at <= to {
+        let start = at;
+        let result = dc_http::download::stream(
+            &attempts.url,
+            fetch_options(MAX_TAIL + TAIL_LEAD),
+            Some((start as u64, Some(to as u64))),
+            IDLE_TIMEOUT,
+            |head| source.tail_head(head, start),
+            |piece| {
+                at += piece.len();
+                source.tail_piece(piece)
+            },
+        )
+        .await;
+        let Err(failure) = result else {
+            return;
+        };
+        if at > start {
+            attempts.bytes_arrived();
+        }
+        if !attempts.again(&failure).await {
+            source.tail_failed();
+            return;
+        }
     }
 }
 
@@ -1292,7 +1463,7 @@ mod tests {
                 partial: true,
                 start: 0,
                 total: total.map(|total| total as u64),
-                content_type: String::new(),
+                ..Default::default()
             },
             usize::MAX,
         );
@@ -1335,7 +1506,7 @@ mod tests {
             partial: true,
             start: 0,
             total: total.map(|total| total as u64),
-            content_type: String::new(),
+            ..Default::default()
         };
         source.front_head(&head, usize::MAX);
         source.front_piece(&bytes[..40]);
@@ -1424,7 +1595,7 @@ mod tests {
             partial: true,
             start: 0,
             total: Some(bytes.len() as u64),
-            content_type: String::new(),
+            ..Default::default()
         };
         assert!(source.front_head(&head, usize::MAX));
         let (more, tail) = source.front_piece(&bytes[..40]);
@@ -1477,7 +1648,7 @@ mod tests {
             partial: false,
             start: 0,
             total: Some(bytes.len() as u64),
-            content_type: String::new(),
+            ..Default::default()
         };
         assert!(source.front_head(&head, usize::MAX));
         assert_eq!(source.front_piece(&bytes[..40]).1, None);
@@ -1521,7 +1692,7 @@ mod tests {
             partial: true,
             start: 0,
             total: Some(total as u64),
-            content_type: String::new(),
+            ..Default::default()
         }
     }
 
@@ -1627,7 +1798,7 @@ mod tests {
             partial: true,
             start: 0,
             total: Some(100),
-            content_type: String::new(),
+            ..Default::default()
         };
         source.front_head(&head, usize::MAX);
         source.front_piece(&[0; 10]);
@@ -1713,5 +1884,146 @@ mod tests {
         assert_eq!(source.next_range(), None);
         source.front_done(Ok(()));
         assert_eq!(source.whole().as_deref(), Some(&bytes));
+    }
+
+    type Asked = Arc<Mutex<Vec<(String, usize)>>>;
+
+    /// A file server: `answer(request number, path)` gives each answer's status, its `ETag` and how many bytes of the
+    /// body go out before the connection closes. Returns its address, and the path and first byte of every request.
+    fn serve(
+        file: Vec<u8>,
+        answer: impl Fn(usize, &str) -> (u16, &'static str, usize) + Send + 'static,
+    ) -> (String, Asked) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Asked::default();
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for (number, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let (mut head, mut byte) = (Vec::new(), [0; 1]);
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let range = head.split("range: bytes=").nth(1).unwrap_or("0-\r\n");
+                let (from, to) = range.lines().next().unwrap().split_once('-').unwrap();
+                let from: usize = from.parse().unwrap();
+                let to = to.parse().unwrap_or(file.len() - 1);
+                log.lock().unwrap().push((path.clone(), from));
+                let (status, etag, sent) = answer(number, &path);
+                let body = match status {
+                    206 => &file[from..=to],
+                    200 => &file[..],
+                    _ => &[],
+                };
+                let (total, length) = (file.len(), body.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nconnection: close\r\netag: \"{etag}\"\r\ncontent-length: {length}\r\n\
+                     content-range: bytes {from}-{to}/{total}\r\n\r\n",
+                );
+                let _ = stream.write_all(&body[..sent.min(length)]);
+            }
+        });
+        (address, asked)
+    }
+
+    /// `/old` signed again is `/new`; no other address has a new one.
+    fn new_address(url: String) -> NewAddress {
+        let new = url.strip_suffix("/old").map(|server| format!("{server}/new"));
+        Box::pin(std::future::ready(new))
+    }
+
+    fn fetched(url: &str) -> (Arc<Source>, Result<Arc<Vec<u8>>, ReadError>) {
+        let source = Source::pending();
+        fetch_signed(url, &source, 1 << 30, new_address).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let whole = source.whole_when_in(&|| std::time::Instant::now() > until);
+        (source, whole)
+    }
+
+    fn numbered(len: usize) -> Vec<u8> {
+        (0..len).map(|at| (at / 7 + at / 256) as u8).collect()
+    }
+
+    #[test]
+    fn a_broken_connection_goes_on_from_the_last_byte() {
+        let file = numbered(300_000);
+        // It breaks more often than `TRIES`, with bytes in between.
+        let (url, asked) = serve(file.clone(), |_, _| (206, "a", 30_000));
+        assert_eq!(*fetched(&url).1.unwrap(), file);
+        let asked: Vec<usize> = asked.lock().unwrap().iter().map(|(_, from)| *from).collect();
+        assert_eq!(asked, (0..10).map(|n| n * 30_000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_server_without_ranges_sends_the_file_again_after_a_break() {
+        let file = numbered(100_000);
+        let (url, asked) = serve(file.clone(), |number, _| {
+            (200, "a", if number == 0 { 40_000 } else { usize::MAX })
+        });
+        assert_eq!(*fetched(&url).1.unwrap(), file);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_index_at_the_end_survives_a_break_too() {
+        let bytes = index_last(4 * dc_voice::sound::STREAM_READ_AHEAD);
+        let (url, _) = serve(bytes.clone(), |_, _| (206, "a", 20_000));
+        let source = Source::pending();
+        source.front_head(&ranged_head(bytes.len()), usize::MAX);
+        let (from, to) = source.front_piece(&bytes[..64]).1.unwrap();
+        let address = Arc::new(Address {
+            now: tokio::sync::Mutex::new((url.clone(), false)),
+            sign_again: new_address,
+        });
+        let attempts = Attempts::new(&address, &source, &url);
+        runtime().unwrap().block_on(end_piece(attempts, from, to));
+        assert!(matches!(source.index(&|| true), Ok(Index::Moov { .. })));
+    }
+
+    #[test]
+    fn pieces_of_another_file_are_not_put_together() {
+        let (url, _) = serve(numbered(100_000), |number, _| {
+            (206, if number == 0 { "a" } else { "b" }, 40_000)
+        });
+        let (source, whole) = fetched(&url);
+        assert!(matches!(whole, Err(ReadError::Failed(_))), "{whole:?}");
+        assert_eq!(source.downloaded_ranges(), vec![(0, 40_000)]);
+    }
+
+    #[test]
+    fn a_connection_that_keeps_breaking_fails_the_video() {
+        let (url, asked) = serve(numbered(1000), |_, _| (206, "a", 0));
+        let (_, whole) = fetched(&url);
+        assert!(matches!(whole, Err(ReadError::Failed(_))), "{whole:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1 + TRIES as usize);
+    }
+
+    #[test]
+    fn an_expired_address_is_replaced_once() {
+        let file = numbered(100_000);
+        let paths = |asked: &Asked| -> Vec<String> {
+            asked.lock().unwrap().iter().map(|(path, _)| path.clone()).collect()
+        };
+        // Expired from the start, and by the time the connection breaks in the middle.
+        for (expired_from, expected) in [(0, &["/old", "/new"][..]), (1, &["/old", "/old", "/new"])] {
+            let (server, asked) = serve(file.clone(), move |number, path| match path {
+                "/old" if number >= expired_from => (403, "", 0),
+                "/old" => (206, "a", 40_000),
+                _ => (206, "a", usize::MAX),
+            });
+            assert_eq!(*fetched(&format!("{server}/old")).1.unwrap(), file);
+            assert_eq!(paths(&asked), expected);
+        }
+
+        // The new address is refused as well.
+        let (server, asked) = serve(file, |_, _| (404, "", 0));
+        let whole = fetched(&format!("{server}/old")).1;
+        assert_eq!(whole, Err(ReadError::Failed("HTTP 404".to_owned())));
+        assert_eq!(paths(&asked), ["/old", "/new"]);
     }
 }

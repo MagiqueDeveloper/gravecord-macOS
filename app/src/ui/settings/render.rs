@@ -72,6 +72,7 @@ fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
     let mut run_font: Font = font(crate::ui::ui_font());
     run_font.weight = FontWeight(weight);
     run_font.features = kerning();
+    run_font.letter_spacing = crate::ui::ui_letter_spacing();
     let run = TextRun {
         len: text.len(),
         font: run_font,
@@ -1149,7 +1150,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(mask_icon("sb_discord", 18., "--white"))
+                            .child(mask_icon("sb_discord", 18., "--control-primary-text-default"))
                             .into_any_element()
                     }),
                 )

@@ -1367,13 +1367,17 @@ impl Root {
         };
         // `container_ybUK7Z` of the panel: 49px with the 16px start padding; the icon, 9px, the name (`H2`, 16px / 24px
         // medium); the toolbar's 8px padding and 8px gaps between its three 32px buttons.
+        let layout = super::theme_layout();
         let header = gpui::div()
-            .h(px(49.))
+            .h(px(super::channel_header_height()))
             .flex_none()
             .pl(px(15.))
-            .pr(px(8.))
-            .border_b_1()
-            .border_color(color("--background-mod-subtle"))
+            .pr(px(self.title_clearance(8., 0.)))
+            .when(layout.is_none(), |header| {
+                header
+                    .border_b_1()
+                    .border_color(color("--background-mod-subtle"))
+            })
             .flex()
             .items_center()
             .child(icon("threads_title", 20., "--channels-default"))
@@ -1492,6 +1496,23 @@ impl Root {
                         })
                     }),
             );
+        if let Some(layout) = layout {
+            let body = gpui::div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(gpui::div().flex_1().min_h(px(0.)).child(rows))
+                .child(composer_bar);
+            return Some(
+                super::theme_side_chat(layout, width, header, body)
+                    .id("thread-side")
+                    .relative()
+                    .when(float, |this| this.occlude().absolute().top_0().right_0())
+                    .child(handle)
+                    .into_any_element(),
+            );
+        }
         // The handle sits outside the panel's clip, over the gap before it.
         let panel = gpui::div()
             .id("thread-side")

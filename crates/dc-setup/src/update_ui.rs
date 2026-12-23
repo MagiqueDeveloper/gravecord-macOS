@@ -6,15 +6,16 @@
 
 use crate::draw::{self, ButtonView, Face, Fonts, Palette, Scale};
 use crate::install;
+use crate::mark;
 use crate::paths::{self, Options};
 use crate::payload;
 use crate::{winsys, wording};
-use image::{AnimationDecoder, codecs::webp::WebPDecoder};
+use dc_release::update_mark::{Mood, Motion};
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -35,106 +36,54 @@ const TIMER_COPIED: usize = 2;
 /// Matches `app/src/ui/update_splash.rs` (`300 x 350` frameless centered card).
 const WIDTH: i32 = 300;
 const HEIGHT: i32 = 350;
-/// Sentinel progress value indicating an indeterminate sliding bar.
+/// Sentinel progress value while the progress is not known.
 const INDETERMINATE: u32 = u32::MAX;
 /// `--account-grey` (`0x282b30`) matching `update_splash.rs`.
 const SPLASH_BG: (u8, u8, u8) = (0x28, 0x2b, 0x30);
 const SPLASH_BORDER: (u8, u8, u8) = (0x3a, 0x3e, 0x45);
 const SPLASH_TRACK: (u8, u8, u8) = (0x3c, 0x40, 0x46);
 const SPLASH_MUTED: (u8, u8, u8) = (0xb5, 0xba, 0xc1);
+const SPLASH_VERSION: (u8, u8, u8) = (0x7d, 0x82, 0x8c);
 
-/// Embedded 200 x 200 @ 60 fps Gravecord soil-gravestone loop shared with `app/src/spinner.rs`.
-const SPINNER_WEBP: &[u8] = include_bytes!("../../../app/assets/branding/gravecord/spinner.webp");
-const SPINNER_FPS: f32 = 60.0;
-const SPINNER_SLOT: i32 = 200;
+/// The mark's size in logical pixels per unit of [`VIEW`]: while the update runs, and above an error.
+const MARK_UNIT: i32 = 12;
+const FAILED_MARK_UNIT: i32 = 6;
+/// Top of the mark's box in both.
+const MARK_TOP: i32 = 58;
+const FAILED_MARK_TOP: i32 = 21;
 
-/// Decoded animation frames pre-composited over [`SPLASH_BG`] as 32-bit top-down BGRX DIBs so
-/// `StretchDIBits` paints any DPI cleanly with zero per-frame allocation.
-struct SpinnerClip {
-    width: u32,
-    height: u32,
-    frames: Vec<Vec<u8>>,
-}
-
-impl SpinnerClip {
-    fn decode() -> Option<Self> {
-        let decoder = WebPDecoder::new(Cursor::new(SPINNER_WEBP)).ok()?;
-        let decoded = decoder.into_frames().collect_frames().ok()?;
-        let first = decoded.first()?;
-        let (width, height) = first.buffer().dimensions();
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let (bg_r, bg_g, bg_b) = (
-            SPLASH_BG.0 as u32,
-            SPLASH_BG.1 as u32,
-            SPLASH_BG.2 as u32,
-        );
-        let mut frames = Vec::with_capacity(decoded.len());
-        for frame in decoded {
-            let (num, den) = frame.delay().numer_denom_ms();
-            let ms = if den == 0 {
-                0.0
-            } else {
-                num as f32 / den as f32
-            };
-            let repeats = ((ms * SPINNER_FPS / 1000.0).round() as usize).max(1);
-            let raw = frame.into_buffer().into_raw();
-            let mut bgrx = Vec::with_capacity(raw.len());
-            for &[r, g, b, a] in raw.as_chunks::<4>().0 {
-                let alpha = a as u32;
-                let inv = 255 - alpha;
-                let out_r = ((r as u32 * alpha + bg_r * inv + 127) / 255) as u8;
-                let out_g = ((g as u32 * alpha + bg_g * inv + 127) / 255) as u8;
-                let out_b = ((b as u32 * alpha + bg_b * inv + 127) / 255) as u8;
-                bgrx.extend_from_slice(&[out_b, out_g, out_r, 0]);
-            }
-            for _ in 1..repeats {
-                frames.push(bgrx.clone());
-            }
-            frames.push(bgrx);
-        }
-        (!frames.is_empty()).then_some(Self {
+/// Copies a frame of the mark to `left`, `top`, pixel for pixel.
+unsafe fn draw_mark(hdc: HDC, frame: &mark::Frame, left: i32, top: i32) {
+    let (width, height) = (frame.width as i32, frame.height as i32);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: `pixels` holds `width * height` 32-bit pixels, as `info` says.
+    unsafe {
+        let _ = StretchDIBits(
+            hdc,
+            left,
+            top,
             width,
             height,
-            frames,
-        })
-    }
-
-    unsafe fn draw(&self, hdc: HDC, frame_index: usize, left: i32, top: i32, size: i32) {
-        let pixels = &self.frames[frame_index % self.frames.len()];
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.width as i32,
-                biHeight: -(self.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            let prev_mode = SetStretchBltMode(hdc, HALFTONE);
-            let _ = SetBrushOrgEx(hdc, 0, 0, None);
-            let _ = StretchDIBits(
-                hdc,
-                left,
-                top,
-                size,
-                size,
-                0,
-                0,
-                self.width as i32,
-                self.height as i32,
-                Some(pixels.as_ptr() as *const c_void),
-                &info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
-            SetStretchBltMode(hdc, STRETCH_BLT_MODE(prev_mode));
-        }
+            0,
+            0,
+            width,
+            height,
+            Some(frame.pixels.as_ptr() as *const c_void),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
     }
 }
 
@@ -151,8 +100,12 @@ struct Shared {
     status: Mutex<String>,
     detail: Mutex<String>,
     version: Mutex<Option<String>>,
+    /// The version installed before.
+    previous: Mutex<Option<String>>,
     failed: Mutex<Option<String>>,
     busy: AtomicBool,
+    /// Everything is in place and the new version is being started.
+    starting: AtomicBool,
     close_hint: AtomicBool,
     exit_code: AtomicU32,
     lock: Mutex<Option<winsys::SetupLock>>,
@@ -165,8 +118,10 @@ impl Default for Shared {
             status: Mutex::new("Installing update\u{2026}".into()),
             detail: Mutex::new("Checking update package\u{2026}".into()),
             version: Mutex::new(None),
+            previous: Mutex::new(None),
             failed: Mutex::new(None),
             busy: AtomicBool::new(true),
+            starting: AtomicBool::new(false),
             close_hint: AtomicBool::new(false),
             exit_code: AtomicU32::new(0),
             lock: Mutex::new(None),
@@ -193,6 +148,29 @@ impl Shared {
             *slot = Some(label);
         }
     }
+
+    fn set_previous(&self, version: Option<&str>) {
+        if let Ok(mut slot) = self.previous.lock() {
+            *slot = version.and_then(wording::version_label);
+        }
+    }
+
+    fn mood(&self) -> Mood {
+        if self.failed.lock().is_ok_and(|failed| failed.is_some()) {
+            return Mood::Failed;
+        }
+        match self.permille.load(Ordering::Relaxed) {
+            INDETERMINATE => Mood::Searching,
+            permille if permille >= 1000 => {
+                if self.busy.load(Ordering::Relaxed) && !self.starting.load(Ordering::Relaxed) {
+                    Mood::Working(1.)
+                } else {
+                    Mood::Done
+                }
+            }
+            permille => Mood::Working(permille as f32 / 1000.),
+        }
+    }
 }
 
 fn post(hwnd: HWND, msg: u32) {
@@ -211,9 +189,12 @@ struct SplashApp {
     dir: PathBuf,
     options: Options,
     shared: Arc<Shared>,
-    spinner: Arc<OnceLock<SpinnerClip>>,
     started: Instant,
-    fixed_frame: Option<usize>,
+    motion: Cell<Motion>,
+    /// Seconds since [`Self::started`] the mark was last drawn at.
+    drawn_at: Cell<f32>,
+    /// A preview shot: the mark as it rests at this time.
+    still: Option<f32>,
     hover: Option<Button>,
     pressed: Option<Button>,
     tracking: bool,
@@ -280,6 +261,11 @@ impl SplashApp {
             *failed = None;
         }
         self.shared.busy.store(true, Ordering::Release);
+        self.shared.starting.store(false, Ordering::Relaxed);
+        // A failure stops the frames; Retry starts them again.
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None);
+        }
         self.shared.close_hint.store(false, Ordering::Relaxed);
         self.shared.exit_code.store(0, Ordering::Relaxed);
         self.hover = None;
@@ -294,7 +280,7 @@ impl SplashApp {
         let hwnd_raw = self.hwnd.0 as isize;
         let exe = self.exe.clone();
         let dir = self.dir.clone();
-        let options = clone_options(&self.options);
+        let options = self.options.clone();
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let hwnd = HWND(hwnd_raw as *mut c_void);
@@ -344,7 +330,7 @@ impl SplashApp {
                 if let Ok(mut slot) = self.shared.lock.lock() {
                     *slot = None;
                 }
-                winsys::launch(&self.dir.join("gravecord.exe"), &self.dir);
+                let _ = winsys::launch(&self.dir.join("gravecord.exe"), &self.dir);
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 }
@@ -411,6 +397,40 @@ impl SplashApp {
         }
     }
 
+    /// Moves the mark on to now and draws it in the middle of the window.
+    unsafe fn paint_mark(&self, hdc: HDC, unit: i32, top: i32, fill: (u8, u8, u8)) {
+        let mood = self.shared.mood();
+        let clock = self
+            .still
+            .unwrap_or_else(|| self.started.elapsed().as_secs_f32());
+        let mut motion = self.motion.get();
+        if self.still.is_some() {
+            motion = motion.settled(mood, clock);
+        } else {
+            motion.step(mood, clock, clock - self.drawn_at.get());
+        }
+        // An update that failed before it made any progress shows a full mark, not an empty one.
+        if mood == Mood::Failed && motion.level() < 0.05 {
+            motion = motion.settled(Mood::Working(1.), clock).settled(mood, clock);
+        }
+        self.motion.set(motion);
+        self.drawn_at.set(clock);
+        let frame = mark::frame(
+            &motion,
+            mood,
+            clock,
+            (unit * self.scale.0) as f32 / 96.,
+            &mark::Colors {
+                window: SPLASH_BG,
+                track: SPLASH_TRACK,
+                fill,
+                eyes: (0xff, 0xff, 0xff),
+            },
+        );
+        let left = (self.px(WIDTH) - frame.width as i32) / 2;
+        unsafe { draw_mark(hdc, &frame, left, self.px(top)) }
+    }
+
     unsafe fn paint_progress(&self, hdc: HDC, colors: &Palette) {
         let permille = self.shared.permille.load(Ordering::Relaxed);
         let status = self
@@ -429,63 +449,19 @@ impl SplashApp {
                 .unwrap_or_default()
         };
         let version = self.shared.version.lock().ok().and_then(|v| v.clone());
+        let previous = self.shared.previous.lock().ok().and_then(|v| v.clone());
 
         unsafe {
-            let slot_size = self.px(SPINNER_SLOT);
-            let slot_left = (self.px(WIDTH) - slot_size) / 2;
-            let slot_top = self.px(14);
-            let elapsed = self.started.elapsed().as_secs_f32();
-            if let Some(clip) = self.spinner.get() {
-                let frame = self
-                    .fixed_frame
-                    .unwrap_or_else(|| (elapsed * SPINNER_FPS) as usize % clip.frames.len());
-                clip.draw(hdc, frame, slot_left, slot_top, slot_size);
-            }
+            self.paint_mark(hdc, MARK_UNIT, MARK_TOP, draw::token("--background-brand"));
 
             draw::text(
                 hdc,
-                self.fonts.strong,
+                self.fonts.heading,
                 colors.white,
-                self.rect(20, 220, WIDTH - 20, 246),
+                self.rect(20, 224, WIDTH - 20, 248),
                 &status,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
-
-            // Progress bar: 180 x 8 centered (matches `app/src/ui/update_splash.rs`).
-            let bar = self.rect(60, 256, 240, 264);
-            let bar_w = bar.right - bar.left;
-            let bar_h = bar.bottom - bar.top;
-            draw::round(hdc, bar, bar_h / 2, colors.track);
-            if permille == INDETERMINATE {
-                let seg_w = (bar_w * 32 / 100).max(bar_h * 2);
-                let cycle_secs = 1.45_f32;
-                let phase = if self.fixed_frame.is_some() {
-                    0.35
-                } else {
-                    (elapsed / cycle_secs).fract()
-                };
-                let travel = (bar_w + seg_w) as f32;
-                let offset = (phase * travel).round() as i32 - seg_w;
-                let left = (bar.left + offset).max(bar.left);
-                let right = (bar.left + offset + seg_w).min(bar.right);
-                if right > left + 1 {
-                    draw::round(hdc, RECT { left, right, ..bar }, bar_h / 2, colors.brand);
-                }
-            } else {
-                let clamped = permille.min(1000) as i32;
-                if clamped > 0 {
-                    let wide = (bar_w * clamped / 1000).max(bar_h);
-                    draw::round(
-                        hdc,
-                        RECT {
-                            right: bar.left + wide,
-                            ..bar
-                        },
-                        bar_h / 2,
-                        colors.brand,
-                    );
-                }
-            }
 
             let sub = if permille != INDETERMINATE {
                 format!("{detail} \u{2022} {}%", permille.min(1000) / 10)
@@ -494,9 +470,9 @@ impl SplashApp {
             };
             draw::text(
                 hdc,
-                self.fonts.caption,
+                self.fonts.detail,
                 colors.muted,
-                self.rect(20, 274, WIDTH - 20, 296),
+                self.rect(20, 249, WIDTH - 20, 271),
                 &sub,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
@@ -505,9 +481,9 @@ impl SplashApp {
                 draw::text(
                     hdc,
                     self.fonts.caption,
-                    draw::rgb((0x7d, 0x82, 0x8c)),
+                    draw::rgb(SPLASH_VERSION),
                     self.rect(20, 318, WIDTH - 20, 338),
-                    &format!("v{ver}"),
+                    &wording::version_line(previous.as_deref(), &ver),
                     DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
@@ -516,15 +492,11 @@ impl SplashApp {
 
     unsafe fn paint_failed(&self, hdc: HDC, colors: &Palette, error: &str) {
         unsafe {
-            let mark = self.rect(128, 36, 172, 80);
-            draw::disc(hdc, mark, colors.danger);
-            draw::text(
+            self.paint_mark(
                 hdc,
-                self.fonts.title,
-                colors.white,
-                mark,
-                "!",
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                FAILED_MARK_UNIT,
+                FAILED_MARK_TOP,
+                draw::token("--status-danger"),
             );
             draw::text(
                 hdc,
@@ -578,25 +550,13 @@ impl SplashApp {
     }
 }
 
-fn clone_options(src: &Options) -> Options {
-    Options {
-        silent: src.silent,
-        uninstall: src.uninstall,
-        dir: src.dir.clone(),
-        no_register: src.no_register,
-        desktop: src.desktop,
-        launch: src.launch,
-        purge_data: src.purge_data,
-        reg_key: src.reg_key.clone(),
-        shortcut_name: src.shortcut_name.clone(),
-        data_dir: src.data_dir.clone(),
-        screenshot: None,
-        screenshot_page: None,
-        screenshot_progress: None,
-        screenshot_dpi: None,
-        screenshot_version: None,
-        screenshot_button: None,
-    }
+fn env_is(name: &str, value: &str) -> bool {
+    std::env::var_os(name).is_some_and(|set| set == value)
+}
+
+/// The app was started minimized: no window is shown for its update.
+fn start_hidden() -> bool {
+    env_is("GRAVECORD_SETUP_SPLASH", "0")
 }
 
 fn run_install_steps(
@@ -613,28 +573,40 @@ fn run_install_steps(
         "Checking update package\u{2026}",
     );
     let payload::Loaded { archive, stub } = payload::load(exe)?;
-    let archive = archive.ok_or_else(|| anyhow::anyhow!("this setup has no payload"))?;
+    let archive = archive
+        .ok_or_else(|| anyhow::anyhow!("this setup has no payload"))?
+        .resolve(dir)?;
     shared.set_version(&archive.version);
 
     let old = install::read_manifest(dir);
+    shared.set_previous(old.as_ref().map(|old| old.version.as_str()));
     let desktop = winsys::desktop_dir().ok();
     let plan = install::Plan::silent(dir.to_path_buf(), old.as_ref(), desktop.as_deref(), options);
     let app_exe = plan.dir.join("gravecord.exe");
 
-    shared.set_stage(
-        hwnd,
-        INDETERMINATE,
-        "Installing update\u{2026}",
-        "Closing gravecord\u{2026}",
-    );
-    anyhow::ensure!(
-        winsys::ask_to_close(&app_exe, Duration::from_secs(10)),
-        "gravecord is still running. Close it and click Retry update."
-    );
+    let close = |permille: u32| {
+        shared.set_stage(
+            hwnd,
+            permille,
+            "Installing update\u{2026}",
+            "Closing gravecord\u{2026}",
+        );
+        anyhow::ensure!(
+            winsys::ask_to_close(&app_exe, Duration::from_secs(10)),
+            "gravecord is still running. Close it and click Retry update."
+        );
+        Ok(())
+    };
+    // Updating from the app's own button leaves its window in use until the files are ready to be swapped in. At a
+    // launch there is only its splash, which goes at once.
+    let app_in_use = env_is("GRAVECORD_SETUP_APP_IN_USE", "1");
+    if !app_in_use {
+        close(INDETERMINATE)?;
+    }
 
     let mut last_pct = u32::MAX;
     let mut last_label = String::new();
-    install::install(&archive, &stub, &plan, &mut |permille, label| {
+    let mut progress = |permille: u32, label: &str| {
         let pct = permille / 10;
         if pct != last_pct || label != last_label {
             last_pct = pct;
@@ -646,8 +618,14 @@ fn run_install_steps(
                 wording::step_words(label),
             );
         }
-    })?;
+    };
+    let prepared = install::prepare(&archive, &stub, &plan, &mut progress)?;
+    if app_in_use {
+        close(890)?;
+    }
+    prepared.finish(&mut progress)?;
 
+    shared.starting.store(true, Ordering::Relaxed);
     shared.set_stage(
         hwnd,
         1000,
@@ -659,8 +637,14 @@ fn run_install_steps(
         *slot = None;
     }
     if options.launch {
-        winsys::launch(&app_exe, &plan.dir);
-        winsys::wait_for_app_start(&app_exe, Duration::from_secs(3));
+        // A hidden update (the app started minimized) has no window to hand over from.
+        let drawn = (!start_hidden())
+            .then(|| winsys::AppDrawn::listen(&plan.dir))
+            .flatten();
+        let app = winsys::launch(&app_exe, &plan.dir);
+        if let (Some(drawn), Some(app)) = (drawn, app) {
+            drawn.wait(&app, Duration::from_secs(15));
+        }
     }
     Ok(())
 }
@@ -829,8 +813,7 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
         Some(chosen) => paths::resolve_from_disk(chosen).map_err(anyhow::Error::msg)?,
         None => default_dir,
     };
-    let start_hidden = std::env::var_os("GRAVECORD_SETUP_SPLASH").is_some_and(|v| v == "0");
-    let start_inactive = std::env::var_os("GRAVECORD_SETUP_INACTIVE").is_some_and(|v| v == "1");
+    let start_inactive = env_is("GRAVECORD_SETUP_INACTIVE", "1");
 
     winsys::com_init();
     let shared = Arc::new(Shared::default());
@@ -849,7 +832,6 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
         *slot = Some(lock);
     }
 
-    let spinner = Arc::new(OnceLock::new());
     let app = Box::new(SplashApp {
         hwnd: HWND::default(),
         scale: Scale(96),
@@ -858,9 +840,10 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
         dir,
         options,
         shared: shared.clone(),
-        spinner: spinner.clone(),
         started: Instant::now(),
-        fixed_frame: None,
+        motion: Cell::default(),
+        drawn_at: Cell::new(0.),
+        still: None,
         hover: None,
         pressed: None,
         tracking: false,
@@ -934,7 +917,7 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
 
-        if !start_hidden {
+        if !start_hidden() {
             let cmd = if start_inactive {
                 SW_SHOWNOACTIVATE
             } else {
@@ -947,16 +930,6 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
             let _ = UpdateWindow(hwnd);
         }
 
-        let spinner_decode = spinner.clone();
-        let decode_hwnd_raw = hwnd.0 as isize;
-        std::thread::spawn(move || {
-            if let Some(clip) = SpinnerClip::decode() {
-                let _ = spinner_decode.set(clip);
-                post(HWND(decode_hwnd_raw as *mut c_void), WM_STATE);
-            }
-        });
-
-        let _ = SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
         app.start_worker();
 
         let mut msg = MSG::default();
@@ -998,10 +971,6 @@ pub fn screenshot(
             *d = "Copying files".into();
         }
     }
-    let spinner = Arc::new(OnceLock::new());
-    if let Some(clip) = SpinnerClip::decode() {
-        let _ = spinner.set(clip);
-    }
     let scale = Scale(dpi.unwrap_or(96) as i32);
     let app = SplashApp {
         hwnd: HWND::default(),
@@ -1014,9 +983,10 @@ pub fn screenshot(
             .unwrap_or_default(),
         options: Options::default(),
         shared,
-        spinner,
         started: Instant::now(),
-        fixed_frame: Some(72),
+        motion: Cell::default(),
+        drawn_at: Cell::new(0.),
+        still: Some(1.),
         hover: None,
         pressed: None,
         tracking: false,
@@ -1065,17 +1035,30 @@ pub fn screenshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{SPLASH_BG, SpinnerClip};
+    use dc_release::update_mark::VIEW;
+
+    use super::*;
 
     #[test]
-    fn spinner_clip_decodes_full_60fps_loop_over_splash_bg() {
-        let clip = SpinnerClip::decode().expect("embedded spinner.webp decodes");
-        assert_eq!(clip.width, 200);
-        assert_eq!(clip.height, 200);
-        assert_eq!(clip.frames.len(), 144);
-        assert_eq!(clip.frames[0].len(), 200 * 200 * 4);
-        // Top-left transparent corner is composited cleanly onto SPLASH_BG in BGRX order.
-        assert_eq!(&clip.frames[0][0..4], &[SPLASH_BG.2, SPLASH_BG.1, SPLASH_BG.0, 0]);
-        assert_ne!(clip.frames[0], clip.frames[72]);
+    fn the_mark_follows_the_install_and_ends_done_or_failed() {
+        let shared = Shared::default();
+        assert_eq!(shared.mood(), Mood::Searching);
+        shared.permille.store(250, Ordering::Relaxed);
+        assert_eq!(shared.mood(), Mood::Working(0.25));
+        // The last step reports 1000 before the new version is being started.
+        shared.permille.store(1000, Ordering::Relaxed);
+        assert_eq!(shared.mood(), Mood::Working(1.));
+        shared.starting.store(true, Ordering::Relaxed);
+        assert_eq!(shared.mood(), Mood::Done);
+        *shared.failed.lock().unwrap() = Some("no".to_owned());
+        assert_eq!(shared.mood(), Mood::Failed);
+    }
+
+    #[test]
+    fn the_mark_fits_above_the_text_in_both_states() {
+        let bottom = |top: i32, unit: i32| top as f32 + VIEW[3] * unit as f32;
+        assert!(bottom(MARK_TOP, MARK_UNIT) <= 224.);
+        assert!(bottom(FAILED_MARK_TOP, FAILED_MARK_UNIT) <= 94.);
+        assert!(VIEW[2] * (MARK_UNIT as f32) < WIDTH as f32);
     }
 }

@@ -253,6 +253,15 @@ pub(super) fn voice_chat_layout(container_width: f32, chat_open: bool) -> (f32, 
     }
 }
 
+/// The call's panel under a floating-panel theme (`.callContainer_hbKzX7`, `.callContainer_DwQMm_`).
+pub(super) fn call_panel(layout: dc_themes::ThemeLayout, body: AnyElement) -> gpui::Div {
+    super::theme_panel("panel-frame-call", layout, body)
+        .size_full()
+        .when(!super::has_theme_panel_labels(), |panel| {
+            panel.overflow_hidden()
+        })
+}
+
 /// The four checkboxes of the More Options menu; all on until the person changes them.
 pub(super) fn call_setting(key: &str) -> bool {
     storage::get(key)
@@ -505,6 +514,11 @@ pub(super) struct State {
     pub popout_on_top: bool,
     /// The call the view was last built for (guild, channel), for what a tile looks up by its stream's key.
     pub shown_call: (Id, Id),
+    /// The grid of the call this account is in, and that of one it looks at from outside (both can be on screen while
+    /// the call is popped out).
+    pub(super) grids: [Grid; 2],
+    /// The people whose camera's tile the grid has scrolled out of view.
+    pub(super) offscreen_cameras: HashSet<Id>,
     /// The red button of the tray shows Stop Watching, not Disconnect (`D` of `eT` in module 105225: it changes
     /// once the button has shrunk).
     pub end_shows_stream: std::cell::Cell<bool>,
@@ -537,6 +551,13 @@ pub(super) struct State {
     pub(super) background: super::call_background::State,
 }
 
+/// The call whose grid was drawn last (guild, channel), and how far it is scrolled.
+#[derive(Default)]
+pub(super) struct Grid {
+    pub(super) call: Option<(Id, Id)>,
+    pub(super) scroll: gpui::ScrollHandle,
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -566,6 +587,8 @@ impl Default for State {
             end_shows_stream: std::cell::Cell::new(false),
             controls_bottom: std::cell::Cell::new(0.),
             shown_call: (0, 0),
+            grids: Default::default(),
+            offscreen_cameras: HashSet::new(),
             opener: std::cell::Cell::new(None),
             bar_press: std::cell::Cell::new(None),
             tile_menu: None,
@@ -672,7 +695,8 @@ fn quality_pill_sized(text: String, size: BadgeSize) -> gpui::Div {
 pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
     let size = BadgeSize::Large;
     let (font, line) = size.text();
-    let quality_pill = |text: String| quality_pill_sized(text, size).rounded_l(px(16.));
+    let quality_pill =
+        |text: String| quality_pill_sized(text, size).rounded_l(px(crate::ui::theme_radius(16.)));
     let pill = |text: String, fill: &'static str| {
         div()
             .h(px(16.))
@@ -690,14 +714,16 @@ pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
         dc_intl::t("dI3q4h").to_uppercase(),
         "--badge-critical-background",
     )
-    .rounded_r(px(16.));
+    .rounded_r(px(crate::ui::theme_radius(16.)));
     div()
         .flex()
         .flex_none()
         .items_center()
         .child(match quality {
             Some(text) => div().flex().child(quality_pill(text)).child(live),
-            None => div().flex().child(live.rounded_l(px(16.))),
+            None => div()
+                .flex()
+                .child(live.rounded_l(px(crate::ui::theme_radius(16.)))),
         })
         .into_any_element()
 }
@@ -724,7 +750,7 @@ fn viewer_pile(viewers: &[Option<std::sync::Arc<gpui::Image>>]) -> AnyElement {
                         div()
                             .ml(px(-4.))
                             .size(px(25.))
-                            .rounded(px(15.))
+                            .rounded(px(crate::ui::theme_radius(15.)))
                             .bg(mid("--primary-600"))
                             .flex()
                             .items_center()
@@ -818,11 +844,22 @@ pub(super) fn grid_layout(count: usize, width: f32, height: f32) -> GridLayout {
     }
 }
 
-/// The rows of `layout` that reach into a grid `height` high, and one more in case the view is a few pixels taller.
-fn grid_rows_in_view(layout: GridLayout, height: f32) -> usize {
-    let pitch = layout.tile_height + TILE_GAP;
-    let reaching = ((height - layout.pad_top) / pitch).ceil().max(0.) as usize;
-    (reaching + 1).min(layout.rows)
+/// From the top of one row of the grid's list to the next (`rowHeight` of module 511205).
+fn grid_row_pitch(layout: GridLayout) -> f32 {
+    layout.tile_height.floor() + TILE_GAP
+}
+
+/// The height the grid scrolls over: its rows and the list's paddings.
+fn grid_content_height(layout: GridLayout) -> f32 {
+    layout.pad_top + layout.rows as f32 * grid_row_pitch(layout) + layout.pad_bottom
+}
+
+/// The rows of `layout` that reach into a grid `height` high, scrolled down by `scrolled` (module 962125 builds these
+/// and no others).
+fn grid_rows_in_view(layout: GridLayout, height: f32, scrolled: f32) -> std::ops::Range<usize> {
+    let row_at = |y: f32| (y - layout.pad_top).max(0.) / grid_row_pitch(layout);
+    let end = (row_at(scrolled + height).ceil() as usize).min(layout.rows);
+    (row_at(scrolled).floor() as usize).min(end)..end
 }
 
 /// What a tile shows behind its name.
@@ -1385,6 +1422,7 @@ impl Root {
         !self.vv.idle.idle(now)
     }
 
+    /// The user with this id; one the stores do not know yet has only its id.
     pub(super) fn user_of(&self, id: Id) -> User {
         self.stores
             .users
@@ -1396,7 +1434,10 @@ impl Root {
                     .clone()
                     .filter(|user| user.id == id)
             })
-            .unwrap_or_default()
+            .unwrap_or_else(|| User {
+                id,
+                ..Default::default()
+            })
     }
 
     /// `useAvatarColor` (module 654107): the avatar's dominant colour, computed off the UI thread once the avatar has
@@ -1961,8 +2002,11 @@ impl Root {
             (0., 0.)
         } else {
             (
-                self.combined_sidebar_width(),
-                32. + super::rail_inset(false),
+                // Past a floating-panel theme's gaps, all but the one after the page.
+                self.combined_sidebar_width() + self.theme_layout_inset()
+                    - super::theme_layout().map_or(0., |layout| layout.gap),
+                self.chat_title_gap().unwrap_or_else(super::top_bar_height)
+                    + super::rail_inset(false),
             )
         }
     }
@@ -2102,6 +2146,7 @@ impl Root {
         } else {
             self.disconnected_view(guild, channel, width, height, cx)
         };
+        let layout = super::theme_layout();
         let mut view = div()
             .parity("voice-view")
             .id("voice-view")
@@ -2109,8 +2154,10 @@ impl Root {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .overflow_hidden()
-            .bg(mid("--background-base-lowest"))
+            .when(layout.is_none(), |view| {
+                view.overflow_hidden()
+                    .bg(mid("--background-base-lowest"))
+            })
             // Module 156652: a press wakes the controls as a move does; the pointer leaving the area makes it idle at once.
             .capture_any_mouse_down(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                 this.voice_view_moved(cx);
@@ -2133,7 +2180,10 @@ impl Root {
                     .left_0()
                     .bottom_0()
                     .right(px(chat_room))
-                    .child(body),
+                    .child(match layout {
+                        Some(layout) => call_panel(layout, body).into_any_element(),
+                        None => body,
+                    }),
             );
         if chat {
             view = view.child(self.voice_chat_panel(guild, channel, chat_width, cx));
@@ -2161,7 +2211,9 @@ impl Root {
         for person in &everyone {
             let key = super::stream_previews::key_of(guild, channel, person.tile.user);
             match person.tile.kind {
-                TileKind::Stream if !person.tile.connected => self.stream_preview_want(key),
+                TileKind::Stream if !person.tile.connected && !person.ended => {
+                    self.stream_preview_want(key);
+                }
                 TileKind::User if !person.tile.going_live => {
                     self.stream_previews.forget(&key.to_string());
                 }
@@ -2249,6 +2301,9 @@ impl Root {
         if !outside && (focused.is_none() || activity_stage) {
             self.call_cameras.cancel();
         }
+        let grid_before = self.vv.grids[usize::from(outside)].call.take();
+        // The people whose camera is on in a tile of the grid that is scrolled out of view.
+        let mut offscreen = HashSet::new();
         let grid = if activity_stage {
             // Module 12830 (`VoiceChannelAppSurface`): 16:9 embedded app stage over `--black`.
             self.render_voice_channel_app_surface(
@@ -2280,34 +2335,47 @@ impl Root {
             if card {
                 self.request_image(ART_URL.to_owned(), ART_URL.to_owned());
             }
-            // The grid does not scroll: the rows that start below the view are clipped whole, so their tiles are not
-            // built (nor their pictures asked for).
-            let shown = layout.columns * grid_rows_in_view(layout, height);
+            // A list mounted anew, after a focused tile or another channel, starts at its top.
+            let grid = &mut self.vv.grids[usize::from(outside)];
+            grid.call = Some((guild, channel));
+            if grid_before != grid.call {
+                grid.scroll.set_offset(Point::default());
+            }
+            let grid_scroll = grid.scroll.clone();
+            // The rows out of view are not built, nor their pictures asked for.
+            let content_height = grid_content_height(layout);
+            let scrolled = (-f32::from(grid_scroll.offset().y))
+                .min(content_height - height)
+                .max(0.);
+            let in_view = grid_rows_in_view(layout, height, scrolled);
+            let first_row_top = layout.pad_top + in_view.start as f32 * grid_row_pitch(layout);
+            let shown = in_view.start * layout.columns..in_view.end * layout.columns;
             let mut tiles: Vec<AnyElement> = people
                 .iter()
-                .take(shown)
+                .take(shown.end)
+                .skip(shown.start)
                 .map(|person| self.tile(person, layout, false, false, cx))
                 .collect();
             // As in a list that unmounts them, the camera tiles not drawn stop waiting for a picture. A camera that went
             // off also drops an error it reached, drawn or not (module 803301 on RTC_CONNECTION_VIDEO).
             let now = std::time::Instant::now();
-            for person in people.iter().skip(shown) {
-                if person.tile.kind == TileKind::User {
+            for (index, person) in people.iter().enumerate() {
+                if !shown.contains(&index) && person.tile.kind == TileKind::User {
                     let mut ready = self.video_ready.borrow_mut();
                     if video_tiles::shows_video(&person.tile) {
                         ready.unseen(person.user.id);
+                        offscreen.insert(person.tile.user);
                     } else {
                         ready.observe(person.user.id, false, now);
                     }
                 }
             }
-            for inst in channel_activities
-                .iter()
-                .take(shown.saturating_sub(tiles.len()))
-            {
-                tiles.push(self.activity_grid_tile(inst, guild, channel, layout, cx));
+            for (index, inst) in channel_activities.iter().enumerate() {
+                if shown.contains(&(people.len() + index)) {
+                    tiles.push(self.activity_grid_tile(inst, guild, channel, layout, cx));
+                }
             }
-            if card && tiles.len() < shown {
+            if card && shown.contains(&(people.len() + channel_activities.len())) {
                 tiles.push(self.voice_invite_card(layout, cx));
             }
             let mut rows = Vec::new();
@@ -2328,19 +2396,38 @@ impl Root {
                         .into_any_element(),
                 );
             }
+            // Module 511205 draws the rows in a list with the thin scrollbar that fades (`thin_tqapBM fade_tqapBM`).
             div()
                 .absolute()
                 .inset_0()
-                .px(px(8.))
-                .pt(px(layout.pad_top))
-                .pb(px(layout.pad_bottom.max(0.)))
-                .flex()
-                .flex_col()
-                .gap(px(TILE_GAP))
-                .overflow_hidden()
-                .children(rows)
+                .child(
+                    div()
+                        .id("call-grid")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&grid_scroll)
+                        .child(
+                            div().relative().w_full().h(px(content_height)).child(
+                                div()
+                                    .absolute()
+                                    .top(px(first_row_top))
+                                    .left_0()
+                                    .right_0()
+                                    .px(px(8.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(TILE_GAP))
+                                    .children(rows),
+                            ),
+                        ),
+                )
+                .child(super::scrollbar::thin_vertical_fade(grid_scroll))
                 .into_any_element()
         };
+        if !outside {
+            self.vv.offscreen_cameras = offscreen;
+            self.apply_offscreen_cameras();
+        }
         if outside {
             // `disableGradients: !inCall`, and the bottom centre is the join buttons of the caller; tile context menus
             // still mount inside the observing call view (module 175203).
@@ -2490,7 +2577,7 @@ impl Root {
             .w(px(layout.tile_width))
             .h(px(layout.tile_height))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .bg(linear_gradient(
                 135.,
@@ -2543,7 +2630,7 @@ impl Root {
                                 )))
                                 .h(px(btn_h))
                                 .px(px(16.))
-                                .rounded(px(8.))
+                                .rounded(px(crate::ui::theme_radius(8.)))
                                 .bg(rgba(0xffffffff))
                                 .hover(|s| s.bg(rgba(0xe3e5e8ff)))
                                 .cursor_pointer()
@@ -2573,7 +2660,7 @@ impl Root {
             .right(px(72.))
             .h(px(32.))
             .px(px(12.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(mid("--control-critical-primary-background-default"))
             .flex()
             .items_center()
@@ -2621,7 +2708,7 @@ impl Root {
                             .id("voice-show-all")
                             .h(px(40.))
                             .px(px(15.))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .border_1()
                             .border_color(mid("--control-secondary-border-default"))
                             .bg(mid("--control-secondary-background-default"))
@@ -2692,7 +2779,7 @@ impl Root {
                     .h(px(if compact { 30. } else { 32. }))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .bg(mid("--control-overlay-secondary-background-default"))
                     .flex()
                     .items_center()
@@ -2724,7 +2811,7 @@ impl Root {
         let options = div()
             .id(SharedString::from(format!("{tag}-options-{user_id}")))
             .size(px(32.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(mid("--control-overlay-secondary-background-default"))
             .flex()
             .items_center()
@@ -2870,7 +2957,7 @@ impl Root {
                 dc_intl::t("dI3q4h").to_uppercase(),
                 "--badge-critical-background",
             )
-            .rounded_r(px(16.));
+            .rounded_r(px(crate::ui::theme_radius(16.)));
             div()
                 .absolute()
                 .top(px(8.))
@@ -2879,10 +2966,10 @@ impl Root {
                 .items_center()
                 .children(warning.take())
                 .when_some(quality, |this, text| {
-                    this.child(quality_pill(text).rounded_l(px(16.)))
+                    this.child(quality_pill(text).rounded_l(px(crate::ui::theme_radius(16.))))
                 })
                 .child(if stream.label.is_none() {
-                    live.rounded_l(px(16.))
+                    live.rounded_l(px(crate::ui::theme_radius(16.)))
                 } else {
                     live
                 })
@@ -2908,7 +2995,7 @@ impl Root {
                     .left(px(8.))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(crate::ui::theme_radius(6.)))
                     .border_1()
                     .border_color(rgba(0xffffff1f))
                     .bg(rgba(0x000000b8))
@@ -2934,7 +3021,9 @@ impl Root {
             .flex_none()
             .w(px(layout.tile_width))
             .h(px(layout.tile_height))
-            .when(!no_border, |this| this.rounded(px(8.)))
+            .when(!no_border, |this| {
+                this.rounded(px(crate::ui::theme_radius(8.)))
+            })
             .overflow_hidden()
             .bg(background)
             .when_some(theme_gradient, |this, gradient| this.bg(gradient))
@@ -2974,6 +3063,7 @@ impl Root {
                     this.stream_zoom_wheel(event.position.x, event.position.y, delta_y, cx);
                     cx.stop_propagation();
                 }))
+                .touch_drag()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
@@ -3208,13 +3298,13 @@ impl Root {
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .border_2()
                             .border_color(ring)
                             .child(
                                 div()
                                     .size_full()
-                                    .rounded(px(6.))
+                                    .rounded(px(crate::ui::theme_radius(6.)))
                                     .border_2()
                                     .border_color(mid("--background-base-lower")),
                             ),
@@ -3536,7 +3626,7 @@ impl Root {
             div()
                 .id(id)
                 .h(px(height))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
                 .border_color(mid("--control-secondary-border-default"))
                 .bg(mid("--control-secondary-background-default"))
@@ -3699,7 +3789,7 @@ impl Root {
                     .id("ended-stream-close")
                     .h(px(if small { 32. } else { 40. }))
                     .px(px(if small { 12. } else { 16. }))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(onyx("--control-secondary-border-default"))
                     .bg(onyx("--control-secondary-background-default"))
@@ -3739,7 +3829,7 @@ impl Root {
                     .id(SharedString::from(format!("vstream-watch-{owner}")))
                     .h(px(height))
                     .px(px(if small { 12. } else { 16. }))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(mid("--control-secondary-border-default"))
                     .bg(mid("--control-secondary-background-default"))
@@ -3772,7 +3862,7 @@ impl Root {
                                 "vstream-watch-multiple-{owner}"
                             )))
                             .size(px(height))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .border_1()
                             .border_color(mid("--control-secondary-border-default"))
                             .bg(mid("--control-secondary-background-default"))
@@ -3805,7 +3895,7 @@ impl Root {
                 .id(id)
                 .h(px(40.))
                 .px(px(15.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
                 .border_color(mid("--control-secondary-border-default"))
                 .bg(mid("--control-secondary-background-default"))
@@ -3825,12 +3915,12 @@ impl Root {
             .relative()
             .w(px(layout.tile_width))
             .h(px(layout.tile_height))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .bg(mid("--background-base-lower"))
             .child(
                 img(self.empty_card_background())
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .absolute()
                     .inset_0()
                     .size_full()
@@ -4009,7 +4099,14 @@ impl Root {
             .left_0()
             .right_0()
             .h(px(49.))
-            .px(px(16.))
+            .pl(px(16.))
+            // `.video_hbKzX7.sidebarOpen_hbKzX7 .toolbar_ybUK7Z`: with the chat docked beside the call the title bar's
+            // buttons are over the chat.
+            .pr(px(if self.voice_chat_docked() {
+                16.
+            } else {
+                self.title_clearance(16., 0.)
+            }))
             .flex()
             .items_center()
             // `renderHeader` of module 540462 wraps the header in module 447404: the pointer over it holds the idle
@@ -4267,7 +4364,7 @@ impl Root {
                                     .occlude()
                                     .w(px(240.))
                                     .max_h(px(260.))
-                                    .rounded(px(4.))
+                                    .rounded(px(crate::ui::theme_radius(4.)))
                                     .bg(color("--background-surface-high"))
                                     .flex()
                                     .flex_col()
@@ -4350,7 +4447,7 @@ impl Root {
                 .id(id)
                 .w(px(button_width))
                 .h(px(40.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4398,7 +4495,7 @@ impl Root {
                 .id(id)
                 .w(px(20.))
                 .h(px(40.))
-                .rounded_r(px(8.))
+                .rounded_r(px(crate::ui::theme_radius(8.)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4409,7 +4506,7 @@ impl Root {
             .id("call-mic")
             .w(px(button_width))
             .h(px(40.))
-            .rounded_l(px(8.))
+            .rounded_l(px(crate::ui::theme_radius(8.)))
             .flex()
             .items_center()
             .justify_center()
@@ -4496,7 +4593,9 @@ impl Root {
             .on_hover(lottie_hover(camera_id.clone(), cx))
         };
         let camera_button = if camera_on {
-            camera_button.rounded_l(px(8.)).bg(active_fill)
+            camera_button
+                .rounded_l(px(crate::ui::theme_radius(8.)))
+                .bg(active_fill)
         } else {
             camera_button
         };
@@ -4550,7 +4649,7 @@ impl Root {
                 .gap(px(if narrow { 4. } else { 8. }))
                 .h(px(50.))
                 .p(px(4.))
-                .rounded(px(12.))
+                .rounded(px(crate::ui::theme_radius(12.)))
                 .border_1()
                 .border_color(mid("--border-muted"))
                 .bg(mid("--background-surface-high"))
@@ -4632,7 +4731,7 @@ impl Root {
                                         "--green-300",
                                     )
                                     .on_hover(lottie_hover(screen_id.clone(), cx))
-                                    .rounded_l(px(8.))
+                                    .rounded_l(px(crate::ui::theme_radius(8.)))
                                     .bg(active_fill)
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx)),
@@ -4808,7 +4907,9 @@ impl Root {
                     .w(px(66. * scale))
                     .h(px(50. * scale))
                     .rounded(px(12. * scale))
-                    .when(nub_shown, |this| this.rounded_r(px(0.)))
+                    .when(nub_shown, |this| {
+                        this.rounded_r(px(crate::ui::theme_radius(0.)))
+                    })
                     .opacity(0.2 + 0.8 * t)
                     .bg(mid("--control-critical-primary-background-default"))
                     .hover(|style| style.bg(mid("--control-critical-primary-background-hover")))
@@ -4888,7 +4989,7 @@ impl Root {
                             )
                             .w(px(20.))
                             .h(px(50.))
-                            .rounded_r(px(12.))
+                            .rounded_r(px(crate::ui::theme_radius(12.)))
                             .bg(mid("--control-critical-primary-background-default"))
                             .hover(|style| {
                                 style.bg(mid("--control-critical-primary-background-hover"))
@@ -5187,7 +5288,7 @@ impl Root {
             .occlude()
             .w(px(width))
             .p(px(8.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.24),
@@ -5273,11 +5374,11 @@ impl Root {
             .id(id)
             .h(px(36.))
             .p(px(8.))
-            .rounded(px(2.))
+            .rounded(px(crate::ui::theme_radius(2.)))
             .cursor_pointer()
             .flex()
             .items_center()
-            .hover(move |style| style.bg(hover).rounded(px(4.)))
+            .hover(move |style| style.bg(hover).rounded(px(crate::ui::theme_radius(4.))))
             .on_click(cx.listener(move |this, _, window, cx| {
                 run(this, window, cx);
                 cx.notify();
@@ -5298,7 +5399,7 @@ impl Root {
             .children(checked.map(|on| {
                 div()
                     .size(px(20.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .border_1()
                     .border_color(if on {
                         color("--checkbox-border-selected-default")
@@ -5708,7 +5809,7 @@ impl Root {
                             .mt(px(24.))
                             .h(px(40.))
                             .px(px(16.))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .flex()
                             .items_center()
                             .text_size(px(16.))
@@ -5822,6 +5923,98 @@ impl Root {
             .map(|c| c.name.clone())
             .or_else(|| self.current_channel().map(|channel| channel.name.clone()))
             .unwrap_or_default();
+        // The popped-out window has no theme panels, and a chat over the call stays one surface.
+        let layout = super::theme_layout().filter(|_| {
+            overflow
+                && !self.vv.fullscreen
+                && voice_chat_layout(self.call_column_width(0.), true).0 > 0.
+        });
+        let clearance = if overflow {
+            self.title_clearance(9., 0.)
+        } else {
+            9.
+        };
+        let header = div()
+            .flex_none()
+            .h(px(if layout.is_some() {
+                super::channel_header_height()
+            } else {
+                49.
+            }))
+            .pl(px(15.))
+            .pr(px(clearance))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .when(layout.is_none(), |header| {
+                header
+                    .border_b_1()
+                    .border_color(color("--background-mod-subtle"))
+            })
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--text-strong"))
+            .child(icon("voice_view_chat", 20., "--channels-default"))
+            .child(div().flex_1().child(name))
+            .when(overflow, |header| {
+                header.child(
+                    div()
+                        .id("voice-chat-overflow")
+                        .size(px(32.))
+                        .rounded(px(crate::ui::theme_radius(4.)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(color("--background-mod-subtle")))
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.tip = None;
+                                this.open_context_menu(
+                                    super::context_menu::Target::ChannelChatPanelOverflow(
+                                        channel,
+                                    ),
+                                    event.position(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            },
+                        ))
+                        .child(icon("more_horizontal", 20., "--interactive-icon-default")),
+                )
+            })
+            .child(
+                div()
+                    .id("voice-chat-close")
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.vv.chat_open.remove(&channel);
+                        cx.notify();
+                    }))
+                    .child(icon("close", 16., "--interactive-icon-default")),
+            );
+        if let Some(layout) = layout {
+            let body = div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h(px(0.)).relative().child(rows))
+                .child(composer);
+            // The call ends where the 8px of the resize handle start.
+            return super::theme_side_chat(layout, panel_width - 8., header, body)
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .into_any_element();
+        }
         div()
             .absolute()
             .top_0()
@@ -5831,76 +6024,17 @@ impl Root {
             .flex()
             .flex_col()
             .occlude()
-            .rounded_tl(px(12.))
+            .rounded_tl(px(crate::ui::theme_radius(12.)))
             .border_l_1()
             .border_t_1()
             .border_color(color("--background-mod-subtle"))
             .bg(color("--background-base-lower"))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(49.))
-                    .pl(px(15.))
-                    .pr(px(9.))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .border_b_1()
-                    .border_color(color("--background-mod-subtle"))
-                    .text_size(px(16.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-strong"))
-                    .child(icon("voice_view_chat", 20., "--channels-default"))
-                    .child(div().flex_1().child(name))
-                    .when(overflow, |header| {
-                        header.child(
-                            div()
-                                .id("voice-chat-overflow")
-                                .size(px(32.))
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(color("--background-mod-subtle")))
-                                .on_click(cx.listener(
-                                    move |this, event: &gpui::ClickEvent, _, cx| {
-                                        this.tip = None;
-                                        this.open_context_menu(
-                                            super::context_menu::Target::ChannelChatPanelOverflow(
-                                                channel,
-                                            ),
-                                            event.position(),
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    },
-                                ))
-                                .child(icon("more_horizontal", 20., "--interactive-icon-default")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("voice-chat-close")
-                            .size(px(32.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.vv.chat_open.remove(&channel);
-                                cx.notify();
-                            }))
-                            .child(icon("close", 16., "--interactive-icon-default")),
-                    ),
-            )
+            .child(header)
             .child(div().flex_1().min_h(px(0.)).relative().child(rows))
             .child(composer)
             .into_any_element()
     }
 
-    /// The first row of a voice channel's chat: "Welcome to General!".
     /// Width of the docked voice/stage chat panel for the current layout (fullscreen or windowed).
     pub(super) fn active_voice_chat_width(&self) -> f32 {
         let container_width = if self.vv.fullscreen && self.call.is_some() {
@@ -5932,6 +6066,7 @@ impl Root {
         in_voice || in_stage
     }
 
+    /// The first row of a voice channel's chat: "Welcome to General!".
     pub(super) fn voice_welcome(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let channel = self.current_channel()?;
         let target = channel.id;
@@ -5984,7 +6119,7 @@ impl Root {
                                         .id("voice-edit-channel")
                                         .h(px(32.))
                                         .px(px(11.))
-                                        .rounded(px(8.))
+                                        .rounded(px(crate::ui::theme_radius(8.)))
                                         .bg(rgba(0x97979f1f))
                                         .hover(|style| style.bg(color("--background-mod-normal")))
                                         .flex()
@@ -6189,7 +6324,7 @@ impl Root {
                 .id(SharedString::from(format!("stream-share-hd-{streamer_id}")))
                 .h(px(32.))
                 .px(px(10.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .bg(rgba(0xffffffff))
                 .hover(|s| s.opacity(0.92))
                 .when(idle, |d| d.opacity(0.))
@@ -6483,19 +6618,37 @@ mod tests {
     fn the_grid_builds_the_rows_that_reach_into_the_view() {
         let (width, height) = (1225., 868.);
         let layout = grid_layout(300, width, height);
-        let built = grid_rows_in_view(layout, height);
-        let top = |row: usize| layout.pad_top + row as f32 * (layout.tile_height + TILE_GAP);
-        for row in 0..layout.rows {
-            assert!(top(row) >= height || row < built, "row {row} is in view");
+        let content = grid_content_height(layout);
+        let top = |row: usize| layout.pad_top + row as f32 * grid_row_pitch(layout);
+        for scrolled in [0., 63., 64., 500., 1234.5, content - height] {
+            let built = grid_rows_in_view(layout, height, scrolled);
+            for row in 0..layout.rows {
+                let in_view = top(row + 1) > scrolled && top(row) < scrolled + height;
+                assert_eq!(built.contains(&row), in_view, "row {row} at {scrolled}");
+            }
+            assert!(built.len() * layout.columns < 60, "{built:?} of {layout:?}");
         }
-        assert!(
-            built * layout.columns < 60,
-            "{built} rows of {}",
-            layout.columns
+        assert_eq!(
+            grid_rows_in_view(layout, height, content - height).end,
+            layout.rows,
+            "the last row is reached"
         );
-        // A grid that fits builds every row.
-        let fits = grid_layout(9, width, height);
-        assert_eq!(grid_rows_in_view(fits, height), fits.rows);
+    }
+
+    /// Up to 25 tiles are made small enough to fit; more keep their size and the grid scrolls.
+    #[test]
+    fn the_grid_scrolls_from_26_tiles_on() {
+        for (width, height) in [(1225., 868.), (905., 688.), (640., 400.)] {
+            for count in 1..=25 {
+                let layout = grid_layout(count, width, height);
+                assert!(
+                    grid_content_height(layout) <= height + 0.01,
+                    "{count} tiles"
+                );
+                assert_eq!(grid_rows_in_view(layout, height, 0.), 0..layout.rows);
+            }
+            assert!(grid_content_height(grid_layout(60, width, height)) > height);
+        }
     }
 
     #[test]

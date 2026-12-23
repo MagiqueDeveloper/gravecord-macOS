@@ -19,6 +19,48 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+/// The priority classes of the WebView2 browser process this process started and of what that one started.
+fn view_classes() -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut views = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: walks a snapshot and reads classes through handles opened and closed here.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).expect("snapshot");
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let name = String::from_utf16_lossy(&entry.szExeFile);
+            if name.trim_end_matches('\0') == "msedgewebview2.exe" {
+                views.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        let browser = views.iter().find(|view| view.1 == std::process::id());
+        let browser = browser.expect("a browser process").0;
+        views
+            .iter()
+            .filter(|view| view.0 == browser || view.1 == browser)
+            .filter_map(|view| {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, view.0).ok()?;
+                let class = GetPriorityClass(handle);
+                let _ = CloseHandle(handle);
+                Some(class)
+            })
+            .collect()
+    }
+}
+
 /// A desktop Chromium user agent for the captcha page.
 const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 
@@ -451,4 +493,33 @@ fn the_challenge_opens_in_a_surface_grown_to_hold_it() {
     note("challenge shown");
     std::mem::forget(host);
     std::process::exit(0);
+}
+
+/// An app in the background runs at the idle class, and the processes of a view made then start with it.
+#[test]
+#[ignore = "needs WebView2; run on the hidden desktop"]
+fn a_view_made_in_the_background_does_not_stay_at_idle_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    };
+    let dir = std::env::temp_dir().join(format!("gravecord-webhost-idle-{}", std::process::id()));
+    let owner = Owner::new();
+    // SAFETY: sets this test process's own class.
+    unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) }.unwrap();
+    let place = dc_webhost::Area::logical((0., 0., 300., 200.), 1.);
+    let host = WebHost::new(&owner, dir.clone(), dc_webhost::Placement::whole(place)).unwrap();
+    let ready = wait_for(&host, Duration::from_secs(30), |event| {
+        *event == HostEvent::Ready
+    });
+    // SAFETY: as above.
+    unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) }.unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let classes = view_classes();
+    note(&format!("classes {classes:x?}"));
+    drop(host);
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(ready.is_some());
+    assert!(classes.len() > 1);
+    assert!(!classes.contains(&IDLE_PRIORITY_CLASS.0), "{classes:x?}");
 }

@@ -179,6 +179,11 @@ impl Render for PiPWindow {
             self.player.seek(0.0);
             self.player.play(self.volume, self.muted);
         }
+        if super::passcode_lock::locked() {
+            self.player.pause();
+            PIP_PLAYING.set(false);
+            return super::passcode_lock::cover();
+        }
         let playing = tick.playing || (tick.ended && loop_enabled());
         PIP_PLAYING.set(playing);
         let muted = self.muted;

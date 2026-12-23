@@ -232,7 +232,7 @@ pub(crate) fn is_all_black_bgra(bgra: &[u8], width: u32, height: u32) -> bool {
         .all(|px| (px[0] | px[1] | px[2]) == 0)
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: read-only DWM attribute query into an initialized local.
     unsafe {

@@ -465,7 +465,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("LhlgY9"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(gid) = selected {
@@ -516,7 +516,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("B44MTm"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_guild_settings_modal = None;

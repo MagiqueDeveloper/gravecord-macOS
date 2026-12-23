@@ -55,10 +55,8 @@ impl Root {
             return false;
         };
         self.stores
-            .guilds
-            .iter()
-            .find(|guild| guild.channels.iter().any(|known| known.id == channel.id))
-            .is_some_and(|guild| permissions::can_in_channel(guild, channel, me, permission))
+            .guild_channel(channel.id)
+            .is_some_and(|(guild, _)| permissions::can_in_channel(guild, channel, me, permission))
     }
 
     /// Servers to invite this person to, in rail order: inviting allowed (or a vanity code), not the one in view.
@@ -191,7 +189,7 @@ impl Root {
             .child(self.anchor_probe(format!("profile-menu-{id}")))
             .h(px(if caret { 36. } else { 34. }))
             .px(px(8.))
-            .rounded(px(2.))
+            .rounded(px(crate::ui::theme_radius(2.)))
             .cursor_pointer()
             .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
                 if *inside
@@ -219,7 +217,7 @@ impl Root {
                     } else {
                         color("--interactive-background-hover")
                     })
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
             })
             // `label_M3qk4j`: one line, cut with an ellipsis.
             .child(div().flex_1().min_w(px(0.)).truncate().child(label))
@@ -420,7 +418,7 @@ impl Root {
                             .min_h(px(34.))
                             .px(px(8.))
                             .py(px(6.))
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .cursor_pointer()
                             .hover(|style| style.bg(color("--interactive-background-hover")))
                             .flex()
@@ -598,7 +596,7 @@ impl Root {
                         .min_w(px(super::menu::FLEXIBLE_MIN_WIDTH))
                         .max_w(px(super::menu::FLEXIBLE_MAX_WIDTH))
                         .p(px(8.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .border_1()
                         .border_color(color(super::settings::client_theme::menu_border()))
                         .bg(color("--background-surface-higher"))

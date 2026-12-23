@@ -183,7 +183,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("GURBQl"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_quests(cx);
@@ -857,7 +857,7 @@ impl Root {
                                             .justify_center()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.quests.access_suspended_modal = false;
                                                 this.open_settings(cx);

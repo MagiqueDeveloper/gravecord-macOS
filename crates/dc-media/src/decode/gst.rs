@@ -122,9 +122,7 @@ impl GstDecoder {
                 }
             });
         }
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| unavailable("did not start"))?;
+        crate::gst_state::play(&pipeline).map_err(|_| unavailable("did not start"))?;
         let decoder = Self {
             pipeline,
             source,

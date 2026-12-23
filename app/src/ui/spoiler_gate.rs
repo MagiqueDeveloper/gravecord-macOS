@@ -172,7 +172,7 @@ impl Root {
         lines: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.topic_inline(topic, text, (size, weight, line), false, cx)
+        self.topic_inline(topic, text, (size, weight, line), None, cx)
             .line_clamp(lines, std::rc::Rc::new(std::cell::Cell::new(false)))
             .into_any_element()
     }
@@ -186,7 +186,7 @@ impl Root {
         text: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.topic_inline(topic, text, (16., 400., 20.), true, cx)
+        self.topic_inline(topic, text, (16., 400., 20.), Some(channel), cx)
             .selectable(
                 (channel, u32::MAX),
                 self.selection.clone(),
@@ -195,18 +195,20 @@ impl Root {
             .into_any_element()
     }
 
+    /// `full` is the channel of a topic drawn whole, whose spoilers open on a click; a shortened one opens the dialog.
     fn topic_inline(
         &self,
         topic: &str,
         text: gpui::Hsla,
         (size, weight, line): (f32, f32, f32),
-        full: bool,
+        full: Option<Id>,
         cx: &mut Context<Self>,
     ) -> crate::inline::Inline {
         let blocks = parsed_topic(topic);
         let mut pieces: Vec<crate::inline::Piece> = Vec::new();
         let mut links = Vec::new();
-        for block in blocks.iter() {
+        let mut covered = Vec::new();
+        for (at, block) in blocks.iter().enumerate() {
             let spans = super::block_spans(block).to_vec();
             if !pieces.is_empty()
                 && let Some(first) = pieces.iter().find(|piece| piece.image.is_none())
@@ -214,7 +216,7 @@ impl Root {
                 // `parseTruncatedTopic` keeps a topic on its lines; a paragraph break reads as a space. `parseTopic`
                 // keeps the break.
                 let mut gap = first.clone();
-                gap.text = if full {
+                gap.text = if full.is_some() {
                     "
 "
                 } else {
@@ -229,13 +231,14 @@ impl Root {
                 gap.gradient = None;
                 pieces.push(gap);
                 links.push(None);
+                covered.push(None);
             }
             links.extend(super::link_runs(&spans));
-            pieces.extend(
-                spans
-                    .iter()
-                    .map(|span| self.piece(span, text, size, weight, line)),
-            );
+            let key = (full.unwrap_or_default(), crate::inline::TOPIC_BLOCK + at as u32);
+            let (more, more_covered) =
+                self.spoiler_pieces(&spans, key, text, (size, weight, line));
+            pieces.extend(more);
+            covered.extend(more_covered.into_iter().filter(|_| full.is_some()));
         }
         let root = cx.weak_entity();
         // 565265 `g`: a press on a link, a mention or an emoji does not open the topic dialog.
@@ -253,6 +256,10 @@ impl Root {
             .on_piece_click(move |piece, _, cx| {
             if own_press.get(piece).copied().unwrap_or(false) {
                 TOPIC_PIECE_PRESSED.set(true);
+            }
+            if let Some(spoiler) = covered.get(piece).copied().flatten() {
+                let _ = root.update(cx, |this, cx| this.reveal_spoiler(spoiler, cx));
+                return;
             }
             if let Some(Some((url, label))) = links.get(piece).cloned() {
                 let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
@@ -394,7 +401,7 @@ impl Root {
                                     topic,
                                     color("--text-muted").into(),
                                     (16., 500., 20.),
-                                    false,
+                                    None,
                                     cx,
                                 )
                                 .line_clamp(3, cut_for_inline),
@@ -518,18 +525,12 @@ mod tests {
             user_limit: 0,
             bitrate: 64_000,
             video_quality_mode: 1,
-            rtc_region: None,
+            extras: dc_state::Extras::default(),
             topic: None,
             rate_limit_per_user: 0,
             flags,
             nsfw: false,
             default_auto_archive_duration: None,
-            available_tags: Vec::new(),
-            default_sort_order: None,
-            default_forum_layout: 0,
-            default_reaction_emoji: None,
-            linked_lobby_application_id: None,
-            member_list_id: None,
             application_id: None,
         }
     }
@@ -556,5 +557,62 @@ mod tests {
         assert_eq!(state["users"]["10"]["channels"]["2"], true);
         assert_eq!(read_state(&state), pairs);
         assert!(read_state(&json!({"users": {"10": {"channels": {"5": false}}}})).is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod topic_tests {
+    use super::super::Root;
+    use crate::inline::TOPIC_BLOCK;
+    use gpui::{Modifiers, point, px, size};
+    use serde_json::json;
+
+    /// A spoiler in the Channel Topic dialog opens on a click; the text around it opens nothing.
+    #[test]
+    fn a_click_opens_a_spoiler_in_the_topic_dialog() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                cx.simulate_resize(size(px(1280.), px(720.)));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "me"},
+                            "guilds": [{
+                                "id": "10", "owner_id": "1",
+                                "properties": {"name": "Room"},
+                                "roles": [{"id": "10", "permissions": "1024"}],
+                                "channels": [
+                                    {"id": "20", "type": 0, "name": "general", "topic": "plain words\n||a secret||"},
+                                ],
+                            }],
+                            "private_channels": [],
+                        }),
+                    );
+                    root.ready = true;
+                    root.open_channel_topic(20, cx);
+                });
+                cx.run_until_parked();
+                let topic = root.read_with(cx, |root, _| {
+                    root.selection.borrow().drawn_bounds((20, u32::MAX)).expect("the topic is drawn")
+                });
+                let opened = |root: &Root| {
+                    root.revealed.iter().any(|(id, block, _)| *id == 20 && *block >= TOPIC_BLOCK)
+                };
+                for (line, open) in [(0., false), (1., true)] {
+                    let at = point(topic.left() + px(6.), topic.top() + px(10. + 20. * line));
+                    cx.simulate_click(at, Modifiers::none());
+                    cx.run_until_parked();
+                    root.read_with(cx, |root, _| assert_eq!(opened(root), open, "line {line}"));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

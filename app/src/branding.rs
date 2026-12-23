@@ -1,7 +1,11 @@
 //! User-selected application artwork. This preference is local to the active profile.
 use crate::storage;
 use gpui::{Image, ImageFormat};
-use std::{path::Path, sync::Arc};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// User-facing product name. The fork's release identity, update repository and asset names stay
 /// `gravecord-macOS` in `crates/dc-release` and `updater`.
@@ -12,19 +16,29 @@ pub enum IconSet {
     #[default]
     Gravecord,
     Original,
+    /// The user's own picture on the Home button; everywhere else the Gravecord artwork.
+    Custom,
 }
 impl IconSet {
     pub fn from_name(name: Option<&str>) -> Self {
-        if name == Some("original") {
-            Self::Original
-        } else {
-            Self::Gravecord
+        match name {
+            Some("original") => Self::Original,
+            Some("custom") => Self::Custom,
+            _ => Self::Gravecord,
+        }
+    }
+    /// The set whose files this one uses.
+    fn artwork(self) -> Self {
+        match self {
+            Self::Custom => Self::Gravecord,
+            set => set,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::Gravecord => "gravecord",
             Self::Original => "original",
+            Self::Custom => "custom",
         }
     }
 }
@@ -41,17 +55,103 @@ pub fn select(set: IconSet) {
 }
 pub fn home_path() -> &'static str {
     match selected() {
-        IconSet::Gravecord => "branding/gravecord/ui/rail_home.svg",
+        IconSet::Gravecord | IconSet::Custom => "branding/gravecord/ui/rail_home.svg",
         IconSet::Original => "icons/home.svg",
     }
 }
 pub fn preview(set: IconSet) -> Arc<Image> {
     let bytes: &'static [u8] = match set {
-        IconSet::Gravecord => include_bytes!("../assets/branding/gravecord/app/gravecord_32.png"),
+        IconSet::Gravecord | IconSet::Custom => {
+            include_bytes!("../assets/branding/gravecord/app/gravecord_32.png")
+        }
         IconSet::Original => include_bytes!("../assets/branding/original/app/app_32.png"),
     };
     Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
 }
+/// The longest side of the kept copy of a custom picture; the Home button draws it 40px wide.
+const CUSTOM_SIDE: u32 = 256;
+
+thread_local! {
+    /// The kept copy, once it was looked for.
+    static CUSTOM: RefCell<Option<Option<Arc<Image>>>> = const { RefCell::new(None) };
+}
+
+fn custom_path() -> Option<PathBuf> {
+    storage::data_dir().map(|dir| dir.join("custom_icon.png"))
+}
+
+/// The kept copy of the custom picture; `None` when there is none or it cannot be read.
+pub fn custom_picture() -> Option<Arc<Image>> {
+    CUSTOM.with_borrow_mut(|kept| {
+        kept.get_or_insert_with(|| read_picture(&custom_path()?))
+            .clone()
+    })
+}
+
+/// The picture on the Home button in place of its glyph (`home_path`).
+pub fn home_picture() -> Option<Arc<Image>> {
+    (selected() == IconSet::Custom)
+        .then(custom_picture)
+        .flatten()
+}
+
+/// Keeps a copy of the picture at `source` as the custom one. Decodes: off the UI thread, with `custom_kept` after.
+pub fn keep_custom(source: &Path) -> bool {
+    custom_path().is_some_and(|path| keep_picture(source, &path).is_some())
+}
+
+/// A new custom picture was kept: it is read again and worn.
+pub fn custom_kept() {
+    CUSTOM.with_borrow_mut(|kept| *kept = None);
+    select(IconSet::Custom);
+}
+
+fn read_picture(path: &Path) -> Option<Arc<Image>> {
+    let bytes = std::fs::read(path).ok()?;
+    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+}
+
+/// Writes the square middle of the picture at `source`, no larger than `CUSTOM_SIDE`, to `path`.
+fn keep_picture(source: &Path, path: &Path) -> Option<()> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::open(source)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        picture.apply_orientation(orientation);
+    }
+    let side = picture.width().min(picture.height());
+    let mut square = picture.crop_imm(
+        (picture.width() - side) / 2,
+        (picture.height() - side) / 2,
+        side,
+        side,
+    );
+    if side > CUSTOM_SIDE {
+        square = square.resize_exact(
+            CUSTOM_SIDE,
+            CUSTOM_SIDE,
+            image::imageops::FilterType::Lanczos3,
+        );
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    square
+        .into_rgba8()
+        .write_to(&mut png, image::ImageFormat::Png)
+        .ok()?;
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    // The old picture stays whole until the new one is.
+    let part = path.with_extension("part");
+    std::fs::write(&part, png.into_inner()).ok()?;
+    std::fs::rename(&part, path).ok()
+}
+
 pub fn login_logo() -> Arc<Image> {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
@@ -111,7 +211,7 @@ fn ico_frame(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
 pub fn app_pixels(set: IconSet, size: u32) -> Option<Vec<u8>> {
     let root = crate::find_assets()?;
     let file = match set {
-        IconSet::Gravecord => "gravecord/app/gravecord.ico",
+        IconSet::Gravecord | IconSet::Custom => "gravecord/app/gravecord.ico",
         IconSet::Original => "original/app/app.ico",
     };
     decode_icon(&root.join("branding").join(file), size)
@@ -196,7 +296,7 @@ fn tray_path(
         .unwrap_or((80, "@5x"));
     let path = root.join(format!(
         "branding/{}/systemtray/win32/{}{}.png",
-        set.name(),
+        set.artwork().name(),
         icon.file(),
         suffix
     ));
@@ -279,7 +379,7 @@ mod tests {
     fn unset_or_unknown_icon_choice_defaults_to_gravecord() {
         assert_eq!(IconSet::from_name(None), IconSet::Gravecord);
         assert_eq!(IconSet::from_name(Some("future")), IconSet::Gravecord);
-        for set in [IconSet::Gravecord, IconSet::Original] {
+        for set in [IconSet::Gravecord, IconSet::Original, IconSet::Custom] {
             assert_eq!(IconSet::from_name(Some(set.name())), set);
         }
     }
@@ -307,5 +407,52 @@ mod tests {
             badge_at(&root, IconSet::Original, 0)
         );
         assert!(ico_frame(&[0, 0, 1, 0, 255, 255], 16).is_none());
+    }
+
+    #[test]
+    fn a_custom_picture_is_kept_small_and_square_and_a_bad_file_falls_back() {
+        let dir = std::env::temp_dir().join(format!("gravecord-branding-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, kept) = (dir.join("picture.png"), dir.join("kept/custom_icon.png"));
+        // Red with a blue band on both ends: the middle square is all red.
+        image::RgbaImage::from_fn(900, 600, |x, _| {
+            image::Rgba(if (150..750).contains(&x) {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            })
+        })
+        .save(&source)
+        .unwrap();
+        assert!(read_picture(&kept).is_none(), "nothing is kept yet");
+        keep_picture(&source, &kept).unwrap();
+        assert!(read_picture(&kept).is_some());
+        let copy = image::open(&kept).unwrap().into_rgba8();
+        assert_eq!(copy.dimensions(), (CUSTOM_SIDE, CUSTOM_SIDE));
+        assert!(copy.pixels().all(|pixel| pixel.0 == [255, 0, 0, 255]));
+
+        // A file that is no picture leaves the kept one alone.
+        std::fs::write(&source, b"not a picture").unwrap();
+        assert!(keep_picture(&source, &kept).is_none());
+        assert!(read_picture(&kept).is_some());
+
+        // A small picture is not enlarged.
+        image::RgbaImage::new(20, 10).save(&source).unwrap();
+        keep_picture(&source, &kept).unwrap();
+        assert_eq!(image::image_dimensions(&kept).unwrap(), (10, 10));
+
+        std::fs::write(&kept, b"broken").unwrap();
+        assert!(read_picture(&kept).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_custom_picture_changes_the_home_button_alone() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for icon in [crate::tray::Icon::Default, crate::tray::Icon::Unread] {
+            let tray = tray_at(&root, IconSet::Custom, icon, 32);
+            assert!(tray.is_some());
+            assert_eq!(tray, tray_at(&root, IconSet::Gravecord, icon, 32));
+        }
     }
 }

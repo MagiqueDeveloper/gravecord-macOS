@@ -1443,7 +1443,8 @@ impl Root {
             .left_0()
             .right(px(16.))
             .h(px(49.))
-            .px(px(16.))
+            .pl(px(16.))
+            .pr(px(self.title_clearance(16., 16.)))
             .backdrop_blur(px(11.5))
             .when(show_border, |this| {
                 this.border_b_1().border_color(color("--border-strong"))

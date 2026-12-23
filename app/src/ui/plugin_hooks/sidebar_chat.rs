@@ -93,14 +93,28 @@ pub(in crate::ui) struct SidebarPopout {
     root: WeakEntity<Root>,
     channel_id: Id,
     focus: gpui::FocusHandle,
+    /// The window's title, a channel's or a person's name, is away while the app is locked.
+    title_hidden: bool,
 }
 
 impl Render for SidebarPopout {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(entity) = self.root.upgrade() else {
             return div().into_any_element();
         };
         let channel_id = self.channel_id;
+        let locked = super::passcode_lock::locked();
+        if self.title_hidden != locked {
+            self.title_hidden = locked;
+            if locked {
+                window.set_window_title("gravecord");
+            } else {
+                window.set_window_title(&entity.read(cx).channel_label(channel_id));
+            }
+        }
+        if locked {
+            return super::passcode_lock::cover();
+        }
         super::super::image_cache::start(cx);
         let body = entity.update(cx, |root, cx| {
             let body = root.sidebar_chat_view_body(channel_id, true, cx);
@@ -363,6 +377,7 @@ impl Root {
                             root: view,
                             channel_id,
                             focus,
+                            title_hidden: false,
                         }
                     })
                 },

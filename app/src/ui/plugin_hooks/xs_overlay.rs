@@ -58,7 +58,7 @@ fn read_in(state: &State) -> Option<Settings> {
 }
 
 pub(in crate::ui) fn config() -> Option<Settings> {
-    if crate::plugins::bypassed() {
+    if crate::plugins::bypassed() || super::passcode_lock::locked() {
         return None;
     }
     crate::plugins::with(read_in)

@@ -443,6 +443,7 @@ impl Root {
             .justify_center()
             .gap(px(4.))
             .cursor_pointer()
+            .letter_spacing(px(0.))
             .text_size(px(14.))
             .line_height(px(18.))
             .font_weight(FontWeight(500.))

@@ -470,38 +470,48 @@ impl Root {
     ) -> AnyElement {
         self.mr_load();
         let ids = self.mr_ids();
-        let sidebar = self
-            .message_requests
-            .sidebar
-            .filter(|id| self.channel == Some(*id))
-            .filter(|id| self.stores.is_message_request(*id) || self.stores.is_spam_request(*id));
+        let sidebar = self.message_requests_panel();
         let body = if ids.is_empty() {
             self.mr_empty()
         } else {
             self.mr_list(&ids, cx)
         };
         // `p.A` hands `tb` the width of the content area.
-        let page_width = f32::from(window.viewport_size().width) - self.combined_sidebar_width();
+        let page_width = self.page_width_for(f32::from(window.viewport_size().width));
         let stored = self.message_requests.width.or_else(|| {
             crate::storage::get("messageRequestSidebarWidth")
                 .and_then(|value| value.as_f64())
                 .map(|width| width as f32)
         });
         let (width, floating) = panel_layout(page_width, stored);
-        let page = div().flex_1().min_w(px(0.)).h_full().relative().pt(px(1.)).child(
-            div()
+        let page = if let Some(layout) = super::theme_layout() {
+            // midnight's `.container_nMe-a6 > .container_ybUK7Z` and `.container_nMe-a6 > .content_z_gUBg`.
+            let header = self.mr_header(cx);
+            let body = div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
                 .relative()
-                .size_full()
-                .flex()
-                .flex_col()
-                .bg(color("--background-base-lower"))
-                .child(self.mr_header(cx))
-                .child(div().flex_1().min_h(px(0.)).w_full().relative().child(body)),
-        )
-        // `.chat_z_gUBg.container_nMe-a6` (dda4d7): the 1px top border over the page's own background.
-        .child(super::settings::client_theme::frame_border_overlay(
-            super::settings::client_theme::BorderOver::ChatOnLower,
-        ));
+                .child(body)
+                .into_any_element();
+            self.theme_page_panels(layout, header, body, cx)
+        } else {
+            div().flex_1().min_w(px(0.)).h_full().relative().pt(px(1.)).child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(color("--background-base-lower"))
+                    .child(self.mr_header(cx))
+                    .child(div().flex_1().min_h(px(0.)).w_full().relative().child(body)),
+            )
+            // `.chat_z_gUBg.container_nMe-a6` (dda4d7): the 1px top border over the page's own background.
+            .child(super::settings::client_theme::frame_border_overlay(
+                super::settings::client_theme::BorderOver::ChatOnLower,
+            ))
+            .into_any_element()
+        };
         let panel = sidebar.map(|id| self.mr_sidebar(id, messages, width, floating, cx));
         div()
             .relative()
@@ -520,6 +530,18 @@ impl Root {
                 }
             })
             .into_any_element()
+    }
+
+    /// The request whose chat is open beside the list.
+    fn message_requests_panel(&self) -> Option<Id> {
+        self.message_requests
+            .sidebar
+            .filter(|id| self.channel == Some(*id))
+            .filter(|id| self.stores.is_message_request(*id) || self.stores.is_spam_request(*id))
+    }
+
+    pub(super) fn message_requests_panel_open(&self) -> bool {
+        self.message_requests_panel().is_some()
     }
 
     /// `resizeHandle_FrbQJp`: dragging left widens the panel up to the page's width less 650.
@@ -552,7 +574,7 @@ impl Root {
         let Some((start_x, start_width)) = self.message_requests.resize_from else {
             return;
         };
-        let page_width = f32::from(window.viewport_size().width) - self.combined_sidebar_width();
+        let page_width = self.page_width_for(f32::from(window.viewport_size().width));
         let wanted = start_width + start_x - f32::from(event.position.x);
         let (width, _) = panel_layout(page_width, Some(wanted));
         self.message_requests.width = Some(width);
@@ -610,14 +632,18 @@ impl Root {
         div()
             .parity_below("chat-header", 1.)
             .flex_none()
-            .h(px(49.))
-            .border_b_1()
-            .border_color(color("--background-mod-subtle"))
+            .h(px(super::channel_header_height()))
+            // A floating-panel theme's header is a panel with a border of its own.
+            .when(super::theme_layout().is_none(), |header| {
+                header
+                    .border_b_1()
+                    .border_color(color("--background-mod-subtle"))
+                    .bg(color("--background-base-lower"))
+            })
             .pl(px(22.))
             .pr(px(8.))
             .flex()
             .items_center()
-            .bg(color("--background-base-lower"))
             .child(icon("message_requests_envelope", 20., "--channels-default"))
             .child(
                 div()
@@ -1126,7 +1152,7 @@ impl Root {
                 .and_then(|value| value.as_f64())
                 .map(|width| width as f32)
         });
-        panel_layout(viewport_width - self.combined_sidebar_width(), stored).0
+        panel_layout(self.page_width_for(viewport_width), stored).0
     }
 
     /// The opened request (`tf` / `B` of 793706): module 812771's frame (`container_FrbQJp`, drawn as the channel
@@ -1174,14 +1200,16 @@ impl Root {
                         style.text_color(color("--interactive-text-default"))
                     }),
             );
+        let layout = super::theme_layout();
         let header = div()
             .parity_below("message-request-panel-header", 1.)
-            .h(px(49.))
+            .h(px(super::channel_header_height()))
             .flex_none()
             .pl(px(16.))
-            .pr(px(8.))
-            .border_b_1()
-            .border_color(color("--border-subtle"))
+            .pr(px(self.title_clearance(8., 0.)))
+            .when(layout.is_none(), |header| {
+                header.border_b_1().border_color(color("--border-subtle"))
+            })
             .flex()
             .items_center()
             .when_some(user.clone(), |this, user| {
@@ -1271,6 +1299,63 @@ impl Root {
                     .on_click(cx.listener(|this, _, _, cx| this.mr_close_panel(cx))),
                 ),
             );
+        let banner = spam.then(|| {
+            // `hamBanner_aVwxbe`: 10px 16px on `--background-mod-normal`, text and a 12px-in button.
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .w_full()
+                .px(px(16.))
+                .py(px(10.))
+                .bg(color("--background-mod-normal"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-default"))
+                        .child("Was this message spam? Let us know and help improve Discord\u{2019}s spam filtering."),
+                )
+                .child(
+                    div().ml(px(12.)).flex_none().child(
+                        small_button(
+                            "mr-not-spam",
+                            "Mark as Not Spam",
+                            Tone::Secondary,
+                            !busy,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // `markAsNotSpam` (module 190857), asking first (693864).
+                            this.mark_not_spam(channel, cx)
+                        })),
+                    ),
+                )
+                .into_any_element()
+        });
+        let messages = div()
+            .parity("message-request-panel-messages")
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .child(messages)
+            .children(self.new_messages_bar(cx))
+            .into_any_element();
+        let composer = self.composer_bar(cx).into_any_element();
+        let content = banner.into_iter().chain([messages, composer]);
+        if let Some(layout) = layout {
+            let body = div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .children(content);
+            return super::theme_side_chat(layout, width, header, body)
+                .parity("message-request-panel")
+                .when(floating, |panel| panel.occlude())
+                .into_any_element();
+        }
         div()
             .parity("message-request-panel")
             .id("mr-sidebar")
@@ -1301,52 +1386,7 @@ impl Root {
                 }])
             })
             .child(header)
-            .when(spam, |this| {
-                // `hamBanner_aVwxbe`: 10px 16px on `--background-mod-normal`, text and a 12px-in button.
-                this.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .px(px(16.))
-                        .py(px(10.))
-                        .bg(color("--background-mod-normal"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .text_color(color("--text-default"))
-                                .child("Was this message spam? Let us know and help improve Discord\u{2019}s spam filtering."),
-                        )
-                        .child(
-                            div().ml(px(12.)).flex_none().child(
-                                small_button(
-                                    "mr-not-spam",
-                                    "Mark as Not Spam",
-                                    Tone::Secondary,
-                                    !busy,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    // `markAsNotSpam` (module 190857), asking first (693864).
-                                    this.mark_not_spam(channel, cx)
-                                })),
-                            ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .parity("message-request-panel-messages")
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(messages)
-                    .children(self.new_messages_bar(cx)),
-            )
-            .child(self.composer_bar(cx).into_any_element())
+            .children(content)
             .into_any_element()
     }
 }

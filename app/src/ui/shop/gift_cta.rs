@@ -296,7 +296,7 @@ impl Root {
                                         .justify_center()
                                         .text_size(px(13.))
                                         .font_weight(FontWeight(500.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(cta)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.close_shop_gift_cta();

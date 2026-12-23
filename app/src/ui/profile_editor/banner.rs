@@ -322,7 +322,7 @@ impl Root {
                 div()
                     .id(gpui::SharedString::from(format!("{id}-face")))
                     .size_full()
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--control-overlay-secondary-border-default"))
                     .bg(color("--control-overlay-secondary-background-default"))
@@ -368,7 +368,7 @@ impl Root {
             .occlude()
             .w(px(width))
             .p(px(8.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .border_color(color(crate::ui::settings::client_theme::menu_border()))
             .bg(color("--background-surface-higher"))
@@ -410,7 +410,7 @@ impl Root {
             .p(px(8.))
             .flex()
             .items_center()
-            .rounded(px(2.))
+            .rounded(px(crate::ui::theme_radius(2.)))
             .cursor_pointer()
             .text_size(px(14.))
             .line_height(px(18.))
@@ -420,8 +420,8 @@ impl Root {
             } else {
                 "--text-strong"
             }))
-            .hover(move |style| style.bg(color(hover_bg)).rounded(px(4.)))
-            .active(move |style| style.bg(color(active_bg)).rounded(px(4.)))
+            .hover(move |style| style.bg(color(hover_bg)).rounded(px(crate::ui::theme_radius(4.))))
+            .active(move |style| style.bg(color(active_bg)).rounded(px(crate::ui::theme_radius(4.))))
             .child(div().flex_1().min_w(px(0.)).truncate().child(label))
             .on_click(cx.listener(on_click));
         self.menu_stop(row, id, color(hover_bg), cx)
@@ -522,7 +522,7 @@ impl Root {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded_t(px(16.))
+                    .rounded_t(px(crate::ui::theme_radius(16.)))
                     .bg(color("--opacity-black-40"))
                     .when(!opened, |s| {
                         s.opacity(0.).group_hover(group, |s| s.opacity(1.))

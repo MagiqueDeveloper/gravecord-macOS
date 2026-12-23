@@ -170,11 +170,28 @@ impl Profile {
         }
     }
 
+    /// What storage.json keeps: the en-US label in every interface language. The choices are read at start, before the
+    /// interface language is set, so a translated label did not read back and the profile fell to Custom.
+    pub fn stored_name(self) -> &'static str {
+        match self {
+            Profile::VoiceIsolation => "Voice Isolation",
+            Profile::Studio => "Studio",
+            Profile::Custom => "Custom",
+        }
+    }
+
+    /// The profile storage.json holds now.
+    pub fn stored() -> Self {
+        storage::get(PROFILE_STORED)
+            .and_then(|value| value.as_str().map(Profile::from_label))
+            .unwrap_or(Profile::Custom)
+    }
+
     /// `null` (nothing stored) is Custom, as `getActiveInputProfile() ?? CUSTOM` reads it.
     pub fn from_label(label: &str) -> Self {
         Profile::ALL
             .into_iter()
-            .find(|profile| profile.label() == label)
+            .find(|profile| profile.stored_name() == label || profile.label() == label)
             .unwrap_or(Profile::Custom)
     }
 }
@@ -356,7 +373,7 @@ impl Stored {
     /// What `save` writes: every choice under its storage.json key.
     fn values(&self) -> [(&'static str, serde_json::Value); 12] {
         [
-            (PROFILE_STORED, json!(self.profile.label())),
+            (PROFILE_STORED, json!(self.profile.stored_name())),
             (PUSH_TO_TALK_STORED, json!(self.push_to_talk)),
             (THRESHOLD_STORED, json!(self.threshold)),
             (AUTO_THRESHOLD_STORED, json!(self.auto_threshold)),
@@ -660,7 +677,8 @@ pub(super) fn shortcut_text(shortcut: &[[u32; 3]]) -> String {
 
 /// gpui's key name for a key that went down, as the Windows code the official recorder stores. gpui names a few
 /// keys differently, and turns shift with a symbol key into the shifted symbol; those are taken back to the key
-/// that makes them on a US layout.
+/// that makes them on a US layout. On Linux a key goes by its xkb name, and the usual layouts name F13 to F23 (extra
+/// mouse buttons, macro pads) after what laptops use them for.
 pub(super) fn windows_code(key: &str) -> Option<u32> {
     let name = match key {
         "escape" => "esc",
@@ -670,6 +688,27 @@ pub(super) fn windows_code(key: &str) -> Option<u32> {
         "capslock" | "caps_lock" => "caps lock",
         "numlock" | "num_lock" => "numpad clear",
         "menu" => "right meta",
+        "print" => "print screen",
+        "pause" => "break",
+        "scroll_lock" => "scroll lock",
+        "add" => "numpad +",
+        "subtract" => "numpad -",
+        "multiply" => "numpad *",
+        "divide" => "numpad /",
+        "decimal" | "separator" => "numpad .",
+        "xf86tools" => "f13",
+        "xf86launch5" => "f14",
+        "xf86launch6" => "f15",
+        "xf86launch7" => "f16",
+        "xf86launch8" => "f17",
+        "xf86launch9" => "f18",
+        "xf86audiomicmute" => "f20",
+        "xf86touchpadtoggle" => "f21",
+        "xf86touchpadon" => "f22",
+        "xf86touchpadoff" => "f23",
+        "xf86audioprev" => "rewind",
+        "xf86audioplay" => "play",
+        "xf86audionext" => "fast forward",
         "!" => "1",
         "@" => "2",
         "#" => "3",
@@ -1239,6 +1278,7 @@ fn small_button(text: &'static str, background: Rgba, border: Rgba, foreground: 
         .flex()
         .items_center()
         .justify_center()
+        .letter_spacing(px(0.))
         .text_size(px(14.))
         .line_height(px(18.))
         .font_weight(FontWeight(500.))
@@ -3751,6 +3791,19 @@ mod tests {
         assert_eq!(windows_code("pageup"), Some(33));
         assert_eq!(windows_code("!"), Some(49));
         assert_eq!(windows_code("`"), Some(192));
+        for (name, code) in [
+            ("xf86tools", 124),
+            ("xf86launch9", 129),
+            ("f19", 130),
+            ("xf86touchpadoff", 134),
+            ("add", 107),
+            ("decimal", 110),
+            ("print", 44),
+            ("pause", 19),
+            ("scroll_lock", 145),
+        ] {
+            assert_eq!(windows_code(name), Some(code), "{name}");
+        }
         assert_eq!(
             modifier_codes(&Modifiers {
                 control: true,
@@ -3822,6 +3875,37 @@ mod tests {
             assert_eq!(Profile::from_label(profile.label()), profile);
         }
         assert_eq!(Profile::from_label("something else"), Profile::Custom);
+    }
+
+    /// A profile picked in another interface language is saved so that the next start, which reads it before the
+    /// language is set, gets it back. The language is the whole process's, so the check runs in one of its own.
+    #[test]
+    fn a_profile_picked_in_another_language_is_there_at_the_next_start() {
+        const CHILD: &str = "GRAVECORD_TEST_PROFILE_LANGUAGE";
+        const NAME: &str = "a_profile_picked_in_another_language_is_there_at_the_next_start";
+        if std::env::var_os(CHILD).is_none() {
+            let path = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{path}::{NAME}")])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let key = dc_intl::keys_of("Voice Isolation").next().unwrap();
+        dc_intl::install("lt", &[&format!("{{\"{key}\":[\"Balso izoliavimas\"]}}")]).unwrap();
+        dc_intl::set_locale("lt");
+        assert_eq!(Profile::VoiceIsolation.label(), "Balso izoliavimas");
+        let stored = Stored {
+            profile: Profile::VoiceIsolation,
+            ..Stored::default()
+        };
+        let saved = std::collections::HashMap::from(stored.values());
+        dc_intl::set_locale(dc_intl::DEFAULT_LOCALE);
+        let read = Stored::read(|key| saved.get(key).cloned());
+        assert_eq!(read.profile, Profile::VoiceIsolation);
     }
 
     /// Hiding the push to talk mouse button is off on a first start, survives a save and a load, and only a lone

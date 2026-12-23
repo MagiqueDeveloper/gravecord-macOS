@@ -508,7 +508,7 @@ impl Root {
             .h(px(40.))
             .min_w(px(100.))
             .px(px(15.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .border_color(color("--control-overlay-primary-border-default"))
             .bg(color("--control-overlay-primary-background-default"))
@@ -545,7 +545,7 @@ impl Root {
             .m(px(32.))
             .max_w(px(500.))
             .p(px(32.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .child(
                 div()
                     .flex()
@@ -587,7 +587,7 @@ impl Root {
                     .m(px(24.))
                     .relative()
                     .overflow_hidden()
-                    .rounded(px(16.))
+                    .rounded(px(crate::ui::theme_radius(16.)))
                     .bg(color("--bg-animated-gradient-background-not-black"))
                     .flex()
                     .flex_col()
@@ -642,7 +642,7 @@ impl Root {
                 .parity("onboarding-flow")
                 .w(px((vw * 0.9).min(800.)))
                 .h(px((vh * 0.9).min(640.)))
-                .rounded(px(12.))
+                .rounded(px(crate::ui::theme_radius(12.)))
                 .bg(color("--modal-background"))
                 .overflow_hidden()
                 .child(content)
@@ -673,7 +673,7 @@ impl Root {
             .bg(color("--background-base-lower"))
             // `main_kgfy3D`, with `fullBorderWithGradient_kgfy3D` without a splash.
             .when(!has_splash, |main| {
-                main.rounded(px(16.))
+                main.rounded(px(crate::ui::theme_radius(16.)))
                     .bg(color("--bg-animated-gradient-background-not-black"))
             })
             .child(onboarding_backdrop(splash))
@@ -778,7 +778,7 @@ impl Root {
             .justify_between()
             .h(px(640.))
             .px(px(24.))
-            .rounded(px(12.))
+            .rounded(px(crate::ui::theme_radius(12.)))
             .child(
                 div()
                     .h_full()
@@ -787,11 +787,11 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .gap(px(12.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .child(div().children(icon.map(|icon| {
                         img(icon)
                             .size(px(side as f32))
-                            .rounded(px(42.))
+                            .rounded(px(crate::ui::theme_radius(42.)))
                             .into_any_element()
                     })))
                     .child(
@@ -958,7 +958,7 @@ impl Root {
             .justify_between()
             .gap(px(12.))
             .p(px(20.))
-            .rounded_b(px(12.))
+            .rounded_b(px(crate::ui::theme_radius(12.)))
             .bg(color("--background-base-lower"))
             .child(div().flex().items_center().gap(px(16.)).children(back))
             .child(
@@ -1079,7 +1079,7 @@ impl Root {
                     .items_center()
                     .justify_between()
                     .p(px(20.))
-                    .rounded_b(px(12.))
+                    .rounded_b(px(crate::ui::theme_radius(12.)))
                     .bg(color("--background-base-lower"))
                     .child(
                         div()
@@ -1185,7 +1185,7 @@ impl Root {
                         .self_center()
                         .size(px(4.))
                         .mx(px(8.))
-                        .rounded(px(4.))
+                        .rounded(px(crate::ui::theme_radius(4.)))
                         .bg(color("--border-subtle")),
                 )
                 .child(
@@ -1314,15 +1314,7 @@ impl Root {
                         .flex_1()
                         .min_w(px(0.))
                         .pl(px(8.))
-                        .child(crate::inline::inline(
-                            super::first_spans(text)
-                                .iter()
-                                .map(|span| {
-                                    self.piece(span, super::hsla("--text-default"), 14., 400., 14.)
-                                })
-                                .collect(),
-                            px(18.),
-                        )),
+                        .child(self.rule_text(guild.id, at, text, (14., 400., 14.), px(18.), cx)),
                 )
                 // The `IntersectionObserver` on the last row (threshold 0, the box as its root): any part of it in the
                 // scroller's view counts as read.
@@ -1380,7 +1372,7 @@ impl Root {
                 div()
                     .mt(px(32.))
                     .px(px(16.))
-                    .rounded(px(12.))
+                    .rounded(px(crate::ui::theme_radius(12.)))
                     .bg(color("--background-base-lower"))
                     .children(rows),
             );
@@ -1801,7 +1793,7 @@ impl Root {
                         .flex_none()
                         .h(px(32.))
                         .px(px(14.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme_radius(6.)))
                         .bg(color("--control-primary-background-default"))
                         .hover(|s| s.bg(color("--control-primary-background-hover")))
                         .cursor_pointer()
@@ -1810,7 +1802,7 @@ impl Root {
                         .justify_center()
                         .text_size(px(13.))
                         .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child(dc_intl::t("S0W8Z5"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(provider) = provider_for_click.as_deref() {
@@ -1832,7 +1824,7 @@ impl Root {
                 div()
                     .id(gpui::SharedString::from(format!("onboarding-conn-{i}")))
                     .p(px(14.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-surface-high"))
@@ -1851,7 +1843,7 @@ impl Root {
                                 div()
                                     .flex_none()
                                     .size(px(40.))
-                                    .rounded(px(10.))
+                                    .rounded(px(crate::ui::theme_radius(10.)))
                                     .bg(color("--background-base-lowest"))
                                     .border_1()
                                     .border_color(color("--border-subtle"))

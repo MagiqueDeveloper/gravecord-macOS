@@ -95,7 +95,11 @@ pub(crate) struct CachedWishlists {
 
 /// What a run starts from.
 pub(crate) struct Cached {
-    pub(crate) ready: Value,
+    /// The account READY is of.
+    account: u64,
+    settings_proto: Option<String>,
+    /// The stores of a new session with the kept READY dispatched, filled off the UI thread.
+    stores: Box<dc_state::Stores>,
     /// Raw zstd-compressed `start-ready.json.zst` bytes kept to avoid holding a multi-megabyte `Value` DOM in RAM.
     pub(crate) ready_zst: Vec<u8>,
     pub(crate) messages: Option<(u64, Value)>,
@@ -203,8 +207,33 @@ fn read_start_picture(key: &str) -> Option<Vec<u8>> {
 impl Cached {
     /// The account the cache was kept for.
     pub(crate) fn account(&self) -> Option<u64> {
-        self.ready["user"]["id"].as_str()?.parse().ok()
+        Some(self.account)
     }
+}
+
+/// The stores a session starts with, before any event.
+pub(super) fn new_stores() -> dc_state::Stores {
+    let mut stores = dc_state::Stores::default();
+    if !crate::storage::is_capture_run() && !cfg!(test) {
+        stores.spotify.dispatch(
+            "SPOTIFY_SET_PROTOCOL_REGISTERED",
+            &json!({"isRegistered": crate::spotify::protocol_registered()}),
+            0,
+        );
+    }
+    stores.drafts = dc_state::draft::DraftStore::initialize(
+        crate::storage::get(dc_state::draft::PERSIST_KEY).as_ref(),
+        None,
+    );
+    stores.silenced_author = Some(super::plugin_hooks::silence_users::is_silenced);
+    stores
+}
+
+/// New stores with a kept READY dispatched.
+fn filled_stores(ready: &Value) -> Box<dc_state::Stores> {
+    let mut stores = Box::new(new_stores());
+    stores.dispatch("READY", ready);
+    stores
 }
 
 /// Whether this run uses the cache: enabled by default on normal desktop launches unless
@@ -959,19 +988,39 @@ fn read_pictures_within(pictures: &[(String, String)], budget: usize) -> Vec<(St
 }
 
 /// What the last run left for `account`, if this run uses the cache and the files are good and are that account's.
-pub(crate) fn load(account: Option<u64>) -> Option<Cached> {
-    if !enabled() || account.is_none() {
-        return None;
+/// `opens_on` is told the channel of the kept page as soon as it is read, before the larger files.
+pub(crate) fn load(account: Option<u64>, opens_on: impl FnOnce(Option<u64>)) -> Option<Cached> {
+    let mut opens_on = Some(opens_on);
+    let cached = load_telling(account, &mut opens_on);
+    if let Some(opens_on) = opens_on {
+        opens_on(None);
+    }
+    cached
+}
+
+fn load_telling<F: FnOnce(Option<u64>)>(
+    account: Option<u64>,
+    opens_on: &mut Option<F>,
+) -> Option<Cached> {
+    let account = account.filter(|_| enabled())?;
+    let kept = read(MESSAGES_FILE, MAX_MESSAGES_BYTES)
+        .and_then(|value| messages_for(value, Some(account)));
+    if let Some(opens_on) = opens_on.take() {
+        opens_on(kept.as_ref().map(|kept| kept.channel));
     }
     let ready_zst = std::fs::read(file(READY_FILE)?).ok()?;
     let mut wrapped = decode_zstd_json_bytes(&ready_zst, MAX_READY_BYTES + 1024)?;
     let ready = wrapped["ready"].take();
-    if !is_for(&ready, account) {
+    drop(wrapped);
+    if !is_for(&ready, Some(account)) {
         return None;
     }
-    let (messages, pictures, members) = match read(MESSAGES_FILE, MAX_MESSAGES_BYTES)
-        .and_then(|value| messages_for(value, account))
-    {
+    let settings_proto = ready["user_settings_proto"].as_str().map(str::to_owned);
+    let filling = std::time::Instant::now();
+    let stores = filled_stores(&ready);
+    crate::start_trace::took("dur_cache_dispatch", filling);
+    drop(ready);
+    let (messages, pictures, members) = match kept {
         Some(kept) => (
             Some((kept.channel, kept.page)),
             read_pictures(&kept.pictures),
@@ -981,7 +1030,7 @@ pub(crate) fn load(account: Option<u64>) -> Option<Cached> {
     };
     let mut pictures = pictures;
     let member_list = read(MEMBERS_FILE, MAX_MEMBER_LIST_BYTES)
-        .and_then(|value| member_list_for(value, account))
+        .and_then(|value| member_list_for(value, Some(account)))
         .map(|kept| {
             let have: std::collections::HashSet<String> =
                 pictures.iter().map(|(key, _)| key.clone()).collect();
@@ -997,7 +1046,9 @@ pub(crate) fn load(account: Option<u64>) -> Option<Cached> {
         .and_then(|path| load_wishlists_from(&path, MAX_WISHLISTS_BYTES + 1024));
     crate::start_trace::mark("cache_read");
     Some(Cached {
-        ready,
+        account,
+        settings_proto,
+        stores,
         ready_zst,
         messages,
         wishlists,
@@ -1052,14 +1103,9 @@ impl Root {
         }
         let applying = std::time::Instant::now();
         self.add_start_pictures(cached.pictures);
-        let settings_proto = cached.ready["user_settings_proto"]
-            .as_str()
-            .map(str::to_owned);
         self.cached_ready
-            .seed_compressed(cached.ready_zst, settings_proto);
-        let dispatching = std::time::Instant::now();
-        self.stores.dispatch("READY", &cached.ready);
-        crate::start_trace::took("dur_cache_dispatch", dispatching);
+            .seed_compressed(cached.ready_zst, cached.settings_proto);
+        self.stores = *cached.stores;
         // The geo-restricted tiles' icons (module 543897), asked for as a live READY asks for them.
         self.request_geo_restricted_icons();
         for member in &cached.members {
@@ -1441,7 +1487,7 @@ impl Root {
         let heights = self.member_row_heights(Some(list));
         let mut covered = 0.;
         let mut visible = 0usize;
-        for height in heights {
+        for height in heights.iter() {
             if covered >= self.viewport.1 {
                 break;
             }
@@ -1575,6 +1621,83 @@ impl Root {
     /// The server the app opens on, as READY's cache needs to know it.
     pub(super) fn cache_guild(&self) -> Option<String> {
         self.guild.map(|guild| guild.to_string())
+    }
+}
+
+/// What a run of `account` that kept `ready` and one channel's page starts from.
+#[cfg(test)]
+pub(crate) fn kept_by(account: u64, ready: &Value, messages: Option<(u64, Value)>) -> Cached {
+    Cached {
+        account,
+        settings_proto: None,
+        stores: filled_stores(ready),
+        ready_zst: Vec::new(),
+        messages,
+        wishlists: None,
+        pictures: Vec::new(),
+        members: Vec::new(),
+        member_list: None,
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::*;
+    use crate::net::Update;
+
+    /// A main view before any READY, on a stack large enough for it in a debug build.
+    fn with_root(test: impl FnOnce(&mut Root, &mut Context<Root>) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, test);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn ready_of(account: &str) -> Value {
+        json!({
+            "user": {"id": account, "username": "me"},
+            "guilds": [],
+            "private_channels": [
+                {"id": "41", "type": 1, "recipients": [{"id": "4", "username": "a"}]}
+            ],
+        })
+    }
+
+    #[test]
+    fn a_kept_screen_is_not_live_until_the_live_ready() {
+        with_root(|root, cx| {
+            root.apply_cache(kept_by(1, &ready_of("1"), None), cx);
+            assert_eq!(root.stores.current_user.as_ref().map(|me| me.id), Some(1));
+            assert!(root.stores.private_channels.iter().any(|dm| dm.id == 41));
+            assert!(!root.live_ready());
+            root.update(
+                Update::Dispatch {
+                    name: "READY".into(),
+                    data: ready_of("1"),
+                },
+                cx,
+            );
+            assert!(root.live_ready());
+        });
+    }
+
+    /// The gateway was first: the past does not replace what is live.
+    #[test]
+    fn a_cache_that_comes_after_the_live_ready_is_dropped() {
+        with_root(|root, cx| {
+            root.stores.dispatch("READY", &ready_of("2"));
+            root.apply_cache(kept_by(1, &ready_of("1"), None), cx);
+            assert_eq!(root.stores.current_user.as_ref().map(|me| me.id), Some(2));
+            assert!(root.live_ready());
+        });
     }
 }
 
@@ -1727,16 +1850,7 @@ mod tests {
             !is_for(&ready, None),
             "a token without an account starts cold"
         );
-        let cached = Cached {
-            ready,
-            ready_zst: Vec::new(),
-            messages: None,
-            wishlists: None,
-            pictures: Vec::new(),
-            members: Vec::new(),
-            member_list: None,
-        };
-        assert_eq!(cached.account(), Some(1));
+        assert_eq!(kept_by(1, &ready, None).account(), Some(1));
         let page = json!({"version": VERSION, "account": "1", "channel": "100", "page": [{"id": "5"}],
             "pictures": [["avatar:2", "https://cdn.discordapp.com/avatars/2/h.webp?size=80"], ["x", "file:///etc"], [1]],
             "members": [{"guild_id": "10", "user": {"id": "2", "username": "other"}, "roles": ["1"]}]});
@@ -1757,6 +1871,14 @@ mod tests {
             messages_for(unkeyed, Some(1)).is_none(),
             "a page kept before pages named their account is not drawn"
         );
+    }
+
+    /// The page of the open channel is asked for once, also when nothing is kept.
+    #[test]
+    fn the_channel_to_open_on_is_told_once_without_a_cache() {
+        let mut told = Vec::new();
+        assert!(load(None, |channel| told.push(channel)).is_none());
+        assert_eq!(told, [None]);
     }
 
     #[test]

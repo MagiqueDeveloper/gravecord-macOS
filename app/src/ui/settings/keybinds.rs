@@ -1064,6 +1064,19 @@ impl Root {
 
     fn kb_apply(&mut self, action: &str, down: bool, effect: Effect, cx: &mut Context<Self>) {
         tracing::info!("keybind {action} down={down} -> {effect:?}");
+        // Behind PasscodeLock's screen a call keeps its mute, deafen and push to talk; nothing else acts.
+        if crate::plugins::passcode_lock::locked()
+            && !matches!(
+                effect,
+                Effect::ToggleMute
+                    | Effect::ToggleDeafen
+                    | Effect::ToggleVoiceMode
+                    | Effect::Talk(_)
+                    | Effect::PushToMute(_)
+            )
+        {
+            return;
+        }
         match effect {
             Effect::ToggleMute => self.toggle_self_mute(cx),
             Effect::ToggleDeafen => self.toggle_self_deaf(cx),

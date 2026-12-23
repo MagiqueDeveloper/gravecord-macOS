@@ -36,6 +36,8 @@ mod duplication;
 #[cfg(windows)]
 mod enumerate;
 #[cfg(windows)]
+mod exclusive;
+#[cfg(windows)]
 mod gdi;
 #[cfg(target_os = "linux")]
 #[path = "enumerate_linux.rs"]

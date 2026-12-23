@@ -8,8 +8,10 @@
 //! is built from the module and the stylesheet.
 
 use super::modal::{self, Tone};
+use super::plugin_hooks::voice_rejoin::Settings;
 use super::tooltip::{Side, Tip};
 use super::{Root, color};
+use crate::plugins::voice_rejoin::SavedVoiceState;
 use crate::updater::{self, State};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, IntoElement, SharedString, div, ease_in_out,
@@ -22,6 +24,18 @@ use std::time::Duration;
 static CONFIRMING: AtomicBool = AtomicBool::new(false);
 /// Prevents spawning two setup processes if the user clicks "Update Ready!" repeatedly while waiting for handover.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// The call an update ended ([`Root::keep_call_for_update`]).
+const CALL_KEY: &str = "update.call";
+
+fn rejoin_rule() -> Settings {
+    Settings {
+        delay_secs: 0,
+        timeout_secs: 120,
+        prevent_mode: "dms".to_owned(),
+        apply_only_to_dms: false,
+    }
+}
 
 /// What the button reads from the updater's state: its tooltip and whether it is live.
 pub(super) fn presentation(state: &State) -> Option<(&'static str, bool)> {
@@ -102,10 +116,13 @@ impl Root {
         }
     }
 
-    /// `AUTO_UPDATER_QUIT_AND_INSTALL`: verifies and starts the update off the UI thread, then quits.
-    /// On Windows, holds briefly so the installer's splash can open (even while antivirus scans it)
-    /// and send `QuitForSetup` + `WM_CLOSE`.
+    /// `AUTO_UPDATER_QUIT_AND_INSTALL`: verifies and starts the update off the UI thread.
+    /// On Windows, the window stays in use while the setup writes the new files and closes it
+    /// (`QuitForSetup`) when ready to swap. On macOS and Linux, the update helper/AppImage swaps
+    /// after exit, so the app quits immediately.
     fn update_install(&mut self, cx: &mut Context<Self>) {
+        /// The setup has failed when it has not closed the app by now: the button works again.
+        const SETUP_TIME: Duration = Duration::from_secs(30);
         CONFIRMING.store(false, Ordering::Relaxed);
         if INSTALLING.swap(true, Ordering::AcqRel) {
             return;
@@ -116,10 +133,13 @@ impl Root {
             .spawn(async { updater::quit_and_install() });
         cx.spawn(async move |this, cx| match install.await {
             Ok(()) => {
-                if !cfg!(target_os = "macos") {
-                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |this, _| this.keep_call_for_update());
+                if cfg!(any(target_os = "macos", target_os = "linux")) {
+                    cx.update(|cx| cx.quit());
+                    return;
                 }
-                cx.update(|cx| cx.quit());
+                cx.background_executor().timer(SETUP_TIME).await;
+                INSTALLING.store(false, Ordering::Release);
             }
             Err(error) => {
                 INSTALLING.store(false, Ordering::Release);
@@ -128,6 +148,42 @@ impl Root {
                     this.put_app_toast("The update could not be started.".to_owned(), false, cx);
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Notes the call an update is about to end, for the version it starts.
+    fn keep_call_for_update(&self) {
+        let Some(call) = self.call.as_ref().filter(|call| call.connected) else {
+            return;
+        };
+        let saved = SavedVoiceState {
+            guild_id: (call.guild != 0).then_some(call.guild),
+            channel_id: call.channel,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        if let Ok(saved) = serde_json::to_value(saved) {
+            crate::storage::set(CALL_KEY, saved);
+        }
+    }
+
+    /// Joins the call the last update ended, once the first READY of the new version is in. Not in the official client.
+    /// A DM call nobody is in any more is left alone: joining it would ring the other person.
+    pub(super) fn rejoin_call_after_update(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = crate::storage::get(CALL_KEY) else {
+            return;
+        };
+        crate::storage::remove(CALL_KEY);
+        let Ok(saved) = serde_json::from_value::<SavedVoiceState>(saved) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            // The guilds' voice states follow READY.
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |root, cx| {
+                let joined = root.rejoin_saved_call(&saved, true, &rejoin_rule(), cx);
+                tracing::info!(joined, "the call from before the update");
+            });
         })
         .detach();
     }
@@ -146,7 +202,7 @@ impl Root {
                 subtitle: Some(
                     div()
                         .child(SharedString::from(
-                            "Updating Discord while in a voice channel will cause you to leave briefly. You're probably going to update anyway but, you know, just warning you.",
+                            "Updating gravecord while in a voice channel will cause you to leave briefly. You're probably going to update anyway but, you know, just warning you.",
                         ))
                         .into_any_element(),
                 ),

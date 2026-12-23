@@ -1242,6 +1242,16 @@ impl Editor {
         self.placeholder_message = Some(message);
     }
 
+    /// The font the field's text is drawn in. The message boxes, the fields with a formatting preview, take the page's
+    /// letter spacing as the text around them does (Slate's editable is a `div`); an `input` or `textarea` does not.
+    fn text_font(&self) -> Font {
+        let mut font = self.style.resolved_font();
+        if self.markdown {
+            font.letter_spacing = crate::ui::ui_letter_spacing();
+        }
+        font
+    }
+
     pub fn set_ellipsis_placeholder(&mut self, on: bool) {
         self.ellipsis_placeholder = on;
     }
@@ -1254,7 +1264,7 @@ impl Editor {
     /// contents (`hugContents_CJLDJI`, whose hidden sizer holds the text or the placeholder) measures.
     pub fn hugged_width(&self, window: &Window) -> Pixels {
         let (shown, font, color) = if self.buffer.is_empty() {
-            let mut font = self.style.resolved_font();
+            let mut font = self.text_font();
             if self.style.placeholder_italic {
                 font.style = gpui::FontStyle::Italic;
             }
@@ -1266,7 +1276,7 @@ impl Editor {
         } else {
             (
                 SharedString::from(self.buffer.text().replace('\n', " ")),
-                self.style.resolved_font(),
+                self.text_font(),
                 self.style.text.resolve(),
             )
         };
@@ -2067,7 +2077,7 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
     let marked = editor.buffer.marked();
     let voids = editor.atoms();
     let resolved_style;
-    let font = editor.style.resolved_font();
+    let font = editor.text_font();
     let style: &EditorStyle = if font != editor.style.font {
         let mut s = (*editor.style).clone();
         s.font = font;
@@ -2305,7 +2315,7 @@ impl Element for EditorElement {
                         None => editor.placeholder.clone(),
                     };
                     if !hint.is_empty() {
-                        let mut font = editor.style.resolved_font();
+                        let mut font = editor.text_font();
                         if editor.style.placeholder_italic {
                             font.style = gpui::FontStyle::Italic;
                         }
@@ -2487,7 +2497,7 @@ impl Element for EditorElement {
         }
 
         if let Some(placeholder) = placeholder {
-            let mut placeholder_font = style.resolved_font();
+            let mut placeholder_font = self.editor.read(cx).text_font();
             if style.placeholder_italic {
                 placeholder_font.style = gpui::FontStyle::Italic;
             }

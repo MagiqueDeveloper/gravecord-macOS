@@ -477,7 +477,7 @@ impl Root {
                         .justify_center()
                         .text_size(px(14.))
                         .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.accept_invite_modal = None;
                             cx.notify();
@@ -849,7 +849,7 @@ impl Root {
                                         .items_center()
                                         .text_size(px(12.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.accept_invite_modal = None;
                                             this.open_nitro(cx);
@@ -940,7 +940,7 @@ impl Root {
                                             .justify_center()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.send_modal_accept(
                                                     &code_for_post,
@@ -977,7 +977,7 @@ impl Root {
                                     .gap(px(8.))
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if at_limit || is_busy {
                                             return;

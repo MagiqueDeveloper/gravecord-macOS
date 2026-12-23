@@ -397,52 +397,17 @@ impl Root {
         }
         let ShownRx { src, text, .. } =
             STATE.with(|c| c.borrow().shown_rx.get(&message.id).cloned())?;
-        let id = message.id;
-        Some(
-            div()
-                .id(SharedString::from(format!("vc-trans-acc-{id}")))
-                .mt(px(4.))
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(icon("plugin_translate", 14., "--text-muted"))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color("--text-muted"))
-                        .child(text),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(color("--text-muted"))
-                        .child(format!("(translated from {} — ", lang_name(&src))),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("vc-trans-dismiss-{id}")))
-                        .text_size(px(11.))
-                        .text_color(color("--text-link"))
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .child("Dismiss")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            STATE.with(|c| {
-                                c.borrow_mut().shown_rx.remove(&id);
-                            });
-                            this.invalidate_message_row_height(id);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(color("--text-muted"))
-                        .child(")"),
-                )
-                .into_any_element(),
-        )
+        // `.vc-trans-accessory`: `line-height: 1.2rem`, and the note on its own line.
+        let translation = super::translate_plus::Translation {
+            text: &text,
+            language: lang_name(&src),
+            note_below: true,
+            line: 19.2,
+            dismiss: |id| {
+                STATE.with(|c| c.borrow_mut().shown_rx.remove(&id));
+            },
+        };
+        Some(self.translation_under(message.id, &translation, cx))
     }
 
     pub(in crate::ui) fn translate_composer_button(

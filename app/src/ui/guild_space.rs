@@ -461,12 +461,12 @@ impl Root {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(icon("access_circle_plus", 14., "--white"))
+                            .child(icon("access_circle_plus", 14., "--control-primary-text-default"))
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(hub_copy("L8Xfoo", "Add Widget")),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1538,7 +1538,7 @@ impl Root {
                                             .items_center()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(dc_intl::t("1Qm822"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if is_unchanged {

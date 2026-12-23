@@ -430,7 +430,7 @@ impl Root {
                             .items_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(if is_last {
                                 dc_intl::t("4Zpxtl")
                             } else {

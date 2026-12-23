@@ -9,6 +9,11 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, rgb,
 };
 
+/// The hover group of a system message's row, for a theme that shows its time only under the pointer.
+fn system_row_group(id: dc_state::Id) -> SharedString {
+    SharedString::from(format!("system-row-{id}"))
+}
+
 /// The image behind an icon that the official draws as a CSS background (the `n(...)` asset modules), as the cache
 /// key and the address.
 fn icon_image(icon: LineIcon) -> Option<(&'static str, &'static str)> {
@@ -254,11 +259,17 @@ impl Root {
                 .child(
                     div()
                         .relative()
-                        .when(mentioned, |this| {
-                            this.bg(super::message_background(
-                                "--message-mentioned-background-default",
-                            ))
-                            .child(super::message_marker("--icon-feedback-warning", false))
+                        .group(system_row_group(message.id))
+                        .when(mentioned, |this| match super::theme_mention_look() {
+                            Some(look) => this
+                                .rounded_r(px(4.))
+                                .bg(gpui::rgba(look.background))
+                                .children(super::theme_mention_mark(look)),
+                            None => this
+                                .bg(super::message_background(
+                                    "--message-mentioned-background-default",
+                                ))
+                                .child(super::message_marker("--icon-feedback-warning", false)),
                         })
                         .pl(px(72.))
                         .pr(px(24.))
@@ -385,6 +396,7 @@ impl Root {
     /// The text of a line: words that wrap, names that open the profile, then the time (`T.A`'s timestamp) and the
     /// trailing action.
     fn line_text(&self, message: &Message, line: &Line, cx: &mut Context<Self>) -> AnyElement {
+        let times = super::theme_timestamps();
         let mut pieces: Vec<AnyElement> = Vec::new();
         let words = |text: &str, strong: bool| -> Vec<AnyElement> {
             text.split_inclusive(' ')
@@ -511,6 +523,11 @@ impl Root {
                     .ml(px(4.))
                     .text_size(px(12.))
                     .font_weight(FontWeight(500.))
+                    .when_some(times.timestamp_color, |this, tint| this.text_color(gpui::rgba(tint)))
+                    .when(times.timestamps_on_hover, |this| {
+                        this.opacity(0.)
+                            .group_hover(system_row_group(message.id), |style| style.opacity(1.))
+                    })
                     .child(header_time(message.local_time(), chrono::Local::now())),
             )
             .into_any_element()

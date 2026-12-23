@@ -276,6 +276,11 @@ pub fn reading(reader: u32) -> Reading {
     Reading(READER.replace(reader & !ANY_READER))
 }
 
+/// The reader named on this thread now (`reading`); 0 when nobody is.
+pub fn reader() -> u32 {
+    READER.get()
+}
+
 /// Restores the reader that was reading before (`reading`).
 pub struct Reading(u32);
 

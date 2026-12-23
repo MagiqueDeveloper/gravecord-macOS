@@ -344,7 +344,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("3PatSz"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let cancel_selected = this
@@ -486,7 +486,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("rzVN6j"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_subscription_pause();

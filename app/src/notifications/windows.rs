@@ -11,7 +11,10 @@ use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
     UI::Notifications::{ToastNotification, ToastNotificationManager, ToastNotifier},
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    Win32::System::{
+        Com::CoIncrementMTAUsage,
+        WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    },
     core::HSTRING,
 };
 
@@ -42,6 +45,13 @@ pub(super) fn run(
     generation: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     buttons: std::sync::Arc<std::sync::Mutex<super::call_toolbar::Buttons>>,
 ) {
+    // The activation factories are cached for the whole process. This usage keeps the apartment they live in when the
+    // worker of an account ends, or the next account's worker would call freed ones.
+    static APARTMENT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    APARTMENT.get_or_init(|| {
+        // SAFETY: takes no pointers; the usage is held until the process ends.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
     // This thread owns its WinRT apartment and all retained toast objects.
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         tracing::warn!("notification apartment initialization failed");
@@ -123,6 +133,14 @@ pub(super) fn run(
                         for toast in queue {
                             let _ = notifier.Hide(&toast);
                         }
+                    }
+                }
+                Command::ClearAll => {
+                    let Some(notifier) = &notifier else {
+                        continue;
+                    };
+                    for toast in shown.drain().flat_map(|(_, queue)| queue) {
+                        let _ = notifier.Hide(&toast);
                     }
                 }
             }

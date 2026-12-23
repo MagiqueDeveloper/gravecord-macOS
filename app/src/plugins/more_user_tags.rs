@@ -280,19 +280,13 @@ mod tests {
             user_limit: 0,
             bitrate: 64_000,
             video_quality_mode: 1,
-            rtc_region: None,
+            extras: dc_state::Extras::default(),
             topic: None,
             rate_limit_per_user: 0,
             flags: 0,
             nsfw: false,
             default_auto_archive_duration: None,
-            available_tags: Vec::new(),
-            default_sort_order: None,
-            default_forum_layout: 0,
-            default_reaction_emoji: None,
-            linked_lobby_application_id: None,
             application_id: None,
-            member_list_id: None,
         }
     }
 

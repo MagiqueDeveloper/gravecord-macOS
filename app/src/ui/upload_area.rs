@@ -7,8 +7,9 @@
 
 use super::{Root, color};
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, Image, ImageFormat, IntoElement, ParentElement,
-    Styled, Window, div, hsla, img, point, prelude::*, px,
+    AnyElement, App, BoxShadow, Context, DragMoveEvent, ExternalPaths, FontWeight, Image,
+    ImageFormat, IntoElement, MouseMoveEvent, ParentElement, PlatformInput, Styled, Window, div,
+    hsla, img, point, prelude::*, px,
 };
 use std::sync::Arc;
 
@@ -85,6 +86,29 @@ pub(super) fn title(destination: &str, shift: bool) -> (String, Option<String>) 
     (prefix, dest)
 }
 
+/// Files dragged in right after a key press. The window counts the keyboard as the last input until the pointer moves,
+/// and a drag of files is no such move, so nothing under it would light up or take the drop: one move at the same place
+/// makes up for it.
+pub(super) fn wake_pointer_for_files(
+    drag: &DragMoveEvent<ExternalPaths>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !window.last_input_was_keyboard() {
+        return;
+    }
+    // An event carries the position before the zoom of the interface.
+    let zoom = window.ui_zoom();
+    let at = drag.event.position;
+    let moved = MouseMoveEvent {
+        position: point(at.x * zoom, at.y * zoom),
+        ..drag.event.clone()
+    };
+    window.defer(cx, move |window, cx| {
+        window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+    });
+}
+
 impl Root {
     /// The channel as the title names it: `#name` for a server channel, `"name"` for a thread, a voice channel's
     /// bare name, `@name` for a DM and a group's name.
@@ -134,6 +158,12 @@ impl Root {
                 .iter()
                 .any(|known| known.id == channel);
         };
+        // The page of a forum takes files for a new post, so it needs the right to write one.
+        if let Some(forum) = self.current_channel().filter(|known| known.is_forum())
+            && !self.can_write_post(forum)
+        {
+            return false;
+        }
         let place = self.current_channel().cloned().or_else(|| {
             let parent = self.current_thread()?.parent_id;
             self.stores
@@ -148,8 +178,13 @@ impl Root {
         })
     }
 
-    fn upload_title_kind(&self) -> UploadTitleKind {
-        if self.new_thread.is_some() {
+    fn upload_title_kind(&self, window: &Window) -> UploadTitleKind {
+        if self
+            .post_drop_target(f32::from(window.mouse_position().x))
+            .is_some()
+        {
+            UploadTitleKind::FirstThreadPost
+        } else if self.new_thread.is_some() {
             if self
                 .current_channel()
                 .is_some_and(|ch| matches!(ch.kind, dc_state::ChannelKind::Other(15 | 16)))
@@ -199,7 +234,7 @@ impl Root {
             return None;
         }
         let (text, destination, desc_key) = title_for_kind(
-            self.upload_title_kind(),
+            self.upload_title_kind(window),
             &self.upload_destination(),
             window.modifiers().shift,
         );
@@ -325,6 +360,24 @@ impl Root {
         )
     }
 
+    /// `preventUnwantedDrop` of module 65593: a drop holding anything but files (a folder) is refused with "Invalid
+    /// file type" unless AutoZipper is active to pack folders and targeted extensions.
+    pub(super) fn refuse_dropped_folder(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if all_files(paths) || super::plugin_hooks::auto_zipper::can_accept_drop(paths) {
+            return false;
+        }
+        self.upload_error = Some(super::upload_error::UploadError::Plain {
+            title: dc_intl::t("azO1Pe"),
+            help: dc_intl::t("Koklr/").to_owned(),
+        });
+        cx.notify();
+        true
+    }
+
     /// A drop over the area: with Shift the files go out at once with no text (`sendMessage` with
     /// `attachmentsToUpload`, location INSTANT_UPLOAD); otherwise they join the composer.
     pub(super) fn drop_files(
@@ -337,15 +390,8 @@ impl Root {
         if self.new_thread.is_none() && self.composer_disabled() {
             return;
         }
-        // `preventUnwantedDrop` of module 65593: a drop holding anything but files (a folder) is refused with
-        // "Invalid file type" unless AutoZipper is active to pack folders and targeted extensions.
         let raw_paths = paths.paths();
-        if !all_files(raw_paths) && !super::plugin_hooks::auto_zipper::can_accept_drop(raw_paths) {
-            self.upload_error = Some(super::upload_error::UploadError::Plain {
-                title: dc_intl::t("azO1Pe"),
-                help: dc_intl::t("Koklr/").to_owned(),
-            });
-            cx.notify();
+        if self.refuse_dropped_folder(raw_paths, cx) {
             return;
         }
         let instant = shift && self.upload_area_allowed();
@@ -404,5 +450,45 @@ mod tests {
             title("#general", true),
             ("Insta Upload Mode!".to_owned(), None)
         );
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use gpui::{FileDropEvent, Render, TestAppContext};
+
+    #[derive(Default)]
+    struct Page(usize);
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_drag_move(wake_pointer_for_files)
+                .on_drop(cx.listener(|this, _: &ExternalPaths, _, _| this.0 += 1))
+        }
+    }
+
+    #[test]
+    fn files_dropped_right_after_a_key_press_are_taken() {
+        let mut app = TestAppContext::single();
+        let (page, cx) = app.add_window_view(|_, _| Page::default());
+        for zoom in [1., 1.5] {
+            cx.update(|window, cx| window.set_ui_zoom(zoom, cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("a");
+            let position = point(px(50.), px(50.));
+            let paths = ExternalPaths([std::path::PathBuf::from("cat.png")].into_iter().collect());
+            cx.simulate_event(FileDropEvent::Entered { position, paths });
+            cx.run_until_parked();
+            let at = cx.update(|window, _| window.mouse_position());
+            assert_eq!(at, point(px(50. / zoom), px(50. / zoom)));
+            cx.simulate_event(FileDropEvent::Submit { position });
+            cx.run_until_parked();
+        }
+        assert_eq!(page.read_with(cx, |page, _| page.0), 2);
+        app.update(|cx| cx.quit());
+        app.run_until_parked();
     }
 }

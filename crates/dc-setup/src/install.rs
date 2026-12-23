@@ -170,12 +170,23 @@ struct Staged {
     backup: PathBuf,
 }
 
-/// Writes every file next to its target and reads each one back. Nothing existing is touched; on any failure all the
-/// staged files are removed again.
+/// Whether `target` already holds exactly `data`. Most files of an update are the same as before: over a thousand icons
+/// that need no writing and no swap.
+fn unchanged(target: &Path, data: &[u8]) -> bool {
+    std::fs::metadata(target).is_ok_and(|meta| meta.is_file() && meta.len() == data.len() as u64)
+        && std::fs::read(target).is_ok_and(|old| old == data)
+}
+
+/// Writes every file that differs from its target next to it and reads each one back. Nothing existing is touched; on
+/// any failure all the staged files are removed again.
 fn stage(files: &[(PathBuf, &[u8])], on_written: &mut dyn FnMut(u64)) -> Result<Vec<Staged>> {
     let mut staged: Vec<Staged> = Vec::new();
     let result = (|| -> Result<()> {
         for (target, data) in files {
+            if unchanged(target, data) {
+                on_written(data.len() as u64);
+                continue;
+            }
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -278,14 +289,41 @@ fn sweep_leftovers(dir: &Path, names: &[String]) {
 
 /// Writes the files, the uninstaller, the record, the shortcuts and the registry key. `progress` gets 0..=1000.
 ///
-/// The files are staged beside their targets and verified first, then swapped in with the exe first and the record
-/// last, so a failure leaves the previous install intact (see `commit`).
+/// The files are staged beside their targets and verified first ([`prepare`]), then swapped in with the exe first and
+/// the record last ([`Prepared::finish`]), so a failure leaves the previous install intact (see `commit`).
 pub fn install(
     archive: &Archive,
     stub: &[u8],
     plan: &Plan,
     progress: &mut dyn FnMut(u32, &str),
 ) -> Result<()> {
+    prepare(archive, stub, plan, progress)?.finish(progress)
+}
+
+/// An install whose files are written and verified beside the ones they replace. Dropped without [`Prepared::finish`],
+/// it removes them again.
+pub struct Prepared<'a> {
+    plan: &'a Plan,
+    archive: &'a Archive,
+    old: Option<Manifest>,
+    manifest: Manifest,
+    staged: Vec<Staged>,
+    links: Vec<PathBuf>,
+}
+
+impl Drop for Prepared<'_> {
+    fn drop(&mut self) {
+        discard(&self.staged);
+    }
+}
+
+/// The part of [`install`] that touches nothing in use, so the app may still be running.
+pub fn prepare<'a>(
+    archive: &'a Archive,
+    stub: &[u8],
+    plan: &'a Plan,
+    progress: &mut dyn FnMut(u32, &str),
+) -> Result<Prepared<'a>> {
     paths::check_install_dir(&plan.dir).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&plan.dir)
         .with_context(|| format!("Could not create {}", plan.dir.display()))?;
@@ -310,17 +348,13 @@ pub fn install(
     manifest.files.push(UNINSTALLER.into());
 
     // The shortcut and key names are known before anything is written, so the record can ship with the files.
-    let mut start_menu = None;
-    let mut desktop = None;
+    let mut links = Vec::new();
     if plan.register {
-        let link = winsys::start_menu_dir()?.join(format!("{}.lnk", plan.shortcut_name));
-        manifest.shortcuts.push(link.clone());
-        start_menu = Some(link);
+        links.push(winsys::start_menu_dir()?.join(format!("{}.lnk", plan.shortcut_name)));
         if plan.desktop_shortcut {
-            let link = winsys::desktop_dir()?.join(format!("{}.lnk", plan.shortcut_name));
-            manifest.shortcuts.push(link.clone());
-            desktop = Some(link);
+            links.push(winsys::desktop_dir()?.join(format!("{}.lnk", plan.shortcut_name)));
         }
+        manifest.shortcuts.clone_from(&links);
         manifest.reg_keys.push(plan.reg_key.clone());
     }
     let record = manifest.render().into_bytes();
@@ -338,55 +372,70 @@ pub fn install(
         done += amount;
         progress((done * 880 / total.max(1)) as u32, "Copying files");
     })?;
-    progress(900, "Replacing files");
-    commit(&staged)?;
+    Ok(Prepared {
+        plan,
+        archive,
+        old,
+        manifest,
+        staged,
+        links,
+    })
+}
 
-    // Files of an earlier version that this one no longer ships, and shortcuts and keys the new record no longer
-    // lists (a run that named others): the record is the whole of what the uninstaller will remove.
-    if let Some(old) = &old {
-        for file in old.files.iter().filter(|f| !manifest.files.contains(f)) {
-            if let Some(relative) = paths::safe_relative(file) {
-                let _ = std::fs::remove_file(plan.dir.join(relative));
+impl Prepared<'_> {
+    /// Swaps the files in and registers the install. The app must be closed.
+    pub fn finish(mut self, progress: &mut dyn FnMut(u32, &str)) -> Result<()> {
+        progress(900, "Replacing files");
+        commit(&std::mem::take(&mut self.staged))?;
+        let (plan, manifest) = (self.plan, &self.manifest);
+
+        // Files of an earlier version that this one no longer ships, and shortcuts and keys the new record no longer
+        // lists (a run that named others): the record is the whole of what the uninstaller will remove.
+        if let Some(old) = &self.old {
+            for file in old.files.iter().filter(|f| !manifest.files.contains(f)) {
+                if let Some(relative) = paths::safe_relative(file) {
+                    let _ = std::fs::remove_file(plan.dir.join(relative));
+                }
+            }
+            prune_empty(&plan.dir, &old.files);
+            for link in old.shortcuts.iter().filter(|link| {
+                !manifest
+                    .shortcuts
+                    .iter()
+                    .any(|kept| paths::same_path(kept, link))
+            }) {
+                let _ = std::fs::remove_file(link);
+            }
+            for key in old.reg_keys.iter().filter(|key| {
+                !manifest
+                    .reg_keys
+                    .iter()
+                    .any(|kept| kept.eq_ignore_ascii_case(key))
+            }) {
+                let _ = winsys::unregister_uninstall(key);
             }
         }
-        prune_empty(&plan.dir, &old.files);
-        for link in old.shortcuts.iter().filter(|link| {
-            !manifest
-                .shortcuts
-                .iter()
-                .any(|kept| paths::same_path(kept, link))
-        }) {
-            let _ = std::fs::remove_file(link);
-        }
-        for key in old.reg_keys.iter().filter(|key| {
-            !manifest
-                .reg_keys
-                .iter()
-                .any(|kept| kept.eq_ignore_ascii_case(key))
-        }) {
-            let _ = winsys::unregister_uninstall(key);
-        }
-    }
 
-    if plan.register {
-        progress(920, "Adding shortcuts");
-        let exe = plan.dir.join("gravecord.exe");
-        for link in start_menu.iter().chain(desktop.iter()) {
-            winsys::create_shortcut(link, &exe, &plan.dir)?;
+        if plan.register {
+            progress(920, "Adding shortcuts");
+            let exe = plan.dir.join("gravecord.exe");
+            for link in &self.links {
+                winsys::create_shortcut(link, &exe, &plan.dir)?;
+            }
+            progress(960, "Registering the app");
+            winsys::register_uninstall(
+                &plan.reg_key,
+                &winsys::UninstallEntry {
+                    version: &self.archive.version,
+                    dir: &plan.dir,
+                    size_kib: size_kib(self.archive),
+                },
+            )?;
+            winsys::register_discord_protocol(&exe)?;
         }
-        progress(960, "Registering the app");
-        winsys::register_uninstall(
-            &plan.reg_key,
-            &winsys::UninstallEntry {
-                version: &archive.version,
-                dir: &plan.dir,
-                size_kib: size_kib(archive),
-            },
-        )?;
-        winsys::register_discord_protocol(&exe)?;
+        progress(1000, "Done");
+        Ok(())
     }
-    progress(1000, "Done");
-    Ok(())
 }
 
 /// Removes the (now empty) folders that held `files`, deepest first. Never touches `root` itself.
@@ -499,6 +548,7 @@ mod tests {
                     data: path.as_bytes().to_vec(),
                 })
                 .collect(),
+            patch: None,
         }
     }
 
@@ -755,6 +805,7 @@ mod tests {
                     data: format!("{version}:{path}").into_bytes(),
                 })
                 .collect(),
+            patch: None,
         }
     }
 
@@ -798,6 +849,57 @@ mod tests {
         assert_eq!(read_manifest(&dir).unwrap().version, "1");
         assert!(!dir.join("app/assets/a.svg.gc-new").exists());
         assert!(!dir.join("gravecord.exe.gc-new").exists());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn an_update_leaves_files_that_did_not_change_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = scratch("unchanged").join("gravecord");
+        let plan = plan_in(&dir);
+        let files = ["gravecord.exe", "app/assets/a.svg"];
+        install(&versioned("1", &files), b"stub", &plan, &mut |_, _| {}).unwrap();
+        // Readable but not replaceable: an update that swapped it would fail.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(dir.join("app/assets/a.svg"))
+            .unwrap();
+        let mut next = versioned("1", &files);
+        next.version = "2".into();
+        next.entries[0].data = b"new exe".to_vec();
+        let mut last = 0;
+        install(&next, b"stub", &plan, &mut |permille, _| last = permille).unwrap();
+        drop(held);
+        assert_eq!(last, 1000);
+        assert_eq!(std::fs::read(dir.join("gravecord.exe")).unwrap(), b"new exe");
+        assert_eq!(read_manifest(&dir).unwrap().version, "2");
+        assert!(strays(&dir).is_empty(), "{:?}", strays(&dir));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_prepared_update_changes_nothing_until_it_is_finished() {
+        let dir = scratch("prepared").join("gravecord");
+        let plan = plan_in(&dir);
+        let files = ["gravecord.exe", "app/assets/a.svg"];
+        install(&versioned("1", &files), b"stub1", &plan, &mut |_, _| {}).unwrap();
+        let next = versioned("2", &files);
+        let exe = || std::fs::read(dir.join("gravecord.exe")).unwrap();
+        let prepared = prepare(&next, b"stub2", &plan, &mut |_, _| {}).unwrap();
+        assert_eq!(exe(), b"1:gravecord.exe");
+        assert!(!strays(&dir).is_empty());
+        drop(prepared);
+        assert_eq!(exe(), b"1:gravecord.exe");
+        assert_eq!(read_manifest(&dir).unwrap().version, "1");
+        assert!(strays(&dir).is_empty(), "{:?}", strays(&dir));
+        prepare(&next, b"stub2", &plan, &mut |_, _| {})
+            .unwrap()
+            .finish(&mut |_, _| {})
+            .unwrap();
+        assert_eq!(exe(), b"2:gravecord.exe");
+        assert!(strays(&dir).is_empty(), "{:?}", strays(&dir));
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

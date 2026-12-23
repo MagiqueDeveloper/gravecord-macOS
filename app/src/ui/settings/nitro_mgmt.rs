@@ -893,7 +893,7 @@ pub(super) fn render_squad_card(
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("EFTJMQ"))
                                     .into_any_element()
                             } else {
@@ -942,7 +942,7 @@ pub(super) fn render_squad_card(
                                             .justify_center()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(dc_intl::t("Tcmclj")),
                                     )
                                     .child(
@@ -1187,7 +1187,7 @@ pub(super) fn render_discount_banner(
                                 .gap(px(6.))
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some((pct, oid)) = offer_claim.clone() {
                                         this.nitro_mgmt_overlay =
@@ -1947,7 +1947,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !sub_id.is_empty() && sub_id != "demo" {
                                             let _ = this.requests.send(Request::Rest {
@@ -2096,7 +2096,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if is_applied {
                                             this.nitro_mgmt_overlay = None;
@@ -2393,7 +2393,7 @@ impl Root {
                         .justify_center()
                         .text_size(px(14.))
                         .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child(dc_intl::t("CpOiEO"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.nitro_mgmt_overlay = None;
@@ -2677,7 +2677,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("p89ACt"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = this.requests.send(crate::net::Request::Rest {
@@ -3742,7 +3742,7 @@ impl Root {
                                         .justify_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(dc_intl::t("5fZHp3"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !can_send {

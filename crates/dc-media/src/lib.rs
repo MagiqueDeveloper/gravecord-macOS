@@ -30,6 +30,8 @@ mod band_pool;
 mod bench;
 mod convert;
 mod encode;
+#[cfg(target_os = "linux")]
+mod gst_state;
 #[cfg(windows)]
 mod mfrt;
 mod picture;

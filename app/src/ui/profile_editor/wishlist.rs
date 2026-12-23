@@ -203,7 +203,7 @@ impl Root {
         let button = div()
             .id(SharedString::from(format!("{id_prefix}-heart-{sku}")))
             .size(px(26.))
-            .rounded_full()
+            .rounded(px(crate::ui::theme_radius(9999.)))
             .bg(color("--background-surface-highest"))
             .border_1()
             .border_color(color("--border-subtle"))
@@ -268,7 +268,7 @@ impl Root {
             .relative()
             .size(px(133.))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .bg(color("--user-profile-overlay-background"))
             .children(art)
@@ -276,7 +276,7 @@ impl Root {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(rgba(0x97979f1f)),
             )
@@ -321,7 +321,7 @@ impl Root {
             .relative()
             .size(px(90.))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .bg(color("--user-profile-overlay-background"))
             .children(art)
@@ -329,7 +329,7 @@ impl Root {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(rgba(0x97979f1f)),
             )
@@ -434,7 +434,7 @@ impl Root {
                         .id("profile-editor-wishlist-shop")
                         .h(px(32.))
                         .px(px(12.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .border_1()
                         .border_color(rgba(0xffffff14))
                         .bg(color("--control-primary-background-default"))
@@ -442,13 +442,13 @@ impl Root {
                         .items_center()
                         .gap(px(4.))
                         .cursor_pointer()
-                        .child(icon("shop", 16., "--white"))
+                        .child(icon("shop", 16., "--control-primary-text-default"))
                         .child(text(
                             dc_intl::tr("Explore the Shop"),
                             14.,
                             18.,
                             500.,
-                            "--white",
+                            "--control-primary-text-default",
                         ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.profile_editor = None;
@@ -463,7 +463,7 @@ impl Root {
                 .mt(px(32.))
                 .w(px(413.))
                 .p(px(16.))
-                .rounded(px(16.))
+                .rounded(px(crate::ui::theme_radius(16.)))
                 .border_1()
                 .border_color(rgba(0x97979f0a))
                 .bg(color("--user-profile-overlay-background"))
@@ -487,7 +487,7 @@ impl Root {
                                 div()
                                     .id("profile-editor-wishlist-dismiss")
                                     .size(px(20.))
-                                    .rounded(px(4.))
+                                    .rounded(px(crate::ui::theme_radius(4.)))
                                     .flex()
                                     .items_center()
                                     .justify_center()

@@ -274,6 +274,7 @@ fn capture_method_to_u8(method: super::duplication::Method) -> u8 {
         super::duplication::Method::Duplication => 1,
         super::duplication::Method::GdiDisplay => 2,
         super::duplication::Method::WindowFallback => 3,
+        super::duplication::Method::ExclusiveWindow => 4,
     }
 }
 
@@ -283,6 +284,7 @@ fn u8_to_capture_method(raw: u8) -> super::duplication::Method {
         1 => super::duplication::Method::Duplication,
         2 => super::duplication::Method::GdiDisplay,
         3 => super::duplication::Method::WindowFallback,
+        4 => super::duplication::Method::ExclusiveWindow,
         _ => super::duplication::Method::GraphicsCapture,
     }
 }
@@ -1359,6 +1361,8 @@ fn run(
         super::black_frame::BlackFrameWatch::new(settings.source, capture.method());
     #[cfg(windows)]
     let mut black_probe: Option<mpsc::Receiver<super::black_frame::ProbeOutcome>> = None;
+    #[cfg(windows)]
+    let mut exclusive = super::exclusive::ExclusiveWatch::new(settings.source);
     let mut window = WindowDrop::default();
 
     while !state.stop.load(Ordering::Acquire) {
@@ -1472,30 +1476,86 @@ fn run(
             continue;
         }
         #[cfg(windows)]
-        if black_watch.is_active() {
+        {
             let now = Instant::now();
             if let Some(class) = capture.poll_gpu_black_sample() {
                 black_watch.record_sample(class, now);
+                exclusive.record_sample(class);
             }
             if let Some(frame) = fresh.as_ref()
-                && black_watch.should_sample(now)
+                && (black_watch.should_sample(now) || exclusive.should_sample(now))
             {
                 if let Some(gpu) = frame.gpu.as_ref() {
                     if capture.queue_gpu_black_sample(gpu, frame.width, frame.height) {
                         black_watch.mark_sample_started(now);
+                        exclusive.mark_sample_started(now);
                     }
                 } else {
-                    let class = super::black_frame::classify_bgra(
-                        &frame.data,
-                        frame.width,
-                        frame.height,
-                    );
+                    let class =
+                        super::black_frame::classify_bgra(&frame.data, frame.width, frame.height);
                     black_watch.mark_sample_started(now);
                     black_watch.record_sample(class, now);
+                    exclusive.mark_sample_started(now);
+                    exclusive.record_sample(class);
                 }
             }
+            if let Some(switch) = exclusive.poll(
+                now,
+                capture.method(),
+                || capture.exclusive_gate(),
+                capture.exclusive_ended(),
+            ) {
+                drop(fresh);
+                ready.store(false, Ordering::Release);
+                if gpu_mode {
+                    gpu_mode = false;
+                    gpu_active.store(false, Ordering::Release);
+                    capture.set_gpu_output(None);
+                }
+                encoder = None;
+                last_frame = None;
+                capture.stop_delivery();
+                handoff.drain(&frames);
+                // Leaving goes back to the method before. If the monitor is refused, the chain does the same.
+                capture.replace(
+                    switch,
+                    super::capture::StartParams {
+                        source: settings.source,
+                        cursor: settings.cursor,
+                        fps: settings.fps,
+                        policy,
+                    },
+                    &state.stop,
+                    make_want(),
+                    make_deliver(),
+                    on_closed,
+                )?;
+                let method = capture.method();
+                exclusive.switched(Instant::now(), switch.to, method);
+                state
+                    .capture_method
+                    .store(capture_method_to_u8(method), Ordering::Release);
+                state
+                    .hdr_capable
+                    .store(capture.hdr_capable(), Ordering::Release);
+                state.keyframe.store(true, Ordering::Release);
+                stale_taken = 0;
+                last_fresh = Instant::now();
+                wgc_silent.reset();
+                // Inactive unless graphics capture runs again.
+                black_watch = super::black_frame::BlackFrameWatch::new(settings.source, method);
+                black_probe = None;
+                ready.store(true, Ordering::Release);
+                continue;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let now = Instant::now();
             if !black_watch.is_active() {
-                capture.clear_black_sample();
+                if !exclusive.settled(now) {
+                    capture.clear_black_sample();
+                }
                 black_probe = None;
             } else {
                 let held_now = state.held.load(Ordering::Acquire);
@@ -4297,6 +4357,108 @@ mod tests {
             std::thread::sleep(Duration::from_millis(6_000));
             assert_eq!(worker.capture_method(), Method::GraphicsCapture);
             assert!(encoded_count.load(Ordering::Acquire) >= 10);
+            assert!(!worker.finished());
+            assert_eq!(worker.error(), None);
+            drop(worker);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_black_exclusive_fullscreen_window_is_shown_only_while_it_owns_its_monitor() {
+        use super::super::capture::CapturePolicy;
+        use super::super::duplication::Method;
+        use super::super::exclusive::{Blocked, Owned, simulate_gate};
+        use super::super::gdi;
+        use super::super::{Resolution, Source, SourceId};
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            // Black for the window fallback too, as a game in exclusive fullscreen is.
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (0, 0, 0),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let handle = host.hwnds[0].0 as usize as u64;
+            let owned = Ok(Owned {
+                monitor: 1,
+                rect: gdi::ScreenRect {
+                    left: 0,
+                    top: 0,
+                    right: 160,
+                    bottom: 120,
+                },
+            });
+            simulate_gate(handle, Err(Blocked::NotForeground));
+            let source = Source {
+                id: SourceId::Window(handle),
+                name: "Exclusive fullscreen test".into(),
+                width: 160,
+                height: 120,
+                refresh_hz: 60,
+                icon: None,
+            };
+            let settings = Settings::unlocked(&source, Resolution::P480, 30, true, false).unwrap();
+            let encoded_count = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&encoded_count);
+            let worker = Worker::start_with_policy(
+                settings,
+                Arc::new(AtomicBool::new(false)),
+                CapturePolicy {
+                    simulate_wgc_black_cursor: true,
+                    ..CapturePolicy::default()
+                },
+                move |frame| {
+                    if !frame.data.is_empty() {
+                        seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                |_| {},
+            )
+            .expect("worker starts in simulated WGC");
+            let wait_for = |method: Method, limit: Duration| {
+                let start = Instant::now();
+                while worker.capture_method() != method && start.elapsed() < limit {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(worker.capture_method(), method);
+                start.elapsed()
+            };
+            let wait_encoded = || {
+                let before = encoded_count.load(Ordering::Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while encoded_count.load(Ordering::Acquire) < before + 5 {
+                    assert!(Instant::now() < deadline, "the stream stopped");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            // In the background it stays on graphics capture, however black it is.
+            std::thread::sleep(Duration::from_secs(3));
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+
+            simulate_gate(handle, owned);
+            wait_for(Method::ExclusiveWindow, Duration::from_secs(6));
+            wait_encoded();
+            // Longer than a failed run, so the next switch is not delayed.
+            std::thread::sleep(Duration::from_millis(2_200));
+            assert_eq!(worker.capture_method(), Method::ExclusiveWindow);
+
+            // Another window in front, then the 1x1 size of a game in the background.
+            simulate_gate(handle, Err(Blocked::Covered));
+            wait_for(Method::GraphicsCapture, Duration::from_secs(2));
+            simulate_gate(handle, Err(Blocked::NotCovering));
+            wait_encoded();
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+
+            // Back in the game.
+            simulate_gate(handle, owned);
+            wait_for(Method::ExclusiveWindow, Duration::from_secs(3));
+            wait_encoded();
             assert!(!worker.finished());
             assert_eq!(worker.error(), None);
             drop(worker);

@@ -228,7 +228,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon("discover_hub", 24., "--white")),
+                            .child(icon("discover_hub", 24., "--control-primary-text-default")),
                     )
                     .child(
                         text(20., 24., 600., "--text-strong")
@@ -259,7 +259,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("H9jxS1"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_hub_add_server_modal(
@@ -450,7 +450,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child("Join Hub")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.hub_dialog_submit(cx);

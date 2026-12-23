@@ -1406,7 +1406,7 @@ impl Root {
                                         .bg(color("--control-primary-background-default"))
                                         .text_size(px(11.))
                                         .font_weight(FontWeight(700.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(pill),
                                 )
                             })
@@ -1530,7 +1530,7 @@ impl Root {
                                                 .justify_center()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight(600.))
-                                                .text_color(color("--white"))
+                                                .text_color(color("--control-primary-text-default"))
                                                 .child(cta)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
@@ -3177,7 +3177,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("g5Ds69"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.powerup_perk_modal = None;
@@ -3633,12 +3633,12 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .gap(px(6.))
-                    .child(icon("boost_gem", 16., "--white"))
+                    .child(icon("boost_gem", 16., "--control-primary-text-default"))
                     .child(
                         div()
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("AOQgki")),
                     )
                     .into_any_element()
@@ -3960,7 +3960,7 @@ impl Root {
                                 .cursor_pointer()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("AOQgki"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let _ = this.requests.send(toggle_guild_powerup_request(
@@ -4018,7 +4018,7 @@ impl Root {
                                     .bg(color("--control-primary-background-default"))
                                     .text_size(px(10.))
                                     .font_weight(FontWeight(700.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::tr("NEW")),
                             )
                         }),
@@ -4148,7 +4148,7 @@ impl Root {
                                 .justify_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.powerup_multi_perk_modal = None;
@@ -4518,7 +4518,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(cta)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();

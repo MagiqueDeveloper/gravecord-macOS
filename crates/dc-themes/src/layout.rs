@@ -55,6 +55,14 @@ pub(crate) enum Panel {
     TimestampAlt,
     /// A timestamp rule less specific than official's hover one: it reaches the hover time only with `!important`.
     TimestampAltWeak,
+    /// `.compact_2i8Bfm .timestamp_2i8Bfm`: the time of a compact message.
+    TimestampCompact,
+    /// A timestamp rule less specific than official's compact one: it reaches the time only with `!important`.
+    TimestampCompactWeak,
+    /// A timestamp of the message under the pointer (`li[id^="chat-messages-"]:hover .timestamp_2i8Bfm`).
+    TimestampHovered,
+    /// `.mention.interactive` in a message: the chip of a user, role or channel.
+    MentionChip,
     /// `.messagesWrapper_8AE1Qq`: the message list when the input is a separate panel.
     Messages,
     /// `.container_86es0b`: the member list.
@@ -102,6 +110,8 @@ pub(crate) enum Panel {
     DmItemSelectedBefore,
     /// `.scroller_5dqHTG`: the server list inner scroller.
     GuildScroller,
+    /// The unread and selection mark beside a server's icon.
+    RailPill,
     /// `.svg_hqZPsU > mask`: the server icon rounded mask.
     GuildIconMask,
     /// `.wrapper_XpIUHy` / `.avatar_2i8Bfm` / `.replyAvatar_2i8Bfm`: user avatar boxes.
@@ -131,8 +141,52 @@ pub(crate) enum Panel {
     Inbox,
     Toolbar,
     Suggestions,
+    /// `.bar_*`, the row at the top of the window.
+    TitleBar,
+    /// `.channelTextArea_2x8-Qn::after` of a composer without a reply bar or attachments: the backdrop some themes
+    /// draw behind the buttons alone, next to one behind the text.
+    ComposerButtonsPill,
+    /// `.container_ejC3ZL`: the composer's gift button.
+    ComposerGift,
+    /// `.app-launcher-entrypoint`: the composer's apps button.
+    ComposerApps,
+    /// `.avatarDecoration_XpIUHy`: the decoration round an avatar (479464).
+    AvatarDecorationHide,
+    /// `.avatarDecoration_2i8Bfm`: the decoration round a message's avatar.
+    MessageDecorationHide,
+    /// `.name_yOdhm_`: a category's name in the channel list.
+    CategoryLabel,
+    /// `.membersGroup_86es0b`: a group's heading in the member list.
+    MemberGroupLabel,
+    /// The `::after` of the chat header while the member list is open: a title over the list's column.
+    MembersTitle,
+    /// `.mentioned_SY_P2T::before` and `::after`, where a theme fills the row with one and marks its edge with the
+    /// other.
+    MentionFill,
+    MentionFillHover,
+    MentionMark,
+    /// `.svg_SZ8p4i > foreignObject` (867873): the box module 573435 cuts a mask into: a party's overlapping avatars.
+    MaskedArt,
+    /// `.callContainer_hbKzX7`: a voice channel's call (880162).
+    CallContainer,
+    /// `.container_FrbQJp > .container_ybUK7Z`: the header of the chat beside a page: a thread, a call's chat.
+    SideChatHeader,
+    /// `.content_oDjP9R`: the loading screen's content (module 805955).
+    LoaderContent,
+    /// `.content_oDjP9R::before`.
+    LoaderArt,
+    /// `.spinner_oDjP9R`: the loading screen's clip.
+    LoaderSpinner,
+    /// `.text_oDjP9R`: the tip under the clip.
+    LoaderText,
     /// The `svg` or the `path` of an icon inside one of the boxes of [`IconBox`].
     Icon(IconBox, IconPart),
+}
+
+impl Panel {
+    pub(crate) fn is_loader(self) -> bool {
+        matches!(self, Self::LoaderContent | Self::LoaderArt | Self::LoaderSpinner | Self::LoaderText)
+    }
 }
 
 /// A box whose icons a theme colours with `<box> svg { color }` or `<box> path { color | fill }`. Official icons draw
@@ -262,6 +316,11 @@ pub(crate) fn derive_icon_tints(props: &HashMap<(Panel, String), String>) -> Ico
 pub(crate) fn panel_of_class(class: &str) -> Option<Panel> {
     Some(match class {
         "sidebar_pog62O" => Panel::Sidebar,
+        "callContainer_hbKzX7" => Panel::CallContainer,
+        "content_oDjP9R" => Panel::LoaderContent,
+        "content_oDjP9R::before" | "content_oDjP9R:before" => Panel::LoaderArt,
+        "spinner_oDjP9R" => Panel::LoaderSpinner,
+        "text_oDjP9R" => Panel::LoaderText,
         "container_J1Adu_:hover" => Panel::MemberHover,
         "channel_zln_tS:hover" => Panel::DirectHover,
         "unread_TNyK-N" => Panel::UnreadDot,
@@ -287,6 +346,12 @@ pub(crate) fn panel_of_class(class: &str) -> Option<Panel> {
         "searchBar_i16Ad0" => Panel::SearchBar,
         "accountPopoutButtonWrapper_g6VwXp" => Panel::AccountButton,
         "name_TNyK-N" => Panel::ChannelName,
+        "name_yOdhm_" => Panel::CategoryLabel,
+        "membersGroup_86es0b" => Panel::MemberGroupLabel,
+        "container_ejC3ZL" => Panel::ComposerGift,
+        "app-launcher-entrypoint" => Panel::ComposerApps,
+        "avatarDecoration_XpIUHy" => Panel::AvatarDecorationHide,
+        "avatarDecoration_2i8Bfm" => Panel::MessageDecorationHide,
         "messagesWrapper_8AE1Qq" => Panel::Messages,
         "container_86es0b" | "membersWrap_86es0b" => Panel::Members,
         "channelTextArea_z_gUBg"
@@ -313,6 +378,7 @@ pub(crate) fn panel_of_class(class: &str) -> Option<Panel> {
         | "interactiveSelected_zln_tS::before"
         | "interactiveSelected_zln_tS:before" => Panel::DmItemSelectedBefore,
         "scroller_5dqHTG" => Panel::GuildScroller,
+        "item__o8_Xq" => Panel::RailPill,
         "wrapper_XpIUHy" | "avatar_2i8Bfm" | "replyAvatar_2i8Bfm" => Panel::Avatar,
         "mentioned_SY_P2T:before" | "mentioned_SY_P2T::before" => Panel::MentionEdge,
         "replying_SY_P2T:before" | "replying_SY_P2T::before" => Panel::ReplyEdge,
@@ -348,6 +414,7 @@ pub(crate) const PANEL_PROPS: &[&str] = &[
     "right",
     "bottom",
     "left",
+    "width",
     "height",
     "max-width",
     "transform",
@@ -359,6 +426,26 @@ pub(crate) const PANEL_PROPS: &[&str] = &[
     "display",
     "mask",
     "-webkit-mask",
+    "font-size",
+    "font-weight",
+    "text-transform",
+    "width",
+    "opacity",
+];
+
+/// What the loading screen's boxes are read for besides [`PANEL_PROPS`].
+pub(crate) const LOADER_PROPS: &[&str] = &[
+    "gap",
+    "font-family",
+    "line-height",
+    "white-space",
+    "background-image",
+    "background-clip",
+    "-webkit-background-clip",
+    "-webkit-text-fill-color",
+    "background-size",
+    "background-position",
+    "animation",
 ];
 
 /// Overridden corner radii from CSS `--radius-*` tokens, universal `border-radius`,
@@ -378,6 +465,10 @@ pub struct ThemeRadii {
     pub rail_icon: Option<f32>,
     /// Whether avatar status indicators should render as small squares instead of round masks.
     pub square_status: bool,
+    /// The corner an `!important` rule on `*` gives every box but the ones it excludes.
+    pub universal: Option<f32>,
+    /// Whether a party's overlapping avatars are drawn whole (`.svg_SZ8p4i > foreignObject { mask: none }`).
+    pub uncut_party_avatars: bool,
 }
 
 impl ThemeRadii {
@@ -392,6 +483,24 @@ impl ThemeRadii {
             || self.avatar.is_some()
             || self.rail_icon.is_some()
             || self.square_status
+            || self.universal.is_some()
+            || self.uncut_party_avatars
+    }
+
+    /// The corner of a box whose official radius is `stock`: an important universal rule's, else the theme's value of
+    /// the `--radius-*` token that length belongs to (`9999.` is `--radius-round`), else `stock`.
+    pub fn corner(self, stock: f32) -> f32 {
+        let token = match stock {
+            4. => self.xs,
+            8. => self.sm,
+            12. => self.md,
+            16. => self.lg,
+            24. => self.xl,
+            32. => self.xxl,
+            n if n >= 999. => self.round,
+            _ => None,
+        };
+        self.universal.or(token).unwrap_or(stock)
     }
 
     pub fn xs_or(self, default: f32) -> f32 {
@@ -436,6 +545,8 @@ pub enum PanelLabelSlot {
     FriendsHeader,
     FriendsList,
     FriendsActivity,
+    Call,
+    SideChatHeader,
 }
 
 impl PanelLabelSlot {
@@ -451,6 +562,8 @@ impl PanelLabelSlot {
             Panel::FriendsHeader => Self::FriendsHeader,
             Panel::FriendsList => Self::FriendsList,
             Panel::FriendsActivity => Self::FriendsActivity,
+            Panel::CallContainer => Self::Call,
+            Panel::SideChatHeader => Self::SideChatHeader,
             _ => return None,
         })
     }
@@ -484,6 +597,8 @@ pub struct PanelLabels {
     pub friends_header: Option<PanelLabel>,
     pub friends_list: Option<PanelLabel>,
     pub friends_activity: Option<PanelLabel>,
+    pub call: Option<PanelLabel>,
+    pub side_chat_header: Option<PanelLabel>,
 }
 
 impl PanelLabels {
@@ -498,6 +613,8 @@ impl PanelLabels {
             && self.friends_header.is_none()
             && self.friends_list.is_none()
             && self.friends_activity.is_none()
+            && self.call.is_none()
+            && self.side_chat_header.is_none()
     }
 
     pub fn get(&self, slot: PanelLabelSlot) -> Option<&PanelLabel> {
@@ -512,6 +629,8 @@ impl PanelLabels {
             PanelLabelSlot::FriendsHeader => self.friends_header.as_ref(),
             PanelLabelSlot::FriendsList => self.friends_list.as_ref(),
             PanelLabelSlot::FriendsActivity => self.friends_activity.as_ref(),
+            PanelLabelSlot::Call => self.call.as_ref(),
+            PanelLabelSlot::SideChatHeader => self.side_chat_header.as_ref(),
         }
     }
 
@@ -527,6 +646,8 @@ impl PanelLabels {
             PanelLabelSlot::FriendsHeader => self.friends_header = Some(label),
             PanelLabelSlot::FriendsList => self.friends_list = Some(label),
             PanelLabelSlot::FriendsActivity => self.friends_activity = Some(label),
+            PanelLabelSlot::Call => self.call = Some(label),
+            PanelLabelSlot::SideChatHeader => self.side_chat_header = Some(label),
         }
     }
 }
@@ -575,6 +696,72 @@ pub struct ThemeSurfaces {
     /// The colour of a message's header timestamp and of the time a grouped message shows on hover (738015).
     pub timestamp_color: Option<u32>,
     pub timestamp_alt_color: Option<u32>,
+    /// The colour of a compact message's time. A timestamp a theme hides (`display: none`) is transparent in all three.
+    pub timestamp_compact_color: Option<u32>,
+    /// Whether the header's and a compact message's time are drawn only while the pointer is on the message.
+    pub timestamps_on_hover: bool,
+    /// The corner radius of a mention's chip.
+    pub mention_radius: Option<f32>,
+    /// The fill of the title bar, where a theme that lays the server list over it puts both.
+    pub title_bar_bg: Option<u32>,
+    /// The backdrops of a composer drawn as three shapes: the attach button, the text and the other buttons.
+    pub composer_bubbles: Option<ComposerBubbles>,
+    /// Whether the composer's gift and apps buttons are hidden (`display: none`).
+    pub composer_gift_hidden: bool,
+    pub composer_apps_hidden: bool,
+    /// Whether the decorations round avatars, and round the avatars of messages, are hidden (`display: none`).
+    pub avatar_decorations_hidden: bool,
+    pub message_decorations_hidden: bool,
+    /// The lettering of a category's name and of a member group's heading.
+    pub category_label: LabelStyle,
+    pub member_group_label: LabelStyle,
+    /// The size and weight of the title over the member list, whose text is `ResolvedTheme::members_title`.
+    pub members_title: LabelStyle,
+    /// How a theme draws a message that mentions the user.
+    pub mention: Option<MentionLook>,
+}
+
+/// A mention's fill over the whole row, in place of the stock tint, and the mark on its left edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MentionLook {
+    pub background: u32,
+    pub hover: u32,
+    pub mark: Option<u32>,
+    pub mark_width: f32,
+}
+
+/// The fill and hairline of the round shapes behind a composer's buttons.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ComposerBubbles {
+    pub background: u32,
+    pub border_color: Option<u32>,
+}
+
+/// What a theme changes about a small heading. `None` keeps the stock size and weight.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LabelStyle {
+    pub uppercase: bool,
+    pub size: Option<f32>,
+    pub weight: Option<u16>,
+}
+
+/// Whether a rule still holds while a colour theme is on. Official then paints the window's own surfaces with rules
+/// for `.custom-theme-background` (419070), stronger than a class: a theme's fill or colour needs `!important` to win.
+/// Pseudo-elements and everything that is not paint are left alone by those rules.
+pub(crate) fn holds_under_colour_theme(panel: Panel, prop: &str, important: bool) -> bool {
+    important
+        || !matches!(prop, "background-color" | "color" | "fill" | "border-color" | "border" | "border-top")
+        || matches!(
+            panel,
+            Panel::ChatCard
+                | Panel::ComposerBackdrop
+                | Panel::ComposerButtonsPill
+                | Panel::MembersTitle
+                | Panel::MentionFill
+                | Panel::MentionFillHover
+                | Panel::MentionMark
+                | Panel::RailDivider
+        )
 }
 
 fn border_is_none(props: &HashMap<(Panel, String), String>, panel: Panel, side_prop: Option<&str>) -> bool {
@@ -649,6 +836,48 @@ pub(crate) fn derive_surfaces(props: &HashMap<(Panel, String), String>) -> Theme
     let rail_divider_color = (!rail_divider_hidden)
         .then(|| fill(Panel::RailDivider).filter(|c| c & 0xff != 0))
         .flatten();
+    let clear = |panel: Panel| {
+        get(panel, "opacity").and_then(|v| v.trim().parse::<f32>().ok()).map(|v| v <= 0.)
+    };
+    let timestamps_on_hover =
+        clear(Panel::Timestamp) == Some(true) && clear(Panel::TimestampHovered) == Some(false);
+    let timestamp = |panel: Panel| {
+        let hidden = get(panel, "display").is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+            || (clear(panel) == Some(true) && clear(Panel::TimestampHovered) != Some(false));
+        if hidden { Some(0) } else { color(panel, "color") }
+    };
+    let hidden = |panel: Panel| {
+        get(panel, "display").is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+    };
+    let label = |panel: Panel| LabelStyle {
+        uppercase: get(panel, "text-transform")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("uppercase")),
+        size: first_length(panel, "font-size")
+            .filter(|size| *size > 0.)
+            .map(|size| size.clamp(8., 18.)),
+        weight: get(panel, "font-weight").and_then(parse_font_weight),
+    };
+    let composer_bubbles = fill(Panel::ComposerButtonsPill)
+        .filter(|c| c & 0xff != 0 && backdrop_bg.is_some())
+        .filter(|_| {
+            get(Panel::ComposerButtonsPill, "content")
+                .is_some_and(|content| matches!(content.trim(), "\"\"" | "''"))
+        })
+        .map(|background| ComposerBubbles {
+            background,
+            border_color: get(Panel::ComposerButtonsPill, "box-shadow")
+                .and_then(parse_inset_border_shadow),
+        });
+    // Official's `::before` is a 2px bar: only one that spans the row is a fill.
+    let mention = get(Panel::MentionFill, "width")
+        .filter(|width| matches!(width.trim(), "auto" | "100%"))
+        .and_then(|_| fill(Panel::MentionFill))
+        .map(|background| MentionLook {
+            background,
+            hover: fill(Panel::MentionFillHover).unwrap_or(background),
+            mark: fill(Panel::MentionMark).filter(|c| c & 0xff != 0),
+            mark_width: first_length(Panel::MentionMark, "width").unwrap_or(2.).clamp(1., 8.),
+        });
     ThemeSurfaces {
         settings_sidebar_bg: color(Panel::SettingsSidebar, "background-color"),
         settings_search_bg: color(Panel::SettingsSearch, "background-color"),
@@ -675,8 +904,21 @@ pub(crate) fn derive_surfaces(props: &HashMap<(Panel, String), String>) -> Theme
         search_bar_radius: first_length(Panel::SearchBar, "border-radius").map(|r| r.clamp(0., 32.)),
         rail_divider_color,
         rail_divider_hidden,
-        timestamp_color: color(Panel::Timestamp, "color"),
-        timestamp_alt_color: color(Panel::TimestampAlt, "color"),
+        timestamp_color: timestamp(Panel::Timestamp),
+        timestamp_alt_color: timestamp(Panel::TimestampAlt),
+        timestamp_compact_color: timestamp(Panel::TimestampCompact),
+        timestamps_on_hover,
+        mention_radius: first_length(Panel::MentionChip, "border-radius").map(|r| r.clamp(0., 11.)),
+        title_bar_bg: fill(Panel::TitleBar).filter(|c| c & 0xff != 0),
+        composer_bubbles,
+        composer_gift_hidden: hidden(Panel::ComposerGift),
+        composer_apps_hidden: hidden(Panel::ComposerApps),
+        avatar_decorations_hidden: hidden(Panel::AvatarDecorationHide),
+        message_decorations_hidden: hidden(Panel::MessageDecorationHide),
+        category_label: label(Panel::CategoryLabel),
+        member_group_label: label(Panel::MemberGroupLabel),
+        members_title: label(Panel::MembersTitle),
+        mention,
     }
 }
 
@@ -1066,6 +1308,8 @@ pub struct ThemeShell {
     pub reply_edge: Option<u32>,
     pub control_size: Option<f32>,
     pub control_colors: [Option<u32>; 3],
+    /// Side of the standard minimize, maximize and close buttons while they sit in a page header.
+    pub button_size: Option<f32>,
     pub home_icon: HomeIcon,
     pub home_size: Option<f32>,
     pub home_color: Option<u32>,
@@ -1083,6 +1327,16 @@ pub struct ThemeShell {
     /// Server list inner scroller top/bottom padding (`.scroller_5dqHTG`).
     pub rail_padding_top: Option<f32>,
     pub rail_padding_bottom: Option<f32>,
+    /// The mark at the server list's edge (`.item__o8_Xq`), when the theme moves it off the edge.
+    pub rail_pill: Option<RailPill>,
+}
+
+/// Where a theme puts the server list's unread and selection mark inside its 8px wide box.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RailPill {
+    pub left: f32,
+    pub width: f32,
+    pub radius: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1144,6 +1398,10 @@ impl ThemeShell {
             control_size: controls
                 .then(|| length("--window-control-size", 10., 20.).unwrap_or(14.)),
             control_colors: ["--idle", "--online", "--dnd"].map(|key| parse_color(get(key))),
+            button_size: (get("--custom-window-controls") == "off"
+                && get("--top-bar-button-position") == "titlebar")
+                .then(|| length("--window-control-size", 10., 20.).map(|size| 2. * size))
+                .flatten(),
             home_icon,
             home_size,
             home_color: tint_home
@@ -1171,6 +1429,7 @@ impl ThemeShell {
             rail_width: length("--custom-guild-list-width", 48., 96.),
             rail_padding_top: None,
             rail_padding_bottom: None,
+            rail_pill: None,
         }
     }
 }
@@ -1325,6 +1584,17 @@ pub(crate) fn derive_layout(
             rail_padding_top: len(Panel::GuildScroller, "padding-top").map(|n| n.clamp(0., 32.)),
             rail_padding_bottom: len(Panel::GuildScroller, "padding-bottom")
                 .map(|n| n.clamp(0., 32.)),
+            // `.item__o8_Xq` (441674): 8px wide in a box of 8px that clips it, 4px of it left of the edge.
+            rail_pill: len(Panel::RailPill, "margin-left")
+                .filter(|left| (0. ..8.).contains(left))
+                .map(|left| RailPill {
+                    left,
+                    width: len(Panel::RailPill, "width")
+                        .unwrap_or(8.)
+                        .clamp(0., 8. - left),
+                    radius: universal_radius_important
+                        .or_else(|| len(Panel::RailPill, "border-radius")),
+                }),
             ..shell
         },
     })
@@ -1389,6 +1659,9 @@ pub(crate) fn derive_radii(
 
     let status_hidden = prop_val(Panel::AvatarStatusHide, "display")
         .is_some_and(|v| v.eq_ignore_ascii_case("none"));
+    let uncut_party_avatars = prop_val(Panel::MaskedArt, "mask")
+        .or_else(|| prop_val(Panel::MaskedArt, "-webkit-mask"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("none"));
     let square_status = status_hidden || avatar.is_some_and(|r| r <= 0.5);
 
     ThemeRadii {
@@ -1402,6 +1675,8 @@ pub(crate) fn derive_radii(
         avatar,
         rail_icon,
         square_status,
+        universal: univ_important.then_some(univ_val).flatten(),
+        uncut_party_avatars,
     }
 }
 
@@ -1415,23 +1690,41 @@ pub(crate) fn parse_css_content(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let quote = trimmed.chars().next()?;
-    if quote != '\'' && quote != '"' {
-        return None;
-    }
+    let text = parse_css_string(trimmed)?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The text of the CSS string `raw` starts with, its escapes read: `\` and up to six hex digits is that character (a
+/// space after them belongs to the escape), `\` and a line end is nothing, `\` and anything else is that character.
+pub(crate) fn parse_css_string(raw: &str) -> Option<String> {
+    let mut chars = raw.chars().peekable();
+    let quote = chars.next().filter(|ch| matches!(ch, '\'' | '"'))?;
     let mut out = String::new();
-    let mut chars = trimmed[1..].chars();
     while let Some(ch) = chars.next() {
         if ch == quote {
-            let trimmed_out = out.trim();
-            return (!trimmed_out.is_empty()).then(|| trimmed_out.to_owned());
+            return Some(out);
         }
-        if ch == '\\' {
-            if let Some(esc) = chars.next() {
-                out.push(esc);
-            }
-        } else {
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        let mut code = 0u32;
+        let mut digits = 0;
+        while digits < 6
+            && let Some(digit) = chars.peek().and_then(|ch| ch.to_digit(16))
+        {
+            chars.next();
+            code = code * 16 + digit;
+            digits += 1;
+        }
+        if digits > 0 {
+            chars.next_if(char::is_ascii_whitespace);
+            out.push(char::from_u32(code).filter(|ch| *ch != '\0').unwrap_or('\u{fffd}'));
+        } else if let Some(escaped) = chars.next()
+            && escaped != '\n'
+        {
+            out.push(escaped);
         }
     }
     None

@@ -241,6 +241,9 @@ impl Root {
     /// A new message from the gateway: spoken when the text-to-speech rules say so. Nothing is spoken in a harness
     /// run; the decision is noted in the log.
     pub(in crate::ui) fn speak_incoming(&mut self, message: &Value, _cx: &mut Context<Self>) {
+        if crate::plugins::passcode_lock::locked() {
+            return;
+        }
         let (Some(channel), Some(id)) = (
             message["channel_id"]
                 .as_str()

@@ -21,6 +21,8 @@
 //! no login, no token, the same server times every run. `--record <folder>` makes such a folder: one signed-in, inert
 //! run of the `all` scenario (plus what `hitch` and `anim` open) that keeps what the servers answered, outside the
 //! repository (it is personal data). `--ready-delay-ms N` and `--no-latency` change the replayed server times.
+//!
+//! `--out <folder>` writes the logs and the report there instead of `design/perf`.
 
 use crate::headless;
 use anyhow::{Context, Result, bail};
@@ -80,6 +82,8 @@ struct Options {
     no_latency: bool,
     /// `--clips <folder>`: the clips the `latency` scenario opens in the editor (copies of them).
     clips: Option<PathBuf>,
+    /// `--out <folder>`: where the logs and the report go instead of `design/perf`.
+    out: Option<PathBuf>,
 }
 
 fn parse(args: &[&str]) -> Result<Options> {
@@ -99,6 +103,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         ready_delay_ms: None,
         no_latency: false,
         clips: None,
+        out: None,
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -108,12 +113,14 @@ fn parse(args: &[&str]) -> Result<Options> {
             "--no-wait" => options.wait = false,
             "--no-latency" => options.no_latency = true,
             "--runs" | "--laps" | "--scenario" | "--label" | "--idle-secs" | "--timeout-min"
-            | "--exe" | "--replay" | "--record" | "--ready-delay-ms" | "--clips" => {
+            | "--exe" | "--replay" | "--record" | "--ready-delay-ms" | "--clips"
+            | "--out" => {
                 let value = rest.next().copied().context("flag without a value")?;
                 match *flag {
                     "--replay" => options.replay = Some(PathBuf::from(value)),
                     "--record" => options.record = Some(PathBuf::from(value)),
                     "--clips" => options.clips = Some(PathBuf::from(value)),
+                    "--out" => options.out = Some(PathBuf::from(value)),
                     "--ready-delay-ms" => options.ready_delay_ms = Some(value.parse()?),
                     "--exe" => {
                         options.exe = Some(PathBuf::from(value));
@@ -128,7 +135,7 @@ fn parse(args: &[&str]) -> Result<Options> {
                 }
             }
             other => bail!(
-                "usage: cargo xtask perf [--release] [--runs N] [--laps N] [--scenario all|start|idle|typing|scroll|soak|stickers|hitch|anim|states|idle10|pickers|lean|prof|latency [--clips FOLDER]] [--label L] [--no-build] [--no-wait] [--idle-secs N] [--timeout-min N] [--exe PATH] [--replay FOLDER [--ready-delay-ms N] [--no-latency]] [--record FOLDER], got {other}"
+                "usage: cargo xtask perf [--release] [--runs N] [--laps N] [--scenario all|start|idle|typing|scroll|soak|stickers|hitch|anim|states|idle10|pickers|lean|prof|latency [--clips FOLDER]] [--label L] [--no-build] [--no-wait] [--idle-secs N] [--timeout-min N] [--exe PATH] [--replay FOLDER [--ready-delay-ms N] [--no-latency]] [--record FOLDER] [--out FOLDER], got {other}"
             ),
         }
     }
@@ -458,6 +465,11 @@ fn latency_script(options: &Options, process: &str, clips: Option<&Path>) -> Str
         "go guild {REAL_GUILD} {REAL_CHANNEL}; wait 2500; go guild {REAL_GUILD} {}; wait 2500; ",
         VISIT_CHANNELS[3].1
     ));
+    // The account can write in the fixture's channel, and it looks the same in every recording.
+    steps.push_str(&format!(
+        "go guild {FIXTURE_GUILD} {FIXTURE_CHANNEL}; wait 2500; "
+    ));
+    steps.push_str(&openings_steps());
     if let Some(clips) = clips {
         steps.push_str(&format!(
             "clips library {}; wait 1000; clips open 0; wait 10000; clips editor; clips close; wait 1500; \
@@ -485,6 +497,62 @@ fn latency_script(options: &Options, process: &str, clips: Option<&Path>) -> Str
         );
     }
     steps.push_str("perf sample end; perf caches end");
+    steps
+}
+
+/// What the `latency` scenario opens in the open channel besides channels: the name its opening is reported under
+/// (`latency open.<name>`), the step that opens it, how long it is watched, and the steps that close it. At the
+/// harness's window size, 1280 x 720.
+const OPENINGS: [(&str, &str, u32, &str); 18] = [
+    ("popout", "click 411 186", 2500, "key escape; wait 600; "),
+    ("switcher", "key ctrl-k", 1500, ""),
+    // The first Escape clears the query, the second closes the switcher.
+    (
+        "switcher_type",
+        "type a",
+        1000,
+        "key escape; wait 200; key escape; wait 600; ",
+    ),
+    ("inbox", "click 1103 16", 2500, "key escape; wait 600; "),
+    ("emoji", EMOJI_CLICK, 2500, "key escape; wait 600; "),
+    ("emoji_again", EMOJI_CLICK, 1500, "key escape; wait 600; "),
+    ("gif", "click 1123 683", 3000, "key escape; wait 600; "),
+    ("sticker", "click 1162 683", 3000, "key escape; wait 600; "),
+    ("search", "key ctrl-f", 1000, "type the; wait 500; "),
+    (
+        "search_results",
+        "key enter",
+        2500,
+        "key escape; wait 600; key escape; wait 600; ",
+    ),
+    ("older", "scroll 700 400 -6000", 1500, ""),
+    ("older_2", "scroll 700 400 -6000", 1500, ""),
+    ("older_3", "scroll 700 400 -6000", 1500, ""),
+    ("settings", "click 338 683", 3000, ""),
+    ("settings_page", "click 200 383", 1500, ""),
+    ("settings_page_2", "click 200 463", 1500, ""),
+    ("settings_page_3", "click 200 550", 1500, "key escape; wait 800; "),
+    (
+        "send",
+        "key enter",
+        1500,
+        "latency open typed; type x; wait 500; latency shut; key backspace; wait 300; ",
+    ),
+];
+/// The composer's emoji button.
+const EMOJI_CLICK: &str = "click 1203 683";
+
+/// The steps of [`OPENINGS`].
+fn openings_steps() -> String {
+    let mut steps = String::new();
+    for (name, step, watched, close) in OPENINGS {
+        if name == "send" {
+            steps.push_str("click 700 683; type hello; wait 300; ");
+        }
+        steps.push_str(&format!(
+            "latency open {name}; {step}; wait {watched}; latency shut; {close}"
+        ));
+    }
     steps
 }
 
@@ -987,7 +1055,10 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     } else {
         exe_of(repo, options.release)
     };
-    let dir = repo.join("design").join("perf");
+    let dir = options
+        .out
+        .clone()
+        .unwrap_or_else(|| repo.join("design").join("perf"));
     fs::create_dir_all(&dir)?;
     let scripts: Vec<(String, String)> = match options.scenario.as_str() {
         "hitch" => hitch_scripts()
@@ -1239,6 +1310,13 @@ mod tests {
             cold.ends_with("latency report cold; latency dump; perf sample end; perf caches end")
         );
         assert!(!cold.contains("perf sample idle1"));
+        for (name, step, ..) in OPENINGS {
+            assert!(cold.contains(&format!("latency open {name}; {step}; wait ")));
+        }
+        assert_eq!(
+            cold.matches("latency open ").count(),
+            cold.matches("latency shut; ").count()
+        );
         let warm = latency_script(&options, "warm", None);
         assert!(warm.contains("perf sample idle1") && !warm.contains("clips"));
         assert!(warm.contains("native flood 36 109 300 4000; wait 500; latency report flood; "));

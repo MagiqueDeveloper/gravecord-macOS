@@ -1127,6 +1127,7 @@ impl Root {
                             .child(
                                 div()
                                     .id("video-pip")
+                                    .touch_drag()
                                     .occlude()
                                     .size_full()
                                     .rounded(px(8.))

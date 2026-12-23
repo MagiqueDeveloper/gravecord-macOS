@@ -160,13 +160,13 @@ impl Root {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(icon("bot_game_controller", 22., "--white")),
+                                            .child(icon("bot_game_controller", 22., "--control-primary-text-default")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(16.))
                                             .font_weight(FontWeight(700.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(modal.app_name.clone()),
                                     ),
                             )
@@ -486,7 +486,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("geKm7t"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if can_submit {

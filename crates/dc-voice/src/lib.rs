@@ -365,6 +365,12 @@ impl Controls {
         self.shared.hub.set_focused_camera(user);
     }
 
+    /// The people whose camera's tile is scrolled out of view: their cameras are not asked for after a short while, and
+    /// are again as soon as they are left out here.
+    pub fn set_offscreen_cameras(&self, users: impl IntoIterator<Item = u64>) {
+        self.shared.hub.set_offscreen_cameras(users);
+    }
+
     /// Stops decoding remote video while nothing can show it, and resumes at the next keyframe, which is asked for
     /// at once; see `VideoHub::set_decode_paused`.
     pub fn set_video_decode_paused(&self, paused: bool) {

@@ -453,6 +453,7 @@ impl Root {
         let min_size = widget.min_size;
         let header = div()
             .id("overlay-chat-top-bar")
+            .touch_drag()
             .flex_none()
             .h(px(40.))
             .pt(px(4.))

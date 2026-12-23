@@ -758,6 +758,7 @@ impl Root {
         let pick_move = pick.clone();
         let saturation_box = div()
             .id("folder-picker-box")
+            .touch_drag()
             .relative()
             .w(px(220.))
             .h(px(150.))

@@ -22,38 +22,23 @@ pub fn strip_marks(text: &str) -> String {
 
 /// `S8`: the confusables skeleton of the text, in lower case.
 pub fn skeleton(text: &str) -> String {
-    let mapped: String = text
-        .nfd()
-        .map(|c| {
-            SKELETON
-                .binary_search_by(|(key, _)| key.cmp(&c))
-                .map_or_else(|_| c.to_string(), |index| SKELETON[index].1.to_owned())
-        })
-        .collect();
+    let mut mapped = String::with_capacity(text.len());
+    for c in text.nfd() {
+        match SKELETON.binary_search_by(|(key, _)| key.cmp(&c)) {
+            Ok(index) => mapped.push_str(SKELETON[index].1),
+            Err(_) => mapped.push(c),
+        }
+    }
     mapped.nfd().collect::<String>().to_lowercase()
 }
 
 /// Module 91871: every character of `query` appears in `text` in order.
 pub fn fuzzy(query: &str, text: &str) -> bool {
-    let (query, text): (Vec<char>, Vec<char>) = (query.chars().collect(), text.chars().collect());
-    if query.len() > text.len() {
-        return false;
-    }
-    if query.len() == text.len() {
-        return query == text;
-    }
-    let mut at = 0;
-    'outer: for wanted in &query {
-        while at < text.len() {
-            let found = text[at] == *wanted;
-            at += 1;
-            if found {
-                continue 'outer;
-            }
-        }
-        return false;
-    }
-    true
+    // Of two texts of one length only the same one has every character in order.
+    let mut rest = text.chars();
+    query
+        .chars()
+        .all(|wanted| rest.by_ref().any(|found| found == wanted))
 }
 
 /// `eT`: how well `text` matches an already lower-cased query: 10 exact, 7 prefix, 5 contained, 3 every word

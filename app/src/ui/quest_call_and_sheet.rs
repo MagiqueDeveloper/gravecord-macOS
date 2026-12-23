@@ -293,7 +293,7 @@ impl Root {
                                             .justify_center()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let _ = &qid;
                                                 if let Some(
@@ -344,7 +344,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quest_call_sheet_overlay = None;
                                         this.open_quests(cx);
@@ -431,7 +431,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quest_call_sheet_overlay = None;
                                         cx.notify();

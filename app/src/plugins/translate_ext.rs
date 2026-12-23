@@ -225,6 +225,8 @@ pub(crate) fn parse_csv_set(raw: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Google's address for the Translate plugins. The older `translate_a/single?client=gtx` answers HTTP 429 to every
+/// request.
 pub(crate) fn google_translate_url(source: &str, target: &str, text: &str) -> String {
     let sl = if source.trim().is_empty() {
         "auto"
@@ -237,7 +239,7 @@ pub(crate) fn google_translate_url(source: &str, target: &str, text: &str) -> St
         target.trim()
     };
     format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
+        "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={}&tl={}&q={}",
         crate::plugins::encode_query_component(sl),
         crate::plugins::encode_query_component(tl),
         crate::plugins::encode_query_component(text)
@@ -245,10 +247,19 @@ pub(crate) fn google_translate_url(source: &str, target: &str, text: &str) -> St
 }
 
 pub(crate) fn google_gtx_has_translation_shape(body: &Value) -> bool {
-    body[0].is_array() || body["sentences"].is_array()
+    body[0].is_array() || body[0].is_string() || body["sentences"].is_array()
 }
 
+/// The language Google found, the translation and its confidence. `translate_a/t` answers `[["text", "fr"]]`, or
+/// `["text"]` when the request named the source language; the language is empty then.
 pub(crate) fn parse_google_gtx_answer(body: &Value) -> Option<(String, String, f64)> {
+    let short = body[0]
+        .as_str()
+        .map(|text| (text, ""))
+        .or_else(|| Some((body[0][0].as_str()?, body[0][1].as_str().unwrap_or("en"))));
+    if let Some((text, src)) = short {
+        return (!text.trim().is_empty()).then(|| (src.to_owned(), text.to_owned(), 1.0));
+    }
     if let Some(parts) = body[0].as_array() {
         let translated: String = parts.iter().filter_map(|part| part[0].as_str()).collect();
         if translated.trim().is_empty() {
@@ -357,8 +368,19 @@ mod tests {
     #[test]
     fn builds_and_parses_google_deepl_kagi_payloads() {
         let url = google_translate_url("auto", "es", "hello world");
-        assert!(url.contains("sl=auto"));
-        assert!(url.contains("tl=es"));
+        assert_eq!(
+            url,
+            "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=es&q=hello%20world"
+        );
+        assert_eq!(
+            parse_google_gtx_answer(&json!([["hello everyone\nthank you", "fr"]])),
+            Some(("fr".to_owned(), "hello everyone\nthank you".to_owned(), 1.0))
+        );
+        assert_eq!(
+            parse_google_gtx_answer(&json!(["hello everyone"])),
+            Some((String::new(), "hello everyone".to_owned(), 1.0))
+        );
+        assert!(parse_google_gtx_answer(&json!([["", "en"]])).is_none());
         let g = parse_google_gtx_answer(&json!([
             [["hola mundo", "hello world"]],
             null,

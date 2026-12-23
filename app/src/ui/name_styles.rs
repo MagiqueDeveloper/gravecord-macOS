@@ -1306,6 +1306,7 @@ impl Element for NameText {
                         inherited.font_weight
                     },
                     style: FontStyle::Normal,
+                    letter_spacing: px(0.),
                 },
                 font_size * loaded.face.letter_spacing_em,
             ),
@@ -1849,6 +1850,7 @@ mod tests {
             fallbacks: None,
             weight: FontWeight(400.),
             style: FontStyle::Normal,
+            letter_spacing: px(0.),
         }
     }
 
@@ -2353,6 +2355,7 @@ mod tests {
                 fallbacks: Some(fallbacks),
                 weight: FontWeight(500.),
                 style: FontStyle::Normal,
+                letter_spacing: px(0.),
             };
             let primary = text_system.resolve_font(&font);
             for name in ["𝔊𝔗𝔄", "𝐆𝐓𝐀𝟔", "𝓖𝓣𝓐", "𝙂𝙏𝘼", "ＧＴＡ６", "ɢᴛᴀ"]

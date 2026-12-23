@@ -4,7 +4,6 @@
 
 use super::motion::{PopKind, PopSide, Popout as _};
 use super::{Root, avatar_source, color, icon};
-use crate::net::Request;
 use dc_state::{Id, User};
 use gpui::{
     AnyElement, BoxShadow, Context, Focusable, FontWeight, Hsla, IntoElement, Pixels, Point, Rgba,
@@ -127,6 +126,10 @@ impl Root {
                 .left_0()
                 .size_full(),
             )
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, _| this.press_profile(user)),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 let anchor = this.tip_anchors.borrow().get(&lookup).copied();
@@ -161,18 +164,10 @@ impl Root {
         }
         let me = self.stores.current_user.as_ref().map(|current| current.id);
         let other = Some(user) != me;
+        self.cover_profile_spoilers(user);
         self.clear_profile_popout();
         self.close_competing_popouts(super::keyboard::Layer::Profile);
-        let mut route = format!(
-            "/users/{user}/profile?type=popout&with_mutual_guilds={other}&with_mutual_friends={other}&with_mutual_friends_count=false"
-        );
-        if let Some(guild) = self.guild {
-            route.push_str(&format!("&guild_id={guild}"));
-        }
-        let _ = self.requests.send(Request::Fetch {
-            key: profile_key(user),
-            route,
-        });
+        self.fetch_popout_profile(user);
         let message = other.then(|| self.popout_message(user, cx));
         self.profile = Some(Popout {
             user,
@@ -193,6 +188,33 @@ impl Root {
         self.request_profile_images(user);
         self.prefetch_known_wishlist(user);
         cx.notify();
+    }
+
+    /// What the popout of `user` reads (module 342296 `U`), unless it is on its way or was read within the minute
+    /// (`fetch_user_profile`).
+    fn fetch_popout_profile(&mut self, user: Id) {
+        let other = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_none_or(|current| current.id != user);
+        let mut route = format!(
+            "/users/{user}/profile?type=popout&with_mutual_guilds={other}&with_mutual_friends={other}&with_mutual_friends_count=false"
+        );
+        if let Some(guild) = self.guild {
+            route.push_str(&format!("&guild_id={guild}"));
+        }
+        self.fetch_user_profile(user, route);
+    }
+
+    /// `user`'s name or avatar was pressed: the popout's reads start before the click lands. The official popout does
+    /// the same on mouse down (`handlePreload` of module 453903 with the `preload` of module 342296).
+    pub(super) fn press_profile(&mut self, user: Id) {
+        if self.stores.current_user.is_none() || crate::plugin_on!("AlwaysExpandProfiles") {
+            return;
+        }
+        self.fetch_popout_profile(user);
+        self.request_profile_images(user);
     }
 
     fn profile_user(&self, user: Id) -> User {
@@ -470,14 +492,14 @@ impl Root {
             .child(
                 div()
                     .h(px(105.))
-                    .rounded_t(px(6.))
+                    .rounded_t(px((crate::ui::theme_radius(8.) - 2.).max(0.)))
                     .overflow_hidden()
                     .relative()
                     .bg(banner)
                     .children(banner_img.map(|image| {
                         img(image)
                             .size_full()
-                            .rounded_t(px(6.))
+                            .rounded_t(px((crate::ui::theme_radius(8.) - 2.).max(0.)))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
                     .children(live_banner),
@@ -489,12 +511,12 @@ impl Root {
                     .left(px(8.))
                     .top(px(53.))
                     .size(px(92.))
-                    .rounded_full()
+                    .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
                     .bg(palette.top)
                     .child(
                         div()
                             .size(px(92.))
-                            .rounded_full()
+                            .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
                             .bg(palette.overlay)
                             .flex()
                             .items_center()
@@ -510,7 +532,7 @@ impl Root {
                                     .group("self-popout-avatar")
                                     .relative()
                                     .size(px(80.))
-                                    .rounded_full()
+                                    .rounded(px(crate::ui::theme_radii().avatar_or(40.)))
                                     .cursor_pointer()
                                     .child(self.profile_avatar_hoverable(
                                         &user,
@@ -543,7 +565,7 @@ impl Root {
             .top(px(8.))
             .right(px(12.))
             .size(px(32.))
-            .rounded_full()
+            .rounded(px(crate::ui::theme_radius(9999.)))
             .border_1()
             .border_color(color("--opacity-white-8"))
             .bg(color("--control-overlay-secondary-background-default"))
@@ -684,7 +706,7 @@ impl Root {
                                 .mx(px(1.))
                                 .flex_none()
                                 .size(px(4.))
-                                .rounded_full()
+                                .rounded(px(crate::ui::theme_radius(9999.)))
                                 .bg(default),
                         )
                         .child(self.with_tip(
@@ -791,7 +813,7 @@ impl Root {
                     this.open_profile_editor(cx);
                 }))
                 .h(px(32.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
                 .border_color(primary_border)
                 .bg(primary_bg)
@@ -858,7 +880,7 @@ impl Root {
             .max_h(window.viewport_size().height - px(20. + height_cut))
             .p(px(2.))
             .children(frame_back)
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(palette.top, 0.),
@@ -868,7 +890,7 @@ impl Root {
             .child(
                 div()
                     .relative()
-                    .rounded(px(6.))
+                    .rounded(px((crate::ui::theme_radius(8.) - 2.).max(0.)))
                     .overflow_hidden()
                     .max_h(window.viewport_size().height - px(24. + height_cut))
                     .bg(palette.overlay)
@@ -1022,7 +1044,7 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
                 .when(!modal, |button| button.flex_1())
                 .when(modal, |button| button.flex_none().px(px(11.)))
                 .h(px(32.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
                 .border_color(color("--control-secondary-border-default"))
                 .bg(color("--control-secondary-background-default"))
@@ -1052,7 +1074,7 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
         };
     // The edge is two 2px gradient borders (#b377f3 to #3e70dd); gpui draws one color, so it takes the first.
     div()
-        .rounded(px(8.))
+        .rounded(px(crate::ui::theme_radius(8.)))
         .border_2()
         .border_color(gpui::rgb(0xb377f3))
         .bg(color("--background-surface-highest"))
@@ -1130,9 +1152,10 @@ pub(super) fn status_text(prompt: &str, muted: Rgba) -> impl IntoElement {
         gpui::ImageFormat::Svg,
         svg.into_bytes(),
     ));
-    let mut italic = gpui::font(super::SANS);
+    let mut italic = gpui::font(super::ui_font());
     italic.style = gpui::FontStyle::Italic;
     italic.features = super::kerning();
+    italic.letter_spacing = super::ui_letter_spacing();
     let piece =
         |text: &str, image: Option<(std::sync::Arc<gpui::Image>, Pixels)>| crate::inline::Piece {
             text: text.to_owned(),
@@ -1159,6 +1182,56 @@ pub(super) fn status_text(prompt: &str, muted: Rgba) -> impl IntoElement {
         )
         .direction(crate::inline::Direction::AutoStart),
     )
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod press_tests {
+    use super::super::Root;
+    use crate::net::{Request, RequestQueue, Update, request_channel};
+    use serde_json::json;
+
+    fn reads(queue: &mut RequestQueue) -> usize {
+        std::iter::from_fn(|| queue.try_recv())
+            .filter(|request| matches!(request, Request::Fetch { key, .. } if key == "profile:4"))
+            .count()
+    }
+
+    #[test]
+    fn a_press_reads_the_profile_and_the_click_does_not_read_it_again() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, mut queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({"user": {"id": "1", "username": "me"}, "guilds": []}),
+                    );
+                    root.ready = true;
+                    reads(&mut queue);
+                    root.press_profile(4);
+                    assert_eq!(reads(&mut queue), 1);
+                    root.open_profile(4, gpui::Bounds::default(), false, cx);
+                    assert_eq!(reads(&mut queue), 0, "it is on its way");
+                    root.update(
+                        Update::Fetched {
+                            key: "profile:4".into(),
+                            body: json!({"user": {"id": "4", "username": "a"}}),
+                        },
+                        cx,
+                    );
+                    root.press_profile(4);
+                    root.open_profile(4, gpui::Bounds::default(), false, cx);
+                    assert_eq!(reads(&mut queue), 0, "it was read just now");
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

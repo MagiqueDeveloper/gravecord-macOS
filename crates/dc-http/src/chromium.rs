@@ -28,6 +28,8 @@ const WS_RETRY_HEDGE_AFTER: Duration = Duration::from_millis(1500);
 const TLS_PROFILE_TTL_SECS: u64 = 14 * 24 * 60 * 60;
 
 static COMPACT_TLS_FALLBACK: AtomicBool = AtomicBool::new(false);
+/// A Discord host answered over the default handshake since the network last changed.
+static DEFAULT_TLS_ANSWERED: AtomicBool = AtomicBool::new(false);
 static DOH_FALLBACK: AtomicBool = AtomicBool::new(false);
 static TLS_PROFILE_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
 static DNS_ROTATION: AtomicUsize = AtomicUsize::new(0);
@@ -206,8 +208,26 @@ pub fn compact_tls_active() -> bool {
     COMPACT_TLS_FALLBACK.load(Ordering::Relaxed)
 }
 
-/// Switches new Discord connection pools and WebSockets to the single-packet TLS ClientHello profile.
+/// The default handshake works on this network: a compact one that answered first only met a slow answer.
+pub(crate) fn note_default_tls_answered() {
+    DEFAULT_TLS_ANSWERED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn default_tls_answered() -> bool {
+    DEFAULT_TLS_ANSWERED.load(Ordering::Relaxed)
+}
+
+/// The network may have changed: what worked before says nothing about it.
+pub(crate) fn forget_default_tls_answer() {
+    DEFAULT_TLS_ANSWERED.store(false, Ordering::Relaxed);
+}
+
+/// Switches new Discord connection pools and WebSockets to the single-packet TLS ClientHello profile, unless the
+/// default one is known to work: the switch replaces every pool and is kept for `TLS_PROFILE_TTL_SECS`.
 pub fn enable_compact_tls_fallback() -> bool {
+    if default_tls_answered() {
+        return false;
+    }
     let was = COMPACT_TLS_FALLBACK.swap(true, Ordering::Relaxed);
     if !was {
         info!(
@@ -701,7 +721,12 @@ async fn open(
     tokio::pin!(first);
     tokio::select! {
         res = &mut first => match res {
-            Ok(sock) => Ok(sock),
+            Ok(sock) => {
+                if !primary_compact {
+                    note_default_tls_answered();
+                }
+                Ok(sock)
+            }
             Err(err) if err.is_connect() || err.is_timeout() => {
                 match open_with(url, origin, accept_language, config, resolved, true).await {
                     Ok(sock) => {

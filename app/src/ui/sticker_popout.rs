@@ -318,6 +318,7 @@ pub(super) fn small_button(
         .bg(color(background))
         .hover(move |style| style.bg(color(hover)))
         .cursor_pointer()
+        .letter_spacing(px(0.))
         .text_size(px(14.))
         .line_height(px(18.))
         .font_weight(FontWeight(500.))

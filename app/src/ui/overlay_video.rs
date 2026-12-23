@@ -77,6 +77,8 @@ impl Root {
             let mut keys = self.overlay.video_keys.borrow_mut();
             if !keys.contains(&key) {
                 keys.push(key);
+                drop(keys);
+                self.apply_offscreen_cameras();
             }
             // The overlay is a separate window with its own scale: main-window covers never hide it, and the picture
             // is kept whole while it shows.

@@ -8,8 +8,8 @@
 use super::{color, smooth_scroll};
 use gpui::{
     Bounds, DispatchPhase, Hitbox, HitboxBehavior, IntoElement, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Styled, Window, canvas,
-    fill, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Styled, TouchRegion,
+    Window, canvas, fill, point, px, size,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -183,6 +183,14 @@ pub(in crate::ui) fn track_click_offset(
 
 type DragHook = Rc<dyn Fn()>;
 
+/// A finger drags the thumb in the gutter along the right edge of `over`; beside the gutter it scrolls the content.
+pub(in crate::ui) fn touch_gutter(over: &Hitbox, gutter: f32, window: &mut Window) {
+    let mut hitbox = over.clone();
+    hitbox.bounds.origin.x = hitbox.bounds.right() - px(gutter);
+    hitbox.bounds.size.width = px(gutter);
+    window.insert_touch_region(TouchRegion::Drag, hitbox);
+}
+
 /// Draggable, track-clickable vertical scrollbar for any `ScrollHandle`.
 pub(in crate::ui) fn vertical(
     handle: ScrollHandle,
@@ -201,6 +209,9 @@ pub(in crate::ui) fn vertical(
             let scrolled = -f32::from(handle.offset().y);
             let span = thumb_span(viewport, max, scrolled, metrics.min_thumb);
             let current_view = window.current_view();
+            if span.is_some() {
+                touch_gutter(&hitbox, metrics.gutter, window);
+            }
 
             // Left press inside the gutter: grab the thumb or jump the track and drag.
             {
@@ -340,6 +351,9 @@ pub(in crate::ui) fn auto_horizontal(handle: ScrollHandle) -> impl IntoElement {
             let scrolled = -f32::from(handle.offset().x);
             let span = thumb_span(viewport, max, scrolled, AUTO.min_thumb);
             let current_view = window.current_view();
+            if span.is_some() {
+                window.insert_touch_region(TouchRegion::Drag, hitbox.clone());
+            }
 
             {
                 let handle = handle.clone();
@@ -468,6 +482,9 @@ pub(in crate::ui) fn list_vertical(
             };
             let span = thumb_span(viewport, max, scrolled, metrics.min_thumb);
             let current_view = window.current_view();
+            if span.is_some() {
+                touch_gutter(&hitbox, metrics.gutter, window);
+            }
 
             {
                 let list = list.clone();

@@ -24,6 +24,7 @@
 //! colour, and a deleted message's spoiler warning its own.
 
 use super::super::Root;
+use super::super::dm_profile::Spoiler;
 use chrono::{DateTime, Utc};
 use dc_state::{Id, Message};
 use serde_json::Value;
@@ -541,6 +542,18 @@ fn merged_attachments(
     (out, gone)
 }
 
+/// The address and the text of the link a piece belongs to, if any.
+type PieceLink = Option<(String, String)>;
+
+/// The block that names the spoilers of one part of a logged version: a version is known by its text, its lines and
+/// their parts by their place.
+fn logged_block(version: &str, line: usize, part: usize) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (version, line, part).hash(&mut hasher);
+    crate::inline::LOGGED_BLOCK + (hasher.finish() as u32 & 0x00FF_FFFF)
+}
+
 impl Root {
     /// The channel's category and server, for `shouldIgnore`.
     fn message_logger_place(&self, channel: Id) -> (Option<Id>, Option<Id>) {
@@ -940,14 +953,16 @@ impl Root {
         LOGGED.with(|logged| logged.borrow_mut().dialog = Some((message, tab, show)));
     }
 
-    /// Spans of `text` read as markdown, with `\n` between blocks, each in `tint` (a diff part's colour, if any).
+    /// Spans of `text` read as markdown, with `\n` between blocks, each in `tint` (a diff part's colour, if any): the
+    /// pieces, their links, and the spoilers that still cover them, named by `key`.
     fn message_logger_pieces(
         &self,
         text: &str,
+        key: (u64, u32),
         tint: gpui::Hsla,
         size: f32,
         emoji: f32,
-    ) -> (Vec<crate::inline::Piece>, Vec<Option<(String, String)>>) {
+    ) -> (Vec<crate::inline::Piece>, Vec<PieceLink>, Vec<Option<Spoiler>>) {
         let mut spans: Vec<dc_markdown::Span> = Vec::new();
         for (index, block) in dc_markdown::parse(text).iter().enumerate() {
             if index > 0 {
@@ -970,11 +985,8 @@ impl Root {
             }
         }
         let links = super::super::link_runs(&spans);
-        let pieces = spans
-            .iter()
-            .map(|span| self.piece(span, tint, size, 400., emoji))
-            .collect();
-        (pieces, links)
+        let (pieces, covered) = self.spoiler_pieces(&spans, key, tint, (size, 400., emoji));
+        (pieces, links, covered)
     }
 
     /// `parseEditContent`: a version's text, with its diff against `next` when diffs are drawn.
@@ -1034,24 +1046,30 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(if lines.len() > 1 { 4. } else { 0. }))
-            .children(lines.into_iter().map(|parts| {
+            .children(lines.into_iter().enumerate().map(|(line_at, parts)| {
                 let mut pieces = Vec::new();
                 let mut links = Vec::new();
-                for (part, text) in parts {
+                let mut covered = Vec::new();
+                for (part_at, (part, text)) in parts.into_iter().enumerate() {
                     let tint = match part {
                         Part::Added => green,
                         Part::Removed => red,
                         Part::Unchanged => base,
                     };
-                    let (more, more_links) = self.message_logger_pieces(&text, tint, size, emoji);
+                    let key = (message.id, logged_block(content, line_at, part_at));
+                    let (more, more_links, more_covered) =
+                        self.message_logger_pieces(&text, key, tint, size, emoji);
                     pieces.extend(more);
                     links.extend(more_links);
+                    covered.extend(more_covered);
                 }
                 let root = root.clone();
                 crate::inline::inline(pieces, px(line))
                     .direction(crate::inline::Direction::AutoLeft)
                     .on_piece_click(move |piece, _, cx| {
-                        if let Some(Some((url, label))) = links.get(piece).cloned() {
+                        if let Some(spoiler) = covered.get(piece).copied().flatten() {
+                            let _ = root.update(cx, |this, cx| this.reveal_spoiler(spoiler, cx));
+                        } else if let Some(Some((url, label))) = links.get(piece).cloned() {
                             let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
                         }
                     })
@@ -1166,14 +1184,23 @@ impl Root {
         let base: gpui::Hsla = super::super::color("--text-default").into();
         let green: gpui::Hsla = gpui::rgb(0x85e89d).into();
         let mut pieces = Vec::new();
-        for (part, text) in parts {
+        let mut covered = Vec::new();
+        for (at, (part, text)) in parts.into_iter().enumerate() {
             let tint = if part == Part::Added { green } else { base };
-            pieces.extend(self.message_logger_pieces(&text, tint, size, emoji).0);
+            let key = (message.id, logged_block(&message.content, 0, at));
+            let (more, _, more_covered) = self.message_logger_pieces(&text, key, tint, size, emoji);
+            pieces.extend(more);
+            covered.extend(more_covered);
         }
-        let _ = cx;
+        let root = cx.weak_entity();
         Some(gpui::IntoElement::into_any_element(
             crate::inline::inline(pieces, gpui::px(line))
-                .direction(crate::inline::Direction::AutoLeft),
+                .direction(crate::inline::Direction::AutoLeft)
+                .on_piece_click(move |piece, _, cx| {
+                    if let Some(spoiler) = covered.get(piece).copied().flatten() {
+                        let _ = root.update(cx, |this, cx| this.reveal_spoiler(spoiler, cx));
+                    }
+                }),
         ))
     }
 

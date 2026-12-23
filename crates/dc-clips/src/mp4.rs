@@ -1674,13 +1674,11 @@ pub fn replace_metadata(path: &std::path::Path, metadata: &[u8]) -> io::Result<(
         out.flush()
     })();
     drop(file);
-    match result {
-        Ok(()) => std::fs::rename(&temp, path),
-        Err(error) => {
+    result
+        .and_then(|()| std::fs::rename(&temp, path))
+        .inspect_err(|_| {
             let _ = std::fs::remove_file(&temp);
-            Err(error)
-        }
-    }
+        })
 }
 
 #[cfg(test)]

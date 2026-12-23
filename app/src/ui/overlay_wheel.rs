@@ -280,6 +280,7 @@ impl Root {
             });
         let body = div()
             .id("soundboard-wheel")
+            .touch_drag()
             .relative()
             .size(px(side))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {

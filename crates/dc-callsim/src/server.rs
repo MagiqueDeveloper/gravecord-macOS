@@ -208,11 +208,30 @@ struct Conn {
     since: Instant,
     /// The close code this server sent the socket (`VoiceServer::close`).
     closing: Option<u16>,
-    /// The socket ended without a leave: the session waits [`RESUME_GRACE`] for an op 7, numbered so a later
+    /// The socket ended without a leave: the session waits the resume grace for an op 7, numbered so a later
     /// detachment is not swept by an earlier timer.
     detached: Option<u64>,
     /// True once `Op 22` (`ExecuteTransition`) has been sent to this connection.
     dave_executed: bool,
+    /// What was sent, with its sequence number, for a resume to send again from `seq_ack`.
+    history: VecDeque<(i64, Message)>,
+    /// When its control socket last said anything.
+    heard: Instant,
+    /// The participant's network is down ([`VoiceServer::set_cut`]): no datagram passes either way.
+    cut: bool,
+}
+
+/// How many messages a session keeps for a resume.
+const HISTORY: usize = 1024;
+
+/// What a resumed control socket gets of the messages it missed. Voice gateway version 8 clients send `seq_ack` in
+/// op 7 (module 921747) for the server to send the later ones again; whether they come before or after op 9 is not
+/// visible in the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    None,
+    BeforeResumed,
+    AfterResumed,
 }
 
 /// How long a session whose socket dropped can still be resumed. The simulator's own choice, long enough for the
@@ -229,14 +248,34 @@ impl Conn {
     fn send(&mut self, op: u8, d: Value) {
         self.seq += 1;
         let text = json!({"op": op, "seq": self.seq, "d": d}).to_string();
-        let _ = self.ws.send(Message::Text(text.into()));
+        let message = Message::Text(text.into());
+        // A heartbeat ack or a RESUMED belongs to its own socket.
+        if !matches!(op, 6 | 9) {
+            self.keep(message.clone());
+        }
+        let _ = self.ws.send(message);
+    }
+    fn keep(&mut self, message: Message) {
+        self.history.push_back((self.seq, message));
+        if self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
+    }
+    fn replay(&mut self, after: i64) {
+        for (seq, message) in &self.history {
+            if *seq > after {
+                let _ = self.ws.send(message.clone());
+            }
+        }
     }
     fn send_binary(&mut self, op: u8, payload: &[u8]) {
         self.seq += 1;
         let mut frame = (self.seq as u16).to_be_bytes().to_vec();
         frame.push(op);
         frame.extend_from_slice(payload);
-        let _ = self.ws.send(Message::Binary(frame.into()));
+        let message = Message::Binary(frame.into());
+        self.keep(message.clone());
+        let _ = self.ws.send(message);
     }
     fn owns(&self, ssrc: u32) -> bool {
         ssrc != 0 && (ssrc == self.audio_ssrc || ssrc == self.video_ssrc || ssrc == self.rtx_ssrc)
@@ -262,6 +301,13 @@ struct State {
     /// Heartbeats go unanswered (a socket that went silent).
     acks_muted: bool,
     next_detach: u64,
+    /// How long a detached session can be resumed.
+    resume_grace: Duration,
+    /// A control socket that says nothing for this long is closed with 4009 and its session detached.
+    silence_limit: Option<Duration>,
+    replay: Replay,
+    /// Participants whose network is down.
+    cut: HashSet<String>,
     shapes: HashMap<String, (Shape, Shape)>,
     log: Vec<String>,
     started: Instant,
@@ -292,6 +338,18 @@ impl State {
             .and_then(|c| self.rooms.get(&c.room))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The connection whose source or discovery request `bytes` is, whatever address it came from.
+    fn owner_of(&self, bytes: &[u8]) -> Option<u64> {
+        let ssrc = wire::discovery_ssrc(bytes).or_else(|| {
+            let at = if wire::is_rtcp(bytes) { 4 } else { 8 };
+            Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+        })?;
+        self.conns
+            .iter()
+            .find(|(_, conn)| conn.owns(ssrc))
+            .map(|(id, _)| *id)
     }
 
     /// This simulator forwards one encoded camera layer. Ask each sender
@@ -360,7 +418,9 @@ impl Shared {
 
     /// Hands a datagram to `conn`'s downlink.
     fn send_to(&self, conn: &mut Conn, bytes: Vec<u8>) {
-        let Some(addr) = conn.addr else { return };
+        let Some(addr) = conn.addr.filter(|_| !conn.cut) else {
+            return;
+        };
         if let Some(at) = conn.down.admit(bytes.len(), Instant::now()) {
             self.network.schedule(at, Delivery::Out(addr), bytes);
         }
@@ -409,6 +469,10 @@ impl VoiceServer {
                 heartbeat_interval_ms: 13750.0,
                 acks_muted: false,
                 next_detach: 1,
+                resume_grace: RESUME_GRACE,
+                silence_limit: None,
+                replay: Replay::AfterResumed,
+                cut: HashSet::new(),
                 shapes: HashMap::new(),
                 log: Vec::new(),
                 started: Instant::now(),
@@ -441,6 +505,13 @@ impl VoiceServer {
                                     continue;
                                 }
                                 let id = state.by_addr.get(&from).copied();
+                                if id
+                                    .or_else(|| state.owner_of(bytes))
+                                    .and_then(|id| state.conns.get(&id))
+                                    .is_some_and(|conn| conn.cut)
+                                {
+                                    continue;
+                                }
                                 match id.and_then(|id| state.conns.get_mut(&id)) {
                                     Some(conn) if conn.up.shape != Shape::default() => {
                                         Some(conn.up.admit(bytes.len(), Instant::now()))
@@ -478,6 +549,7 @@ impl VoiceServer {
                     return;
                 };
                 tick(&shared, &mut second);
+                silence(&shared);
             }
         });
 
@@ -604,6 +676,36 @@ impl VoiceServer {
     /// Stops (or resumes) answering heartbeats: the control socket looks dead to the client.
     pub fn set_acks_muted(&self, muted: bool) {
         self.shared.lock().acks_muted = muted;
+    }
+
+    /// How long a silent control socket lives (`None`: for ever) and how long its session can then be resumed.
+    /// Discord's own values are not known from the client.
+    pub fn set_session_life(&self, silence: Option<Duration>, resume_grace: Duration) {
+        let mut state = self.shared.lock();
+        state.silence_limit = silence;
+        state.resume_grace = resume_grace;
+    }
+
+    pub fn set_replay(&self, replay: Replay) {
+        self.shared.lock().replay = replay;
+    }
+
+    /// Takes `label`'s media path down (or up again), every socket of its included. Its control socket goes through
+    /// a [`crate::line::Line`], which calls this.
+    pub fn set_cut(&self, label: &str, cut: bool) {
+        let mut state = self.shared.lock();
+        if cut {
+            state.cut.insert(label.to_owned());
+        } else {
+            state.cut.remove(label);
+        }
+        for conn in state.conns.values_mut().filter(|conn| conn.label == label) {
+            conn.cut = cut;
+        }
+        state.note(format!(
+            "{label}: network {}",
+            if cut { "down" } else { "up" }
+        ));
     }
 
     /// Resumes (op 7 answered with op 9) seen so far.
@@ -847,6 +949,16 @@ async fn connection(
     let mut id: Option<u64> = None;
     let mut left = false;
     while let Some(Ok(message)) = stream.next().await {
+        if let Some(current) = id.and_then(|id| {
+            shared.lock().conns.get_mut(&id).map(|conn| {
+                conn.heard = Instant::now();
+                conn.ws.same_channel(&out)
+            })
+        }) && !current
+        {
+            // The session went on with another socket.
+            break;
+        }
         match message {
             Message::Text(text) => {
                 let Some((op, d)) = op_of(&text) else {
@@ -880,7 +992,14 @@ async fn connection(
             _ => {}
         }
     }
-    if let Some(conn) = id {
+    let current = |conn: &u64| {
+        let state = shared.lock();
+        state
+            .conns
+            .get(conn)
+            .is_some_and(|conn| conn.ws.same_channel(&out))
+    };
+    if let Some(conn) = id.filter(current) {
         if left {
             gone(&shared, conn);
         } else {
@@ -921,6 +1040,20 @@ fn text_op(
                 return Some(4004);
             }
             let stream = d["streams"][0]["type"] == "screen";
+            // A voice state has one connection: a new identify ends the one before it.
+            let before = state
+                .conns
+                .iter()
+                .find(|(_, conn)| {
+                    conn.label == ticket.label
+                        && conn.user == ticket.user
+                        && conn.room == (ticket.server_id, ticket.channel_id)
+                        && conn.stream == stream
+                })
+                .map(|(id, _)| *id);
+            if let Some(before) = before {
+                leave(&mut state, before);
+            }
             let conn_id = state.next_conn;
             state.next_conn += 1;
             let ssrc = state.next_ssrc;
@@ -968,6 +1101,9 @@ fn text_op(
                 closing: None,
                 detached: None,
                 dave_executed: false,
+                history: VecDeque::new(),
+                heard: now,
+                cut: state.cut.contains(&ticket.label),
             };
             let kind = if stream { "screen" } else { "video" };
             let port = state.udp_port;
@@ -1121,8 +1257,7 @@ fn text_op(
                     .conns
                     .iter()
                     .find(|(_, conn)| {
-                        conn.detached.is_some()
-                            && conn.user == ticket.user
+                        conn.user == ticket.user
                             && conn.room == (ticket.server_id, ticket.channel_id)
                             && conn.label == ticket.label
                     })
@@ -1132,12 +1267,21 @@ fn text_op(
                 state.note("resume asked: no session to resume, 4006".to_owned());
                 return Some(4006);
             };
+            let replay = state.replay;
+            let seq_ack = d["seq_ack"].as_i64().unwrap_or(-1);
             let label = {
                 let conn = state.conns.get_mut(&conn_id)?;
                 conn.ws = out.clone();
                 conn.detached = None;
                 conn.closing = None;
+                conn.heard = Instant::now();
+                if replay == Replay::BeforeResumed {
+                    conn.replay(seq_ack);
+                }
                 conn.send(9, json!({}));
+                if replay == Replay::AfterResumed {
+                    conn.replay(seq_ack);
+                }
                 conn.label.clone()
             };
             state.note(format!("{label} resumed"));
@@ -1277,25 +1421,28 @@ fn binary_op(shared: &Shared, conn_id: u64, op: u8, payload: &[u8]) {
 }
 
 /// A connection's socket closed.
-/// The socket of `conn_id` ended without a leave: the session stays for [`RESUME_GRACE`], then goes.
+/// The socket of `conn_id` ended without a leave: the session stays for the resume grace, then goes.
 fn detach(shared: &Arc<Shared>, conn_id: u64) {
-    let ticket = {
+    let (ticket, grace) = {
         let mut state = shared.lock();
         let ticket = state.next_detach;
         state.next_detach += 1;
         let Some(conn) = state.conns.get_mut(&conn_id) else {
             return;
         };
+        if conn.detached.is_some() {
+            return;
+        }
         conn.detached = Some(ticket);
         let label = conn.label.clone();
         state.note(format!(
             "{label}: socket dropped; session kept for a resume"
         ));
-        ticket
+        (ticket, state.resume_grace)
     };
     let weak = Arc::downgrade(shared);
     tokio::spawn(async move {
-        tokio::time::sleep(RESUME_GRACE).await;
+        tokio::time::sleep(grace).await;
         if let Some(shared) = weak.upgrade() {
             let expired = shared
                 .lock()
@@ -1309,8 +1456,40 @@ fn detach(shared: &Arc<Shared>, conn_id: u64) {
     });
 }
 
+/// Closes the control sockets that said nothing for the silence limit; their sessions wait for a resume.
+fn silence(shared: &Arc<Shared>) {
+    let silent: Vec<u64> = {
+        let mut state = shared.lock();
+        let Some(limit) = state.silence_limit else {
+            return;
+        };
+        let ids: Vec<u64> = state
+            .conns
+            .iter()
+            .filter(|(_, conn)| conn.detached.is_none() && conn.heard.elapsed() > limit)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            if let Some(conn) = state.conns.get_mut(id) {
+                conn.closing = Some(4009);
+                let _ = conn.ws.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::from(4009),
+                    reason: "".into(),
+                })));
+            }
+        }
+        ids
+    };
+    for id in silent {
+        detach(shared, id);
+    }
+}
+
 fn gone(shared: &Shared, conn_id: u64) {
-    let mut state = shared.lock();
+    leave(&mut shared.lock(), conn_id);
+}
+
+fn leave(state: &mut State, conn_id: u64) {
     let Some(conn) = state.conns.remove(&conn_id) else {
         return;
     };
@@ -1606,12 +1785,19 @@ fn tick(shared: &Shared, second: &mut Instant) {
     }
     let rooms: Vec<(u64, u64)> = state.groups.0.keys().copied().collect();
     for room in rooms {
-        let sends = state
+        let (sends, unanswered) = state
             .groups
             .0
             .get_mut(&room)
-            .map(Group::tick)
+            .map(|group| (group.tick(), std::mem::take(&mut group.unanswered)))
             .unwrap_or_default();
+        for (id, member) in unanswered {
+            if let Some(label) = state.conns.get(&member).map(|conn| conn.label.clone()) {
+                state.note(format!(
+                    "{label}: no op 23 for transition {id}, which goes on"
+                ));
+            }
+        }
         state.apply_mls(sends);
     }
     let feedback = state.feedback;

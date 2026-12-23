@@ -1316,6 +1316,7 @@ impl Root {
             self.open_profile_editor_for(self.guild, None, cx);
             return;
         }
+        self.cover_profile_spoilers(user);
         let note_palette = self.profile_palette(user, self.guild, false);
         let note = cx.new(|cx| {
             // `input_CJLDJI`: body-sm on the profile's text colour, the placeholder in italics.
@@ -5070,6 +5071,64 @@ mod select_tests {
                 assert!(matches!(open.target, Target::Link));
                 assert_eq!(root.context.link_target.as_deref(), Some("https://example.com"));
             });
+        });
+    }
+
+    /// The first click on a hidden spoiler in the bio opens it and nothing else; a link in it follows on the next.
+    /// The profile opened again covers it.
+    #[test]
+    fn a_click_opens_a_spoiler_in_the_bio() {
+        run_on_big_stack(|cx| {
+            let bio = "||https://example.com||\nplain words";
+            let (root, _queue, cx) = open_profile(cx, bio, None);
+            let block = profile_block(USER, PROFILE_MODAL, PROFILE_BIO);
+            let first = drawn(&root, PROFILE_BIO, cx);
+            let spoiler = point(first.left() + px(6.), first.top() + px(9.));
+            right_click(spoiler, cx);
+            root.read_with(cx, |root, _| {
+                assert!(root.context.open.is_none(), "the covered link has no menu");
+                assert!(!root.spoiler_open(block, 0));
+            });
+            cx.simulate_click(spoiler, Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| assert!(root.spoiler_open(block, 0)));
+            right_click(spoiler, cx);
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.context.link_target.as_deref(), Some("https://example.com"));
+            });
+            root.update(cx, |root, cx| {
+                root.close_full_profile(cx);
+                root.open_full_profile_modal(USER, cx);
+                assert!(!root.spoiler_open(block, 0));
+            });
+        });
+    }
+
+    /// The popout's bio is one clamped text: a spoiler in its second paragraph opens on a click too.
+    #[test]
+    fn a_click_opens_a_spoiler_in_the_popout_bio() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there\n||a secret||", None);
+            root.update(cx, |root, cx| {
+                root.close_full_profile(cx);
+                let anchor = Bounds::new(point(px(300.), px(200.)), gpui::size(px(40.), px(40.)));
+                root.open_profile(USER, anchor, false, cx);
+            });
+            cx.run_until_parked();
+            let bio = drawn_on(&root, PROFILE_POPOUT, PROFILE_BIO, cx);
+            let opened = |root: &Root| {
+                (0..2).any(|at| {
+                    root.revealed.iter().any(|(user, block, _)| {
+                        (*user, *block) == profile_block(USER, PROFILE_POPOUT, PROFILE_BIO + at)
+                    })
+                })
+            };
+            cx.simulate_click(point(bio.left() + px(6.), bio.top() + px(9.)), Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| assert!(!opened(root), "plain text opens nothing"));
+            cx.simulate_click(point(bio.left() + px(6.), bio.top() + px(27.)), Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| assert!(opened(root)));
         });
     }
 

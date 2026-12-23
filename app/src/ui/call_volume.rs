@@ -268,6 +268,7 @@ impl Root {
         // 14x88 pill in a zero-gap, occluding 36px-wide bridge anchored right at the top of the 24x24 speaker button.
         let bar = div()
             .id("call-volume-bar")
+            .touch_drag()
             .w(px(14.))
             .h(px(88.))
             .rounded(px(8.))

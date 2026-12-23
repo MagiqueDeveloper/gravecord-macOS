@@ -443,12 +443,12 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(icon("nitro_wheel", 14., "--white"))
+                        .child(icon("nitro_wheel", 14., "--control-primary-text-default"))
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("BMw+7I")),
                         ),
                 )
@@ -460,7 +460,7 @@ impl Root {
                         .bg(rgba(0x00000044))
                         .text_size(px(10.))
                         .font_weight(FontWeight(700.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child("BETA"),
                 )
                 .into_any_element()
@@ -479,7 +479,7 @@ impl Root {
                         .bg(color("--control-primary-background-default"))
                         .text_size(px(10.))
                         .font_weight(FontWeight(700.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child("BETA"),
                 )
                 .child(
@@ -517,8 +517,8 @@ impl Root {
                     .gap(px(6.))
                     .text_size(px(13.))
                     .font_weight(FontWeight(600.))
-                    .text_color(color("--white"))
-                    .child(icon("nitro_wheel", 14., "--white"))
+                    .text_color(color("--control-primary-text-default"))
+                    .child(icon("nitro_wheel", 14., "--control-primary-text-default"))
                     .child(dc_intl::t("pj0XBN"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_soundmoji_popout();
@@ -539,7 +539,7 @@ impl Root {
                     .justify_center()
                     .text_size(px(13.))
                     .font_weight(FontWeight(600.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .child(dc_intl::t("riu2R5"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_soundmoji_popout();

@@ -1322,7 +1322,7 @@ impl Root {
             .text_size(px(16.))
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .child("Enable Community");
         let button: AnyElement = if admin {
             start.into_any_element()

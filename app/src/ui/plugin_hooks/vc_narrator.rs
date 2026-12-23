@@ -49,7 +49,7 @@ fn current_config() -> NarratorConfig {
 
 impl Root {
     fn speak_narrator_event(&self, event: VoiceEvent, user_id: Id, guild_id: Id, channel_id: Id) {
-        if !on() {
+        if !on() || super::passcode_lock::locked() {
             return;
         }
         let me = self.stores.current_user.as_ref().map(|u| u.id);

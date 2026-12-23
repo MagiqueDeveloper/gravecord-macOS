@@ -13,6 +13,18 @@ use gpui::{
 };
 use std::sync::Arc;
 
+/// What the custom icon's file dialog offers: the formats `branding::keep_custom` reads.
+const ICON_FILTERS: &[super::super::native_dialog::FileFilter] = &[
+    super::super::native_dialog::FileFilter {
+        name: "Image files",
+        spec: "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.ico",
+    },
+    super::super::native_dialog::FileFilter {
+        name: "All files",
+        spec: "*.*",
+    },
+];
+
 /// The in-app icons of `746322` `v8()` in the order the page lists them: the name and the asset's file.
 pub(super) const APP_ICONS: &[(&str, &str)] = &[
     ("Blurple (Default)", "5926a37cee0904ce"),
@@ -246,9 +258,24 @@ impl Root {
         let options = [
             (IconSet::Gravecord, crate::branding::PRODUCT_NAME),
             (IconSet::Original, dc_intl::tr("Original")),
+            (IconSet::Custom, dc_intl::tr("Custom")),
         ]
         .into_iter()
         .map(|(set, label)| {
+            let custom = (set == IconSet::Custom)
+                .then(branding::custom_picture)
+                .flatten();
+            let picture = match (&custom, set) {
+                (Some(picture), _) => img(picture.clone())
+                    .size(px(32.))
+                    .rounded(px(8.))
+                    .into_any_element(),
+                (None, IconSet::Custom) => {
+                    mask_icon("clips_image_plus", 24., "--icon-subtle").into_any_element()
+                }
+                (None, _) => img(branding::preview(set)).size(px(32.)).into_any_element(),
+            };
+            let kept = custom.is_some();
             div()
                 .id(SharedString::from(format!("icon-set-{}", set.name())))
                 .flex_1()
@@ -266,13 +293,36 @@ impl Root {
                 .items_center()
                 .gap(px(12.))
                 .cursor_pointer()
-                .on_click(cx.listener(move |_, _, window, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if set == IconSet::Custom && !kept {
+                        this.pick_custom_icon(cx);
+                        return;
+                    }
                     branding::select(set);
                     crate::notifications::refresh_window_icons(window);
                     cx.notify();
                 }))
-                .child(img(branding::preview(set)).size(px(32.)))
-                .child(div().flex_1().child(label))
+                .child(picture)
+                .child(
+                    div()
+                        .flex_1()
+                        .child(label)
+                        .when(kept, |column| {
+                            column.child(
+                                div()
+                                    .id("icon-set-change")
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(color("--text-link"))
+                                    .hover(|style| style.underline())
+                                    .child("Change picture")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.pick_custom_icon(cx);
+                                    })),
+                            )
+                        }),
+                )
                 .child(super::radio_dot(set == selected))
         });
         div().id("appearance-icon-set").flex().flex_col().gap(px(8.)).pb(px(24.))
@@ -281,18 +331,54 @@ impl Root {
             .child(div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-subtle"))
                 .child(if cfg!(windows) {
                     format!(
-                        "Choose {} or original icons. Windows shortcuts keep the {} icon.",
+                        "Choose {} or original icons, or your own picture for the Home button at the top left. Windows shortcuts keep the {} icon.",
                         crate::branding::PRODUCT_NAME,
                         crate::branding::PRODUCT_NAME
                     )
                 } else {
                     format!(
-                        "Choose {} or original icons. The app menu entry keeps the {} icon.",
+                        "Choose {} or original icons, or your own picture for the Home button at the top left. The app menu entry keeps the {} icon.",
                         crate::branding::PRODUCT_NAME,
                         crate::branding::PRODUCT_NAME
                     )
                 }))
             .child(div().flex().gap(px(12.)).children(options)).into_any_element()
+    }
+
+    /// Asks for a picture and wears a small copy of it on the Home button.
+    fn pick_custom_icon(&mut self, cx: &mut Context<Self>) {
+        use super::super::native_dialog::open_paths;
+        let chosen = open_paths(
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Select Icon".into()),
+            },
+            ICON_FILTERS,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let kept = cx
+                .background_executor()
+                .spawn(async move { crate::branding::keep_custom(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if kept {
+                    crate::branding::custom_kept();
+                } else {
+                    this.put_app_toast("That picture could not be used".to_owned(), false, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A 48px swatch with its 1px inset ring; the chosen one wears a 4px brand ring and a check. The caller adds the

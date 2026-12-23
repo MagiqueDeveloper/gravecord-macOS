@@ -282,6 +282,7 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "OpenInApp" => &[Utility],
         "OverrideForumDefaults" => &[Servers, Organisation, Customisation],
         "PartyMode" => &[Fun],
+        "PasscodeLock" => &[Privacy, Utility],
         "PauseInvitesForever" => &[Servers],
         "PermissionsViewer" => &[Servers, Roles, Utility],
         "PetPet" => &[Fun, Commands],

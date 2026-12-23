@@ -1373,16 +1373,22 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-muted"))
-                            .child(format!("Based on {}'s {}", def.origin.name(), def.source)),
+                            .child(if def.origin == Origin::Gravecord {
+                                "Made for gravecord".to_owned()
+                            } else {
+                                format!("Based on {}'s {}", def.origin.name(), def.source)
+                            }),
                     )
                     // Vencord's plugin modal names the original's authors; here they follow its source.
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(color("--text-muted"))
-                            .child(format!("By {}", def.authors.join(", "))),
-                    ),
+                    .when(def.origin != Origin::Gravecord, |column| {
+                        column.child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(color("--text-muted"))
+                                .child(format!("By {}", def.authors.join(", "))),
+                        )
+                    }),
             )
             .child(favorite)
             .children(fold)
@@ -2224,6 +2230,13 @@ impl Root {
                 let body = serde_json::json!({"id": id, "username": username, "global_name": username});
                 let ours = self.valid_user_fetched(&key, &body, cx);
                 format!("demo-user: {id} {username} ({})", if ours { "merged" } else { "not ValidUser's" })
+            }
+            // `demo-translation <message> <text>`: Translate's and Translate+'s answers for a message, for their frames.
+            ["demo-translation", message, text @ ..] => {
+                let body = serde_json::json!({"ok": true, "src": "es", "text": text.join(" ")});
+                self.translate_fetched(&format!("plugin-vctrans-rx:{message}"), &body, cx);
+                self.translate_plus_fetched(&format!("plugin-translate-plus:{message}"), &body, cx);
+                format!("demo-translation: {message}")
             }
             // `demo-favorite <emoji key>`: the emoji is made a favourite as the picker's star does (its settings write is
             // blocked in captures), for FavoriteEmojiFirst's frames.

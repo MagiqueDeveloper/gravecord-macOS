@@ -1187,13 +1187,7 @@ impl Root {
 
     /// The defaults, and every server's sounds once per session (op 31).
     fn soundboard_request(&mut self) {
-        if !self.soundboard.defaults_requested {
-            self.soundboard.defaults_requested = true;
-            let _ = self.requests.send(Request::Fetch {
-                key: DEFAULTS_KEY.to_owned(),
-                route: "/soundboard-default-sounds".to_owned(),
-            });
-        }
+        self.soundboard_request_defaults();
         let missing: Vec<Id> = self
             .stores
             .guilds
@@ -1208,6 +1202,32 @@ impl Root {
                 .send(Request::SoundboardSounds { guilds: missing });
         }
         self.request_top_sounds();
+    }
+
+    fn soundboard_request_defaults(&mut self) {
+        if !self.soundboard.defaults_requested {
+            self.soundboard.defaults_requested = true;
+            let _ = self.requests.send(Request::Fetch {
+                key: DEFAULTS_KEY.to_owned(),
+                route: "/soundboard-default-sounds".to_owned(),
+            });
+        }
+    }
+
+    /// The sounds one played in `channel` most likely is: the defaults and the channel's server's, once per session.
+    pub(super) fn soundboard_request_for(&mut self, channel: Id) {
+        self.soundboard_request_defaults();
+        let guild = self
+            .stores
+            .guilds
+            .iter()
+            .find(|guild| guild.channels.iter().any(|known| known.id == channel))
+            .map(|guild| guild.id);
+        if let Some(guild) = guild
+            && self.soundboard.requested.insert(guild)
+        {
+            let _ = self.requests.send(Request::SoundboardSounds { guilds: vec![guild] });
+        }
     }
 
     /// Module 327289's effect: the voice channel's server's top sounds, unless fresh ones are held or a fetch is under
@@ -1237,7 +1257,7 @@ impl Root {
         });
     }
 
-    fn request_sound_images(&mut self, sounds: &[Sound]) {
+    pub(super) fn request_sound_images(&mut self, sounds: &[Sound]) {
         for sound in sounds {
             if let Some(id) = &sound.emoji_id {
                 self.request_image(
@@ -1261,6 +1281,7 @@ impl Root {
                 let sounds = Sound::list(&data["soundboard_sounds"], &guild.to_string());
                 self.request_sound_images(&sounds);
                 self.soundboard.replace(guild, sounds);
+                self.name_soundboard_echoes();
                 self.soundboard_changed(guild, cx);
             }
             "GUILD_SOUNDBOARD_SOUND_CREATE" | "GUILD_SOUNDBOARD_SOUND_UPDATE" => {
@@ -1338,6 +1359,7 @@ impl Root {
                 let sounds = Sound::list(body, DISCORD);
                 self.request_sound_images(&sounds);
                 self.soundboard.defaults = sounds;
+                self.name_soundboard_echoes();
             }
             SENT_KEY => {
                 let (status, ok) = (

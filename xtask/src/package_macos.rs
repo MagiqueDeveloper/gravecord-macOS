@@ -76,15 +76,9 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     } else {
         (None, None)
     };
-    let key = package::signing_key(&package::keys_dir()?)?;
-    let key_written = package::ensure_key_source(repo, &key)?;
-    if key_written && !opts.allow_dirty {
-        // The tree now differs from the commit: a release waits for that commit.
-        bail!(
-            "{} was written: commit it, then package again",
-            package::KEY_SOURCE
-        );
-    }
+    let keys_dir = package::keys_dir()?;
+    let (key, key_written) = package::release_key(repo, Some(&keys_dir), opts.allow_dirty)?;
+    let key = key.expect("release_key returns a key when a keys directory is passed");
     let dirty = if key_written { Some(true) } else { dirty };
     let binary = build_executable(
         repo,
@@ -126,7 +120,7 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     )?;
     run_command(Command::new("unzip").arg("-tq").arg(&plain_archive))?;
     let body = fs::read(&plain_archive).context("could not read the macOS zip")?;
-    let signed = package::sign(&body, &version, channel, UPDATE_ASSET, &key)?;
+    let signed = package::sign_named(&body, &version, channel, UPDATE_ASSET, &key)?;
     let archive_name = if opts.debug {
         format!("gravecord-{version}-aarch64-macos-debug.zip")
     } else {

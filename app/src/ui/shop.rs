@@ -1319,7 +1319,7 @@ impl Root {
                     .mt(px(24.))
                     .h(px(38.))
                     .px(px(20.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .bg(color("--control-primary-background-default"))
                     .hover(|s| s.bg(color("--control-primary-background-hover")))
                     .cursor_pointer()
@@ -1328,7 +1328,7 @@ impl Root {
                     .justify_center()
                     .text_size(px(14.))
                     .font_weight(gpui::FontWeight(600.))
-                    .text_color(color("--white"))
+                    .text_color(color("--control-primary-text-default"))
                     .child(dc_intl::t("+hivLW"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.shop.load_error = None;
@@ -1364,7 +1364,7 @@ impl Root {
                     text(14., 18., 500., "--text-strong")
                         .px(px(16.))
                         .py(px(10.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .bg(color("--background-surface-higher"))
                         .child(message),
                 )
@@ -1372,6 +1372,36 @@ impl Root {
         let nagbar = shop_nagbar_visible(self.shop.tab, in_game_shop, self.shop.wishlist_open)
             .then(|| self.shop_nagbar_bar(cx))
             .flatten();
+        if let Some(layout) = super::theme_layout() {
+            // midnight's panels: `.shop_Mqg79R > div > .container_ybUK7Z` and `.shopViewWrapper_Mqg79R`.
+            let header = div()
+                .relative()
+                .w_full()
+                .child(header)
+                .child(self.shop_placeholder_option())
+                .into_any_element();
+            let body = div()
+                .parity("shop-page")
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(nagbar)
+                .child(
+                    div()
+                        .parity("shop-view")
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(view)
+                        .child(self.shop_countdown_digits()),
+                )
+                .children(notice)
+                .into_any_element();
+            return self.theme_page_panels(layout, header, body, cx);
+        }
         div()
             .flex_1()
             .min_w(px(0.))
@@ -1589,7 +1619,7 @@ impl Root {
                         .id("shop-nagbar-cta")
                         .h(px(32.))
                         .px(px(14.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .bg(gpui::rgba(0xffffffff))
                         .hover(|s| s.bg(gpui::rgba(0xe3e5e8ff)))
                         .cursor_pointer()
@@ -1616,7 +1646,7 @@ impl Root {
                         .absolute()
                         .right(px(12.))
                         .size(px(32.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme_radius(6.)))
                         .hover(|s| s.bg(gpui::rgba(0xffffff20)))
                         .cursor_pointer()
                         .flex()
@@ -1687,7 +1717,7 @@ impl Root {
             .relative()
             .flex_none()
             .w_full()
-            .h(px(HEADER))
+            .h(px(super::channel_header_height()))
             .pl(px(16.))
             .pr(px(12.))
             .flex()
@@ -1713,15 +1743,18 @@ impl Root {
                     .child(wishlist)
                     .child(balance),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(1.))
-                    .bg(color("--background-mod-subtle")),
-            )
+            // A floating-panel theme's header is a panel of its own, with the panel's border.
+            .when(super::theme_layout().is_none(), |header| {
+                header.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(1.))
+                        .bg(color("--background-mod-subtle")),
+                )
+            })
             .children(menu)
             .into_any_element()
     }
@@ -1901,7 +1934,7 @@ impl Root {
                 "--input-border-default"
             }))
             .rule(crate::ui::motion::Rule::TextField)
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--input-background-default"))
             .pl(px(4. - border))
             .pr(px(5. - border))
@@ -1931,7 +1964,7 @@ impl Root {
                         .id("shop-search-clear")
                         .size(px(22.))
                         .flex_none()
-                        .rounded(px(4.))
+                        .rounded(px(crate::ui::theme_radius(4.)))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2179,7 +2212,7 @@ impl Root {
                     )))
                     .px(px(8.))
                     .py(px(4.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .cursor_pointer()
                     .when(selected == Some(at), |row| {
                         row.bg(color("--background-mod-subtle"))
@@ -2205,7 +2238,7 @@ impl Root {
                 .right(px(-border))
                 .w(px(search_hint::WIDE))
                 .p(px(8.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .bg(color("--background-surface-high"))
                 .border(px(1.))
                 .border_color(color("--border-subtle"))
@@ -2258,7 +2291,7 @@ impl Root {
             .parity("shop-wishlist")
             .size(px(32.))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--background-mod-subtle"))
             .flex()
             .items_center()
@@ -2292,7 +2325,7 @@ impl Root {
             .flex_none()
             .h(px(32.))
             .px(px(12.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--background-mod-subtle"))
             .flex()
             .items_center()
@@ -2358,9 +2391,10 @@ impl Root {
         // The promotion's tab: its icon (`size: "sm"`, 18px) 4px from the `body-md/medium` title.
         if let Some(promotion) = deals::nav_tab(&self.shop.promotions) {
             let icon = nav_icon(promotion.icon.as_deref()).map_or(0., |_| 18. + 4.);
-            let mut font = gpui::font(super::SANS);
+            let mut font = gpui::font(super::ui_font());
             font.features = super::kerning();
             font.weight = gpui::FontWeight(500.);
+            font.letter_spacing = super::ui_letter_spacing();
             let run = gpui::TextRun {
                 len: promotion.title.len(),
                 font,
@@ -2397,7 +2431,11 @@ impl Root {
         } else {
             search_hint::DEFAULT
         };
-        let row = f32::from(window.viewport_size().width) - 766.5 - (search - search_hint::DEFAULT);
+        let row = f32::from(window.viewport_size().width)
+            - 766.5
+            - (search - search_hint::DEFAULT)
+            - self.theme_layout_inset()
+            - self.docked_title_width();
         let widths: Vec<f32> = options.iter().map(|option| option.width).collect();
         let last = data::last_visible(&widths, NAV_MORE_WIDTH, 32., row);
         if last + 1 >= options.len() {
@@ -2521,7 +2559,7 @@ impl Root {
                     .id(SharedString::from(format!("shop-menu-{label}")))
                     .h(px(34.))
                     .px(px(8.))
-                    .rounded(px(2.))
+                    .rounded(px(crate::ui::theme_radius(2.)))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2552,7 +2590,7 @@ impl Root {
                         img(art)
                             .size(px(18.))
                             .flex_none()
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
                     .child(text(14., 18., 600., "--text-strong").child(shown))
@@ -2574,7 +2612,7 @@ impl Root {
                     .id("shop-menu")
                     .occlude()
                     .absolute()
-                    .top(px(HEADER - 4.))
+                    .top(px(super::channel_header_height() - 4.))
                     .left(px(left))
                     .pt(px(6.))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -2591,7 +2629,7 @@ impl Root {
                             .parity("shop-menu")
                             .min_w(px(150.))
                             .p(px(8.))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .bg(color("--background-surface-high"))
                             .border(px(1.))
                             .border_color(color("--border-subtle"))
@@ -2658,7 +2696,7 @@ impl Root {
         deferred(
             div()
                 .absolute()
-                .top(px(HEADER - 6.))
+                .top(px(super::channel_header_height() - 6.))
                 .right(px(12.))
                 .pt(px(4.))
                 .child(
@@ -2667,7 +2705,7 @@ impl Root {
                         .occlude()
                         .w(px(280.))
                         .p(px(16.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .bg(color("--background-surface-high"))
                         .border(px(1.))
                         .border_color(color("--border-subtle"))
@@ -2696,7 +2734,7 @@ impl Root {
                             div()
                                 .id("shop-balance-quests")
                                 .h(px(32.))
-                                .rounded(px(8.))
+                                .rounded(px(crate::ui::theme_radius(8.)))
                                 .bg(color("--background-brand"))
                                 .flex()
                                 .items_center()
@@ -2921,7 +2959,7 @@ fn beta_badge() -> impl IntoElement {
     div()
         .h(px(16.))
         .px(px(6.))
-        .rounded(px(8.))
+        .rounded(px(crate::ui::theme_radius(8.)))
         .bg(color("--background-mod-strong"))
         .flex()
         .items_center()

@@ -391,7 +391,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child("Copy")
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_link.clone()));

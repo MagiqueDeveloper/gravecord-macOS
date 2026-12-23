@@ -52,6 +52,15 @@ impl Shown {
             .remove(&channel)
             .unwrap_or_default()
     }
+
+    fn take_all(&self) -> Vec<u32> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .flat_map(|(_, ids)| ids)
+            .collect()
+    }
 }
 
 const SERVICE: &str = "org.freedesktop.Notifications";
@@ -260,6 +269,11 @@ pub(super) fn run(commands: Receiver<Command>, updates: UnboundedSender<Update>)
                     close(bus, &shown.take(channel));
                 }
             }
+            Command::ClearAll => {
+                if let Some(bus) = &bus {
+                    close(bus, &shown.take_all());
+                }
+            }
             Command::Badge(count, _) => launcher.count = count,
             Command::Flash(enabled) => launcher.urgent = enabled,
             Command::Window(_) | Command::TaskbarReady => {}
@@ -284,6 +298,11 @@ mod tests {
         let taken = shown.take(7);
         assert_eq!(taken.len(), MAX_SHOWN_PER_CHANNEL);
         assert_eq!(taken.first(), Some(&8), "the oldest are forgotten");
+        shown.add(9, 101);
+        let mut rest = shown.take_all();
+        rest.sort_unstable();
+        assert_eq!(rest, [100, 101]);
+        shown.add(8, 100);
         assert!(shown.take(7).is_empty());
         assert_eq!(shown.take(8), [100]);
     }

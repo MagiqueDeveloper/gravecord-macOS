@@ -114,6 +114,9 @@ impl Root {
         if deep_link::parse_protocol(url).is_none() && matches!(route, Route::Other(_)) {
             return false;
         }
+        if self.passcode_hold_link(url) {
+            return true;
+        }
         let outcome = self.open_routed(route, cx);
         tracing::info!(outcome = %outcome.label(), "link opened in the app");
         cx.notify();

@@ -52,6 +52,14 @@ impl Root {
         if !state.allows(action) {
             return;
         }
+        if crate::plugins::passcode_lock::locked()
+            && matches!(
+                action,
+                Action::VoiceSettings | Action::Camera | Action::Disconnect
+            )
+        {
+            return;
+        }
         match action {
             Action::Camera => self.voice_camera_clicked(cx),
             Action::Disconnect => self.disconnect_from_call(cx),

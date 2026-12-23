@@ -550,7 +550,7 @@ impl Root {
                                         .justify_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(if is_gifting {
                                             dc_intl::t("PDTjLN")
                                         } else {
@@ -687,7 +687,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(if high_balance {
                                 dc_intl::t("7raRgL")
                             } else {
@@ -790,7 +790,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(dc_intl::t("U9UQJE"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.orb_wallet.open = false;
@@ -1006,7 +1006,7 @@ impl Root {
                                         .items_center()
                                         .text_size(px(12.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(dc_intl::t("WmfVjs"))
                                         .into_any_element(),
                                     ChallengeStatus::Claimed => {

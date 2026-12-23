@@ -741,7 +741,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("PDTjLN"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !can_next {
@@ -1046,7 +1046,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("H9jxS1"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if can_submit {
@@ -1123,7 +1123,7 @@ impl Root {
                                         .justify_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(500.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(dc_intl::t("X0WK+6"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_hub_add_server_modal();
@@ -1165,7 +1165,7 @@ impl Root {
                                         .justify_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(500.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(dc_intl::t("DymAQt"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.close_hub_add_server_modal();

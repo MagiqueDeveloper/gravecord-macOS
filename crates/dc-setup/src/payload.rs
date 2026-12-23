@@ -4,6 +4,10 @@
 //! The archive (before compression) is `ARCHIVE_MAGIC`, the version (u16 length, utf-8), the file count (u32), then per
 //! file the relative path (u16 length, utf-8, `/` separators), the size (u64) and the bytes.
 //!
+//! An update setup (`PATCH_MAGIC`) is much smaller: it carries `gravecord.exe` as a bsdiff patch against the exe of one
+//! earlier version, which must be the installed one ([`Archive::resolve`]). After the version come the SHA-256 of that
+//! exe and of the patched one.
+//!
 //! The hash covers the compressed archive and is checked before a single byte is decompressed or written. Tails of the
 //! first format (`GRVCDSET`, no hash) are refused with a message instead of being half-read.
 
@@ -16,12 +20,16 @@ pub const MAGIC: &[u8; 8] = b"GRVCDST2";
 /// The first format, which carried no hash. Only recognised so it can be refused.
 const LEGACY_MAGIC: &[u8; 8] = b"GRVCDSET";
 const ARCHIVE_MAGIC: &[u8; 4] = b"GCA1";
+const PATCH_MAGIC: &[u8; 4] = b"GCA2";
+/// The file an update setup patches.
+const APP: &str = "gravecord.exe";
 const LEVEL: i32 = 19;
 const HASH_LEN: usize = 32;
 /// Hash, length and magic.
 const TAIL_LEN: usize = HASH_LEN + 8 + 8;
 
 pub const DAMAGED: &str = "The setup file is damaged: its contents do not match the checksum stored in it. Download gravecord-setup.exe again.";
+pub const OTHER_VERSION: &str = "This update is for another version of gravecord than the one installed here. Download gravecord-setup.exe instead.";
 pub const OLD_FORMAT: &str = "This setup file was packaged by an older version and cannot be verified. Download gravecord-setup.exe again.";
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -34,6 +42,54 @@ pub struct Entry {
 pub struct Archive {
     pub version: String,
     pub entries: Vec<Entry>,
+    /// Set while the [`APP`] entry holds a patch instead of the exe.
+    pub patch: Option<Patch>,
+}
+
+/// SHA-256 of the exe a patch applies to and of the one it makes.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Patch {
+    pub from: [u8; HASH_LEN],
+    pub to: [u8; HASH_LEN],
+}
+
+impl Archive {
+    /// This archive with its exe as a patch against `old`, for an install that has `old`.
+    pub fn as_patch(&self, old: &[u8]) -> Result<Self> {
+        let mut archive = self.clone();
+        let app = archive.app()?;
+        let mut patch = Vec::new();
+        qbsdiff::Bsdiff::new(old, &app.data).compare(std::io::Cursor::new(&mut patch))?;
+        let hashes = Patch {
+            from: Sha256::digest(old).into(),
+            to: Sha256::digest(&app.data).into(),
+        };
+        app.data = patch;
+        archive.patch = Some(hashes);
+        Ok(archive)
+    }
+
+    /// The archive with whole files: a patch is applied to the exe installed in `dir`, which is only read.
+    pub fn resolve(mut self, dir: &Path) -> Result<Self> {
+        let Some(patch) = self.patch.take() else {
+            return Ok(self);
+        };
+        let old = std::fs::read(dir.join(APP)).unwrap_or_default();
+        ensure!(Sha256::digest(&old).as_slice() == patch.from, OTHER_VERSION);
+        let app = self.app()?;
+        let mut new = Vec::new();
+        qbsdiff::Bspatch::new(&app.data)?.apply(&old, std::io::Cursor::new(&mut new))?;
+        ensure!(Sha256::digest(&new).as_slice() == patch.to, DAMAGED);
+        app.data = new;
+        Ok(self)
+    }
+
+    fn app(&mut self) -> Result<&mut Entry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.path == APP)
+            .ok_or_else(|| anyhow::anyhow!("the payload holds no {APP}"))
+    }
 }
 
 /// What the end of an exe says about its payload.
@@ -111,13 +167,21 @@ pub fn stub_len(exe: &[u8]) -> usize {
 /// Encodes the archive and appends it to `stub` (which may already carry an older payload).
 pub fn append(stub: &[u8], archive: &Archive) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
-    raw.extend(ARCHIVE_MAGIC);
+    raw.extend(if archive.patch.is_some() {
+        PATCH_MAGIC
+    } else {
+        ARCHIVE_MAGIC
+    });
     ensure!(
         archive.version.len() <= u16::MAX as usize,
         "version too long"
     );
     raw.extend((archive.version.len() as u16).to_le_bytes());
     raw.extend(archive.version.as_bytes());
+    if let Some(patch) = &archive.patch {
+        raw.extend(patch.from);
+        raw.extend(patch.to);
+    }
     raw.extend((archive.entries.len() as u32).to_le_bytes());
     for entry in &archive.entries {
         ensure!(
@@ -166,11 +230,21 @@ fn decode(packed: &[u8], hash: &[u8; HASH_LEN]) -> Result<Archive> {
     }
     let raw = zstd::stream::decode_all(packed)?;
     let mut reader = Reader(&raw);
-    if reader.take(4)? != ARCHIVE_MAGIC {
-        bail!("payload has an unknown format");
-    }
+    let patched = match reader.take(4)? {
+        magic if magic == ARCHIVE_MAGIC => false,
+        magic if magic == PATCH_MAGIC => true,
+        _ => bail!("payload has an unknown format"),
+    };
     let length = reader.u16()?;
     let version = String::from_utf8(reader.take(length)?.to_vec())?;
+    let patch = if patched {
+        Some(Patch {
+            from: reader.take(HASH_LEN)?.try_into()?,
+            to: reader.take(HASH_LEN)?.try_into()?,
+        })
+    } else {
+        None
+    };
     let count = reader.u32()?;
     let mut entries = Vec::new();
     for _ in 0..count {
@@ -186,7 +260,11 @@ fn decode(packed: &[u8], hash: &[u8; HASH_LEN]) -> Result<Archive> {
             data: reader.take(size)?.to_vec(),
         });
     }
-    Ok(Archive { version, entries })
+    Ok(Archive {
+        version,
+        entries,
+        patch,
+    })
 }
 
 /// Decodes the payload of an exe image. `Ok(None)` when the image has no payload.
@@ -311,6 +389,7 @@ mod tests {
                     data: vec![],
                 },
             ],
+            patch: None,
         }
     }
 
@@ -323,6 +402,36 @@ mod tests {
         assert!(image.len() > stub.len() + TAIL_LEN);
         assert_eq!(stub_len(&image), stub.len());
         assert_eq!(read(&image).unwrap().unwrap(), sample());
+    }
+
+    #[test]
+    fn an_update_setup_patches_the_installed_exe_and_no_other() {
+        let dir = std::env::temp_dir().join(format!("gc-payload-patch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Bytes that do not compress, so the size shows what the patch saves.
+        let old: Vec<u8> = (0..4000u32)
+            .flat_map(|n| <[u8; 32]>::from(Sha256::digest(n.to_le_bytes())))
+            .collect();
+        let mut new = sample();
+        new.entries[0].data.clone_from(&old);
+        new.entries[0].data[70_000] ^= 0xff;
+        new.entries[0].data.splice(500..500, *b"some new code");
+        let update = append(b"MZ", &new.as_patch(&old).unwrap()).unwrap();
+        assert!(update.len() * 10 < append(b"MZ", &new).unwrap().len());
+        let carried = read(&update).unwrap().unwrap();
+        assert!(carried.patch.is_some());
+        std::fs::write(dir.join(APP), &old).unwrap();
+        assert_eq!(carried.clone().resolve(&dir).unwrap(), new);
+        // Another exe, or none: refused.
+        std::fs::write(dir.join(APP), b"another build").unwrap();
+        let error = carried.clone().resolve(&dir).unwrap_err().to_string();
+        assert_eq!(error, OTHER_VERSION);
+        std::fs::remove_file(dir.join(APP)).unwrap();
+        assert!(carried.resolve(&dir).is_err());
+        // A whole setup needs nothing installed.
+        assert_eq!(new.clone().resolve(&dir).unwrap(), new);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -424,6 +533,7 @@ mod tests {
                     path: bad.into(),
                     data: vec![],
                 }],
+                patch: None,
             };
             assert!(append(b"MZ", &archive).is_err(), "{bad}");
         }
@@ -438,6 +548,7 @@ mod tests {
                 path: "gravecord.exe".into(),
                 data: b"app".to_vec(),
             }],
+            patch: None,
         };
         let image = append(b"MZ stub", &archive).unwrap();
         let signed = dc_release::append(&image, b"{\"format\":1}", &[1; 64]).unwrap();
@@ -464,6 +575,7 @@ mod tests {
                 path: "gravecord.exe".into(),
                 data: b"app".to_vec(),
             }],
+            patch: None,
         };
         let image = append(&stub, &archive).unwrap();
         let mut signed = dc_release::append(&image, b"{\"format\":1}", &[1; 64]).unwrap();

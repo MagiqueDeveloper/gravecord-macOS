@@ -278,6 +278,7 @@ impl Root {
                     .child(
                         div()
                             .id("collapsible-ui-drag-bar")
+                            .touch_drag()
                             .h(px(18.))
                             .px(px(10.))
                             .border_b_1()

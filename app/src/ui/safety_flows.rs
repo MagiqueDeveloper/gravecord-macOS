@@ -209,7 +209,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("7NqTJn"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(s) = this.safety_flows_modal.as_mut() {
@@ -475,7 +475,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(sf_copy("OaHZUf", "Continue to Account"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !has_active_guardian {
@@ -551,7 +551,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(sf_copy("6FXIU6", "View Guide"))
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.open_url(APP_STORE_LOCKDOWN_GUIDE_URL);
@@ -597,7 +597,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
+                            .text_color(color("--control-primary-text-default"))
                             .child(sf_copy("GDsHl+", "Refresh"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let _ = this.requests.send(submit_safety_flow_task_request(

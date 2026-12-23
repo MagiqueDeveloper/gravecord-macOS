@@ -114,6 +114,7 @@ pub(crate) mod music_controls;
 pub(crate) mod music_rich_presence;
 pub(crate) mod new_plugins_manager;
 pub(crate) mod party_mode;
+pub(crate) mod passcode_lock;
 pub(crate) mod petpet;
 pub(crate) mod picture_in_picture;
 pub(crate) mod polish_wording;
@@ -366,7 +367,11 @@ pub(crate) fn update(change: impl FnOnce(&mut State)) {
         return;
     };
     let mut state = (*guard.state).clone();
+    let kept_on = passcode_lock::guards(&state);
     change(&mut state);
+    if kept_on {
+        passcode_lock::keep_on(&mut state);
+    }
     sync_globals(&state);
     let rev = guard.rev.wrapping_add(1);
     let next = CachedPlugins::from_state(rev, state);

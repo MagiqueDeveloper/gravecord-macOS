@@ -1,0 +1,257 @@
+name: build
+
+# Builds the Windows and Linux packages from a commit on main, on GitHub's own runners, and records with a build
+# provenance attestation which commit and workflow each file came from.
+#
+# What these files are: builds for checking and testing. They are UNSIGNED: this workflow has no release key and uses
+# no secret, so no installed copy takes one as an update, and it publishes nothing. The files on the Releases page are
+# not made here. A copy installed from here still updates itself to official releases.
+#
+# Nothing is cached between runs: every run compiles everything from source.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: nightly, or stable (the version in app/Cargo.toml as it is)
+        type: choice
+        options: [nightly, stable]
+        default: nightly
+
+run-name: Build ${{ inputs.channel }} packages
+
+permissions:
+  contents: read
+
+env:
+  CHANNEL: ${{ inputs.channel }}
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: 5
+  # xtask itself. For the app it passes its own `-j 4`, one job per core of these runners, whatever this says.
+  CARGO_BUILD_JOBS: 4
+  # xtask itself is a debug build; its debug info would only fill the disk.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  windows:
+    # Visual Studio 2022 and CMake 3.31. CMake 4, on the newer image, no longer reads projects made for CMake before 3.5.
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      NASM_VERSION: '3.01'
+      NASM_SHA256: e0ba5157007abc7b1a65118a96657a961ddf55f7e3f632ee035366dfce039ca4
+    steps:
+      # The whole history: packaging checks that the commit is on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the commit and read the pinned versions
+        id: source
+        shell: bash
+        run: &source |
+          # The attestation names GITHUB_SHA, so that is what must be built.
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # A run started from a tag has no local main for xtask to look at.
+          git show-ref --verify --quiet refs/heads/main || git branch main origin/main
+          git merge-base --is-ancestor HEAD main || { echo "::error::$GITHUB_SHA is not on main"; exit 1; }
+          zed=$(sed -n 's/^_zedcommit=//p' packaging/arch/PKGBUILD)
+          rust=$(sed -n 's/^channel = "\([0-9.]*\)-.*/\1/p' rust-toolchain.toml)
+          [[ $zed =~ ^[0-9a-f]{40}$ && $rust =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "zed=$zed" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          # A nightly's version is the time of its commit: the same on both systems and in every run.
+          echo "GRAVECORD_NIGHTLY_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+          echo "GRAVECORD_DIST_DIR=$RUNNER_TEMP/dist" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zed-industries/zed
+          ref: ${{ steps.source.outputs.zed }}
+          path: vendor/zed
+          persist-credentials: false
+
+      - name: Apply the gpui patch
+        shell: bash
+        run: git -C vendor/zed apply ../../patches/gpui.patch
+
+      # BoringSSL, rav1d and openh264 assemble with NASM, which the image does not have.
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $name = "nasm-${env:NASM_VERSION}"
+          $zip = "${env:RUNNER_TEMP}\nasm.zip"
+          curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --output $zip `
+            "https://www.nasm.us/pub/nasm/releasebuilds/${env:NASM_VERSION}/win64/$name-win64.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:NASM_SHA256) { throw "nasm.zip is $hash, not the pinned file" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          & "${env:RUNNER_TEMP}\$name\nasm.exe" -v
+          "${env:RUNNER_TEMP}\$name" >> $env:GITHUB_PATH
+
+      # rust-toolchain.toml names the host too, which this image's rustup does not install; RUSTUP_TOOLCHAIN picks the
+      # same release by its number.
+      - name: Install Rust and download the crates
+        shell: pwsh
+        env:
+          RUST: ${{ steps.source.outputs.rust }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          "RUSTUP_TOOLCHAIN=$env:RUST" >> $env:GITHUB_ENV
+          $env:RUSTUP_TOOLCHAIN = $env:RUST
+          rustup toolchain install $env:RUST --profile minimal
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+
+      - name: Build and package
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $channel = if ($env:CHANNEL -eq 'nightly') { '--channel', 'nightly' } else { @() }
+          cargo run --locked -p xtask -- package @channel --portable-zip --unsigned
+
+      - name: Show free disk space
+        if: always()
+        shell: pwsh
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Collect the packages
+        shell: bash
+        run: |
+          # The build must not have changed a tracked file, Cargo.lock included.
+          test -z "$(git status --porcelain)"
+          dist=$GRAVECORD_DIST_DIR
+          if [ "$CHANNEL" = nightly ]; then dist=$dist/nightly; fi
+          mkdir packages
+          cp "$dist/gravecord-setup.exe" "$dist/gravecord-portable.zip" packages/
+          cd packages
+          sha256sum gravecord-setup.exe gravecord-portable.zip | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gravecord-windows-${{ inputs.channel }}-unsigned
+          path: packages/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+  linux:
+    # Its glibc (2.39) is the oldest the tarball runs on.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      # The image has both podman and docker; without this xtask takes podman.
+      GRAVECORD_APPIMAGE_CONTAINER: docker
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the commit and read the pinned versions
+        id: source
+        run: *source
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zed-industries/zed
+          ref: ${{ steps.source.outputs.zed }}
+          path: vendor/zed
+          persist-credentials: false
+
+      - name: Apply the gpui patch
+        run: git -C vendor/zed apply ../../patches/gpui.patch
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The README's list, with GStreamer and PulseAudio, which crates/dc-media links on Linux.
+      - name: Install the system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential clang libclang-dev cmake nasm pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libvulkan-dev \
+            libasound2-dev libdbus-1-dev libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev libglib2.0-dev \
+            libspeechd-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpulse-dev
+
+      # rust-toolchain.toml names the Windows toolchain; RUSTUP_TOOLCHAIN picks the same release for Linux.
+      - name: Install Rust and download the crates
+        env:
+          RUST: ${{ steps.source.outputs.rust }}
+        run: |
+          echo "RUSTUP_TOOLCHAIN=$RUST" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN=$RUST
+          rustup toolchain install "$RUST" --profile minimal
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+
+      - name: Build and package
+        run: |
+          channel=()
+          if [ "$CHANNEL" = nightly ]; then channel=(--channel nightly); fi
+          cargo run --locked -p xtask -- package-linux "${channel[@]}" --appimage --unsigned
+          # The AppImage's libraries come from this container, which has no fixed version: keep its digest in the log.
+          docker image inspect --format '{{json .RepoDigests}}' ghcr.io/pkgforge-dev/archlinux:latest
+
+      - name: Show free disk space
+        if: always()
+        run: df -h /
+
+      - name: Collect the packages
+        run: |
+          test -z "$(git status --porcelain)"
+          dist=$GRAVECORD_DIST_DIR/linux
+          if [ "$CHANNEL" = nightly ]; then dist=$GRAVECORD_DIST_DIR/nightly/linux; fi
+          mkdir packages
+          cp "$dist"/gravecord-*.tar.gz "$dist"/gravecord-*.AppImage "$dist"/gravecord-*.AppImage.zsync \
+            "$dist/SHA256SUMS" packages/
+          cd packages
+          sha256sum --check --strict SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gravecord-linux-${{ inputs.channel }}-unsigned
+          path: packages/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+  # The only job that can sign an attestation. It runs no code from the repository or its dependencies.
+  attest:
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gravecord-*-unsigned
+          path: packages
+
+      - name: Check and list the files
+        shell: bash
+        run: |
+          {
+            echo "Unsigned $CHANNEL packages of commit $GITHUB_SHA, for checking and testing. Not a release: no"
+            echo "installed copy takes them as an update."
+            echo '```'
+            for folder in packages/*/; do
+              (cd "$folder" && sha256sum --check --strict --quiet SHA256SUMS && cat SHA256SUMS)
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: packages/*/*

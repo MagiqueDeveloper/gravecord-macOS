@@ -25,6 +25,7 @@ mod nav;
 mod stops;
 
 pub(super) use focus::State;
+pub(super) use focus::open_layers;
 pub(super) use grid::{first as grid_first, reveal_row, step as grid_step};
 pub(super) use layers::{Layer, outside};
 pub(super) use stops::{

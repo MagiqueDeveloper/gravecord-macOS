@@ -218,7 +218,7 @@ impl App {
                 self.repaint();
             }
             Button::Launch => {
-                winsys::launch(&self.dir.join("gravecord.exe"), &self.dir);
+                let _ = winsys::launch(&self.dir.join("gravecord.exe"), &self.dir);
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 }

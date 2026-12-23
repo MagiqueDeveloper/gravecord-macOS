@@ -1,7 +1,7 @@
 //! Tooltips. Box from `tooltip_ZDdyhE`, caret from module 160733, trigger from 402883, spring from 280336, guild body from 396655.
 
-use super::motion::{Drive, Presence, presets};
-use super::{Root, SANS, badge_paths as paths, color, icon, kerning};
+use super::motion::{Drive, Presence, over_regions, presets};
+use super::{Root, badge_paths as paths, color, icon, kerning};
 use dc_state::{Badge, Guild, Id};
 use gpui::{
     AnyElement, App, Bounds, Context, Display, Element, ElementId, FontWeight, GlobalElementId,
@@ -603,7 +603,7 @@ fn frame_unbounded() -> gpui::Div {
         // A 1px inset shadow in the original, so the border comes out of the padding.
         .px(px(11.))
         .py(px(7.))
-        .rounded(px(8.))
+        .rounded(px(super::theme_radius(8.)))
         .border_1()
         .border_color(color("--border-subtle"))
         .bg(super::settings::client_theme::solid(
@@ -614,7 +614,7 @@ fn frame_unbounded() -> gpui::Div {
             |panel, surface| surface.paint(panel),
         )
         .shadow(vec![super::shadow_high()])
-        .font_family(SANS)
+        .font_family(super::ui_font())
         .font_features(kerning())
         .text_color(color("--text-default"))
 }
@@ -1141,7 +1141,7 @@ impl Root {
                         div()
                             .size(px(24.))
                             .flex_none()
-                            .rounded(px(8.))
+                            .rounded(px(super::theme_radius(8.)))
                             .overflow_hidden()
                             .bg(color("--background-base-lowest"))
                             .flex()
@@ -1151,7 +1151,7 @@ impl Root {
                             .line_height(px(12.))
                             .font_weight(FontWeight(500.))
                             .when_some(picture.clone(), |this, picture| {
-                                this.child(img(picture).size(px(24.)).rounded(px(8.)))
+                                this.child(img(picture).size(px(24.)).rounded(px(super::theme_radius(8.))))
                             })
                             .when(picture.is_none(), |this| this.child(acronym)),
                     )
@@ -1229,7 +1229,7 @@ impl Root {
                     .px(px(11.))
                     .pt(px(15.))
                     .pb(px(15.))
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(super::settings::client_theme::solid(
@@ -1240,7 +1240,7 @@ impl Root {
                         |panel, surface| surface.paint(panel),
                     )
                     .shadow(vec![super::shadow_high()])
-                    .font_family(SANS)
+                    .font_family(super::ui_font())
                     .font_features(kerning())
                     .text_color(color("--text-default"))
                     // `graphic_2dzrtJ`: 64 high at the catalog's 25:16 shape.
@@ -1499,7 +1499,7 @@ impl Root {
                     .max_w(px(288.))
                     .p(px(16.))
                     .overflow_hidden()
-                    .rounded(px(4.))
+                    .rounded(px(super::theme_radius(4.)))
                     .bg(super::settings::client_theme::solid(
                         "--background-surface-high",
                     ))
@@ -1508,7 +1508,7 @@ impl Root {
                         |panel, surface| surface.paint(panel),
                     )
                     .shadow(vec![super::shadow_border(), super::shadow_high()])
-                    .font_family(SANS)
+                    .font_family(super::ui_font())
                     .font_features(kerning())
                     .text_color(color("--text-default"))
                     .child(message)
@@ -1593,24 +1593,24 @@ impl Root {
             let wanted = self.tip.as_ref();
             for (key, presence) in tips.iter_mut() {
                 if wanted.is_none_or(|active| active.key != *key) {
-                    presence.set(None);
+                    over_regions(|| presence.set(None));
                 }
             }
             if let Some(active) = wanted {
                 match tips.iter_mut().find(|(key, _)| *key == active.key) {
-                    Some((_, presence)) => presence.set(Some(active.clone())),
+                    Some((_, presence)) => over_regions(|| presence.set(Some(active.clone()))),
                     None => {
                         let mut presence = Presence::new(
                             &("tooltip", active.key.clone()),
                             Drive::Spring(presets::TOOLTIP),
                         );
-                        presence.set(Some(active.clone()));
+                        over_regions(|| presence.set(Some(active.clone())));
                         tips.push((active.key.clone(), presence));
                     }
                 }
             }
             let mut frames = Vec::new();
-            tips.retain_mut(|(_, presence)| match presence.frame() {
+            tips.retain_mut(|(_, presence)| match over_regions(|| presence.frame()) {
                 Some(frame) => {
                     frames.push(frame);
                     true

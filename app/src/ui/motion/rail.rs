@@ -8,7 +8,7 @@
 
 use super::{Css, Ease, Spring, SpringConfig, animate, css, hovered, key};
 use crate::ui::color;
-use gpui::{AnyElement, IntoElement, ParentElement, Rgba, Styled, div, px};
+use gpui::{AnyElement, IntoElement, ParentElement, Rgba, Styled, div, prelude::FluentBuilder, px};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -154,24 +154,39 @@ pub(in crate::ui) fn pill(row: &str, selected: bool, unread: bool) -> AnyElement
             .opacity(opacity)
             .into_any_element();
     }
+    // A floating-panel theme can move the mark off the edge, inside the 8px box official clips it to.
+    let moved = crate::ui::theme_layout().and_then(|layout| layout.shell.rail_pill);
+    let mark = div()
+        .absolute()
+        .top(px((40. - height) / 2.))
+        .h(px(height))
+        .bg(color("--text-strong"))
+        .opacity(opacity);
+    let (box_width, mark) = match moved {
+        Some(place) => (
+            8.,
+            mark.left(px(place.left + shift))
+                .w(px(place.width))
+                .map(|mark| match place.radius {
+                    Some(radius) => mark.rounded(px(radius)),
+                    None => mark.rounded_r(px(4.)),
+                }),
+        ),
+        None => (
+            4.,
+            mark.left(px(shift))
+                .w(px(4.))
+                .rounded_r(px(crate::ui::theme_radii().xs_or(4.))),
+        ),
+    };
     div()
         .absolute()
         .left(px(0.))
         .top(px(0.))
-        .w(px(4.))
+        .w(px(box_width))
         .h(px(40.))
         .overflow_hidden()
-        .child(
-            div()
-                .absolute()
-                .left(px(shift))
-                .top(px((40. - height) / 2.))
-                .w(px(4.))
-                .h(px(height))
-                .rounded_r(px(crate::ui::theme_radii().xs_or(4.)))
-                .bg(color("--text-strong"))
-                .opacity(opacity),
-        )
+        .child(mark)
         .into_any_element()
 }
 

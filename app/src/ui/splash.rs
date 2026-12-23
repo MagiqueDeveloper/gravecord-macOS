@@ -518,6 +518,99 @@ fn measure(window: &mut Window, text: &str, size: f32) -> f32 {
     )
 }
 
+/// What the generic `monospace` family is in Electron on Windows (`webPreferences.defaultFontFamily`).
+#[cfg(target_os = "windows")]
+const MONOSPACE: &str = "Courier New";
+#[cfg(not(target_os = "windows"))]
+const MONOSPACE: &str = super::MONO;
+
+/// One run per character of `line`, each in the colour the gradient has at its middle. `middles` are the characters'
+/// middles from the start of the text's box, `y` the line's own.
+fn shine_runs(
+    line: &str,
+    middles: &[f32],
+    y: f32,
+    area: [f32; 2],
+    shine: &dc_themes::LoaderShine,
+    seconds: f32,
+    face: &gpui::Font,
+) -> Vec<gpui::TextRun> {
+    line.chars()
+        .zip(middles)
+        .map(|(ch, x)| gpui::TextRun {
+            len: ch.len_utf8(),
+            font: face.clone(),
+            color: gpui::rgba(shine.color_at([*x, y], area, seconds)).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        })
+        .collect()
+}
+
+/// The text a theme writes in `.content_oDjP9R::before`, `seconds` into its animation.
+fn loader_art(art: &dc_themes::LoaderArt, seconds: f32, window: &mut Window) -> AnyElement {
+    let mut face = gpui::font(match &art.font {
+        dc_themes::LoaderFont::Inherit => super::ui_font(),
+        dc_themes::LoaderFont::Monospace => gpui::SharedString::new_static(MONOSPACE),
+        dc_themes::LoaderFont::Family(family) => family.clone().into(),
+    });
+    face.weight = art
+        .font_weight
+        .map(|weight| FontWeight(f32::from(weight)))
+        .or_else(super::ui_font_weight)
+        .unwrap_or_default();
+    face.letter_spacing = super::ui_letter_spacing();
+    let plain = art.color.map_or_else(|| color("--text-default"), gpui::rgba);
+    let shaped: Vec<gpui::ShapedLine> = art
+        .lines
+        .iter()
+        .map(|line| {
+            let run = gpui::TextRun {
+                len: line.len(),
+                font: face.clone(),
+                color: plain.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(
+                line.clone().into(),
+                px(art.font_size),
+                &[run],
+                None,
+            )
+        })
+        .collect();
+    let width = shaped.iter().map(|line| f32::from(line.width)).fold(0., f32::max);
+    let area = [width, art.line_height * art.lines.len() as f32];
+    div()
+        .parity("loading-art")
+        .flex_none()
+        .w(px(width.ceil()))
+        .text_size(px(art.font_size))
+        .line_height(px(art.line_height))
+        .children(art.lines.iter().zip(shaped).enumerate().map(|(index, (line, shaped))| {
+            let row = div().h(px(art.line_height)).whitespace_nowrap();
+            let text = gpui::StyledText::new(line.clone());
+            let Some(shine) = &art.shine else {
+                return row
+                    .font(face.clone())
+                    .text_color(plain)
+                    .child(text);
+            };
+            let middles: Vec<f32> = line
+                .char_indices()
+                .map(|(at, ch)| {
+                    f32::from(shaped.x_for_index(at) + shaped.x_for_index(at + ch.len_utf8())) / 2.
+                })
+                .collect();
+            let y = (index as f32 + 0.5) * art.line_height;
+            row.child(text.with_runs(shine_runs(line, &middles, y, area, shine, seconds, &face)))
+        }))
+        .into_any_element()
+}
+
 /// A space in the 16px text: "a a" less "aa".
 fn space_width(window: &mut Window) -> f32 {
     measure(window, "a a", 16.) - measure(window, "aa", 16.)
@@ -749,7 +842,13 @@ impl Root {
         // official `<video>` repaints at the clip's 60 fps, not at the display's rate): a redraw is asked for when it is
         // due, and none at all while the clip is not in, until the slide starts. Every redraw builds the whole window.
         let fading = faded.is_some() && !self.splash.hold;
-        match next_redraw(elapsed, fading, self.splash.clip.is_some()) {
+        let loader = super::theme_loader();
+        let clip_moves = self.splash.clip.is_some() && !loader.as_ref().is_some_and(|loader| loader.spinner_hidden);
+        let art_moves = loader
+            .as_ref()
+            .and_then(|loader| loader.art.as_ref()?.shine.as_ref()?.motion.as_ref())
+            .is_some();
+        match next_redraw(elapsed, fading, clip_moves || art_moves) {
             Redraw::EveryFrame => window.request_animation_frame(),
             Redraw::After(delay) => {
                 let due = Instant::now() + delay;
@@ -766,7 +865,20 @@ impl Root {
             }
         }
         let space = *self.splash.space.get_or_insert_with(|| space_width(window));
-        let frame = self.splash_frame(elapsed, window, cx);
+        let spinner_shown = !loader.as_ref().is_some_and(|loader| loader.spinner_hidden);
+        let frame = spinner_shown
+            .then(|| self.splash_frame(elapsed, window, cx))
+            .flatten();
+        let art = loader
+            .as_ref()
+            .and_then(|loader| loader.art.as_ref())
+            .map(|art| loader_art(art, elapsed.as_secs_f32(), window));
+        let gap = loader.as_ref().map_or(0., |loader| loader.gap);
+        let tip_top = match &loader {
+            Some(loader) if loader.tip_in_place => 0.,
+            Some(_) => -20.,
+            None => -20. + 3.,
+        };
         let tip = TIPS[self.splash.tip];
         let offline_label = self.vv.notices.reconnect_at.map(|at| {
             super::notice_bar::offline_status_text(
@@ -804,12 +916,14 @@ impl Root {
         let content = div()
             .parity("loading-content")
             .w(px(300.))
-            .min_h(px(292.328))
+            .when(loader.is_none(), |content| content.min_h(px(292.328)))
             .flex_none()
             .flex()
             .flex_col()
             .items_center()
-            .child(
+            .gap(px(gap))
+            .children(art)
+            .children(spinner_shown.then(|| {
                 div()
                     .parity("loading-spinner")
                     .size(px(200.))
@@ -818,12 +932,12 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .opacity(look.spinner_opacity)
-                    .child(spinner_visual),
-            )
+                    .child(spinner_visual)
+            }))
             .child(
                 div()
                     .w(px(300.))
-                    .mt(px(-20. + 3.))
+                    .mt(px(tip_top))
                     .opacity(look.content)
                     .flex()
                     .flex_col()
@@ -1026,6 +1140,25 @@ mod tests {
             next_redraw(Duration::from_secs(2), true, true),
             Redraw::EveryFrame
         );
+    }
+
+    #[test]
+    fn a_themes_loader_text_takes_the_gradient_character_by_character_and_moves_on() {
+        let css = ".content_oDjP9R::before { content: 'ab\\A cd'; white-space: pre; background: linear-gradient(to right, \
+                   #ff0000 0%, #0000ff 100%); background-clip: text; -webkit-text-fill-color: transparent; \
+                   background-size: 200% auto; animation: slide 2s linear infinite; } \
+                   @keyframes slide { from { background-position: 0% 50% } to { background-position: 100% 50% } }";
+        let loader = dc_themes::compile_stylesheets(&[css], dc_tokens::Theme::Darker).loader.unwrap();
+        let art = loader.art.unwrap();
+        assert_eq!(art.lines, ["ab", "cd"]);
+        let shine = art.shine.unwrap();
+        let runs = |seconds| {
+            shine_runs("ab", &[5., 15.], 8., [20., 32.], &shine, seconds, &gpui::font("Test"))
+        };
+        let start = runs(0.);
+        assert_eq!(start.iter().map(|run| run.len).collect::<Vec<_>>(), [1, 1]);
+        assert_ne!(start[0].color, start[1].color, "each character has its own colour");
+        assert_ne!(start[0].color, runs(1.)[0].color, "and the colours slide");
     }
 
     #[test]

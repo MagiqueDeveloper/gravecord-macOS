@@ -23,7 +23,7 @@ mod wishlist;
 
 use super::motion::Posed as _;
 use super::shop::data::{self as shop_data, Product};
-use super::{Root, SANS, color, kerning};
+use super::{Root, color, kerning};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -1752,11 +1752,14 @@ impl Root {
     ) -> Option<AnyElement> {
         let viewport = window.viewport_size();
         let panel_collapsed = self.profile_editor.as_ref()?.panel_collapsed;
-        let geometry = geometry::Geometry::of_with_collapse(
+        let mut geometry = geometry::Geometry::of_with_collapse(
             f32::from(viewport.width),
             f32::from(viewport.height),
             panel_collapsed,
         );
+        if geometry.radius > 0. {
+            geometry.radius = super::theme_radius(geometry.radius);
+        }
         self.profile_editor.as_mut()?.geometry = geometry;
         self.profile_editor_watch_fields(window, cx);
         if self.profile_editor_inline_focused(window, cx) {
@@ -1774,7 +1777,7 @@ impl Root {
                 div()
                     .id("profile-editor-close-button")
                     .size(px(32.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .bg(color("--control-secondary-background-default"))
                     .hover(|style| style.bg(color("--control-secondary-background-hover")))
                     .flex()
@@ -1816,7 +1819,7 @@ impl Root {
                 .top(px(geometry.close_top()))
                 .right(px(48.))
                 .size(px(32.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .backdrop_blur(px(4.))
                 .bg(color("--control-secondary-background-default"))
                 .hover(|style| style.bg(color("--control-secondary-background-hover")))
@@ -1862,7 +1865,7 @@ impl Root {
             .when(!framed, |root| root.overflow_hidden())
             .bg(color("--background-base-lower"))
             .flex()
-            .font_family(SANS)
+            .font_family(super::ui_font())
             .font_features(kerning())
             .on_click(|_, _, cx| cx.stop_propagation());
         let root = if geometry.panel_over {
@@ -2173,7 +2176,7 @@ impl Root {
                 .id(SharedString::from(format!("pe-badge-row-{bid}-{is_hidden}")))
                 .px(px(8.))
                 .py(px(6.))
-                .rounded(px(6.))
+                .rounded(px(crate::ui::theme_radius(6.)))
                 .hover(|s| s.bg(color("--interactive-background-hover")))
                 .flex()
                 .items_center()
@@ -2206,7 +2209,7 @@ impl Root {
                         div()
                             .id(SharedString::from(format!("pe-badge-up-{bid}")))
                             .size(px(24.))
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2237,7 +2240,7 @@ impl Root {
                         div()
                             .id(SharedString::from(format!("pe-badge-down-{bid}")))
                             .size(px(24.))
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2264,7 +2267,7 @@ impl Root {
                         div()
                             .id(SharedString::from(format!("pe-badge-vis-{bid}")))
                             .size(px(24.))
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2298,7 +2301,7 @@ impl Root {
                     div()
                         .id(SharedString::from(format!("pe-badge-more-{bid}")))
                         .size(px(24.))
-                        .rounded(px(4.))
+                        .rounded(px(crate::ui::theme_radius(4.)))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2329,7 +2332,7 @@ impl Root {
         let list_body: AnyElement = if empty_badges {
             div()
                 .p(px(12.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .bg(color("--background-surface-high"))
                 .flex()
                 .flex_col()
@@ -2348,7 +2351,7 @@ impl Root {
                         .id("pe-badge-view-directory")
                         .h(px(30.))
                         .px(px(12.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme_radius(6.)))
                         .bg(color("--control-primary-background-default"))
                         .hover(|s| s.bg(color("--control-primary-background-hover")))
                         .flex()
@@ -2406,7 +2409,7 @@ impl Root {
             .w(px(300.))
             .max_h(px(460.))
             .p(px(12.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--background-surface-higher"))
             .border_1()
             .border_color(color("--border-subtle"))
@@ -2448,7 +2451,7 @@ impl Root {
                         div()
                             .id("pe-badge-popout-close")
                             .size(px(24.))
-                            .rounded(px(4.))
+                            .rounded(px(crate::ui::theme_radius(4.)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2467,7 +2470,7 @@ impl Root {
                 col.child(
                     div()
                         .p(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme_radius(6.)))
                         .bg(color("--background-surface-high"))
                         .border_1()
                         .border_color(color("--border-subtle"))
@@ -2489,7 +2492,7 @@ impl Root {
                                 .id("pe-badge-get-nitro")
                                 .h(px(26.))
                                 .px(px(10.))
-                                .rounded(px(6.))
+                                .rounded(px(crate::ui::theme_radius(6.)))
                                 .bg(color("--control-primary-background-default"))
                                 .hover(|s| s.bg(color("--control-primary-background-hover")))
                                 .flex()

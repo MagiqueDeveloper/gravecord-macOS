@@ -285,7 +285,7 @@ impl Root {
                                                 .items_center()
                                                 .text_size(px(14.))
                                                 .font_weight(FontWeight(600.))
-                                                .text_color(color("--white"))
+                                                .text_color(color("--control-primary-text-default"))
                                                 .child(dc_intl::t("BddRzS"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.sensitive_media_modal = None;
@@ -469,7 +469,7 @@ impl Root {
                                                 .items_center()
                                                 .text_size(px(14.))
                                                 .font_weight(FontWeight(600.))
-                                                .text_color(color("--white"))
+                                                .text_color(color("--control-primary-text-default"))
                                                 .child(dc_intl::t("cY+Oob"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if loading {
@@ -659,7 +659,7 @@ impl Root {
                                             .items_center()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(if show_go_to_settings {
                                                 dc_intl::t("9D+zGX")
                                             } else {

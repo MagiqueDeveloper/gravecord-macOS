@@ -1,5 +1,5 @@
-//! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage] [--release]`, run on Linux: builds the
-//! release app and writes `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the
+//! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage] [--release] [--unsigned]`, run on
+//! Linux: builds the release app and writes `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the
 //! `gravecord` binary, `app/assets` beside it (where the app looks for them), the icon, the desktop entry, the licence
 //! and an install script for the user's own menu.
 //!
@@ -19,7 +19,8 @@
 //! The source checks are the Windows package's: a clean tree on `integration` or `main`, or `--allow-dirty` for a
 //! local test package, stamped dirty. `--channel nightly` stamps the version and channel as there and writes to
 //! `gravecord-dist/nightly/linux`. With `--appimage` the release key (`GRAVECORD_RELEASE_KEYS`, else
-//! `~/gravecord-release-keys`) must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`.
+//! `~/gravecord-release-keys`) must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`;
+//! `--unsigned` makes the AppImage without a key and without its `.manifest`, so no copy updates to it.
 //! `GRAVECORD_DIST_DIR`, `GRAVECORD_PACKAGE_SKIP_BUILD` and `GRAVECORD_UPDATE_REPOSITORY` work as they do there.
 
 use crate::package;
@@ -53,6 +54,16 @@ command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
 echo "installed $apps/gravecord.desktop"
 "#;
 
+/// The binary is position independent and holds about half a million addresses the loader adjusts at start. The
+/// linker's packed form keeps that list at a few hundred kilobytes, where the plain one is 12 MB that every start
+/// reads into memory. glibc 2.36 and later load it, and the build already needs a newer one.
+fn build_args() -> Vec<&'static str> {
+    let mut args = vec!["rustc", "--release", "-j", "4", "--target-dir", TARGET_DIR];
+    args.extend(["-p", "gravecord", "--bin", "gravecord"]);
+    args.extend(["--", "-C", "link-arg=-Wl,-z,pack-relative-relocs"]);
+    args
+}
+
 fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Result<()> {
     let mut command = Command::new("cargo");
     match nightly {
@@ -68,8 +79,7 @@ fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Resul
         .env("GRAVECORD_BUILD_COMMIT", commit)
         .env("GRAVECORD_BUILD_DIRTY", if dirty { "1" } else { "0" })
         .env("CARGO_BUILD_JOBS", "4")
-        .args(["build", "--release", "-j", "4", "--target-dir", TARGET_DIR])
-        .args(["-p", "gravecord"])
+        .args(build_args())
         .status()
         .context("could not run cargo")?;
     if !status.success() {
@@ -226,7 +236,7 @@ fn appimage(
     staged: &Path,
     version: &str,
     nightly: bool,
-    key: &ed25519_dalek::SigningKey,
+    key: Option<&ed25519_dalek::SigningKey>,
 ) -> Result<Vec<PathBuf>> {
     let name = format!("gravecord-{version}-x86_64.AppImage");
     // quick-sharun takes the output folder's AppImage as the one it made: an older one there would be taken instead.
@@ -303,13 +313,19 @@ fn appimage(
         bail!("making the AppImage failed");
     }
     let image = std::fs::read(dist.join(&name)).context("the AppImage was not made")?;
-    let channel = if nightly { "nightly" } else { "stable" };
-    std::fs::write(
-        dist.join(format!("{name}.manifest")),
-        signed_manifest(version, channel, &name, &image, key),
-    )?;
     println!("appimage: {}", dist.join(&name).display());
-    let mut made = vec![dist.join(&name), dist.join(format!("{name}.manifest"))];
+    let mut made = vec![dist.join(&name)];
+    if let Some(key) = key {
+        let channel = if nightly { "nightly" } else { "stable" };
+        let manifest = dist.join(format!("{name}.manifest"));
+        std::fs::write(
+            &manifest,
+            signed_manifest(version, channel, &name, &image, key),
+        )?;
+        made.push(manifest);
+    } else {
+        println!("{}", package::UNSIGNED);
+    }
     let zsync = dist.join(format!("{name}.zsync"));
     if zsync.is_file() {
         made.push(zsync);
@@ -345,12 +361,14 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     let mut nightly = false;
     let mut arch = false;
     let mut make_appimage = false;
+    let mut unsigned = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match *arg {
             "--allow-dirty" => allow_dirty = true,
             "--arch" => arch = true,
             "--appimage" => make_appimage = true,
+            "--unsigned" => unsigned = true,
             "--release" => {
                 arch = true;
                 make_appimage = true;
@@ -361,7 +379,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
             },
             other => bail!(
                 "unknown argument {other}: cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] \
-                 [--appimage] [--release]"
+                 [--appimage] [--release] [--unsigned]"
             ),
         }
     }
@@ -375,21 +393,13 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     }
     let mut dirty = package::verdict(&source, allow_dirty)? || skip_build;
     // The AppImage updates itself and checks its manifest against the key the app is built with.
-    let key = if make_appimage {
-        let key = package::signing_key(&package::keys_dir()?)?;
-        if package::ensure_key_source(repo, &key)? {
-            if !allow_dirty {
-                bail!(
-                    "{} was written: commit it, then package again",
-                    package::KEY_SOURCE
-                );
-            }
-            dirty = true;
-        }
-        Some(key)
+    let keys = if make_appimage && !unsigned {
+        Some(package::keys_dir()?)
     } else {
         None
     };
+    let (key, key_source_written) = package::release_key(repo, keys.as_deref(), allow_dirty)?;
+    dirty |= key_source_written;
     if skip_build && nightly {
         // A nightly's version is stamped into the binary when it is built: a reused one names another, and the
         // AppImage it went into would offer itself as an update forever.
@@ -448,8 +458,15 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     if arch {
         files.extend(arch_package(repo, &dist, &staged, &version)?);
     }
-    if let Some(key) = &key {
-        files.extend(appimage(repo, &dist, &staged, &version, nightly, key)?);
+    if make_appimage {
+        files.extend(appimage(
+            repo,
+            &dist,
+            &staged,
+            &version,
+            nightly,
+            key.as_ref(),
+        )?);
     }
     write_checksums(&dist, &files)?;
     Ok(())
@@ -469,6 +486,19 @@ mod tests {
         // The install script rewrites exactly these two lines.
         assert!(INSTALL_SCRIPT.contains("s|^Exec=gravecord|"));
         assert!(INSTALL_SCRIPT.contains("s|^Icon=gravecord|"));
+    }
+
+    #[test]
+    fn the_build_packs_the_relocations_of_the_binary_only() {
+        let args = build_args();
+        let split = args.iter().position(|arg| *arg == "--").unwrap();
+        // `cargo rustc` hands what follows `--` to the named target alone, so no dependency is built again.
+        assert_eq!(args[0], "rustc");
+        assert!(args[..split].ends_with(&["-p", "gravecord", "--bin", "gravecord"]));
+        assert_eq!(
+            args[split + 1..],
+            ["-C", "link-arg=-Wl,-z,pack-relative-relocs"]
+        );
     }
 
     #[test]

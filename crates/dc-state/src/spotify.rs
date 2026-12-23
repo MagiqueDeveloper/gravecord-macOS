@@ -313,8 +313,9 @@ pub const ACTIVITY_FLAGS: u64 = 32 | 16;
 pub const TRACK_END_GRACE_MS: i64 = 5_000;
 /// `G` of module 655116: a listen-along whose own playback stopped or moved to another track ends this long after.
 pub const LISTEN_ALONG_STOP_MS: i64 = 5_000;
-/// `x` of module 655116: a new start within this of the last one keeps the last one (player clock jitter).
-const START_JITTER_MS: i64 = 1_500;
+/// A new start within this of the last one keeps the last one (player clock jitter). `x` of module 655116 is 1500,
+/// which also swallows the time a track spent loading: everyone listening along then runs ahead by it.
+const START_JITTER_MS: i64 = 500;
 /// `w` of module 655116: how long a listen-along waits for the host's activity to come back.
 pub const LISTEN_ALONG_GRACE_MS: u64 = 5 * 60 * 1000;
 /// `U` of module 655116: speaking this long in a voice channel while Spotify plays pauses it.
@@ -329,6 +330,13 @@ pub const STARTING_SETTLE_MS: i64 = 1_500;
 pub const STARTING_TIMEOUT_MS: i64 = 12_000;
 /// Same-track host start shift smaller than this is treated as presence clock jitter.
 pub const SAME_TRACK_SEEK_JITTER_MS: i64 = 750;
+/// A host start that moves by less than this while the track is still being started does not interrupt the command in
+/// flight: what is left is sought away once it is done (`take_host_move`).
+pub const START_NUDGE_MS: i64 = 3_000;
+/// A new track whose start is this close to the start of the track before it was published with the old position.
+const CARRIED_START_MS: i64 = 1_500;
+/// How long a start the host has moved on from is recognised when a later presence update repeats it.
+const PAST_START_MS: i64 = 20_000;
 /// Window before `host_end_ms` where end-of-track stop/autoplay enters `AwaitingNextTrack`.
 pub const TRACK_END_LEAD_MS: i64 = 4_000;
 /// Window after `host_end_ms` to tolerate autoplay/stop while awaiting the host's next presence update.
@@ -345,6 +353,9 @@ pub const DRIFT_COOLDOWN_MS: i64 = 12_000;
 pub const DRIFT_MIN_REMAINING_MS: i64 = 12_000;
 /// Maximum small automatic drift seeks per track before requiring large drift or manual Re-sync.
 pub const MAX_AUTO_SEEKS_PER_TRACK: u8 = 2;
+/// Transitions a listener's own playback may get wrong before the host's album or playlist is no longer followed
+/// (the host shuffles).
+const MAX_CONTEXT_MISSES: u8 = 2;
 /// Margin kept before the end of a track when clamping target `position_ms`.
 pub const POSITION_END_MARGIN_MS: i64 = 500;
 
@@ -459,6 +470,25 @@ pub struct SyncingWith {
     /// Until when a sync play or seek of this session is in flight: closed-loop drift checks wait for its
     /// verified result instead of issuing a competing seek that would abort it.
     command_until_ms: Option<i64>,
+    /// The host's album or playlist the listener's own player is in, so it loads the next track ahead of time and
+    /// starts it together with the host's.
+    context_uri: Option<String>,
+    /// How often in a row the listener's player went on with another track than the host.
+    context_misses: u8,
+    /// The host start the last play or seek went to.
+    command_start_ms: i64,
+    /// Whether the listener has been on the host's position since the host last started or moved. Until then no drift
+    /// is taken for the listener's own scrubbing.
+    settled: bool,
+}
+
+/// A start the host has moved on from. Every shared server sends the host's presence on its own, and one of them can
+/// be late.
+struct PastStart {
+    user_id: Id,
+    track_id: String,
+    start_ms: i64,
+    until_ms: i64,
 }
 
 impl SyncingWith {
@@ -470,6 +500,11 @@ impl SyncingWith {
 
     pub fn is_starting(&self, now_ms: i64) -> bool {
         matches!(self.phase, SyncPhase::Starting { deadline_ms, .. } if now_ms < deadline_ms)
+    }
+
+    /// Whether tracks should be played inside the host's album or playlist.
+    pub fn follows_context(&self) -> bool {
+        self.context_misses < MAX_CONTEXT_MISSES
     }
 
     pub fn is_host_paused_locally(&self) -> bool {
@@ -553,6 +588,9 @@ pub struct Play {
     pub allow_episode_fallback: bool,
     /// True when the chosen device was only selected locally and not yet reported `is_active` by Spotify.
     pub device_needs_activate: bool,
+    /// The listener's player is about to go on to this track by itself, or just did: `play` is only sent when it
+    /// does not.
+    pub expect_advance: bool,
 }
 
 impl Play {
@@ -654,6 +692,7 @@ pub struct SpotifyStore {
     last_snapshot: Option<PlayerSnapshot>,
     in_ad_break: bool,
     pending_ad_resync: bool,
+    past_starts: Vec<PastStart>,
 }
 
 impl SpotifyStore {
@@ -875,6 +914,9 @@ impl SpotifyStore {
         if let Some(drift) = drift_ms {
             sync.last_drift_ms = Some(drift);
         }
+        if drift_ms.is_some_and(|drift| drift.abs() <= DRIFT_DEADBAND_MS) {
+            sync.settled = true;
+        }
         sync.command_until_ms = None;
         sync.settle_until_ms = Some(now_ms.saturating_add(STARTING_SETTLE_MS));
         if matches!(
@@ -889,6 +931,79 @@ impl SpotifyStore {
                 _ => SyncPhase::Synced,
             };
         }
+    }
+
+    /// The play command of `generation` goes out now: it goes to the host's current start.
+    pub fn retarget_play(&mut self, play: &mut Play) {
+        if let Some(sync) = self
+            .syncing
+            .as_mut()
+            .filter(|sync| sync.generation == play.generation && sync.track_id == play.track_id)
+        {
+            play.host_start_ms = Some(sync.host_start_ms);
+            play.host_end_ms = sync.host_end_ms;
+            sync.command_start_ms = sync.host_start_ms;
+        }
+    }
+
+    /// The seek that is left after a finished command when the host's start moved while it ran.
+    pub fn take_host_move(&mut self, generation: u64, now_ms: i64) -> Option<SeekPlan> {
+        let sync = self
+            .syncing
+            .as_ref()
+            .filter(|sync| sync.generation == generation && sync.command_until_ms.is_none())?;
+        let moved_ms = sync.host_start_ms.saturating_sub(sync.command_start_ms);
+        let on_track = self
+            .players
+            .iter()
+            .any(|p| p.account_id == sync.account_id && p.matches_track(&sync.track_id));
+        if !on_track || moved_ms.abs() <= DRIFT_DEADBAND_MS {
+            return None;
+        }
+        self.seek_to_host(now_ms)
+    }
+
+    /// A seek to the host's live position on the shared track, as the session's current command.
+    fn seek_to_host(&mut self, now_ms: i64) -> Option<SeekPlan> {
+        let (account, device) = self.active_device()?;
+        let (account_id, device_id) = (account.to_owned(), device.id.clone());
+        self.syncing.as_ref()?;
+        let generation = self.next_gen();
+        let cur = self.syncing.as_mut()?;
+        cur.generation = generation;
+        cur.command_start_ms = cur.host_start_ms;
+        cur.settled = false;
+        cur.last_auto_seek_ms = Some(now_ms);
+        cur.command_until_ms = Some(now_ms.saturating_add(STARTING_TIMEOUT_MS));
+        cur.phase = SyncPhase::Starting {
+            generation,
+            deadline_ms: now_ms.saturating_add(STARTING_TIMEOUT_MS),
+        };
+        Some(SeekPlan {
+            account_id,
+            device_id,
+            track_id: cur.track_id.clone(),
+            position_ms: clamp_position(
+                now_ms
+                    .saturating_sub(cur.host_start_ms)
+                    .saturating_add(cur.host_ahead_bias_ms),
+                cur.duration_ms(),
+            ),
+            host_start_ms: cur.host_start_ms,
+            host_end_ms: cur.host_end_ms,
+            host_ahead_bias_ms: cur.host_ahead_bias_ms,
+            generation,
+        })
+    }
+
+    fn leave_start(&mut self, user_id: Id, track_id: &str, start_ms: i64, now_ms: i64) {
+        self.past_starts.retain(|past| past.until_ms > now_ms);
+        self.past_starts.push(PastStart {
+            user_id,
+            track_id: track_id.to_owned(),
+            start_ms,
+            until_ms: now_ms.saturating_add(PAST_START_MS),
+        });
     }
 
     /// Rolls back an initial Listen Along start when its command fails before playback starts.
@@ -1561,6 +1676,7 @@ impl SpotifyStore {
             generation: 0,
             allow_episode_fallback: false,
             device_needs_activate: !device.server_active,
+            expect_advance: false,
         })
     }
 
@@ -1661,6 +1777,34 @@ impl SpotifyStore {
             play.repeat = Some(false);
         }
 
+        // The host's album or playlist, unless the listener shuffles or the host does.
+        let listener_track = self
+            .players
+            .iter()
+            .find(|player| player.account_id == play.account_id);
+        let previous = existing.as_ref().filter(|_| same_session && same_account_session);
+        let mut context_misses = previous.map_or(0, |prev| prev.context_misses);
+        let mut held_context = previous
+            .filter(|prev| prev.track_id != play.track_id)
+            .filter(|prev| Self::near_host_track_end(prev, now_ms).is_some())
+            .and_then(|prev| prev.context_uri.clone());
+        if held_context.is_some()
+            && let Some(player) = listener_track
+        {
+            let prev = previous.map(|prev| prev.track_id.as_str()).unwrap_or_default();
+            if player.matches_track(&play.track_id) {
+                context_misses = 0;
+            } else if !player.matches_track(prev) {
+                context_misses = context_misses.saturating_add(1);
+                held_context = None;
+            }
+        }
+        play.context_uri = self
+            .playable_context(&play.account_id, effective_meta)
+            .filter(|_| context_misses < MAX_CONTEXT_MISSES);
+        play.expect_advance = held_context.is_some();
+        let context_uri = held_context.or_else(|| play.context_uri.clone());
+
         let generation = self.next_gen();
         play.host_start_ms = Some(host_start_ms);
         play.host_end_ms = host_end_ms;
@@ -1719,8 +1863,39 @@ impl SpotifyStore {
             settle_until_ms: None,
             device_lost: false,
             command_until_ms: Some(now_ms.saturating_add(STARTING_TIMEOUT_MS)),
+            context_uri,
+            context_misses,
+            command_start_ms: host_start_ms,
+            settled: false,
         });
         Some(play)
+    }
+
+    /// The album or playlist of the host's activity, when `account` can play its tracks in the host's order.
+    fn playable_context(&self, account: &str, metadata: &Value) -> Option<String> {
+        let shuffled = self
+            .last_snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.account_id == account && snap.shuffle);
+        metadata["context_uri"]
+            .as_str()
+            .filter(|_| !shuffled)
+            .filter(|uri| uri.starts_with("spotify:album:") || uri.starts_with("spotify:playlist:"))
+            .map(str::to_owned)
+    }
+
+    /// Takes the host's album or playlist from `metadata` for the play command of `generation` that has not been
+    /// sent yet.
+    pub fn take_sync_context(&mut self, generation: u64, metadata: &Value) -> Option<String> {
+        let sync = self
+            .syncing
+            .as_ref()
+            .filter(|sync| sync.generation == generation && sync.follows_context())?;
+        let context = self.playable_context(&sync.account_id, metadata);
+        if let Some(sync) = self.syncing.as_mut() {
+            sync.context_uri.clone_from(&context);
+        }
+        context
     }
 
     /// Stops Listen Along, returning the account to pause (only if still playing the shared track)
@@ -1834,6 +2009,7 @@ impl SpotifyStore {
             generation,
             allow_episode_fallback: sync.artist_text.is_empty(),
             device_needs_activate,
+            expect_advance: false,
         }))
     }
 
@@ -1879,10 +2055,11 @@ impl SpotifyStore {
         if abs <= DRIFT_DEADBAND_MS {
             if let Some(cur) = self.syncing.as_mut() {
                 cur.phase = SyncPhase::Synced;
+                cur.settled = true;
             }
             return DriftAction::Synced { drift_ms };
         }
-        if abs > DRIFT_AUTO_SEEK_MAX_MS {
+        if abs > DRIFT_AUTO_SEEK_MAX_MS && sync.settled {
             if let Some(cur) = self.syncing.as_mut() {
                 cur.phase = SyncPhase::Drifted { drift_ms };
             }
@@ -1906,6 +2083,7 @@ impl SpotifyStore {
             let position_ms = clamp_position(host_pos_ms, sync.duration_ms());
             if let Some(cur) = self.syncing.as_mut() {
                 cur.auto_seeks_on_track = cur.auto_seeks_on_track.saturating_add(1);
+                cur.command_start_ms = cur.host_start_ms;
                 cur.last_auto_seek_ms = Some(now_ms);
                 cur.command_until_ms = Some(now_ms.saturating_add(STARTING_TIMEOUT_MS));
                 cur.phase = SyncPhase::Synced;
@@ -2037,6 +2215,38 @@ impl SpotifyStore {
         let new_start = parse_timestamp(&activity["timestamps"]["start"]);
         let new_end = parse_timestamp(&activity["timestamps"]["end"]);
         let track_moved = !new_track.is_empty() && new_track != sync.track_id;
+        if let Some(start) = new_start
+            && self.past_starts.iter().any(|past| {
+                past.user_id == sync.user_id
+                    && past.track_id == new_track
+                    && past.start_ms == start
+                    && past.until_ms > now_ms
+            })
+        {
+            return SyncStep::Nothing;
+        }
+        let start_moved = new_start.is_some_and(|start| {
+            start.abs_diff(sync.host_start_ms) >= SAME_TRACK_SEEK_JITTER_MS as u64
+        });
+        if track_moved || start_moved {
+            self.leave_start(sync.user_id, &sync.track_id, sync.host_start_ms, now_ms);
+        }
+        // The host's client named the new track with the position of the one before: it has only just begun.
+        let mut corrected = None;
+        if track_moved
+            && let Some(start) = new_start
+            && start.abs_diff(sync.host_start_ms) <= CARRIED_START_MS as u64
+            && now_ms.saturating_sub(start) > 2 * CARRIED_START_MS
+        {
+            self.leave_start(sync.user_id, new_track, start, now_ms);
+            let mut activity = activity.clone();
+            activity["timestamps"]["start"] = json!(now_ms);
+            if let Some(end) = new_end {
+                activity["timestamps"]["end"] = json!(now_ms.saturating_add(end - start));
+            }
+            corrected = Some(activity);
+        }
+        let activity = corrected.as_ref().unwrap_or(activity);
         let was_local = matches!(sync.phase, SyncPhase::HostLocalFile);
         let was_paused_locally = sync.is_host_paused_locally();
         let was_reconnecting = matches!(sync.phase, SyncPhase::Reconnecting { .. });
@@ -2068,41 +2278,22 @@ impl SpotifyStore {
             let delta = start.abs_diff(sync.host_start_ms) as i64;
             if delta >= SAME_TRACK_SEEK_JITTER_MS {
                 let effective_end = new_end.filter(|&end| end > start).or(sync.host_end_ms);
-                if listener_playing_same && let Some((account, device)) = self.active_device() {
-                    let account_id = account.to_owned();
-                    let device_id = device.id.clone();
-                    let duration = effective_end
-                        .map(|end| end.saturating_sub(start))
-                        .filter(|dur| *dur > 0);
-                    let pos = clamp_position(
-                        now_ms
-                            .saturating_sub(start)
-                            .saturating_add(sync.host_ahead_bias_ms),
-                        duration,
-                    );
-                    let generation = self.next_gen();
-                    if let Some(cur) = self.syncing.as_mut() {
-                        cur.start_time = start;
-                        cur.host_start_ms = start;
-                        cur.host_end_ms = effective_end;
-                        cur.generation = generation;
-                        cur.last_auto_seek_ms = Some(now_ms);
-                        cur.command_until_ms = Some(now_ms.saturating_add(STARTING_TIMEOUT_MS));
-                        cur.phase = SyncPhase::Starting {
-                            generation,
-                            deadline_ms: now_ms.saturating_add(STARTING_TIMEOUT_MS),
-                        };
+                let nudge = sync.command_until_ms.is_some()
+                    && sync.is_starting(now_ms)
+                    && delta <= START_NUDGE_MS;
+                if (nudge || listener_playing_same)
+                    && self.active_device().is_some()
+                    && let Some(cur) = self.syncing.as_mut()
+                {
+                    cur.start_time = start;
+                    cur.host_start_ms = start;
+                    cur.host_end_ms = effective_end;
+                    if nudge {
+                        return SyncStep::HostBack;
                     }
-                    return SyncStep::Seek(SeekPlan {
-                        account_id,
-                        device_id,
-                        track_id: sync.track_id,
-                        position_ms: pos,
-                        host_start_ms: start,
-                        host_end_ms: effective_end,
-                        host_ahead_bias_ms: sync.host_ahead_bias_ms,
-                        generation,
-                    });
+                    if let Some(plan) = self.seek_to_host(now_ms) {
+                        return SyncStep::Seek(plan);
+                    }
                 }
                 return self.follow_host(
                     sync.user_id,
@@ -2114,6 +2305,12 @@ impl SpotifyStore {
         }
 
         if let Some(cur) = self.syncing.as_mut() {
+            // A smaller shift asks for no seek of its own, but later corrections aim at it.
+            if let Some(start) = new_start {
+                cur.start_time = start;
+                cur.host_start_ms = start;
+                cur.host_end_ms = new_end.filter(|&end| end > start).or(cur.host_end_ms);
+            }
             if let Some(details) = activity["details"].as_str()
                 && !details.is_empty()
             {
@@ -2449,6 +2646,60 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_album_is_followed_until_the_host_shuffles() {
+        let mut store = playable();
+        let host = |track: &str, start: i64| {
+            json!({"type": 2, "name": "Spotify", "sync_id": track, "party": {"id": "spotify:2"},
+                "timestamps": {"start": start, "end": start + 100_000},
+                "metadata": {"type": "track", "context_uri": "spotify:album:x"}})
+        };
+        let play = store.start_sync(2, &host("t0", 0), 1_000).unwrap();
+        assert_eq!(play.context_uri.as_deref(), Some("spotify:album:x"));
+        assert!(!play.expect_advance);
+        player(&mut store, "t0", 1_000, 1_000);
+
+        // The next track at the end of the last one: the listener's player gets there by itself.
+        let play = store.start_sync(2, &host("t1", 100_000), 100_500).unwrap();
+        assert!(play.expect_advance);
+        player(&mut store, "t1", 500, 100_600);
+        // A track chosen in the middle of another is played at once.
+        let play = store.start_sync(2, &host("t7", 130_000), 130_500).unwrap();
+        assert!(!play.expect_advance);
+        assert_eq!(play.context_uri.as_deref(), Some("spotify:album:x"));
+        player(&mut store, "t7", 500, 130_600);
+
+        // Twice the listener's player goes on to another track than the host's.
+        player(&mut store, "t8", 100, 230_100);
+        let play = store.start_sync(2, &host("t3", 230_000), 230_500).unwrap();
+        assert!(!play.expect_advance);
+        assert!(store.syncing_with().unwrap().follows_context());
+        player(&mut store, "t3", 500, 230_600);
+        player(&mut store, "t4", 100, 330_100);
+        let play = store.start_sync(2, &host("t9", 330_000), 330_500).unwrap();
+        assert_eq!(play.context_uri, None);
+        assert!(!store.syncing_with().unwrap().follows_context());
+    }
+
+    #[test]
+    fn the_hosts_playlist_can_arrive_after_the_track() {
+        let mut store = playable();
+        let mut host = activity();
+        host["metadata"] = Value::Null;
+        let play = store.start_sync(2, &host, 15_000).unwrap();
+        assert_eq!(play.context_uri, None);
+        let playlist = json!({"type": "track", "context_uri": "spotify:playlist:p"});
+        assert_eq!(store.take_sync_context(play.generation + 1, &playlist), None);
+        assert_eq!(
+            store.take_sync_context(play.generation, &json!({"context_uri": "spotify:artist:a"})),
+            None
+        );
+        assert_eq!(
+            store.take_sync_context(play.generation, &playlist).as_deref(),
+            Some("spotify:playlist:p")
+        );
+    }
+
+    #[test]
     fn drift_deadband_auto_seek_cooldown_and_large_drifted_phase() {
         let mut store = playable();
         let play = store.start_sync(2, &activity(), 20_000).unwrap();
@@ -2491,6 +2742,75 @@ mod tests {
             store.syncing_with().unwrap().phase,
             SyncPhase::Drifted { drift_ms: 25_000 }
         );
+    }
+
+    fn host_on(track: &str, start: i64) -> Value {
+        json!({"user": {"id": "2"}, "activities": [{"type": 2, "name": "Spotify", "details": track,
+            "state": "Artist", "sync_id": track, "party": {"id": "spotify:2"},
+            "timestamps": {"start": start, "end": start + 200_000}}]})
+    }
+
+    /// The host is 28 s into a track and starts another one: its client publishes the new track with the old
+    /// position first, then the right one, and a server's late copy of the first comes last.
+    #[test]
+    fn a_new_track_with_the_old_position_starts_at_its_beginning() {
+        let mut store = playable();
+        let start = 100_000;
+        store
+            .start_sync(2, &host_on("one", start)["activities"][0], start + 10_000)
+            .unwrap();
+        player(&mut store, "one", 28_000, start + 28_000);
+        let changed = start + 28_000;
+        let carried = host_on("two", start - 200);
+        let SyncStep::Replay(play) = store.presence_step(&carried, changed) else {
+            panic!("a new track is played");
+        };
+        assert_eq!(play.track_id, "two");
+        assert_eq!((play.position_ms, play.host_start_ms), (0, Some(changed)));
+        assert_eq!(play.host_end_ms, Some(changed + 200_000));
+        // Another server's copy, before and after the true start is known.
+        assert_eq!(store.presence_step(&carried, changed + 100), SyncStep::Nothing);
+        let step = store.presence_step(&host_on("two", changed + 900), changed + 1_200);
+        assert_eq!(step, SyncStep::HostBack, "the play in flight is left alone");
+        assert_eq!(store.presence_step(&carried, changed + 1_300), SyncStep::Nothing);
+        assert_eq!(
+            store.presence_step(&host_on("one", start), changed + 1_400),
+            SyncStep::Nothing
+        );
+        assert_eq!(store.syncing_with().unwrap().host_start_ms, changed + 900);
+        // Once the play is done, one seek takes the listener to the start the host really had.
+        player(&mut store, "two", 2_400, changed + 2_400);
+        assert_eq!(store.take_host_move(play.generation, changed + 2_400), None);
+        store.confirm_sync(play.generation, Some(0), changed + 2_400);
+        let seek = store
+            .take_host_move(play.generation, changed + 2_400)
+            .expect("the start moved by 900 ms");
+        assert_eq!((seek.host_start_ms, seek.position_ms), (changed + 900, 1_500));
+        assert_eq!(store.take_host_move(seek.generation, changed + 2_500), None);
+        store.confirm_sync(seek.generation, Some(100), changed + 3_000);
+        assert_eq!(store.take_host_move(seek.generation, changed + 3_000), None);
+    }
+
+    /// A listener who never got to the host's position after a track change is brought there however far it is; only
+    /// one who was there and left it by hand is let be.
+    #[test]
+    fn a_listener_left_behind_by_a_track_change_is_sought_back() {
+        let mut store = playable();
+        let start = 100_000;
+        let play = store
+            .start_sync(2, &host_on("one", start)["activities"][0], start)
+            .unwrap();
+        player(&mut store, "one", 9_000, start + 20_000);
+        store.confirm_sync(play.generation, None, start + 20_000);
+        assert!(matches!(
+            store.evaluate_drift(9_000, start + 20_000),
+            DriftAction::Seek(SeekPlan { position_ms: 20_000, .. })
+        ));
+        store.confirm_sync(play.generation, Some(0), start + 22_000);
+        assert!(matches!(
+            store.evaluate_drift(5_000, start + 60_000),
+            DriftAction::Drifted { .. }
+        ));
     }
 
     #[test]

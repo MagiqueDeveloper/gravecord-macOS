@@ -54,6 +54,8 @@ pub(crate) enum Method {
     GdiDisplay,
     /// Window fallback capturing the target window directly via GDI `PrintWindow` / `BitBlt`.
     WindowFallback,
+    /// DXGI Desktop Duplication of the monitor a window owns in exclusive fullscreen, for as long as it owns it.
+    ExclusiveWindow,
 }
 
 /// Picks the initial capture method for `source` on Windows build `build`. `graphics_capture` says whether

@@ -109,10 +109,15 @@ fn plain(fetch: Fetch) -> Result<reqwest::Client, Failure> {
 
 type ClientCache = Mutex<HashMap<(bool, bool, Fetch), Http>>;
 
+static CLIENTS: OnceLock<ClientCache> = OnceLock::new();
+
 /// One client per `(discord, compact, Fetch)`, kept for the run so downloads pick up compact TLS immediately after
-/// a PQ stall.
+/// a PQ stall. The size limit is not part of it, so the pieces of one file share a connection.
 fn client_for(url: &str, fetch: Fetch, compact: bool) -> Result<Http, Failure> {
-    static CLIENTS: OnceLock<ClientCache> = OnceLock::new();
+    let fetch = Fetch {
+        max_bytes: 0,
+        ..fetch
+    };
     let discord = crate::plain::is_discord_url(url);
     let compact = discord && (compact || crate::chromium::compact_tls_active());
     let mut clients = CLIENTS
@@ -129,6 +134,22 @@ fn client_for(url: &str, fetch: Fetch, compact: bool) -> Result<Http, Failure> {
     };
     clients.insert((discord, compact, fetch), made.clone());
     Ok(made)
+}
+
+/// Drops the clients of `fetch` after a request of theirs broke: the next one opens a new connection instead of
+/// waiting on one that may be dead. Bodies still arriving over the old one go on.
+fn forget_clients(url: &str, fetch: Fetch) {
+    let discord = crate::plain::is_discord_url(url);
+    let fetch = Fetch {
+        max_bytes: 0,
+        ..fetch
+    };
+    if let Some(clients) = CLIENTS.get() {
+        clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(of_discord, _, of), _| (*of_discord, *of) != (discord, fetch));
+    }
 }
 
 fn transport(error: impl std::fmt::Display) -> Failure {
@@ -191,23 +212,33 @@ async fn send_chromium(
     primary_compact: bool,
 ) -> Result<wreq::Response, Failure> {
     const COMPACT_HEDGE_AFTER: Duration = Duration::from_millis(1000);
+    /// Where the default handshake works, a slow answer is asked again only for a connection that died.
+    const HEDGE_AFTER: Duration = Duration::from_secs(4);
     if !target.starts_with("https://") || primary_compact {
         return wreq_request(&client, target, range)
             .send()
             .await
             .map_err(transport);
     }
+    let hedge_after = if crate::chromium::default_tls_answered() {
+        HEDGE_AFTER
+    } else {
+        COMPACT_HEDGE_AFTER
+    };
     let first = wreq_request(&client, target, range).send();
     tokio::pin!(first);
     let first_err = tokio::select! {
         res = &mut first => match res {
-            Ok(response) => return Ok(response),
+            Ok(response) => {
+                crate::chromium::note_default_tls_answered();
+                return Ok(response);
+            }
             Err(err) if !(err.is_connect() || err.is_timeout()) => {
                 return Err(transport(err));
             }
             Err(err) => Some(err),
         },
-        () = tokio::time::sleep(COMPACT_HEDGE_AFTER) => None,
+        () = tokio::time::sleep(hedge_after) => None,
     };
     let Http::Chromium(compact_client) = client_for(url, fetch, true)? else {
         unreachable!("discord url uses chromium client");
@@ -287,6 +318,8 @@ pub struct Head {
     /// The whole file's length: from `Content-Range` on a 206, from `Content-Length` on a 200.
     pub total: Option<u64>,
     pub content_type: String,
+    /// The `ETag`: another one means another file.
+    pub etag: Option<String>,
 }
 
 /// `start` and the whole length of `Content-Range: bytes <start>-<end>/<total>` (`*` for an unknown total).
@@ -325,18 +358,38 @@ fn head_of(
         start,
         total,
         content_type,
+        etag: headers
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
     })
 }
 
 /// `GET url`, asking for the bytes `from..=to` of the file when `range` is given, its body handed to `chunk` piece by
 /// piece as it arrives. `head` sees the answer's head first; either callback returning `false` ends the body there
 /// (the connection is dropped). At most `fetch.max_bytes` of body are read, and a file announced larger fails with
-/// [`Failure::TooLarge`] before its body. Waiting longer than `idle` for the answer or for the next piece fails.
+/// [`Failure::TooLarge`] before its body. Waiting longer than `idle.0` for the answer or `idle.1` for the next piece
+/// fails. After a failure on the wire the next request opens a new connection.
 pub async fn stream(
     url: &str,
     fetch: Fetch,
     range: Option<(u64, Option<u64>)>,
-    idle: Duration,
+    idle: (Duration, Duration),
+    head: impl FnOnce(&Head) -> bool,
+    chunk: impl FnMut(&[u8]) -> bool,
+) -> Result<(), Failure> {
+    let result = stream_once(url, fetch, range, idle, head, chunk).await;
+    if matches!(result, Err(Failure::Transport(_))) {
+        forget_clients(url, fetch);
+    }
+    result
+}
+
+async fn stream_once(
+    url: &str,
+    fetch: Fetch,
+    range: Option<(u64, Option<u64>)>,
+    (answer_idle, idle): (Duration, Duration),
     head: impl FnOnce(&Head) -> bool,
     mut chunk: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), Failure> {
@@ -354,7 +407,7 @@ pub async fn stream(
     match client_for(url, fetch, primary_compact)? {
         Http::Chromium(client) => {
             let response = tokio::time::timeout(
-                idle,
+                answer_idle,
                 send_chromium(url, &target, fetch, range, client, primary_compact),
             )
             .await
@@ -386,7 +439,7 @@ pub async fn stream(
                     .header(reqwest::header::RANGE, range_value(from, to))
                     .header(reqwest::header::ACCEPT_ENCODING, "identity");
             }
-            let mut response = tokio::time::timeout(idle, request.send())
+            let mut response = tokio::time::timeout(answer_idle, request.send())
                 .await
                 .map_err(|_| stalled())?
                 .map_err(transport)?;
@@ -471,6 +524,26 @@ mod tests {
             fetch,
         );
         assert!(matches!(whole, Err(Failure::TooLarge)));
+    }
+
+    #[test]
+    fn the_pieces_of_a_file_share_a_client_until_one_breaks() {
+        // A redirect count of its own keeps this apart from other tests' clients.
+        let fetch = |max_bytes| Fetch {
+            max_bytes,
+            redirects: 7,
+            ..Fetch::default()
+        };
+        let url = "https://cdn.discordapp.com/attachments/1/2/a.mp4";
+        let kept = || {
+            let clients = CLIENTS.get().unwrap().lock().unwrap();
+            clients.keys().filter(|(.., of)| of.redirects == 7).count()
+        };
+        client_for(url, fetch(1000), false).unwrap();
+        client_for(url, fetch(2000), false).unwrap();
+        assert_eq!(kept(), 1);
+        forget_clients(url, fetch(3000));
+        assert_eq!(kept(), 0);
     }
 
     #[test]

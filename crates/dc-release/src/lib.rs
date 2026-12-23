@@ -12,6 +12,7 @@
 use anyhow::{Result, ensure};
 
 pub mod authenticode;
+pub mod update_mark;
 pub mod version_info;
 
 pub const MAGIC: &[u8; 8] = b"GRVCSIG1";
@@ -147,6 +148,21 @@ pub fn append(body: &[u8], manifest: &[u8], signature: &[u8; SIGNATURE_LEN]) -> 
 /// for `install_dir`: `(active, show)`. Holding `active` marks an update in progress (the OS releases it automatically
 /// if the installer terminates via End Task); signalling `show` brings the live updater window to the foreground.
 pub fn setup_event_names(install_dir: &std::path::Path) -> (String, String) {
+    let key = install_key(install_dir);
+    (
+        format!("Local\\gravecord.setup.{key}.active"),
+        format!("Local\\gravecord.setup.{key}.show"),
+    )
+}
+
+/// The event the setup waits for after it started the new version: the app sets it once its first window is on screen,
+/// so the setup's window never leaves an empty desktop behind.
+pub fn app_drawn_event_name(install_dir: &std::path::Path) -> String {
+    format!("Local\\gravecord.setup.{}.drawn", install_key(install_dir))
+}
+
+/// One short name for `install_dir`, however its path is spelled.
+fn install_key(install_dir: &std::path::Path) -> String {
     use sha2::{Digest as _, Sha256};
     let text = install_dir.to_string_lossy().replace('/', "\\");
     let stripped = text
@@ -159,16 +175,10 @@ pub fn setup_event_names(install_dir: &std::path::Path) -> (String, String) {
     } else {
         trimmed.to_lowercase()
     };
-    let digest = Sha256::digest(normalized.as_bytes());
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    (
-        format!("Local\\gravecord.setup.{hex}.active"),
-        format!("Local\\gravecord.setup.{hex}.show"),
-    )
+    Sha256::digest(normalized.as_bytes())[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -190,6 +200,7 @@ mod tests {
         assert!(a.0.starts_with("Local\\gravecord.setup."));
         assert!(a.0.ends_with(".active"));
         assert!(a.1.ends_with(".show"));
+        assert!(app_drawn_event_name(std::path::Path::new(r"C:\Users\Other\gravecord")).ends_with(".drawn"));
     }
 
     #[test]

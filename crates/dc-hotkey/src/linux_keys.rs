@@ -158,12 +158,19 @@ pub fn windows_button(x11: u32) -> Option<u32> {
     }
 }
 
-/// The xkb key name the desktop portal reads in a `preferred_trigger`, for a key that is not a modifier.
+/// The xkb key name the desktop portal reads in a `preferred_trigger`, for a key that is not a modifier. F13 to F23 go
+/// by the names xkeyboard-config gives those keys (`symbols/inet`), as the desktop never sees them as `F13`.
 fn keysym_name(vk: u32) -> Option<String> {
     let name = match vk {
         65..=90 => return Some(char::from(vk as u8).to_ascii_lowercase().to_string()),
         48..=57 => return Some(char::from(vk as u8).to_string()),
-        112..=135 => return Some(format!("F{}", vk - 111)),
+        124 => "XF86Tools",
+        125..=129 => return Some(format!("XF86Launch{}", vk - 120)),
+        131 => "XF86AudioMicMute",
+        132 => "XF86TouchpadToggle",
+        133 => "XF86TouchpadOn",
+        134 => "XF86TouchpadOff",
+        112..=123 | 130 | 135 => return Some(format!("F{}", vk - 111)),
         96..=105 => return Some(format!("KP_{}", vk - 96)),
         8 => "BackSpace",
         9 => "Tab",
@@ -302,6 +309,9 @@ mod tests {
             Some("SHIFT+F9")
         );
         assert_eq!(portal_trigger(&[key(192)]).as_deref(), Some("grave"));
+        assert_eq!(portal_trigger(&[key(124)]).as_deref(), Some("XF86Tools"));
+        assert_eq!(portal_trigger(&[key(129)]).as_deref(), Some("XF86Launch9"));
+        assert_eq!(portal_trigger(&[key(130)]).as_deref(), Some("F19"));
         assert_eq!(
             portal_trigger(&[key(91), key(32)]).as_deref(),
             Some("LOGO+space")

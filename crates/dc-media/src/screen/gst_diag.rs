@@ -4,6 +4,8 @@
 //! classification compile and run in offline unit tests on every platform.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// Process-local view of Linux screen capture's `gst::init()` lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +104,26 @@ pub(super) const fn should_log_env(prior: GstInitState) -> bool {
 /// subsequent call unexpectedly blocked for at least 100 ms.
 pub(super) const fn should_log_ready(prior: GstInitState, elapsed_ms: u64) -> bool {
     !matches!(prior, GstInitState::Ready) || elapsed_ms >= 100
+}
+
+/// Whether this caller reports a `gst::init()` that takes long: the one that runs it, not those waiting for it.
+pub(super) const fn should_watch(prior: GstInitState) -> bool {
+    matches!(prior, GstInitState::NotStarted | GstInitState::Failed)
+}
+
+/// Calls `report` with the time passed after `first`, then after twice as long each time, until the sender of
+/// `running` is dropped. A call that never returns keeps writing to the log, unlike a log that was cut short.
+pub(super) fn report_while_running(
+    running: &Receiver<()>,
+    first: Duration,
+    mut report: impl FnMut(Duration),
+) {
+    let started = Instant::now();
+    let mut wait = first;
+    while running.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+        report(started.elapsed());
+        wait = wait.saturating_mul(2);
+    }
 }
 
 /// Sanitized classification of a single file path env var (scanner binary or registry cache)
@@ -351,6 +373,32 @@ mod tests {
         // A late failure never downgrades Ready.
         tracker.finish(false);
         assert_eq!(tracker.begin(), GstInitState::Ready);
+    }
+
+    #[test]
+    fn a_long_init_is_reported_by_its_caller_until_it_ends() {
+        assert!(should_watch(GstInitState::NotStarted));
+        assert!(should_watch(GstInitState::Failed));
+        assert!(!should_watch(GstInitState::InProgress));
+        assert!(!should_watch(GstInitState::Ready));
+
+        let (send, running) = std::sync::mpsc::channel();
+        let mut send = Some(send);
+        let mut reports = Vec::new();
+        report_while_running(&running, Duration::from_millis(1), |elapsed| {
+            reports.push(elapsed);
+            if reports.len() == 2 {
+                drop(send.take());
+            }
+        });
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0] >= Duration::from_millis(1));
+        assert!(reports[1] > reports[0]);
+
+        // An init that already ended reports nothing.
+        let mut reported = false;
+        report_while_running(&running, Duration::from_millis(1), |_| reported = true);
+        assert!(!reported);
     }
 
     #[test]

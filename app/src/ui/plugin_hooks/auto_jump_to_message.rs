@@ -40,7 +40,7 @@ impl Root {
         author: Id,
         cx: &mut Context<Self>,
     ) {
-        if crate::plugins::bypassed() {
+        if crate::plugins::bypassed() || super::passcode_lock::locked() {
             return;
         }
         let from_me = self

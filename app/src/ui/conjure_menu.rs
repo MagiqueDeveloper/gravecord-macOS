@@ -273,7 +273,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(conjure_intl("zh1Izp", "Continue"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.conjure_actions = None;
@@ -451,7 +451,7 @@ impl Root {
                                         .items_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(conjure_intl("nmwy0/", "Request review")),
                                 )
                             }),

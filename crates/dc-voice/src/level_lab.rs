@@ -327,7 +327,8 @@ fn one_talker_reaches_the_device_at_unity() {
     assert!(gain.mean_db.abs() < 0.5, "{gain:?}");
     assert!(gain.p05_db > -1.0 && gain.p95_db < 1.0, "{gain:?}");
     assert!(gain.max_step_db < 4.0, "{gain:?}");
-    assert_eq!(skew, 0.0, "the voice is copied to both channels, not split");
+    // A microphone is sent as the same samples on both channels, which the codec keeps within -70 dBFS of each other.
+    assert!(skew < 0.0003, "the two channels are {skew} apart");
 }
 
 /// A second talker coming and going leaves the first one's samples exactly as they were: no rescaling of the mix.

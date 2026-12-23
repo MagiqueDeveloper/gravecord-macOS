@@ -2172,7 +2172,7 @@ impl Root {
                                                         .child(icon(
                                                             "select_check",
                                                             12.,
-                                                            "--white",
+                                                            "--control-primary-text-default",
                                                         )),
                                                 )
                                             })

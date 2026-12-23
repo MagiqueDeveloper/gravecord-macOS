@@ -872,6 +872,181 @@ fn a_fresh_page_arriving_during_the_landing_is_loaded_and_the_landing_goes_on() 
     });
 }
 
+/// The page around a message, or above or below the window, asked for since the last drain.
+fn asked_page(queue: &mut RequestQueue) -> Option<dc_state::message_window::FetchSpec> {
+    drain(queue).into_iter().find_map(|request| match request {
+        Request::FetchMessages { spec } => Some(spec),
+        _ => None,
+    })
+}
+
+/// The message `spec` asks for the page around.
+fn target(spec: &dc_state::message_window::FetchSpec) -> Option<Id> {
+    spec.jump.as_ref().and_then(|jump| jump.message_id)
+}
+
+/// The DM moved to the page around the old message `at`, which starts the view.
+fn read_old_history(root: &Entity<Root>, cx: &mut VisualTestContext, at: Id) {
+    read_dm(root, cx);
+    root.update(cx, |root, cx| {
+        root.jump_to_message_id(DM, at, false, None);
+        page_around(root, DM, at, cx);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        run_frames(cx);
+    }
+    scroll_up_to_message(root, cx, at);
+    root.update(cx, |root, _| {
+        assert!(!root.jump_pending());
+        assert!(root.stores.window(DM).has_more_after);
+    });
+}
+
+/// The answer to a jump to `at`.
+fn page_around(root: &mut Root, channel: Id, at: Id, cx: &mut gpui::Context<Root>) {
+    let spec = dc_state::message_window::FetchSpec {
+        channel,
+        limit: 30,
+        jump: Some(dc_state::message_window::Jump::to_message(at, false, None)),
+        ..Default::default()
+    };
+    page_lands(root, spec, at + 14, cx);
+}
+
+/// The answer to `spec`: 30 messages ending at `newest`.
+fn page_lands(
+    root: &mut Root,
+    spec: dc_state::message_window::FetchSpec,
+    newest: Id,
+    cx: &mut gpui::Context<Root>,
+) {
+    let page = page_to(spec.channel, newest, 30);
+    root.update(Update::MessagesLoaded { spec, page }, cx);
+}
+
+#[test]
+fn a_new_session_keeps_the_place_in_old_history_and_loads_more_there() {
+    const AT: Id = LAST - 5_000;
+    with_window(|cx| {
+        let (root, mut queue, cx) = root(cx);
+        read_old_history(&root, cx, AT);
+        let place = root.update(cx, |root, cx| {
+            let place = root.scroll_anchor();
+            assert_eq!(place.map(|(message, _)| message), Some(AT));
+            crate::ui::last_channel::start_recording();
+            drain(&mut queue);
+            dispatch(root, "READY", ready(), cx);
+            assert_eq!(root.scroll_anchor(), place);
+            let spec = asked_page(&mut queue).expect("the window stays unloaded");
+            assert_eq!(target(&spec), Some(AT));
+            page_lands(root, spec, AT + 14, cx);
+            let window = root.stores.window(DM);
+            assert!(window.ready && window.has_more_before && window.has_more_after);
+            assert!(!root.jump_pending(), "the view is not scrolled");
+            assert_eq!(root.scroll_anchor(), place);
+            cx.notify();
+            place
+        });
+        run_frames(cx);
+        root.update(cx, |root, _| assert_eq!(root.scroll_anchor(), place));
+        scroll_up_to_message(&root, cx, AT - 15);
+        let spec = asked_page(&mut queue).expect("scrolling loads nothing");
+        assert!(spec.before.is_some() || spec.after.is_some());
+    });
+}
+
+#[test]
+fn a_new_session_keeps_the_place_when_the_newest_page_starts_after_it() {
+    const AT: Id = LAST - 45;
+    with_window(|cx| {
+        let (root, mut queue, cx) = root(cx);
+        read_dm(&root, cx);
+        scroll_up_to_message(&root, cx, AT);
+        let place = root.update(cx, |root, cx| {
+            let place = root.scroll_anchor();
+            assert_eq!(place.map(|(message, _)| message), Some(AT));
+            crate::ui::last_channel::start_recording();
+            dispatch(root, "READY", ready(), cx);
+            drain(&mut queue);
+            // More arrived during the outage than the page holds.
+            newest_page(root, DM, LAST + 80, cx);
+            assert_eq!(root.scroll_anchor(), place);
+            let spec = asked_page(&mut queue).expect("the place is lost");
+            assert_eq!(target(&spec), Some(AT));
+            page_lands(root, spec, AT + 14, cx);
+            assert!(root.stores.window(DM).ready);
+            assert_eq!(root.scroll_anchor(), place);
+            assert_eq!(root.stores.read_states.acked(DM, 0), LAST);
+            cx.notify();
+            place
+        });
+        run_frames(cx);
+        root.update(cx, |root, _| assert_eq!(root.scroll_anchor(), place));
+    });
+}
+
+#[test]
+fn a_page_from_before_a_new_session_does_not_replace_the_window() {
+    const AT: Id = LAST - 5_000;
+    with_window(|cx| {
+        let (root, mut queue, cx) = root(cx);
+        read_old_history(&root, cx, AT);
+        root.update(cx, |root, cx| {
+            let place = root.scroll_anchor();
+            crate::ui::last_channel::start_recording();
+            dispatch(root, "READY", ready(), cx);
+            drain(&mut queue);
+            let older = dc_state::message_window::FetchSpec {
+                channel: DM,
+                before: Some(AT - 15),
+                limit: 30,
+                ..Default::default()
+            };
+            page_lands(root, older, AT - 16, cx);
+            assert_eq!(root.scroll_anchor(), place);
+        });
+    });
+}
+
+#[test]
+fn a_new_session_loads_a_channel_whose_jump_failed_or_is_landing() {
+    const AT: Id = LAST - 5_000;
+    with_window(|cx| {
+        let (root, mut queue, cx) = root(cx);
+        read_dm(&root, cx);
+        root.update(cx, |root, cx| {
+            crate::ui::last_channel::start_recording();
+            // The ids of these messages are too close in time to tell that the window does not reach the target.
+            root.stores.windows.get_mut(&DM).unwrap().ready = false;
+            root.jump_to_message_id(DM, AT, false, None);
+            assert!(asked_page(&mut queue).is_some());
+            root.update(Update::MessagesFailed { channel: DM }, cx);
+            drain(&mut queue);
+            dispatch(root, "READY", ready(), cx);
+            assert!(
+                drain(&mut queue)
+                    .iter()
+                    .any(|request| matches!(request, Request::LoadMessages { channel: DM })),
+                "the failed jump keeps the window unloaded"
+            );
+            newest_page(root, DM, LAST, cx);
+            assert!(root.stores.window(DM).ready);
+            // The page of this one is in, and the view has yet to get to its message.
+            root.jump_to_message_id(DM, AT, false, None);
+            page_around(root, DM, AT, cx);
+            assert!(root.jump_pending());
+            drain(&mut queue);
+            dispatch(root, "READY", ready(), cx);
+            let spec = asked_page(&mut queue).expect("the window stays unloaded");
+            assert_eq!(target(&spec), Some(AT));
+            page_lands(root, spec, AT + 14, cx);
+            assert!(root.stores.window(DM).ready);
+            assert!(root.jump_pending(), "the jump still lands");
+        });
+    });
+}
+
 #[test]
 fn the_first_ready_of_the_run_lands_the_open_channel_on_its_line() {
     with_window(|cx| {

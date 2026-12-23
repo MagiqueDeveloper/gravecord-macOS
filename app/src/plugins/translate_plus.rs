@@ -417,15 +417,12 @@ pub(crate) fn google_url(target: &str, text: &str) -> String {
     let target = target.trim();
     let target = if target.is_empty() { "en" } else { target };
     let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("client", "gtx")
+        .append_pair("client", "dict-chrome-ex")
         .append_pair("sl", "auto")
         .append_pair("tl", target)
-        .append_pair("dt", "t")
-        .append_pair("dj", "1")
-        .append_pair("source", "input")
         .append_pair("q", text)
         .finish();
-    format!("https://translate.googleapis.com/translate_a/single?{query}")
+    format!("https://clients5.google.com/translate_a/t?{query}")
 }
 
 /// Google's answer: the language it found and the sentences' translations, one per line.
@@ -441,7 +438,7 @@ pub(crate) fn google_answer(body: &Value) -> (String, String) {
     (body["src"].as_str().unwrap_or_default().to_owned(), text)
 }
 
-/// Validates and parses Google's `dj=1` (or classic GTX array) response for Translate+,
+/// Validates and parses Google's response for Translate+ (`translate_a/t`, or either older shape),
 /// distinguishing unexpected JSON shape (`invalid_response`) from empty output (`empty_translation`).
 pub(crate) fn parse_google_answer(body: &Value) -> Result<(String, String), &'static str> {
     if body["sentences"].is_array() {
@@ -531,7 +528,7 @@ mod tests {
         );
         assert_eq!(
             google_url("tr", "a b&c"),
-            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=tr&dt=t&dj=1&source=input&q=a+b%26c"
+            "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=tr&q=a+b%26c"
         );
         let (src, text) = google_answer(
             &json!({"src": "de", "sentences": [{"trans": "Hi"}, {"trans": ""}, {"trans": "you"}]}),
@@ -539,10 +536,14 @@ mod tests {
         assert_eq!((src.as_str(), text.as_str()), ("de", "Hi\nyou"));
         assert_eq!(
             google_url("  ", "hi"),
-            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&dj=1&source=input&q=hi"
+            "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=hi"
         );
         assert_eq!(
             parse_google_answer(&json!({"src": "fr", "sentences": [{"trans": "Hello"}]})),
+            Ok(("fr".to_owned(), "Hello".to_owned()))
+        );
+        assert_eq!(
+            parse_google_answer(&json!([["Hello", "fr"]])),
             Ok(("fr".to_owned(), "Hello".to_owned()))
         );
         assert_eq!(

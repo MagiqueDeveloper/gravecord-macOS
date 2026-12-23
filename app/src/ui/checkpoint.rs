@@ -2978,7 +2978,7 @@ fn static_key(name: &str) -> String {
 /// Official `289873` `SPINNING_CIRCLE_SIMPLE` 16x16 spinner driven by `motion::now()`.
 /// The turning spinner (`SPINNING_CIRCLE_SIMPLE`). It asks the view drawing it for its next frame, so it turns
 /// wherever it is shown for as long as it is shown.
-fn checkpoint_spinner(stroke_color: gpui::Rgba) -> AnyElement {
+pub(super) fn checkpoint_spinner(stroke_color: gpui::Rgba) -> AnyElement {
     let reduced = motion::reduced();
     let now_ms = motion::now();
     if !reduced && motion::window_visible() && motion::window_active() && !motion::is_frozen() {
@@ -5934,7 +5934,7 @@ impl Root {
                     .cursor_pointer()
                     .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(0xffffffff))
+                    .text_color(color("--control-primary-text-default"))
                     .child(cp_str("e3fPDg"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_checkpoint_2026(false, false, true, cx);
@@ -8072,6 +8072,7 @@ impl Root {
 
         let cube = div()
             .id("cp26-emoji-cube")
+            .touch_drag()
             .cursor_grab()
             .on_mouse_down(
                 MouseButton::Left,

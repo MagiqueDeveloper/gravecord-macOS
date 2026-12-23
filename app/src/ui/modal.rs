@@ -193,7 +193,7 @@ fn footer_button_shape(
         Tone::Primary | Tone::PrimaryDisabled | Tone::PrimaryLoading => (
             color("--control-primary-background-default"),
             color("--control-primary-border-default"),
-            color("--white"),
+            color("--control-primary-text-default"),
         ),
         Tone::Active => (
             color("--control-connected-background-default"),
@@ -295,6 +295,7 @@ fn footer_button_shape(
         .cursor_pointer()
         // `.button_9OQtot:disabled, [aria-disabled=true]{cursor:not-allowed;opacity:.5}` (193433).
         .when(disabled && !loading, |this| this.cursor_not_allowed())
+        .letter_spacing(px(0.))
         .text_size(px(if small { 14. } else { 16. }))
         .line_height(px(if small { 18. } else { 20. }))
         .font_weight(FontWeight(500.))
@@ -821,7 +822,20 @@ impl Root {
                 let bar = bar.child(crate::mac_titlebar::fill_target());
                 bar
             })
-            .child(super::window_controls());
+            .child(match (mode, self.chat_title_gap()) {
+                // A floating-panel theme's page header holds the buttons: the ones over the scrim cover them exactly.
+                (SystemBar::Drag, Some(gap)) => div()
+                    .absolute()
+                    .top(px(gap))
+                    .right(px(super::theme_layout().map_or(0., |layout| layout.gap) + 4.))
+                    .h(px(super::channel_header_height()))
+                    .flex()
+                    .items_center()
+                    .child(super::window_controls())
+                    .into_any_element(),
+                (SystemBar::Drag, None) => super::window_controls_sized(super::top_bar_height()),
+                _ => super::window_controls().into_any_element(),
+            });
         // Above every dialog's scrim (including Leaving Discord / CAPTCHA / shop dialogs up to 120),
         // under tooltips (200+) and the motion driver.
         Some(deferred(bar).with_priority(125).into_any_element())

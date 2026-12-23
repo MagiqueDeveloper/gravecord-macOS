@@ -1509,6 +1509,7 @@ pub(super) fn text_button(id: &'static str, label: &str) -> gpui::Stateful<gpui:
     div()
         .id(id)
         .cursor_pointer()
+        .letter_spacing(px(0.))
         .text_size(px(14.))
         .line_height(px(18.))
         .text_color(color("--text-brand"))
@@ -1552,6 +1553,7 @@ fn button_with(id: &'static str, content: AnyElement, look: Look) -> gpui::State
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .letter_spacing(px(0.))
         .text_size(px(16.))
         .line_height(px(20.))
         .font_weight(FontWeight(500.))
@@ -1644,7 +1646,7 @@ impl LoginView {
                     .object_fit(ObjectFit::Fill)
             }))
             .children(
-                (if crate::branding::selected() == crate::branding::IconSet::Gravecord {
+                (if crate::branding::selected() != crate::branding::IconSet::Original {
                     Some(crate::branding::login_logo())
                 } else {
                     self.art.logo.clone()
@@ -2137,7 +2139,7 @@ impl LoginView {
                             )
                             .children(
                                 (if crate::branding::selected()
-                                    == crate::branding::IconSet::Gravecord
+                                    != crate::branding::IconSet::Original
                                 {
                                     Some(crate::branding::qr_logo())
                                 } else {
@@ -2314,7 +2316,7 @@ pub(super) fn wandering_cubes() -> impl IntoElement {
                     window.paint_path(path, color("--brand-400"));
                 }
             }
-            window.request_animation_frame();
+            super::regions::request_frame(window);
         },
     )
     .size(px(32.))

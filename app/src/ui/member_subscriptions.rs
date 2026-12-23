@@ -216,9 +216,12 @@ impl Root {
     }
 
     /// The heights the member list draws its rows at, in order.
-    pub(super) fn member_row_heights(&self, list: Option<&member_list::MemberList>) -> Vec<f32> {
+    pub(super) fn member_row_heights(
+        &self,
+        list: Option<&member_list::MemberList>,
+    ) -> member_window::RowHeights {
         let Some(list) = list else {
-            return Vec::new();
+            return member_window::RowHeights::new(0, member_window::OFFICIAL_ROW, []);
         };
         member_row_heights_for(
             list,
@@ -241,7 +244,7 @@ impl Root {
         } else {
             self.viewport.1
         };
-        let rows_total: f32 = heights.iter().sum();
+        let rows_total = heights.total();
         let before = if laid_out > 0. {
             (f32::from(scroll.max_offset().y) + view - rows_total).max(0.)
         } else {
@@ -451,31 +454,29 @@ fn member_row_heights_for(
     density: super::Density,
     hide_headers: bool,
     has_activity: impl Fn(&dc_state::User) -> bool,
-) -> Vec<f32> {
+) -> member_window::RowHeights {
     let group_height = if hide_headers {
         0.
     } else {
         density.member_group_height()
     };
-    let mut heights = vec![density.member_row_height(false); list.rows.len()];
-    for (index, height) in heights.iter_mut().enumerate() {
-        if list.group_at(index).is_some() {
-            *height = group_height;
-        }
-    }
+    // A header's row comes from its group, sent or not; the other rows of another height are among those sent.
+    let mut others: std::collections::BTreeMap<usize, f32> =
+        list.header_rows().map(|index| (index, group_height)).collect();
     for (&index, row) in list.rows.populated() {
-        if index >= heights.len() {
-            break;
-        }
-        if matches!(row, member_list::Row::Group { .. }) {
-            heights[index] = group_height;
-        } else if let member_list::Row::Member { user, .. } = row
-            && list.group_at(index).is_none()
-        {
-            heights[index] = density.member_row_height(has_activity(user));
+        match row {
+            member_list::Row::Group { .. } => {
+                others.insert(index, group_height);
+            }
+            member_list::Row::Member { user, .. } => {
+                others
+                    .entry(index)
+                    .or_insert_with(|| density.member_row_height(has_activity(user)));
+            }
+            member_list::Row::Unknown => {}
         }
     }
-    heights
+    member_window::RowHeights::new(list.rows.len(), density.member_row_height(false), others)
 }
 
 /// The member list `channel` reads, for a channel a member list is subscribed for (so never a thread); none when
@@ -595,7 +596,10 @@ mod tests {
             (Density::Default, 42.),
             (Density::Spacious, 46.),
         ] {
-            let computed = member_row_heights_for(list, density, false, |user| user.id == 20);
+            let computed: Vec<f32> =
+                member_row_heights_for(list, density, false, |user| user.id == 20)
+                    .iter()
+                    .collect();
             let drawn: Vec<f32> = (0..list.rows.len())
                 .map(|index| drawn_height(index, density, false))
                 .collect();
@@ -606,8 +610,10 @@ mod tests {
             );
             assert_eq!(computed, drawn, "drawn vs computed mismatch at {density:?}");
 
-            let computed_hidden =
-                member_row_heights_for(list, density, true, |user| user.id == 20);
+            let computed_hidden: Vec<f32> =
+                member_row_heights_for(list, density, true, |user| user.id == 20)
+                    .iter()
+                    .collect();
             let drawn_hidden: Vec<f32> = (0..list.rows.len())
                 .map(|index| drawn_height(index, density, true))
                 .collect();

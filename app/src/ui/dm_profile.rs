@@ -25,6 +25,30 @@ thread_local! {
     static SHOWN_SIDEBAR: std::cell::Cell<Option<Id>> = const { std::cell::Cell::new(None) };
 }
 
+/// The entry of `Root::revealed` that opens a spoiler: its block and its first span.
+pub(super) type Spoiler = (Id, u32, usize);
+
+/// The size, weight and emoji side of bio and forum guideline text.
+const BIO_METRICS: (f32, f32, f32) = (14., 400., 18.);
+
+/// The block of a bio's spoilers; a bio that cannot be selected (the editor's preview) counts as the editor's own.
+fn bio_block_key(select: Option<(Id, u32)>, field: u32) -> (u64, u32) {
+    let (user, surface) = select.unwrap_or((0, crate::inline::PROFILE_EDITOR));
+    crate::inline::profile_block(user, surface, field)
+}
+
+/// The links a right click may open: none under a spoiler that still covers it.
+fn uncovered_links(
+    links: &[Option<(String, String)>],
+    covered: &[Option<Spoiler>],
+) -> Vec<Option<(String, String)>> {
+    links
+        .iter()
+        .zip(covered)
+        .map(|(link, covered)| link.clone().filter(|_| covered.is_none()))
+        .collect()
+}
+
 /// `lineClamp` of module 501925 (6 unless given), as the classic sidebar draws the bio.
 const CLASSIC_BIO_LINES: usize = 6;
 
@@ -669,6 +693,79 @@ impl Root {
         self.bio_blocks(&dc_markdown::parse(bio), text, select, cx)
     }
 
+    /// The pieces of one block of text outside a message, and for each the spoiler that still covers it: the entry
+    /// `revealed` takes once it is clicked, keyed by the block and the spoiler's first span. `metrics` is the size, the
+    /// weight and the emoji side.
+    pub(super) fn spoiler_pieces(
+        &self,
+        spans: &[dc_markdown::Span],
+        key: (u64, u32),
+        text: Hsla,
+        metrics: (f32, f32, f32),
+    ) -> (Vec<crate::inline::Piece>, Vec<Option<Spoiler>>) {
+        spans
+            .iter()
+            .zip(Self::spoiler_run_starts(spans))
+            .map(|(span, start)| {
+                let piece = self.piece_with_spoiler(span, start, key, text, metrics);
+                let covered = start.filter(|start| !self.spoiler_open(key, *start));
+                (piece, covered.map(|start| (key.0, key.1, start)))
+            })
+            .unzip()
+    }
+
+    /// A click opened `spoiler`.
+    pub(super) fn reveal_spoiler(&mut self, spoiler: Spoiler, cx: &mut Context<Self>) {
+        self.revealed.insert(spoiler);
+        cx.notify();
+    }
+
+    /// A click on a piece of such text: a spoiler that still covers it opens, else its link is followed.
+    pub(super) fn spoiler_piece_click(
+        covered: Vec<Option<Spoiler>>,
+        links: Vec<Option<(String, String)>>,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(usize, &mut Window, &mut gpui::App) + 'static {
+        let root = cx.weak_entity();
+        move |piece, _, cx| {
+            let spoiler = covered.get(piece).copied().flatten();
+            let link = links.get(piece).cloned().flatten();
+            let _ = root.update(cx, |this, cx| {
+                if let Some(spoiler) = spoiler {
+                    this.reveal_spoiler(spoiler, cx);
+                } else if let Some((url, _)) = link {
+                    this.follow_untrusted_link(&url, cx);
+                }
+            });
+        }
+    }
+
+    /// The text of rule `at` of a server, for the rules dialog and the onboarding step.
+    pub(super) fn rule_text(
+        &self,
+        guild: Id,
+        at: usize,
+        rule: &str,
+        metrics: (f32, f32, f32),
+        line: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> crate::inline::Inline {
+        let spans = super::first_spans(rule);
+        let key = (guild, crate::inline::RULE_BLOCK + at as u32);
+        let (pieces, covered) =
+            self.spoiler_pieces(&spans, key, super::hsla("--text-default"), metrics);
+        let links = super::link_runs(&spans);
+        crate::inline::inline(pieces, line)
+            .on_piece_click(Self::spoiler_piece_click(covered, links, cx))
+    }
+
+    /// Spoilers opened in `user`'s profile are covered again when the profile opens anew.
+    pub(super) fn cover_profile_spoilers(&mut self, user: Id) {
+        self.revealed.retain(|(id, block, _)| {
+            *id != user || crate::inline::profile_surface((*id, *block)).is_none()
+        });
+    }
+
     /// A bio block that can be selected as `field` of the profile `select` names, a right click on it opening the link
     /// menu over a link and Text Actions over a selection (module 677134).
     fn selectable_bio(
@@ -878,22 +975,14 @@ impl Root {
             .children(blocks.iter().zip(gaps).zip(indents).enumerate().map(
                 |(at, ((block, (top, bottom)), indent))| {
                     let spans = super::block_spans(block).to_vec();
-                    let pieces = spans
-                        .iter()
-                        .map(|span| self.piece(span, text, 14., 400., 18.))
-                        .collect();
+                    let field = crate::inline::PROFILE_BIO + at as u32;
+                    let (pieces, covered) =
+                        self.spoiler_pieces(&spans, bio_block_key(select, field), text, BIO_METRICS);
                     let links = super::link_runs(&spans);
-                    let menu_links = links.clone();
-                    let root = cx.weak_entity();
+                    let menu_links = uncovered_links(&links, &covered);
                     let line = crate::inline::inline(pieces, px(18.))
                         .direction(crate::inline::Direction::AutoStart)
-                        .on_piece_click(move |piece, _, cx| {
-                            if let Some(Some((url, _))) = links.get(piece).cloned() {
-                                let _ = root
-                                    .update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
-                            }
-                        });
-                    let field = crate::inline::PROFILE_BIO + at as u32;
+                        .on_piece_click(Self::spoiler_piece_click(covered, links, cx));
                     let line = self.selectable_bio(line, select, field, menu_links, cx);
                     let Block::ListItem { depth, number, .. } = block else {
                         return div()
@@ -948,26 +1037,19 @@ impl Root {
     /// A forum's guidelines: markdown lines one under another, list markers left as they are parsed.
     pub(super) fn markup_lines(
         &self,
+        forum: Id,
         markup: &str,
         text: Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let blocks = dc_markdown::parse(markup);
-        div().flex().flex_col().children(blocks.iter().map(|block| {
+        div().flex().flex_col().children(blocks.iter().enumerate().map(|(at, block)| {
             let spans = super::block_spans(block).to_vec();
-            let pieces = spans
-                .iter()
-                .map(|span| self.piece(span, text, 14., 400., 18.))
-                .collect();
+            let (pieces, covered) = self.spoiler_pieces(&spans, (forum, at as u32), text, BIO_METRICS);
             let links = super::link_runs(&spans);
-            let root = cx.weak_entity();
             crate::inline::inline(pieces, px(18.))
                 .direction(crate::inline::Direction::AutoStart)
-                .on_piece_click(move |piece, _, cx| {
-                if let Some(Some((url, _))) = links.get(piece).cloned() {
-                    let _ = root.update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
-                }
-            })
+                .on_piece_click(Self::spoiler_piece_click(covered, links, cx))
         }))
     }
 
@@ -995,12 +1077,11 @@ impl Root {
         }
         let mut pieces: Vec<crate::inline::Piece> = Vec::new();
         let mut links = Vec::new();
+        let mut covered = Vec::new();
         for (at, block) in blocks.iter().enumerate() {
             let spans = super::block_spans(block).to_vec();
-            let block_pieces: Vec<crate::inline::Piece> = spans
-                .iter()
-                .map(|span| self.piece(span, text, 14., 400., 18.))
-                .collect();
+            let key = bio_block_key(select, crate::inline::PROFILE_BIO + at as u32);
+            let (block_pieces, block_covered) = self.spoiler_pieces(&spans, key, text, BIO_METRICS);
             // Every paragraph after the first starts on its own line, an empty or emoji-only one too: the break
             // takes the style of the first text piece found.
             if at > 0
@@ -1019,20 +1100,17 @@ impl Root {
                 gap.gradient = None;
                 pieces.push(gap);
                 links.push(None);
+                covered.push(None);
             }
             links.extend(super::link_runs(&spans));
+            covered.extend(block_covered);
             pieces.extend(block_pieces);
         }
-        let root = cx.weak_entity();
-        let menu_links = links.clone();
+        let menu_links = uncovered_links(&links, &covered);
         let line = crate::inline::inline(pieces, px(18.))
             .line_clamp(lines, cut)
             .direction(crate::inline::Direction::AutoStart)
-            .on_piece_click(move |piece, _, cx| {
-                if let Some(Some((url, _))) = links.get(piece).cloned() {
-                    let _ = root.update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
-                }
-            });
+            .on_piece_click(Self::spoiler_piece_click(covered, links, cx));
         self.selectable_bio(line, select, crate::inline::PROFILE_BIO, menu_links, cx)
             .into_any_element()
     }
@@ -1065,9 +1143,13 @@ impl Root {
                 let picture = self.images.get(&avatar_source(&user).0).cloned();
                 div()
                     .size(px(16.))
-                    .rounded_full()
+                    .rounded(px(crate::ui::theme_radii().avatar_or(8.)))
                     .when(index != last, |this| this.mr(px(-3.)))
-                    .children(picture.map(|picture| img(picture).size(px(16.)).rounded_full()))
+                    .children(picture.map(|picture| {
+                        img(picture)
+                            .size(px(16.))
+                            .rounded(px(crate::ui::theme_radii().avatar_or(8.)))
+                    }))
             }))
     }
 
@@ -1094,14 +1176,14 @@ impl Root {
                 }
                 div()
                     .size(px(18.))
-                    .rounded(px(6.))
+                    .rounded(px(crate::ui::theme_radius(6.)))
                     .p(px(1.))
                     .bg(bg)
                     .when(index != last, |this| this.mr(px(-3.)))
                     .child(
                         div()
                             .size(px(16.))
-                            .rounded(px(5.))
+                            .rounded(px(crate::ui::theme_radius(5.)))
                             .overflow_hidden()
                             .bg(color("--background-mod-muted"))
                             .flex()
@@ -1113,7 +1195,7 @@ impl Root {
                             .children(picture.map(|img_arc| {
                                 img(img_arc)
                                     .size(px(16.))
-                                    .rounded(px(5.))
+                                    .rounded(px(crate::ui::theme_radius(5.)))
                                     .object_fit(gpui::ObjectFit::Cover)
                             }))
                             .when(!self.images.contains_key(&format!("guild:{}", spec.id)), |this| {

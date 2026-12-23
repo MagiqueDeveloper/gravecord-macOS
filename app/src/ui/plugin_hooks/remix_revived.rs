@@ -758,6 +758,7 @@ impl Root {
                 .child(
                     div()
                         .id("remix-canvas-surface")
+                        .touch_drag()
                         .relative()
                         .w(px(dw))
                         .h(px(dh))

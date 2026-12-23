@@ -596,9 +596,9 @@ impl Root {
                                         .items_center()
                                         .justify_center()
                                         .gap(px(6.))
-                                        .child(icon("nitro_wheel", 18., "--white"))
+                                        .child(icon("nitro_wheel", 18., "--control-primary-text-default"))
                                         .child(
-                                            text(14., 18., 600., "--white")
+                                            text(14., 18., 600., "--control-primary-text-default")
                                                 .child(dc_intl::t("mHF+AF")),
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {

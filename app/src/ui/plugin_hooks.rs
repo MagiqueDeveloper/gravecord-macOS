@@ -111,6 +111,7 @@ pub(in crate::ui) mod no_rpc;
 pub(crate) use no_rpc::disabled as no_rpc_disabled;
 pub(in crate::ui) mod override_forum_defaults;
 pub(in crate::ui) mod party_mode;
+pub(crate) mod passcode_lock;
 pub(in crate::ui) mod petpet;
 pub(in crate::ui) mod picture_in_picture;
 mod ping_notifications;
@@ -265,7 +266,7 @@ pub(in crate::ui) use message_logger::{
     message_logger_history, message_logger_logged, message_logger_menu, message_logger_on,
     message_logger_scope, scoped_token,
 };
-mod message_logger_enhanced;
+pub(in crate::ui) mod message_logger_enhanced;
 pub(in crate::ui) use message_logger_enhanced::{
     IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on, message_logger_enhanced_view_open,
 };
@@ -1263,6 +1264,7 @@ pub(in crate::ui) fn has_own_section(id: &str) -> bool {
         id,
         "MessageTags"
             | "ClipsEnhancements"
+            | "PasscodeLock"
             | "ClientTheme"
             | "ExitSounds"
             | "FakeProfileThemes"
@@ -1357,6 +1359,7 @@ impl super::Root {
         match id {
             "MessageTags" => Some(self.message_tags_settings(cx)),
             "USRBG" => Some(self.usrbg_settings(cx)),
+            "PasscodeLock" => Some(self.passcode_lock_settings(cx)),
             "ClientTheme" => Some(self.client_theme_settings(cx)),
             "ExitSounds" => Some(self.exit_sounds_settings(cx)),
             "FakeProfileThemes" => Some(self.fake_profile_themes_settings(cx)),
@@ -1429,7 +1432,7 @@ impl super::Root {
                     .bg(super::color("--control-primary-background-default"))
                     .hover(|style| style.bg(super::color("--control-primary-background-hover")))
                     .text_size(gpui::px(14.))
-                    .text_color(super::color("--white"))
+                    .text_color(super::color("--control-primary-text-default"))
                     .child("Change FPS and duration options in Clips settings!")
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings_section("Clips", cx)))
                     .into_any_element(),
@@ -1612,9 +1615,10 @@ pub(super) mod plugin_modal {
             .flex()
             .items_center()
             .justify_center()
+            .letter_spacing(px(0.))
             .text_size(px(13.))
             .font_weight(FontWeight(600.))
-            .text_color(super::super::color("--white"))
+            .text_color(super::super::color("--control-primary-text-default"))
             .child(label.into())
             .on_click(on_click)
             .into_any_element()
@@ -1640,6 +1644,7 @@ pub(super) mod plugin_modal {
             .flex()
             .items_center()
             .justify_center()
+            .letter_spacing(px(0.))
             .text_size(px(13.))
             .font_weight(FontWeight(500.))
             .text_color(super::super::color("--control-secondary-text-default"))
@@ -1746,6 +1751,7 @@ mod tests {
             assert!(silent_typing::Settings::read(&state).is_none());
             assert!(!better_invites::on_in(&state));
             assert!(blur_nsfw::read_in(&state).is_none());
+            assert!(passcode_lock::read_in(&state).is_none());
             assert!(client_side_block::read_in(&state).is_none());
             assert!(!command_palette::read_close_after_execute(&state));
             assert!(content_warning::read_in(&state).is_none());

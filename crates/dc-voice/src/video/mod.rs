@@ -193,12 +193,28 @@ impl VideoHub {
         }
     }
 
+    pub(crate) fn set_offscreen_cameras(&self, users: impl IntoIterator<Item = u64>) {
+        let offscreen = users.into_iter().collect();
+        let mut prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if prefs.offscreen != offscreen {
+            prefs.offscreen = offscreen;
+            self.camera_changed.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn take_camera_change(&self) -> bool {
         self.camera_changed.swap(false, Ordering::AcqRel)
     }
 
-    pub(crate) fn camera_wants(&self, receivers: &receive::Receivers) -> camera_wants::Wants {
-        let prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+    /// What to ask the server for now; a camera out of view for `grace` is left out.
+    pub(crate) fn camera_wants(
+        &self,
+        receivers: &receive::Receivers,
+        grace: std::time::Duration,
+        now: tokio::time::Instant,
+    ) -> camera_wants::Wants {
+        let mut prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        prefs.rest_offscreen(grace, now);
         receivers.camera_wants(&prefs)
     }
 

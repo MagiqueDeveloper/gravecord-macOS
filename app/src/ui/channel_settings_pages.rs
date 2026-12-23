@@ -682,7 +682,7 @@ impl Root {
                                 .items_center()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
+                                .text_color(color("--control-primary-text-default"))
                                 .child(dc_intl::t("dMJ3Y6"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_grant_channel_access(guild_id, id, false, cx);
@@ -1029,7 +1029,7 @@ impl Root {
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
-                .text_color(color("--white"))
+                .text_color(color("--control-primary-text-default"))
                 .child(label)
         };
         let count = |n: usize, one: &str, many: &str| {

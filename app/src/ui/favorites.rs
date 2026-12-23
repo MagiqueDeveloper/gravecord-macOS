@@ -173,13 +173,9 @@ impl Root {
     }
 
     pub(super) fn favorite_channel(&self, id: Id) -> Option<(Id, &Channel)> {
-        self.stores.guilds.iter().find_map(|guild| {
-            guild
-                .channels
-                .iter()
-                .find(|channel| channel.id == id)
-                .map(|channel| (guild.id, channel))
-        })
+        self.stores
+            .guild_channel(id)
+            .map(|(guild, channel)| (guild.id, channel))
     }
 
     /// The star's click: the favourite last open, else the first one (`/channels/@favorites/<channel>`).
@@ -984,7 +980,7 @@ impl Root {
                                             .justify_center()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(dc_intl::t("R3BPH+"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let Some(snapshot) =
@@ -2091,7 +2087,7 @@ impl Root {
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-primary-text-default"))
-                            .child(icon("plus_small", 18., "--white"))
+                            .child(icon("plus_small", 18., "--control-primary-text-default"))
                             .child(dc_intl::t("6kk0gM"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_quick_switcher(window, cx);

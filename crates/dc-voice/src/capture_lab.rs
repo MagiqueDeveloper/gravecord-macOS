@@ -631,6 +631,78 @@ fn a_quiet_microphone_keeps_the_ends_of_its_phrases() {
     );
 }
 
+/// Typing over a -60 dBFS room, nobody talking, and where each key goes down: a 2 ms contact burst peaking near
+/// -20 dBFS, then the case ringing for some 30 ms.
+fn typing(seconds: f32) -> (Vec<f32>, Vec<usize>) {
+    let mut mic = background((seconds * 48_000.0) as usize, -60.0, 17);
+    let mut rng = Lcg(41);
+    let mut keys = Vec::new();
+    let mut at = 3_000;
+    while at + 2 * 1_920 < mic.len() {
+        keys.push(at);
+        let ring = [420.0f32, 1_150.0, 2_600.0, 4_300.0]
+            .map(|hz| (hz * (1.0 + 0.2 * rng.next()), rng.next() * 6.0));
+        for n in 0..1_920 {
+            let t = n as f32 / 48_000.0;
+            let burst = rng.next() * 2.0 * (-t / 0.001).exp();
+            let case: f32 = ring
+                .iter()
+                .map(|(hz, phase)| (std::f32::consts::TAU * hz * t + phase).sin())
+                .sum();
+            mic[at + n] += 0.1 * (burst + case * 0.12 * (-t / 0.008).exp());
+        }
+        at += 7_000 + ((rng.next() + 0.5) * 9_000.0) as usize;
+    }
+    (mic, keys)
+}
+
+/// DeepFilterNet works on typing before the first words of a call or a Mic Test. The model used to wait for the
+/// talker's level, so until someone had talked the choice was standard suppression, which leaves key clicks alone, and
+/// the gate, opened by WebRTC's detector behind DeepFilterNet, sent them 99 % of the time.
+#[test]
+fn deepfilternet_takes_typing_out_before_anyone_has_talked() {
+    let (mic, keys) = typing(8.0);
+    // The level of the median key against the microphone (dB), and the share of frames the gate let out.
+    let run = |suppression: Suppression, delay: usize| -> (f64, f64) {
+        let prefs = Chain {
+            suppression,
+            ..Chain::DEFAULTS
+        }
+        .prefs();
+        let mut processor = ready_processor(&prefs);
+        processor.reset();
+        let mut gate = Gate::new();
+        let (mut output, mut open) = (Vec::new(), Vec::new());
+        for chunk in mic.as_chunks::<FRAME>().0 {
+            let mut frame: Frame = *chunk;
+            open.push(crate::audio::process_frame(
+                &mut frame,
+                &mut processor,
+                &mut gate,
+                &prefs,
+            ));
+            output.extend_from_slice(&frame);
+        }
+        let mut left: Vec<f64> = keys
+            .iter()
+            .filter(|at| **at >= 48_000 && **at + delay + 1_920 <= output.len())
+            .map(|at| {
+                db(power(&output[at + delay..at + delay + 1_920]))
+                    - db(power(&mic[*at..at + 1_920]))
+            })
+            .collect();
+        left.sort_by(f64::total_cmp);
+        let sent = open.iter().filter(|open| **open).count();
+        (left[left.len() / 2], sent as f64 / open.len() as f64)
+    };
+    let none = run(Suppression::None, 0);
+    let standard = run(Suppression::Standard, 0);
+    let deep = run(Suppression::DeepFilterNet, 1_440);
+    println!("keys left (dB), gate open: none {none:?} standard {standard:?} deep {deep:?}");
+    assert!(deep.0 < standard.0 - 10.0, "{deep:?} against {standard:?}");
+    assert!(deep.1 < 0.5, "{deep:?}");
+}
+
 /// The full matrix: every suppression choice, gain control and echo cancellation on and off, three microphone
 /// levels, quiet and noisy rooms.
 #[test]

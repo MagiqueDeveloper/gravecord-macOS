@@ -148,7 +148,7 @@ pub(super) fn refresh_icon() {
         return;
     };
     let bytes: &[u8] = match crate::branding::selected() {
-        IconSet::Gravecord => {
+        IconSet::Gravecord | IconSet::Custom => {
             include_bytes!("../../assets/branding/gravecord/app/gravecord_256.png")
         }
         IconSet::Original => include_bytes!("../../assets/branding/original/app/app.ico"),
@@ -206,9 +206,11 @@ pub(super) fn start(
         });
         let mtm = MainThreadMarker::new()
             .expect("GPUI's foreground notifications task runs on the main thread");
+        let mut shown = std::collections::HashSet::new();
         while let Some(command) = commands.recv().await {
             match command {
                 Command::Show(notice, _) => {
+                    shown.insert(notice.channel);
                     if !NSApplication::sharedApplication(mtm).isActive() {
                         note_notification(mtm);
                     }
@@ -233,8 +235,20 @@ pub(super) fn start(
                     .detach();
                 }
                 Command::Clear(channel) => {
+                    shown.remove(&channel);
                     clear_unseen_notifications();
                     cx.update(|cx| cx.dismiss_system_notification(&format!("{prefix}{channel}")));
+                }
+                Command::ClearAll => {
+                    clear_unseen_notifications();
+                    let channels: Vec<_> = shown.drain().collect();
+                    if !channels.is_empty() {
+                        cx.update(|cx| {
+                            for channel in channels {
+                                cx.dismiss_system_notification(&format!("{prefix}{channel}"));
+                            }
+                        });
+                    }
                 }
                 Command::Badge(count, _) => {
                     let _ = set_badge(count);

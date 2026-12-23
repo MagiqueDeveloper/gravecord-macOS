@@ -98,19 +98,14 @@ pub struct Overwrite {
 
 impl Overwrite {
     pub(crate) fn list(value: &serde_json::Value) -> Vec<Self> {
-        value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                Some(Self {
-                    id: crate::id(&entry["id"])?,
-                    kind: entry["type"].as_u64().unwrap_or(0),
-                    allow: bits(&entry["allow"]),
-                    deny: bits(&entry["deny"]),
-                })
+        crate::exact(value.as_array().into_iter().flatten().filter_map(|entry| {
+            Some(Self {
+                id: crate::id(&entry["id"])?,
+                kind: entry["type"].as_u64().unwrap_or(0),
+                allow: bits(&entry["allow"]),
+                deny: bits(&entry["deny"]),
             })
-            .collect()
+        }))
     }
 }
 

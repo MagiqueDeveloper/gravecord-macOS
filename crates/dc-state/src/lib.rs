@@ -75,6 +75,7 @@ use chrono::{DateTime, Local, Utc};
 use dc_proto::settings;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 pub type Id = u64;
@@ -166,6 +167,13 @@ pub struct StoreTrimReport {
 
 fn id(value: &Value) -> Option<Id> {
     value.as_str()?.parse().ok()
+}
+
+/// Collects without the spare room a growing list ends up with, for lists that are kept and seldom grow.
+pub(crate) fn exact<T>(items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut list: Vec<T> = items.collect();
+    list.shrink_to_fit();
+    list
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -495,7 +503,6 @@ pub struct Channel {
     pub user_limit: u64,
     pub bitrate: u64,
     pub video_quality_mode: u64,
-    pub rtc_region: Option<String>,
     pub topic: Option<String>,
     /// Slowmode in seconds (`rate_limit_per_user`).
     pub rate_limit_per_user: u64,
@@ -504,6 +511,16 @@ pub struct Channel {
     pub nsfw: bool,
     /// Minutes a new thread stays listed without activity (`default_auto_archive_duration`).
     pub default_auto_archive_duration: Option<u64>,
+    /// `application_id`: configured application on a `GUILD_APP` channel (type 21, module 98492).
+    pub application_id: Option<Id>,
+    /// What few channels have; read and written as fields of the channel (`Deref`).
+    pub extras: Extras,
+}
+
+/// The fields of a [`Channel`] that most channels leave at their defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelExtras {
+    pub rtc_region: Option<String>,
     /// Forum and media channels: the tags a post can carry (`available_tags`).
     pub available_tags: Vec<ForumTag>,
     /// `default_sort_order`: 0 latest activity, 1 creation date.
@@ -514,10 +531,43 @@ pub struct Channel {
     pub default_reaction_emoji: Option<DefaultReactionEmoji>,
     /// `linked_lobby.application_id`: application linked to this channel (module 181094 `Ud5ryv`).
     pub linked_lobby_application_id: Option<Id>,
-    /// `application_id`: configured application on a `GUILD_APP` channel (type 21, module 98492).
-    pub application_id: Option<Id>,
     /// `member_list_id` (module 95701 `memberListId`): the member list the channel reads, when the server names it.
     pub member_list_id: Option<String>,
+}
+
+/// A channel's [`ChannelExtras`], which take an allocation only when one of them is set: an account in many servers
+/// holds thousands of channels, nearly all without any.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extras(Option<Box<ChannelExtras>>);
+
+static NO_EXTRAS: ChannelExtras = ChannelExtras {
+    rtc_region: None,
+    available_tags: Vec::new(),
+    default_sort_order: None,
+    default_forum_layout: 0,
+    default_reaction_emoji: None,
+    linked_lobby_application_id: None,
+    member_list_id: None,
+};
+
+impl From<ChannelExtras> for Extras {
+    fn from(extras: ChannelExtras) -> Self {
+        Self((extras != NO_EXTRAS).then(|| Box::new(extras)))
+    }
+}
+
+impl std::ops::Deref for Channel {
+    type Target = ChannelExtras;
+
+    fn deref(&self) -> &ChannelExtras {
+        self.extras.0.as_deref().unwrap_or(&NO_EXTRAS)
+    }
+}
+
+impl std::ops::DerefMut for Channel {
+    fn deref_mut(&mut self) -> &mut ChannelExtras {
+        self.extras.0.get_or_insert_default()
+    }
 }
 
 /// `ChannelFlags.IS_GUILD_RESOURCE_CHANNEL` (module 746080, `1 << 7`).
@@ -681,21 +731,24 @@ impl Channel {
             user_limit: value["user_limit"].as_u64().unwrap_or(0),
             bitrate: value["bitrate"].as_u64().unwrap_or(64_000),
             video_quality_mode: value["video_quality_mode"].as_u64().unwrap_or(1),
-            rtc_region: text(&value["rtc_region"]),
             topic: text(&value["topic"]),
             rate_limit_per_user: value["rate_limit_per_user"].as_u64().unwrap_or(0),
             flags: value["flags"].as_u64().unwrap_or(0),
             default_auto_archive_duration: value["default_auto_archive_duration"].as_u64(),
             nsfw: value["nsfw"].as_bool().unwrap_or(false),
-            available_tags: ForumTag::list(&value["available_tags"]),
-            default_sort_order: value["default_sort_order"].as_u64(),
-            default_forum_layout: value["default_forum_layout"].as_u64().unwrap_or(0),
-            default_reaction_emoji: DefaultReactionEmoji::from_value(
-                &value["default_reaction_emoji"],
-            ),
-            linked_lobby_application_id: id(&value["linked_lobby"]["application_id"]),
             application_id: id(&value["application_id"]),
-            member_list_id: text(&value["member_list_id"]),
+            extras: ChannelExtras {
+                rtc_region: text(&value["rtc_region"]),
+                available_tags: ForumTag::list(&value["available_tags"]),
+                default_sort_order: value["default_sort_order"].as_u64(),
+                default_forum_layout: value["default_forum_layout"].as_u64().unwrap_or(0),
+                default_reaction_emoji: DefaultReactionEmoji::from_value(
+                    &value["default_reaction_emoji"],
+                ),
+                linked_lobby_application_id: id(&value["linked_lobby"]["application_id"]),
+                member_list_id: text(&value["member_list_id"]),
+            }
+            .into(),
         })
     }
 }
@@ -938,19 +991,14 @@ pub struct GuildEmoji {
 
 impl GuildEmoji {
     fn list(value: &Value) -> Vec<Self> {
-        value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|emoji| {
-                Some(Self {
-                    id: id(&emoji["id"])?,
-                    name: text(&emoji["name"])?,
-                    animated: emoji["animated"].as_bool().unwrap_or(false),
-                    available: emoji["available"].as_bool().unwrap_or(true),
-                })
+        exact(value.as_array().into_iter().flatten().filter_map(|emoji| {
+            Some(Self {
+                id: id(&emoji["id"])?,
+                name: text(&emoji["name"])?,
+                animated: emoji["animated"].as_bool().unwrap_or(false),
+                available: emoji["available"].as_bool().unwrap_or(true),
             })
-            .collect()
+        }))
     }
 }
 
@@ -1156,7 +1204,7 @@ impl Guild {
                 .unwrap_or(0),
             nsfw_level: properties["nsfw_level"].as_u64().unwrap_or(0),
             joined_at: text(&value["joined_at"]).unwrap_or_default(),
-            channels: channels.iter().filter_map(Channel::from_value).collect(),
+            channels: exact(channels.iter().filter_map(Channel::from_value)),
             roles: value["roles"]
                 .as_array()
                 .into_iter()
@@ -1514,6 +1562,8 @@ pub struct Attachment {
     pub flags: u64,
     /// The image description (alt text) the sender wrote.
     pub description: Option<String>,
+    /// The ThumbHash drawn while the picture loads ([`placeholder`]).
+    pub placeholder: Option<String>,
     /// `duration_secs`: the length of a voice message, in seconds.
     pub duration_secs: Option<f64>,
     /// `waveform`: the base64 bytes a voice message's player draws its bars from.
@@ -1551,6 +1601,7 @@ impl Attachment {
             size: value["size"].as_u64().unwrap_or(0),
             flags: value["flags"].as_u64().unwrap_or(0),
             description: text(&value["description"]).filter(|text| !text.is_empty()),
+            placeholder: placeholder(value),
             duration_secs: value["duration_secs"].as_f64(),
             waveform: text(&value["waveform"]),
             clip_created_at: text(&value["clip_created_at"]).filter(|s| !s.is_empty()),
@@ -1657,6 +1708,14 @@ pub struct EmbedMedia {
     pub description: Option<String>,
     /// `flags`; `IS_ANIMATED` (32) is `srcIsAnimated`.
     pub flags: u64,
+    /// The ThumbHash drawn while the picture loads ([`placeholder`]).
+    pub placeholder: Option<String>,
+}
+
+/// The `placeholder` of a media item: module 251843 draws only version 1, a base64 ThumbHash.
+pub(crate) fn placeholder(value: &Value) -> Option<String> {
+    text(&value["placeholder"])
+        .filter(|hash| !hash.is_empty() && value["placeholder_version"].as_u64() == Some(1))
 }
 
 impl EmbedMedia {
@@ -1671,6 +1730,7 @@ impl EmbedMedia {
             height,
             description: text(&value["description"]).filter(|text| !text.is_empty()),
             flags: value["flags"].as_u64().unwrap_or(0),
+            placeholder: placeholder(value),
         })
     }
 
@@ -1873,6 +1933,7 @@ impl Embed {
                     height: video["height"].as_u64().unwrap_or(0) as u32,
                     description: None,
                     flags: 0,
+                    placeholder: placeholder(video),
                 });
             }
             let provider = text(&value["provider"]["name"]);
@@ -2777,6 +2838,23 @@ pub struct DeletedChannel {
     pub parent: Option<Id>,
 }
 
+/// The index in `Stores::guilds` a guild was last found at, in a slot chosen by its id. `guilds` changes freely, and
+/// two guilds may share a slot, so a reader compares the id at that index before it takes the guild.
+struct GuildPlaces([AtomicU16; 256]);
+
+impl Default for GuildPlaces {
+    fn default() -> Self {
+        Self([const { AtomicU16::new(0) }; 256])
+    }
+}
+
+impl GuildPlaces {
+    fn of(&self, guild: Id) -> &AtomicU16 {
+        // The top bits of a multiplicative hash: the low bits of a snowflake are mostly zero.
+        &self.0[(guild.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize]
+    }
+}
+
 #[derive(Default)]
 pub struct Stores {
     /// Not in the pinned client: MessageLogger's `handleDelete`. While the app's plugin is on, a deleted message this
@@ -2950,6 +3028,8 @@ pub struct Stores {
     cached_private_channels_pending: bool,
     /// Per guild, the last `unread::guild_counts` answer; cleared by every event that can change one.
     counts_cache: std::sync::Mutex<HashMap<Id, unread::CountsEntry>>,
+    /// Where [`Stores::guild`] last found each guild.
+    guild_places: GuildPlaces,
     /// Monotonic access sequence for channel LRU eviction in [`Self::enforce_budget`].
     channel_access_seq: u64,
     /// Last access sequence recorded per channel id.
@@ -2979,6 +3059,11 @@ impl Stores {
         if name == "READY" {
             // `CONNECTION_OPEN` (module 596344 `H`): every window is stale until it is loaded again.
             for window in self.windows.values_mut() {
+                // A jump whose page is not on its way (it failed, or it landed) is over: its target would keep the
+                // window from being loaded again.
+                if !window.loading_more {
+                    window.clear_jump();
+                }
                 window.ready = false;
                 window.loading_more = false;
             }
@@ -3920,6 +4005,8 @@ impl Stores {
         {
             return None;
         }
+        #[cfg(test)]
+        tests::CHANNEL_SCANS.set(tests::CHANNEL_SCANS.get() + 1);
         self.guilds.iter().find(|guild| holds(guild))
     }
 
@@ -3947,6 +4034,13 @@ impl Stores {
             .is_some_and(|known| {
                 permissions::can_in_channel(guild, known, me, required | VIEW_CHANNEL)
             })
+    }
+
+    /// A guild's channel (not a thread) and the guild, found like [`Self::guild_of_channel`].
+    pub fn guild_channel(&self, channel: Id) -> Option<(&Guild, &Channel)> {
+        let guild = self.guild_of_channel(channel)?;
+        let known = guild.channels.iter().find(|known| known.id == channel)?;
+        Some((guild, known))
     }
 
     /// Seeds a thread's newest message so its unread state can be told.
@@ -5691,7 +5785,7 @@ impl Stores {
             jump: spec.jump.clone(),
             has_more_before: more_before,
             has_more_after: more_after,
-            avoid_initial_scroll: false,
+            avoid_initial_scroll: spec.avoid_initial_scroll,
             request_start_ms: (spec.started_ms > 0).then_some(spec.started_ms),
         };
         self.touch_channel(channel);
@@ -5996,7 +6090,19 @@ impl Stores {
     }
 
     pub fn guild(&self, guild: Id) -> Option<&Guild> {
-        self.guilds.iter().find(|known| known.id == guild)
+        let place = self.guild_places.of(guild);
+        if let Some(known) = self
+            .guilds
+            .get(usize::from(place.load(Ordering::Relaxed)))
+            .filter(|known| known.id == guild)
+        {
+            return Some(known);
+        }
+        #[cfg(test)]
+        tests::GUILD_SCANS.set(tests::GUILD_SCANS.get() + 1);
+        let index = self.guilds.iter().position(|known| known.id == guild)?;
+        place.store(u16::try_from(index).unwrap_or(u16::MAX), Ordering::Relaxed);
+        self.guilds.get(index)
     }
 
     pub(crate) fn delete_messages(&mut self, channel: Id, ids: &[Id]) {
@@ -6179,6 +6285,38 @@ impl Stores {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_plain_channel_is_small_and_only_the_channels_that_use_extras_pay_for_them() {
+        let guild = Guild::from_value(&json!({
+            "id": "1",
+            "properties": {"name": "g"},
+            "channels": [
+                {"id": "2", "type": 0, "name": "general"},
+                {"id": "3", "type": 15, "available_tags": [{"id": "9", "name": "bug"}], "default_forum_layout": 2},
+                {"id": "4", "type": 2, "rtc_region": "rotterdam"},
+                {"id": "5", "type": 0, "permission_overwrites": [{"id": "1", "type": 0, "allow": "0", "deny": "1024"}]},
+                {"id": "6", "type": 0},
+            ],
+        }))
+        .unwrap();
+        let [plain, forum, voice, private, _] = guild.channels.as_slice() else {
+            panic!("{} channels", guild.channels.len());
+        };
+        assert!(plain.extras.0.is_none() && private.extras.0.is_none());
+        assert!(plain.available_tags.is_empty() && plain.rtc_region.is_none());
+        assert_eq!(forum.available_tags[0].name, "bug");
+        assert_eq!(forum.default_forum_layout, 2);
+        assert_eq!(voice.rtc_region.as_deref(), Some("rotterdam"));
+        assert_eq!(guild.channels.capacity(), guild.channels.len());
+        assert_eq!(private.overwrites.capacity(), 1);
+        assert!(size_of::<Channel>() <= 224, "{}", size_of::<Channel>());
+
+        let mut edited = plain.clone();
+        edited.member_list_id = Some("42".to_owned());
+        assert_eq!(edited.member_list_id.as_deref(), Some("42"));
+        assert_ne!(edited, *plain);
+    }
+
     /// A forward of a voice message: the copy keeps the original's flag, so it draws as a player.
     #[test]
     fn a_forwarded_voice_message_keeps_its_flag() {
@@ -6338,6 +6476,22 @@ mod tests {
         guild.apply_update(&serde_json::json!({"home_header":null,"rules_channel_id":null}));
         assert!(guild.home_header.is_none());
         assert!(guild.rules_channel_id.is_none());
+    }
+
+    #[test]
+    fn a_placeholder_is_kept_only_in_the_version_the_client_draws() {
+        let media = |version: Value| {
+            json!({
+                "id": "1", "filename": "a.png", "url": "u", "width": 4, "height": 3,
+                "placeholder": "n0gKFIKAlGtheYVyiJeUfyn6iA==", "placeholder_version": version,
+            })
+        };
+        for (version, kept) in [(json!(1), true), (json!(2), false), (Value::Null, false)] {
+            let value = media(version);
+            let attachment = Attachment::from_value(&value).unwrap();
+            assert_eq!(attachment.placeholder.is_some(), kept);
+            assert_eq!(EmbedMedia::from_value(&value).unwrap().placeholder.is_some(), kept);
+        }
     }
 
     #[test]
@@ -6961,6 +7115,74 @@ mod tests {
                 {"id": "32", "type": 3, "recipient_ids": ["20", "21"], "last_message_id": null},
             ],
         })
+    }
+
+    thread_local! {
+        /// Walks over every guild that `Stores::guild` and `Stores::guild_of_channel` made.
+        pub(super) static GUILD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CHANNEL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_known_channel_is_found_without_a_walk_over_every_guild() {
+        let mut stores = Stores::default();
+        let guilds: Vec<Value> = (1..=40u64)
+            .map(|guild| {
+                json!({"id": guild.to_string(), "properties": {"name": "g"},
+                    "channels": [{"id": (guild * 100).to_string(), "type": 0, "name": "c"}],
+                    "threads": [{"id": (guild * 100 + 1).to_string(), "guild_id": guild.to_string(),
+                        "parent_id": (guild * 100).to_string(), "type": 11, "name": "t",
+                        "thread_metadata": {"archived": false}}]})
+            })
+            .collect();
+        stores.dispatch(
+            "READY",
+            &json!({"user": {"id": "5", "username": "me"}, "guilds": guilds}),
+        );
+        CHANNEL_SCANS.set(0);
+        for guild in 1..=40 {
+            let (known, channel) = stores.guild_channel(guild * 100).unwrap();
+            assert_eq!((known.id, channel.id), (guild, guild * 100));
+            // A thread has a guild but is not one of its channels.
+            assert_eq!(
+                stores.guild_of_channel(guild * 100 + 1).map(|known| known.id),
+                Some(guild)
+            );
+            assert!(stores.guild_channel(guild * 100 + 1).is_none());
+        }
+        assert_eq!(CHANNEL_SCANS.get(), 0);
+        // A channel added past the index is still found, and one that is gone is not.
+        let mut moved = stores.guilds[3].channels[0].clone();
+        moved.id = 9000;
+        stores.guilds[3].channels.push(moved);
+        assert_eq!(stores.guild_channel(9000).unwrap().0.id, 4);
+        stores.guilds[3].channels.clear();
+        assert!(stores.guild_channel(400).is_none());
+    }
+
+    #[test]
+    fn a_guild_is_found_at_its_last_place_and_follows_a_changed_list() {
+        let mut stores = Stores::default();
+        for id in 1..=5 {
+            stores.guilds.push(Guild {
+                id,
+                ..Guild::default()
+            });
+        }
+        let _ = stores.guild(4);
+        GUILD_SCANS.set(0);
+        for _ in 0..10 {
+            assert_eq!(stores.guild(4).unwrap().id, 4);
+        }
+        assert_eq!(GUILD_SCANS.get(), 0);
+        stores.guilds.reverse();
+        for id in 1..=5 {
+            assert_eq!(stores.guild(id).unwrap().id, id);
+        }
+        stores.guilds.retain(|guild| guild.id != 4);
+        assert!(stores.guild(4).is_none());
+        stores.guilds.clear();
+        assert!(stores.guild(1).is_none());
     }
 
     #[test]

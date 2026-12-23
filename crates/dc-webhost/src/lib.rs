@@ -979,6 +979,36 @@ pub struct Shown {
     pub view: Px,
 }
 
+/// Whether the window in front is a surface of this process. A click in a page activates its surface, so the app's own
+/// window reads as inactive while the app is still the one in use. `None` while Windows has no window in front, which
+/// it does for a moment between two.
+#[cfg(windows)]
+pub fn surface_in_front() -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    // SAFETY: reads which window is in front, its process and its class; the buffer outlives the call that fills it.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_invalid() {
+            return None;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(front, Some(&mut process));
+        let mut name = [0u16; 32];
+        let length = GetClassNameW(front, &mut name).max(0) as usize;
+        Some(
+            process == std::process::id()
+                && name[..length] == *Popup::class_name().as_wide(),
+        )
+    }
+}
+
+#[cfg(not(windows))]
+pub fn surface_in_front() -> Option<bool> {
+    Some(false)
+}
+
 /// A webview child surface. WebView2 uses a dedicated thread for its setup message pump. WKWebView stays on the
 /// AppKit main thread and receives commands asynchronously there.
 pub struct WebHost {
@@ -1054,6 +1084,63 @@ fn browser_process(view: &WebView) -> Option<u32> {
         core.BrowserProcessId(&mut pid).ok()?;
     }
     Some(pid)
+}
+
+/// The processes `parent` started.
+#[cfg(windows)]
+fn child_processes(parent: u32) -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut found = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: walks a snapshot this call owns and closes; `entry` outlives the calls that fill it.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return found;
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            if entry.th32ParentProcessID == parent {
+                found.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    found
+}
+
+/// Takes the browser process and its services off the idle priority class. They have it from an app that made the view
+/// while in the background, and would keep it once the user is in the page; Chromium sets the class of its renderers
+/// and GPU process itself. What the browser starts later takes the class from it.
+#[cfg(windows)]
+fn raise_from_idle(browser: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetPriorityClass, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
+    };
+    let raise = |process: u32| {
+        // SAFETY: reads and sets the class through a handle this call opens and closes.
+        unsafe {
+            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
+            let Ok(handle) = OpenProcess(access, false, process) else {
+                return;
+            };
+            if GetPriorityClass(handle) == IDLE_PRIORITY_CLASS.0 {
+                let _ = SetPriorityClass(handle, NORMAL_PRIORITY_CLASS);
+            }
+            let _ = CloseHandle(handle);
+        }
+    };
+    raise(browser);
+    child_processes(browser).into_iter().for_each(raise);
 }
 
 /// Asks the view for a PNG of what it shows; the picture replaces the one in `slot` when WebView2 has made it (on this
@@ -1661,10 +1748,13 @@ fn run(
             return;
         }
     };
+    let browser = browser_process(&view);
+    if let Some(browser) = browser {
+        raise_from_idle(browser);
+    }
     // The view plays its sound from the WebView2 browser process, which gravecord started: a share of the screen
     // leaves gravecord's process tree out, so it captures this one on its own while the view lives.
-    let _heard_on_shares =
-        browser_process(&view).and_then(dc_media::screen::EmbeddedProcess::register);
+    let _heard_on_shares = browser.and_then(dc_media::screen::EmbeddedProcess::register);
     let mut dirty = true;
     // What the page looks like a few seconds in, for the debug log: whether the IPC bridge exists, whether a script
     // it loaded defined its global, and how far the document got.
@@ -2017,6 +2107,39 @@ impl Drop for WebHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_started_at_idle_is_raised_with_what_it_started() {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetPriorityClass, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let class = |process: u32| unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).unwrap();
+            let class = GetPriorityClass(handle);
+            let _ = CloseHandle(handle);
+            class
+        };
+        let mut parent = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 4 127.0.0.1 >nul & exit"])
+            .creation_flags(IDLE_PRIORITY_CLASS.0)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut all = Vec::new();
+        while all.is_empty() && started.elapsed() < Duration::from_secs(3) {
+            all = child_processes(parent.id());
+        }
+        assert!(!all.is_empty());
+        all.push(parent.id());
+        assert!(all.iter().all(|&one| class(one) == IDLE_PRIORITY_CLASS.0));
+        raise_from_idle(parent.id());
+        assert!(all.iter().all(|&one| class(one) == NORMAL_PRIORITY_CLASS.0));
+        let _ = parent.wait();
+    }
 
     #[test]
     fn the_page_carries_the_sitekey_and_rqdata_as_strings() {

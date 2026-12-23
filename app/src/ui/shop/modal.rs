@@ -324,7 +324,7 @@ impl Root {
                                     .items_center()
                                     .justify_center()
                                     .child(
-                                        text(14., 18., 600., "--white").child(dc_intl::t("tM4PUv")),
+                                        text(14., 18., 600., "--control-primary-text-default").child(dc_intl::t("tM4PUv")),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.shop.wishlist_nux_sku = None;

@@ -179,13 +179,24 @@ thread_local! {
     static ENTRIES_TOP: std::cell::Cell<Option<(Flow, f32)>> = const { std::cell::Cell::new(None) };
     /// Last observed viewport length of the rail scroller, so layout/resize refreshes the rail mentions pills.
     static LAST_RAIL_VIEW: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+    /// The part of the rows the last build of the rail made (`Root::rail_near`).
+    static BUILT: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
 }
 
-/// The part of the rail's rows that is built, from the top of the first row: the view and a view's height on
-/// either side. `entries_top` is where the rows start in the scrolled content, `scrolled` how far that is scrolled.
+/// The part of the rail's rows that is built, from the top of the first row: the view and a quarter of it on either
+/// side, about three rows at least. Every scroll builds the rail again, so the margin only has to cover what moves
+/// between a build and its layout. `entries_top` is where the rows start in the scrolled content, `scrolled` how far
+/// that is scrolled.
 fn near_span(entries_top: f32, scrolled: f32, view: f32) -> (f32, f32) {
     let top = scrolled - entries_top;
-    (top - view, top + 2. * view)
+    let margin = (view / 4.).max(3. * (AVATAR + GAP));
+    (top - margin, top + view + margin)
+}
+
+/// Whether the rows in view, by where they were laid out, reach out of the part that was built.
+fn outgrown(built: Option<(f32, f32)>, start: f32, scrolled: f32, view: f32) -> bool {
+    let top = scrolled - start;
+    built.is_some_and(|(from, to)| top < from - 0.5 || top + view > to + 0.5)
 }
 
 /// Whether a row of `height` at `top` lies outside the built part (everything is built when there is none).
@@ -554,7 +565,9 @@ impl Root {
                 }) || (LAST_RAIL_VIEW.get() - view).abs() > 0.5;
                 ENTRIES_TOP.set(Some((axis, next_start)));
                 LAST_RAIL_VIEW.set(view);
-                if changed && view > 1. && !super::regions::wake_kinds(cx, &[super::regions::Kind::Rail]) {
+                let scrolled = axis.scrolled(scroll.offset(), scroll.max_offset());
+                let changed = changed || outgrown(BUILT.get(), next_start, scrolled, view);
+                if changed && view > 1. && !super::regions::move_kinds(cx, &[super::regions::Kind::Rail]) {
                     window.refresh();
                 }
             },
@@ -646,6 +659,7 @@ impl Root {
             (0., super::rail_mentions::RailMentionsScan::inactive())
         };
         let near = self.rail_near();
+        BUILT.set(near);
         // The top of the next row, from the top of the first.
         let mut top = 0.;
         let mut far = FarRun::default();
@@ -1543,21 +1557,27 @@ mod tests {
                 axis.length(bounds),
             )
         };
-        assert_eq!(visible(Flow::Across, 100.), (1000., 3700.));
-        assert_eq!(visible(Flow::Reverse, -3000.), (100., 2800.));
-        assert_eq!(visible(Flow::Down, 0.), (-72., 144.));
+        assert_eq!(visible(Flow::Across, 100.), (1675., 3025.));
+        assert_eq!(visible(Flow::Reverse, -3000.), (775., 2125.));
+        assert_eq!(visible(Flow::Down, 0.), (-144., 216.));
     }
 
     #[test]
-    fn rows_within_a_view_of_the_view_are_near() {
-        // The rows start 200px into the content, the view is 600px high and scrolled by 2000px.
-        let near = Some(near_span(200., 2000., 600.));
-        assert_eq!(near, Some((1200., 3000.)));
+    fn rows_within_a_quarter_view_of_the_view_are_near() {
+        // The rows start 200px into the content, the view is 800px high and scrolled by 2000px.
+        let near = Some(near_span(200., 2000., 800.));
+        assert_eq!(near, Some((1600., 2800.)));
         // A tile that ends above the span or starts below it is far.
-        assert!(is_far(near, 1100., AVATAR));
-        assert!(!is_far(near, 1160., AVATAR));
-        assert!(!is_far(near, 3000., AVATAR));
-        assert!(is_far(near, 3001., AVATAR));
+        assert!(is_far(near, 1500., AVATAR));
+        assert!(!is_far(near, 1560., AVATAR));
+        assert!(!is_far(near, 2800., AVATAR));
+        assert!(is_far(near, 2801., AVATAR));
+        // What slides or scrolls between the build and its layout stays inside; a jump does not and is built again.
+        assert!(!outgrown(near, 200., 2000., 800.));
+        assert!(!outgrown(near, 256., 2200., 800.));
+        assert!(outgrown(near, 200., 2201., 800.));
+        assert!(outgrown(near, 200., 0., 800.));
+        assert!(!outgrown(None, 200., 0., 800.));
         // With no span every row is built.
         assert!(!is_far(None, 9000., AVATAR));
     }

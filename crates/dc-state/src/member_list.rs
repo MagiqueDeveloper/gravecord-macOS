@@ -342,6 +342,11 @@ impl MemberList {
         }
     }
 
+    /// The rows the groups' headers sit at, in order.
+    pub fn header_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.group_starts.iter().copied()
+    }
+
     /// The group whose header sits at `index`. The official list draws its section headers from the groups
     /// (289287 `renderSection`), so a header shows before its row is sent.
     pub fn group_at(&self, index: usize) -> Option<(&str, u64)> {

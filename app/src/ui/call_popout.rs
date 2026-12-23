@@ -101,6 +101,9 @@ pub(super) fn should_confirm_popout_close(
 
 impl Render for Popout {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if super::plugin_hooks::passcode_lock::locked() {
+            return super::plugin_hooks::passcode_lock::cover();
+        }
         let area = window.viewport_size();
         let (width, height) = (f32::from(area.width), f32::from(area.height));
         let id = window.window_handle().window_id();
@@ -234,6 +237,7 @@ impl Render for Popout {
             // Its own driver, as every view that reads its animations under `begin_view`: one moving here (a menu
             // fading in) asks for this window's next frame, which the main window's draws no longer bring.
             .child(super::motion::region_driver())
+            .into_any_element()
     }
 }
 

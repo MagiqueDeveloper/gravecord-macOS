@@ -441,15 +441,16 @@ pub(in crate::ui) fn app_frame_layer() -> Option<Rgba> {
 /// under `0.51 + amount * 0.4 * 0.85`, darker than the chat surface below the header in a dark theme. Without a colour
 /// theme, the fill a CSS theme gives the bar, else `--__header-bar-background`: `--background-base-lower`.
 pub(in crate::ui) fn header_bar_background() -> Rgba {
-    match active() {
-        Some(swatch) => layer(
-            header_bar_opacity(custom_mix_amount().unwrap_or(1.)),
-            is_light(swatch),
-        ),
-        None => crate::ui::theme_header_bar_bg()
-            .or_else(|| crate::ui::theme_chat_card().and_then(|_| crate::ui::theme_chat_bg()))
-            .unwrap_or_else(|| color("--background-base-lower")),
-    }
+    crate::ui::theme_header_bar_bg()
+        .filter(|fill| fill.a > 0. || active().is_none())
+        .or_else(|| crate::ui::theme_chat_card().and_then(|_| crate::ui::theme_chat_bg()))
+        .unwrap_or_else(|| match active() {
+            Some(swatch) => layer(
+                header_bar_opacity(custom_mix_amount().unwrap_or(1.)),
+                is_light(swatch),
+            ),
+            None => color("--background-base-lower"),
+        })
 }
 
 fn header_bar_opacity(amount: f32) -> f32 {

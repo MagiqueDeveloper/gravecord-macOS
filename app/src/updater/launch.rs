@@ -1,20 +1,17 @@
-//! Updating while the app starts, as the official host's splash does (bootstrap `splashScreen`, module 53006): before
-//! the main window opens it checks for an update and, when one is offered, downloads and installs it and starts the
-//! new version instead (`updateUntilCurrent`: `CHECKING_FOR_UPDATES`, `DOWNLOADING_UPDATES`, `INSTALLING_UPDATES`,
-//! `LAUNCHING`; a host update ends in `quitAndInstallUpdates`).
+//! Installing an update while the app starts, as the official host's splash does (bootstrap `splashScreen`, module
+//! 53006: `CHECKING_FOR_UPDATES`, `DOWNLOADING_UPDATES`, `INSTALLING_UPDATES`, `LAUNCHING`; a host update ends in
+//! `quitAndInstallUpdates`).
 //!
-//! Two ways in, both before any window:
+//! Only an update that is already on this machine is installed here: a setup the background check downloaded in an
+//! earlier session, whose title bar button was never clicked. It outlives the session as its file in the data folder's
+//! `update` folder and a note beside it (`staged.json`). The note is only a hint: the file's path is rebuilt from the
+//! version, and the file is checked again from disk against the release key ([`super::verify_signed`]) before it runs.
+//! When the feed already has a newer version than the staged one, that one is downloaded behind the splash
+//! ([`crate::ui::update_splash`]) and installed instead.
 //!
-//! - A setup staged by an earlier session (the hourly check downloaded it and the title bar's button was never
-//!   clicked) is installed at once. The staged setup outlives the session as its file in the data folder's `update`
-//!   folder and a note beside it (`staged.json`). The note is only a hint: the file's path is rebuilt from the version,
-//!   and the file is checked again from disk against the release key ([`super::verify_signed`]) before it runs.
-//! - Otherwise the feed is asked, the way the hourly check asks it ([`super::refresh`], so every rule of the updater
-//!   holds). The official host waits for its check without a deadline unless `DESKTOP_TTI_UPDATE_CHECK_DEADLINE_MS`
-//!   names one (default 0; then `manifest_timeout_ms` is 15 s) and retries a failure after 2 to 15 s (`updateBackoff`).
-//!   gravecord gives the check [`CHECK_DEADLINE`] from the start of the process instead and then opens normally: an
-//!   offline or slow network costs that at most, and the hourly check carries on as before. Once an update is offered
-//!   the deadline no longer applies and the splash ([`crate::ui::update_splash`]) shows the download.
+//! With nothing staged the main window opens at once and nothing is asked here. Not as the official host, which looks
+//! for updates before it opens: the background check downloads behind the open window and the title bar's button shows
+//! the result. A window that is already in use is never taken away for an update.
 //!
 //! Safety: nothing runs from a capture run, a debug build or a copy that is not an install; only the process holding
 //! the single-instance claim may install; a version is tried at most once from a given version (`attempt.json`): when
@@ -29,15 +26,13 @@ use anyhow::{Context, Result};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long the background launch check may wait for the feed, from the start of the process. Because startup no
-/// longer blocks the main window or shows a "Checking for updates" splash during `Phase::Checking`, this costs
-/// zero boot time when no update is available while giving slower connections enough time to discover one.
-pub const CHECK_DEADLINE: Duration = Duration::from_millis(4000);
+/// How long the splash waits for the feed's offer of a version newer than the staged one, before the app opens instead.
+const CHECK_DEADLINE: Duration = Duration::from_millis(4000);
 
 /// The note a staged setup leaves beside it in the `update` folder.
 pub(super) const STAGED_RECORD: &str = "staged.json";
@@ -280,6 +275,7 @@ pub(super) fn verify_staged(
             sha256,
             prerelease: record.prerelease,
             appimage: None,
+            updates: Vec::new(),
             body: None,
         },
         path,
@@ -437,6 +433,12 @@ pub(super) fn staged_step(env: &Env<'_>) -> StagedOutcome {
             return discard("it failed verification");
         }
     };
+    // Downloaded by a version that has been replaced by hand since.
+    let for_this = super::patched_build(&ready.path)
+        .is_ok_and(|build| build.is_none_or(|(from, _)| &from == env.current));
+    if !for_this {
+        return discard("it updates another version than this one");
+    }
     match plan {
         StagedPlan::Install => match install(env, &ready) {
             Ok(()) => StagedOutcome::Installed,
@@ -457,9 +459,10 @@ pub(super) fn staged_step(env: &Env<'_>) -> StagedOutcome {
 }
 
 /// Where the launch stands, shared by the check's thread, the start and the splash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     /// The feed is being asked.
+    #[default]
     Checking,
     /// An update was offered and downloads: bytes so far of the total.
     Downloading { done: u64, total: u64 },
@@ -475,8 +478,7 @@ pub enum Phase {
 
 #[derive(Default)]
 pub struct Progress {
-    phase: Mutex<Option<Phase>>,
-    changed: Condvar,
+    phase: Mutex<Phase>,
     skipped: AtomicBool,
 }
 
@@ -489,18 +491,13 @@ impl Progress {
     }
 
     pub fn phase(&self) -> Phase {
-        self.phase
-            .lock()
-            .ok()
-            .and_then(|phase| *phase)
-            .unwrap_or(Phase::Checking)
+        self.phase.lock().map(|phase| *phase).unwrap_or_default()
     }
 
     pub(crate) fn set(&self, phase: Phase) {
         if let Ok(mut current) = self.phase.lock() {
-            *current = Some(phase);
+            *current = phase;
         }
-        self.changed.notify_all();
     }
 
     /// Moves to `next` unless the start already gave up on the check (the phase is `Start`). True when it moved.
@@ -508,12 +505,10 @@ impl Progress {
         let Ok(mut current) = self.phase.lock() else {
             return false;
         };
-        if *current == Some(Phase::Start) {
+        if *current == Phase::Start {
             return false;
         }
-        *current = Some(next);
-        drop(current);
-        self.changed.notify_all();
+        *current = next;
         true
     }
 
@@ -528,52 +523,6 @@ impl Progress {
     pub fn is_skipped(&self) -> bool {
         self.skipped.load(Ordering::Acquire)
     }
-
-    /// Waits briefly until a decision arrives or `until` elapses WITHOUT aborting an in-flight check.
-    #[cfg(test)]
-    pub fn wait_brief(&self, until: Instant) -> Phase {
-        let Ok(mut phase) = self.phase.lock() else {
-            return Phase::Start;
-        };
-        loop {
-            match *phase {
-                Some(decided) if decided != Phase::Checking => return decided,
-                _ => {}
-            }
-            let now = Instant::now();
-            if now >= until {
-                return phase.unwrap_or(Phase::Checking);
-            }
-            match self.changed.wait_timeout(phase, until - now) {
-                Ok((next, _)) => phase = next,
-                Err(_) => return Phase::Start,
-            }
-        }
-    }
-
-    /// Waits until the check decided, at most until `until`. A check still undecided then is given up: the phase
-    /// becomes `Start` and the check's thread will not install.
-    #[cfg(test)]
-    pub fn wait_decided(&self, until: Instant) -> Phase {
-        let Ok(mut phase) = self.phase.lock() else {
-            return Phase::Start;
-        };
-        loop {
-            match *phase {
-                Some(decided) if decided != Phase::Checking => return decided,
-                _ => {}
-            }
-            let now = Instant::now();
-            if now >= until {
-                *phase = Some(Phase::Start);
-                return Phase::Start;
-            }
-            match self.changed.wait_timeout(phase, until - now) {
-                Ok((next, _)) => phase = next,
-                Err(_) => return Phase::Start,
-            }
-        }
-    }
 }
 
 /// What the start does after [`begin`].
@@ -583,10 +532,8 @@ pub enum Start {
     /// The staged setup was started: the splash shows it until the setup closes the app (or at once without a
     /// window).
     Installed,
-    /// The feed is being asked silently in the background: surface the splash only if an update is offered.
-    Checking {
-        progress: Arc<Progress>,
-    },
+    /// A staged setup is being checked and started: the splash shows it.
+    Updating { progress: Arc<Progress> },
 }
 
 /// How long a launch with a staged setup waits to check whether an even newer build has already been published.
@@ -669,9 +616,75 @@ fn has_installable_staged_hint(dir: &Path, current: &Version, channel: Channel) 
     plan_staged(current, channel, &record, attempt.as_ref()) == StagedPlan::Install
 }
 
+/// One launch with an update to install.
+struct Launch {
+    dir: PathBuf,
+    install_dir: PathBuf,
+    current: Version,
+    channel: Channel,
+    carried: Carried,
+}
+
+impl Launch {
+    /// Starts a setup the way this launch was started: hidden or without the focus.
+    fn run(&self) -> impl Fn(&Path, &[OsString]) -> std::io::Result<()> {
+        let window = super::SetupWindow {
+            hidden: self.carried.minimized,
+            inactive: self.carried.inactive,
+            app_in_use: false,
+        };
+        move |path, args| super::spawn_detached_launch(path, args, window)
+    }
+
+    fn env<'a>(&'a self, run: &'a dyn Fn(&Path, &[OsString]) -> std::io::Result<()>) -> Env<'a> {
+        Env {
+            dir: &self.dir,
+            install_dir: &self.install_dir,
+            public_key: &crate::release_key::PUBLIC_KEY,
+            current: &self.current,
+            channel: self.channel,
+            carried: &self.carried,
+            run,
+        }
+    }
+
+    /// The staged step, with a setup that is kept put behind the button. Whether the setup was started.
+    fn install_staged(&self) -> bool {
+        match staged_step(&self.env(&self.run())) {
+            StagedOutcome::Installed => return true,
+            StagedOutcome::Kept(ready) => stage_for_button(&self.dir, *ready, self.channel),
+            StagedOutcome::Nothing => {}
+        }
+        false
+    }
+
+    /// What happens behind the splash: the staged setup is started, or a newer version is downloaded and started.
+    fn behind_splash(&self, progress: &Progress) -> Phase {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(runtime) = &runtime
+            && runtime.block_on(staged_superseded_by_feed(
+                &self.dir,
+                &self.current,
+                self.channel,
+            ))
+        {
+            progress.advance(Phase::Checking);
+            return runtime.block_on(self.check_and_install(progress));
+        }
+        if self.install_staged() {
+            tracing::info!("launch update: staged setup started; holding splash for handover");
+            Phase::Handover
+        } else {
+            Phase::Start
+        }
+    }
+}
+
 /// The start's update step. `primary` is whether this process holds the single-instance claim; `carried` are the
 /// arguments the version an update starts keeps.
-pub fn begin(started: Instant, primary: bool, carried: Carried) -> Start {
+pub fn begin(primary: bool, carried: Carried) -> Start {
     let exe = std::env::current_exe().ok();
     let install_dir = exe.as_deref().and_then(super::installed_dir);
     if let Err(skip) = gate(&Gate {
@@ -688,108 +701,38 @@ pub fn begin(started: Instant, primary: bool, carried: Carried) -> Start {
         tracing::info!(reason = "no data folder", "launch update: skipped");
         return Start::Normal;
     };
-    let dir = data.join("update");
-    let current = super::current_version();
-    let channel = super::channel();
-    let hidden = carried.minimized;
-    let inactive = carried.inactive;
-    let run_setup = move |path: &Path, args: &[OsString]| {
-        super::spawn_detached_launch(path, args, hidden, inactive)
+    let launch = Launch {
+        dir: data.join("update"),
+        install_dir,
+        current: super::current_version(),
+        channel: super::channel(),
+        carried,
     };
-    let staged_hint = has_installable_staged_hint(&dir, &current, channel);
-    if !staged_hint || hidden {
-        let env = Env {
-            dir: &dir,
-            install_dir: &install_dir,
-            public_key: &crate::release_key::PUBLIC_KEY,
-            current: &current,
-            channel,
-            carried: &carried,
-            run: &run_setup,
-        };
-        match staged_step(&env) {
-            StagedOutcome::Installed => {
-                tracing::info!(
-                    "launch update: quitting so the setup can install and start the new version"
-                );
-                return Start::Installed;
-            }
-            StagedOutcome::Kept(ready) => stage_for_button(&dir, *ready, channel),
-            StagedOutcome::Nothing => {}
+    if launch.carried.minimized
+        || !has_installable_staged_hint(&launch.dir, &launch.current, launch.channel)
+    {
+        // Nothing to show: the notes are read and tidied, and a minimized start hands over at once.
+        if launch.install_staged() {
+            tracing::info!(
+                "launch update: quitting so the setup can install and start the new version"
+            );
+            return Start::Installed;
         }
+        return Start::Normal;
     }
-    let until = started + CHECK_DEADLINE;
     let progress = Arc::new(Progress::default());
-    if staged_hint && !hidden {
-        progress.set(Phase::Installing);
-    }
-    let thread_progress = progress.clone();
+    progress.set(Phase::Installing);
+    let shown = progress.clone();
     let spawned = std::thread::Builder::new()
         .name("launch-update".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            if staged_hint && !hidden {
-                let superseded = runtime.as_ref().ok().is_some_and(|rt| {
-                    rt.block_on(staged_superseded_by_feed(&dir, &current, channel))
-                });
-                if superseded {
-                    thread_progress.advance(Phase::Checking);
-                } else {
-                    let run_bg = |path: &Path, args: &[OsString]| {
-                        super::spawn_detached_launch(path, args, false, inactive)
-                    };
-                    let env = Env {
-                        dir: &dir,
-                        install_dir: &install_dir,
-                        public_key: &crate::release_key::PUBLIC_KEY,
-                        current: &current,
-                        channel,
-                        carried: &carried,
-                        run: &run_bg,
-                    };
-                    match staged_step(&env) {
-                        StagedOutcome::Installed => {
-                            tracing::info!(
-                                "launch update: staged setup started; holding splash for handover"
-                            );
-                            thread_progress.set(Phase::Handover);
-                            return;
-                        }
-                        StagedOutcome::Kept(ready) => {
-                            stage_for_button(&dir, *ready, channel);
-                            thread_progress.advance(Phase::Checking);
-                        }
-                        StagedOutcome::Nothing => {
-                            thread_progress.advance(Phase::Checking);
-                        }
-                    }
-                }
-            }
-            let Ok(runtime) = runtime else {
-                thread_progress.set(Phase::Start);
-                return;
-            };
-            let check_until = if staged_hint && !hidden {
-                Instant::now() + CHECK_DEADLINE
-            } else {
-                until
-            };
-            runtime.block_on(check_and_install(
-                &dir,
-                &install_dir,
-                current,
-                channel,
-                &carried,
-                check_until,
-                &thread_progress,
-            ));
+            let phase = launch.behind_splash(&progress);
+            progress.set(phase);
         });
     match spawned {
-        Ok(_) => Start::Checking { progress },
+        Ok(_) => Start::Updating { progress: shown },
         Err(error) => {
-            tracing::info!(%error, "launch update: skipped, the check's thread did not start");
+            tracing::info!(%error, "launch update: skipped, its thread did not start");
             Start::Normal
         }
     }
@@ -823,7 +766,7 @@ pub fn scripted() -> Option<Start> {
         thread_progress.set(Phase::Start);
     });
     tracing::info!("launch update: scripted for a capture run; nothing is checked or installed");
-    Some(Start::Checking { progress })
+    Some(Start::Updating { progress })
 }
 
 /// Puts a verified setup behind the title bar's button, as a finished download does.
@@ -846,102 +789,57 @@ impl Drop for CheckSlot {
     }
 }
 
-async fn check_and_install(
-    dir: &Path,
-    install_dir: &Path,
-    current: Version,
-    channel: Channel,
-    carried: &Carried,
-    until: Instant,
-    progress: &Progress,
-) {
-    let slot = CheckSlot::take();
-    let phase = match &slot {
-        None => {
+impl Launch {
+    async fn check_and_install(&self, progress: &Progress) -> Phase {
+        // Freed, with a kept setup staged, before the start hears the outcome: the worker the main window starts then
+        // finds both.
+        let Some(_slot) = CheckSlot::take() else {
             tracing::info!(
                 reason = "a check is already running",
                 "launch update: skipped"
             );
-            Phase::Start
-        }
-        Some(_) => {
-            checked(
-                dir,
-                install_dir,
-                &current,
-                channel,
-                carried,
-                until,
-                progress,
-            )
-            .await
-        }
-    };
-    // The slot is free, and a kept setup staged, before the start hears the outcome: the worker the main window
-    // starts then finds both.
-    drop(slot);
-    progress.set(phase);
-}
-
-async fn checked(
-    dir: &Path,
-    install_dir: &Path,
-    current: &Version,
-    channel: Channel,
-    carried: &Carried,
-    until: Instant,
-    progress: &Progress,
-) -> Phase {
-    let prepared = (|| -> Result<_> {
-        let feed = configured_feed()?;
-        let client = build_client(&feed, Policy::STRICT)?;
-        Ok((feed, client))
-    })();
-    let (feed, client) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            tracing::info!(error = %format!("{error:#}"), "launch update: skipped");
             return Phase::Start;
+        };
+        let prepared = (|| -> Result<_> {
+            let feed = configured_feed()?;
+            let client = build_client(&feed, Policy::STRICT)?;
+            Ok((feed, client))
+        })();
+        let (feed, client) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::info!(error = %format!("{error:#}"), "launch update: skipped");
+                return Phase::Start;
+            }
+        };
+        let staged = READY.lock().ok().and_then(|ready| ready.clone());
+        let exe = std::env::current_exe().ok();
+        let attempt: Option<AttemptRecord> = read_json(&self.dir.join(ATTEMPT_RECORD));
+        let source = Source {
+            client: &client,
+            feed: &feed,
+            policy: Policy::STRICT,
+            public_key: &crate::release_key::PUBLIC_KEY,
+            dir: &self.dir,
+            kind: Asset::Setup,
+            running: exe.as_deref(),
+        };
+        let until = tokio::time::Instant::now() + CHECK_DEADLINE;
+        let run = self.run();
+        let (kept, phase) = run_check(
+            &source,
+            &self.env(&run),
+            staged.as_ref(),
+            attempt.as_ref(),
+            until,
+            progress,
+        )
+        .await;
+        if let Some(ready) = kept {
+            stage_for_button(&self.dir, ready, self.channel);
         }
-    };
-    let staged = READY.lock().ok().and_then(|ready| ready.clone());
-    let attempt: Option<AttemptRecord> = read_json(&dir.join(ATTEMPT_RECORD));
-    let source = Source {
-        client: &client,
-        feed: &feed,
-        policy: Policy::STRICT,
-        public_key: &crate::release_key::PUBLIC_KEY,
-        dir,
-        kind: Asset::Setup,
-        running: None,
-    };
-    let hidden = carried.minimized;
-    let inactive = carried.inactive;
-    let run_setup = |path: &Path, args: &[OsString]| {
-        super::spawn_detached_launch(path, args, hidden, inactive)
-    };
-    let env = Env {
-        dir,
-        install_dir,
-        public_key: &crate::release_key::PUBLIC_KEY,
-        current,
-        channel,
-        carried,
-        run: &run_setup,
-    };
-    let (kept, phase) = run_check(
-        &source,
-        &env,
-        staged.as_ref(),
-        attempt.as_ref(),
-        tokio::time::Instant::from_std(until),
-        progress,
-    )
-    .await;
-    if let Some(ready) = kept {
-        stage_for_button(dir, ready, channel);
+        phase
     }
-    phase
 }
 
 /// The check and what follows it. Returns a verified setup that should stay behind the button (the start gave up on
@@ -1092,29 +990,20 @@ pub(super) fn forget_staged(dir: &Path) {
 }
 
 #[cfg(test)]
-mod brief_tests {
+mod start_tests {
     use super::*;
 
     #[test]
-    fn wait_brief_keeps_checking_alive_until_skip() {
+    fn a_skipped_start_is_not_moved_by_the_download_again() {
         let progress = Progress::default();
-        let before = progress.wait_brief(Instant::now() + Duration::from_millis(10));
-        assert_eq!(before, Phase::Checking);
-        // Unlike `wait_decided`, `wait_brief` must NOT abort an in-flight check to `Start`.
-        assert!(progress.advance(Phase::Downloading {
-            done: 5,
-            total: 10,
-        }));
-        assert_eq!(
-            progress.phase(),
-            Phase::Downloading {
-                done: 5,
-                total: 10
-            }
-        );
+        assert_eq!(progress.phase(), Phase::Checking);
+        let downloading = Phase::Downloading { done: 5, total: 10 };
+        assert!(progress.advance(downloading));
+        assert_eq!(progress.phase(), downloading);
         progress.skip();
         assert!(progress.is_skipped());
         assert!(!progress.advance(Phase::Installing));
+        assert_eq!(progress.phase(), Phase::Start);
     }
 
     #[test]

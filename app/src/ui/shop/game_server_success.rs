@@ -291,7 +291,7 @@ impl Root {
                                             .items_center()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
+                                            .text_color(color("--control-primary-text-default"))
                                             .child(cta)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.close_game_server_success_modal();

@@ -289,6 +289,25 @@ impl Root {
         }
     }
 
+    /// Every account this device keeps goes, with its stored login (PasscodeLock's way past a forgotten PIN).
+    pub(super) fn forget_accounts(&mut self, cx: &mut Context<Self>) {
+        if !self.account_switcher.loaded {
+            self.account_switcher.loaded = true;
+            if let Some(value) = crate::storage::get(STORAGE_KEY) {
+                self.account_switcher.accounts = Accounts::from_json(&value);
+            }
+        }
+        for account in std::mem::take(&mut self.account_switcher.accounts.users) {
+            cx.emit(super::logout::RootEvent::AccountRemoved(account.id));
+        }
+        crate::storage::remove(STORAGE_KEY);
+    }
+
+    /// The Add Account form goes, with the sign-in page its captcha runs in.
+    pub(super) fn close_add_account(&mut self) {
+        self.account_switcher.add = None;
+    }
+
     /// The shell reconnected with another account's token: the toast shows once that session knows its user.
     pub fn announce_switch(&mut self) {
         self.account_switcher.switched = true;

@@ -331,19 +331,57 @@ const SHRINK_BELOW: f32 = 0.75;
 /// Where each source was drawn in the last frames, so a picture is uploaded no larger than its largest view needs.
 #[derive(Default)]
 pub(super) struct ShownSizes {
-    notes: HashMap<Key, Vec<(Shown, std::time::Instant)>>,
+    notes: HashMap<Key, Vec<Note>>,
+    /// The draw of the main window the notes being taken belong to.
+    draw: u64,
+}
+
+/// One size a source was drawn at, when that was last on screen and in which draw it was noted.
+struct Note {
+    shown: Shown,
+    at: std::time::Instant,
+    draw: u64,
 }
 
 impl ShownSizes {
     pub fn note(&mut self, key: Key, shown: Shown, now: std::time::Instant) {
+        let draw = self.draw;
         let notes = self.notes.entry(key).or_default();
-        notes.retain(|(_, at)| now.saturating_duration_since(*at) < SHOWN_FRESH);
-        if let Some(note) = notes.iter_mut().find(|(old, _)| *old == shown) {
-            note.1 = now;
-        } else if notes.len() < 8 {
-            notes.push((shown, now));
+        notes.retain(|note| now.saturating_duration_since(note.at) < SHOWN_FRESH);
+        if let Some(note) = notes.iter_mut().find(|note| note.shown == shown) {
+            note.at = now;
+            note.draw = draw;
         } else {
-            notes[0] = (Shown::Whole, now);
+            let mut note = Note {
+                shown,
+                at: now,
+                draw,
+            };
+            if notes.len() < 8 {
+                notes.push(note);
+            } else {
+                note.shown = Shown::Whole;
+                notes[0] = note;
+            }
+        }
+    }
+
+    /// A draw of the main window starts: the notes that follow belong to it.
+    pub fn begin_draw(&mut self) {
+        self.draw = self.draw.wrapping_add(1);
+    }
+
+    /// The last drawn frame, which shows `key`, was presented again with a new picture: the sizes that frame drew it
+    /// at count as drawn now. Sizes of earlier draws (a zoom that passed through them) still run out.
+    pub fn presented(&mut self, key: &Key, now: std::time::Instant) {
+        let Some(notes) = self.notes.get_mut(key) else {
+            return;
+        };
+        let Some(last) = notes.iter().map(|note| note.draw).max() else {
+            return;
+        };
+        for note in notes.iter_mut().filter(|note| note.draw == last) {
+            note.at = now;
         }
     }
 
@@ -357,7 +395,7 @@ impl ShownSizes {
         self.notes.get(key).is_some_and(|notes| {
             notes
                 .iter()
-                .any(|(_, at)| now.saturating_duration_since(*at) < SHOWN_FRESH)
+                .any(|note| now.saturating_duration_since(note.at) < SHOWN_FRESH)
         })
     }
 
@@ -371,11 +409,11 @@ impl ShownSizes {
     ) -> Option<(u32, u32)> {
         let (pw, ph) = (width as f32, height as f32);
         let mut scale: Option<f32> = None;
-        for (shown, at) in self.notes.get(key)? {
-            if now.saturating_duration_since(*at) >= SHOWN_FRESH {
+        for note in self.notes.get(key)? {
+            if now.saturating_duration_since(note.at) >= SHOWN_FRESH {
                 continue;
             }
-            let needed = match *shown {
+            let needed = match note.shown {
                 Shown::Contain(w, h) => (w / pw).min(h / ph),
                 Shown::Cover(w, h) => (w / pw).max(h / ph),
                 Shown::Whole => return None,
@@ -1059,6 +1097,26 @@ mod tests {
         assert!(sizes.fresh(&key, now + SHOWN_FRESH / 2));
         assert!(!sizes.fresh(&key, now + SHOWN_FRESH));
         assert!(!sizes.fresh(&(2, VideoSource::Camera), now));
+    }
+
+    #[test]
+    fn a_picture_presented_in_place_keeps_the_sizes_of_the_last_draw_only() {
+        let start = std::time::Instant::now();
+        let key = (1, VideoSource::Camera);
+        let mut sizes = ShownSizes::default();
+        sizes.begin_draw();
+        sizes.note(key, Shown::Contain(1600., 900.), start);
+        sizes.begin_draw();
+        sizes.note(key, Shown::Contain(320., 180.), start);
+        sizes.note(key, Shown::Contain(640., 360.), start);
+        // Nothing draws the window again, only pictures come.
+        let step = SHOWN_FRESH / 4;
+        for tick in 1..=8 {
+            sizes.presented(&key, start + step * tick);
+        }
+        let later = start + step * 8;
+        assert!(sizes.fresh(&key, later));
+        assert_eq!(sizes.fit(&key, 1920, 1080, later), Some((640, 360)));
     }
 
     #[test]

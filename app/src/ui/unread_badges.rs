@@ -195,7 +195,8 @@ impl Root {
         self.guild_rail_counts_as(guild, true)
     }
 
-    /// The counts of a server whose rail tile is or is not `drawn` (`dc_state::unread::guild_counts_unseen`).
+    /// The counts of a server whose rail tile is or is not `drawn` (`dc_state::unread::guild_counts_unseen`). While
+    /// the rail only moves, a drawn tile takes the counts its last frame read as well.
     pub(super) fn guild_rail_counts_as(&self, guild: &Guild, drawn: bool) -> Counts {
         #[cfg(feature = "capture")]
         if guild.id == 1568692564637524109
@@ -210,7 +211,7 @@ impl Root {
         let now = chrono::Utc::now();
         #[cfg(feature = "capture")]
         let drawn = drawn || crate::perf::legacy("far_counts");
-        if drawn {
+        if drawn && !super::regions::only_moves() {
             dc_state::unread::guild_counts(&self.stores, guild, now)
         } else {
             dc_state::unread::guild_counts_unseen(&self.stores, guild, now)
@@ -252,5 +253,46 @@ mod tests {
         assert_eq!(home_badge(0, 0, 0), 0);
         assert_eq!(home_badge(2, 0, 3), 5);
         assert_eq!(home_badge(1, 1, 1), 3);
+    }
+
+    /// The rail redraws once per frame while a tile slides or it scrolls: those frames do not read every channel of
+    /// every server again, a frame for a change does.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn a_rail_that_only_moves_keeps_the_counts_it_drew() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                root.update(&mut app, |root, _| {
+                    root.stores.dispatch(
+                        "READY",
+                        &serde_json::json!({
+                            "user": {"id": "1", "username": "me"},
+                            "guilds": [{
+                                "id": "10", "name": "Guild", "owner_id": "1",
+                                "channels": [{"id": "20", "type": 0, "name": "chat"}],
+                            }],
+                            "private_channels": [],
+                        }),
+                    );
+                    let mentions = |root: &Root| {
+                        let guild = root.stores.guild(10).unwrap();
+                        root.guild_rail_counts(guild).mentions
+                    };
+                    assert_eq!(mentions(root), 0);
+                    // Changed in place: only a read of the channels sees it.
+                    let channel = root.stores.read_states.states.entry(20).or_default();
+                    channel.mention_count = 3;
+                    assert_eq!(super::super::regions::as_only_moving(|| mentions(root)), 0);
+                    assert_eq!(mentions(root), 3);
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

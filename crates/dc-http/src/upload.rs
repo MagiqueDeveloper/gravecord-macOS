@@ -35,7 +35,7 @@ pub fn upload_failure_status(error: &Error) -> Option<u16> {
         Error::Status { status, .. } => Some(status.as_u16()),
         Error::RateLimited { .. } => Some(429),
         Error::Transport(transport) => transport.status().map(|status| status.as_u16()),
-        Error::Header => None,
+        Error::Header | Error::Stalled(_) => None,
     }
 }
 

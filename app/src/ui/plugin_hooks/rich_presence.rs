@@ -6,7 +6,8 @@ use super::action_chip;
 use crate::net::Request;
 use crate::plugins::State;
 use crate::plugins::rich_presence::{
-    ID, normalized_base_url, parse_abs_activity, parse_gensokyo_activity, parse_jellyfin_activity,
+    ID, album_cover_link, jellyfin_auth_header, jellyfin_base_url, md5_hex, normalized_base_url, parse_abs_activity,
+    navidrome_cover_request, parse_gensokyo_activity, parse_jellyfin_activity,
     parse_navidrome_activity, parse_plex_activity, parse_statsfm_activity, parse_tosu_activity,
     percent_encode, set_status, status_snapshot, subsonic_now_playing_url,
 };
@@ -16,8 +17,9 @@ use gpui::{
     Styled, div, px,
 };
 use serde_json::Value;
-use std::cell::Cell;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const KEY_ABS: &str = "rp-hub:abs";
 const KEY_TOSU: &str = "rp-hub:tosu";
@@ -26,8 +28,93 @@ const KEY_JF: &str = "rp-hub:jf";
 const KEY_GR: &str = "rp-hub:gr";
 const KEY_ND: &str = "rp-hub:nd";
 const KEY_PX: &str = "rp-hub:px";
+/// The answer to `external-assets`, with the service's key after it.
+const ASSETS_KEY: &str = "rp-hub-assets:";
+/// The answer to an album's cover lookup, with the lookup's id after it.
+const COVER_KEY: &str = "rp-hub-cover:";
+const ND_SALT: &str = "gvc7f2";
+/// How long a picture without an answer is left alone.
+const RETRY: Duration = Duration::from_secs(300);
+const MAX_PICTURES: usize = 256;
+
+/// Every service with its switch. Each publishes its own activity, as in the original, so an idle one leaves the
+/// others' alone.
+const SERVICES: [(&str, &str); 7] = [
+    (KEY_ABS, "abs_enabled"),
+    (KEY_TOSU, "tosu_enabled"),
+    (KEY_SFM, "sfm_enabled"),
+    (KEY_JF, "jf_enabled"),
+    (KEY_GR, "gr_enabled"),
+    (KEY_ND, "nd_enabled"),
+    (KEY_PX, "px_enabled"),
+];
+
+/// The local activity slot of a service.
+fn slot(key: &str) -> u64 {
+    let index = SERVICES.iter().position(|(known, _)| *known == key).unwrap_or(0);
+    u64::MAX - 100 - index as u64
+}
+
+/// Links that were looked up, and what each became.
+#[derive(Default)]
+struct Pictures(HashMap<String, (Option<String>, Instant)>);
+
+impl Pictures {
+    fn get(&self, link: &str) -> Option<&str> {
+        self.0.get(link)?.0.as_deref()
+    }
+
+    /// Whether `link` has to be asked for now. It counts as asked from here on.
+    fn ask(&mut self, link: &str, now: Instant) -> bool {
+        if let Some((found, at)) = self.0.get(link)
+            && (found.is_some() || now.duration_since(*at) < RETRY)
+        {
+            return false;
+        }
+        if self.0.len() >= MAX_PICTURES {
+            self.0.clear();
+        }
+        self.0.insert(link.to_owned(), (None, now));
+        true
+    }
+
+    fn answer(&mut self, link: &str, found: Option<String>, now: Instant) {
+        self.0.insert(link.to_owned(), (found, now));
+    }
+
+    /// Puts Discord's own path in place of each picture link, and takes out a link that has none, since
+    /// Discord shows no raw link. Returns the links to ask for.
+    fn place(&mut self, activity: &mut Value, now: Instant) -> Vec<String> {
+        let mut wanted = Vec::new();
+        let Some(assets) = activity.get_mut("assets").and_then(Value::as_object_mut) else {
+            return wanted;
+        };
+        for name in ["large_image", "small_image"] {
+            let Some(link) = assets.get(name).and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            if !link.starts_with("http://") && !link.starts_with("https://") {
+                continue;
+            }
+            if let Some(path) = self.get(&link) {
+                let path = Value::from(path);
+                assets.insert(name.to_owned(), path);
+                continue;
+            }
+            assets.remove(name);
+            if self.ask(&link, now) {
+                wanted.push(link);
+            }
+        }
+        wanted
+    }
+}
 
 thread_local! {
+    static PICTURES: RefCell<Pictures> = RefCell::default();
+    static COVERS: RefCell<Pictures> = RefCell::default();
+    /// Each service's activity with its picture links as the server gave them.
+    static SHOWN: RefCell<HashMap<String, Value>> = RefCell::default();
     static POLL_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TAB_IDX: Cell<usize> = const { Cell::new(0) };
 }
@@ -224,7 +311,7 @@ impl Root {
         if !on() {
             if POLL_ACTIVE.with(|c| c.get()) {
                 POLL_ACTIVE.with(|c| c.set(false));
-                self.set_rich_presence_hub_activity(None);
+                self.clear_rich_presence_activities();
                 set_status(None, "Disabled", None);
             }
             return;
@@ -247,7 +334,7 @@ impl Root {
                 let keep_going = this.update(cx, |root, cx| {
                     if !on() {
                         POLL_ACTIVE.with(|c| c.set(false));
-                        root.set_rich_presence_hub_activity(None);
+                        root.clear_rich_presence_activities();
                         return false;
                     }
                     root.rich_presence_poll_now(cx);
@@ -262,12 +349,62 @@ impl Root {
         .detach();
     }
 
+    fn clear_rich_presence_activities(&mut self) {
+        for (key, _) in SERVICES {
+            self.show_rich_presence(key, None);
+        }
+    }
+
+    fn show_rich_presence(&mut self, key: &str, activity: Option<Value>) {
+        let Some(mut activity) = activity else {
+            SHOWN.with_borrow_mut(|shown| shown.remove(key));
+            self.set_rich_presence_activity(slot(key), None);
+            return;
+        };
+        SHOWN.with_borrow_mut(|shown| shown.insert(key.to_owned(), activity.clone()));
+        let wanted =
+            PICTURES.with_borrow_mut(|pictures| pictures.place(&mut activity, Instant::now()));
+        if !wanted.is_empty() {
+            let _ = self.requests.send(Request::PluginRpcAssets {
+                key: format!("{ASSETS_KEY}{key}"),
+                app_id: activity["application_id"].as_str().unwrap_or("0").to_owned(),
+                keys: wanted,
+            });
+        }
+        self.set_rich_presence_activity(slot(key), Some(activity));
+    }
+
+    /// The playing album's cover, asked for once. The next poll shows it.
+    fn navidrome_cover(&mut self, data: &Value, opts: &Value) -> Option<String> {
+        let url = navidrome_cover_request(data, ND_SALT, opts)?;
+        // The address holds the login, so the answer is matched by its hash.
+        let id = md5_hex(&url);
+        let (found, ask) = COVERS.with_borrow_mut(|covers| {
+            let found = covers.get(&id).map(str::to_owned);
+            let ask = found.is_none() && covers.ask(&id, Instant::now());
+            (found, ask)
+        });
+        if ask {
+            let _ = self.requests.send(Request::PluginRichPresenceHttp {
+                key: format!("{COVER_KEY}{id}"),
+                url,
+                headers: Vec::new(),
+            });
+        }
+        found
+    }
+
     pub(in crate::ui) fn rich_presence_poll_now(&mut self, cx: &mut Context<Self>) {
         if !on() {
-            self.set_rich_presence_hub_activity(None);
+            self.clear_rich_presence_activities();
             return;
         }
         let opts = crate::plugins::with(snapshot_options);
+        for (key, switch) in SERVICES {
+            if opts[switch].as_bool() != Some(true) {
+                self.show_rich_presence(key, None);
+            }
+        }
         let mut dispatched = false;
 
         if opts["abs_enabled"].as_bool() == Some(true)
@@ -316,13 +453,13 @@ impl Root {
         }
 
         if opts["jf_enabled"].as_bool() == Some(true)
-            && let Some(base) = normalized_base_url(opts["jf_serverUrl"].as_str().unwrap_or(""))
+            && let Some(base) = jellyfin_base_url(opts["jf_serverUrl"].as_str().unwrap_or(""))
         {
             let api_key = opts["jf_apiKey"].as_str().unwrap_or("").trim().to_owned();
             let headers = if api_key.is_empty() {
                 Vec::new()
             } else {
-                vec![("X-Emby-Token".to_owned(), api_key)]
+                vec![jellyfin_auth_header(&api_key)]
             };
             let _ = self.requests.send(Request::PluginRichPresenceHttp {
                 key: KEY_JF.to_owned(),
@@ -362,7 +499,7 @@ impl Root {
             let url = opts["nd_serverUrl"].as_str().unwrap_or("");
             let user = opts["nd_username"].as_str().unwrap_or("");
             let pass = opts["nd_password"].as_str().unwrap_or("");
-            if let Some(full) = subsonic_now_playing_url(url, user, pass, "gvc7f2") {
+            if let Some(full) = subsonic_now_playing_url(url, user, pass, ND_SALT) {
                 let _ = self.requests.send(Request::PluginRichPresenceHttp {
                     key: KEY_ND.to_owned(),
                     url: full,
@@ -374,7 +511,7 @@ impl Root {
 
         if !dispatched {
             set_status(None, "No RichPresence service enabled", None);
-            self.set_rich_presence_hub_activity(None);
+            self.clear_rich_presence_activities();
         }
         cx.notify();
     }
@@ -385,6 +522,24 @@ impl Root {
         body: &Value,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(service) = key.strip_prefix(ASSETS_KEY) {
+            let now = Instant::now();
+            PICTURES.with_borrow_mut(|pictures| {
+                for (link, path) in body.as_object().into_iter().flatten() {
+                    pictures.answer(link, path.as_str().map(str::to_owned), now);
+                }
+            });
+            let shown = SHOWN.with_borrow(|shown| shown.get(service).cloned());
+            if on() && shown.is_some() {
+                self.show_rich_presence(service, shown);
+            }
+            return true;
+        }
+        if let Some(id) = key.strip_prefix(COVER_KEY) {
+            let found = album_cover_link(&body["data"]);
+            COVERS.with_borrow_mut(|covers| covers.answer(id, found, Instant::now()));
+            return true;
+        }
         if !matches!(
             key,
             KEY_ABS | KEY_TOSU | KEY_SFM | KEY_JF | KEY_GR | KEY_ND | KEY_PX
@@ -399,7 +554,13 @@ impl Root {
                 .as_str()
                 .unwrap_or("RichPresence endpoint error")
                 .to_owned();
+            tracing::warn!(
+                "RichPresence request failed: service={key} status={}",
+                body["status"].as_u64().unwrap_or(0)
+            );
             set_status(Some(key), "Idle", Some(err));
+            self.show_rich_presence(key, None);
+            cx.notify();
             return true;
         }
 
@@ -456,15 +617,16 @@ impl Root {
                 now,
             ),
             KEY_GR => parse_gensokyo_activity(data, now),
-            KEY_ND => parse_navidrome_activity(
-                data,
-                opts["nd_username"].as_str().unwrap_or(""),
-                opts["nd_password"].as_str().unwrap_or(""),
-                opts["nd_serverUrl"].as_str().unwrap_or(""),
-                "gvc7f2",
-                &opts,
-                now,
-            ),
+            KEY_ND => {
+                let cover = self.navidrome_cover(data, &opts);
+                parse_navidrome_activity(
+                    data,
+                    opts["nd_username"].as_str().unwrap_or(""),
+                    cover.as_deref(),
+                    &opts,
+                    now,
+                )
+            }
             _ => None,
         };
 
@@ -475,9 +637,9 @@ impl Root {
                 act["details"].as_str().unwrap_or("")
             );
             set_status(Some(key), summary, None);
-            self.set_rich_presence_hub_activity(Some(act));
+            self.show_rich_presence(key, Some(act));
         } else {
-            self.set_rich_presence_hub_activity(None);
+            self.show_rich_presence(key, None);
         }
         cx.notify();
         true
@@ -591,5 +753,34 @@ mod tests {
     #[test]
     fn off_state_disables_rich_presence_hub() {
         assert!(!on());
+    }
+
+    #[test]
+    fn a_picture_link_never_goes_out_as_it_is() {
+        let link = "https://jf.local/Items/1/Images/Primary";
+        let activity =
+            || serde_json::json!({"assets": {"large_image": link, "large_text": "Episode 1"}});
+        let mut pictures = Pictures::default();
+        let now = Instant::now();
+
+        let mut first = activity();
+        assert_eq!(pictures.place(&mut first, now), [link]);
+        assert_eq!(first["assets"], serde_json::json!({"large_text": "Episode 1"}));
+        assert!(pictures.place(&mut activity(), now).is_empty(), "asked for once");
+
+        pictures.answer(link, None, now);
+        assert!(pictures.place(&mut activity(), now).is_empty());
+        assert_eq!(pictures.place(&mut activity(), now + RETRY), [link]);
+
+        pictures.answer(link, Some("mp:external/abc".to_owned()), now);
+        let mut second = activity();
+        assert!(pictures.place(&mut second, now + RETRY * 2).is_empty());
+        assert_eq!(second["assets"]["large_image"], "mp:external/abc");
+    }
+
+    #[test]
+    fn every_service_has_a_slot_of_its_own() {
+        let slots: std::collections::HashSet<u64> = SERVICES.iter().map(|(key, _)| slot(key)).collect();
+        assert_eq!(slots.len(), SERVICES.len());
     }
 }

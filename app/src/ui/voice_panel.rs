@@ -436,6 +436,7 @@ fn secondary_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .items_center()
         .justify_center()
         .gap(px(4.))
+        .letter_spacing(px(0.))
         .text_size(px(14.))
         .line_height(px(18.))
         .font_weight(FontWeight(500.))
@@ -1330,7 +1331,7 @@ impl Root {
             });
         let switch: AnyElement = match self.voice_profile_label().filter(|_| locked) {
             Some(profile) => {
-                let input_profile_id = if profile == "Studio" {
+                let input_profile_id = if profile == super::settings::Profile::Studio.label() {
                     "STUDIO"
                 } else {
                     "VOICE_ISOLATION"

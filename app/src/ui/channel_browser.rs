@@ -65,17 +65,21 @@ fn label(guild: &Guild) -> &'static str {
 fn browser_header(guild: &Guild) -> gpui::Div {
     div()
         .parity_below("browser-header", 1.)
-        .h(px(50.))
+        .h(px(super::channel_header_height() + 1.))
         .flex_none()
         .relative()
         .pt(px(1.))
-        // `.header_xTP3zy` (`container_ybUK7Z`): a 1px `--app-frame-border` top border over the page's background.
-        .child(super::settings::client_theme::frame_border_overlay(
-            super::settings::client_theme::BorderOver::Painted,
-        ))
+        // `.header_xTP3zy` (`container_ybUK7Z`): a 1px `--app-frame-border` top border over the page's background. A
+        // floating-panel theme draws a panel's border round the header instead.
+        .when(super::theme_layout().is_none(), |header| {
+            header
+                .child(super::settings::client_theme::frame_border_overlay(
+                    super::settings::client_theme::BorderOver::Painted,
+                ))
+                .border_b_1()
+                .border_color(color("--border-subtle"))
+        })
         .px(px(20.))
-        .border_b_1()
-        .border_color(color("--border-subtle"))
         .flex()
         .items_center()
         .child(
@@ -714,7 +718,7 @@ impl Root {
                         .h(px(row_h - 2.))
                         .w(px(self.sidebar_row_width() + 8. - space_xs))
                         .px(px(space_xs))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme_radius(8.)))
                         .flex()
                         .items_center()
                         .gap(px(space_xs))
@@ -778,7 +782,7 @@ impl Root {
                                         .flex_none()
                                         .h(px(16.))
                                         .px(px(8.))
-                                        .rounded(px(8.))
+                                        .rounded(px(crate::ui::theme_radius(8.)))
                                         .bg(color("--brand-500"))
                                         .text_size(px(12.))
                                         .line_height(px(16.))
@@ -953,7 +957,7 @@ impl Root {
         div()
             .parity("browser-intro")
             .relative()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .p(px(16.))
             .mb(px(24.))
             .bg(color("--background-base-lowest"))
@@ -1069,8 +1073,10 @@ impl Root {
             .border_l_1()
             .border_r_1()
             .border_color(color("--border-subtle"))
-            .when(last, |row| row.border_b_1().rounded_b(px(8.)))
-            .when(first, |row| row.rounded_t(px(8.)))
+            .when(last, |row| {
+                row.border_b_1().rounded_b(px(crate::ui::theme_radius(8.)))
+            })
+            .when(first, |row| row.rounded_t(px(crate::ui::theme_radius(8.))))
             .bg(color("--background-base-low"))
             .when(!parent_followed, |row| {
                 row.cursor_pointer()
@@ -1137,7 +1143,7 @@ impl Root {
                                                     .size(px(4.))
                                                     .mx(px(8.))
                                                     .flex_none()
-                                                    .rounded(px(4.))
+                                                    .rounded(px(crate::ui::theme_radius(4.)))
                                                     .bg(color("--border-subtle"))
                                                     .into_any_element(),
                                             );
@@ -1177,7 +1183,7 @@ impl Root {
                             .h(px(32.))
                             .min_w(px(60.))
                             .px(px(12.))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .bg(color("--white"))
                             .border_1()
                             .border_color(color("--border-subtle"))
@@ -1256,7 +1262,24 @@ impl Root {
         let guild_id = guild.id;
         // `nb`: with prompts, the tab bar sits under the header and the Customize tab replaces the list.
         let tabs = has_prompts(guild).then(|| self.channels_roles_tabs(guild, browser.section, cx));
+        let split = super::theme_layout();
         if tabs.is_some() && browser.section == Section::Customize {
+            if let Some(layout) = split {
+                let body = div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .children(tabs)
+                    .child(self.customize_tab(guild, window, cx));
+                return self.theme_page_panels(
+                    layout,
+                    browser_header(guild).into_any_element(),
+                    body.into_any_element(),
+                    cx,
+                );
+            }
             return div()
                 .flex_1()
                 .min_w(px(0.))
@@ -1384,11 +1407,15 @@ impl Root {
         let page = div()
             .flex_1()
             .min_w(px(0.))
-            .h_full()
             .flex()
             .flex_col()
-            .bg(color("--background-base-lower"))
-            .child(browser_header(guild))
+            .map(|page| match split {
+                Some(_) => page.min_h(px(0.)).w_full(),
+                None => page
+                    .h_full()
+                    .bg(color("--background-base-lower"))
+                    .child(browser_header(guild)),
+            })
             .children(tabs)
             .child(
                 div()
@@ -1413,7 +1440,7 @@ impl Root {
                                 "--input-border-default"
                             }))
                             .rule(crate::ui::motion::Rule::TextField)
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .bg(color("--input-background-default"))
                             .pl(px(5. - border))
                             .pr(px(if browser.query.is_empty() {
@@ -1485,6 +1512,15 @@ impl Root {
                     ),
             )
             .into_any_element();
+        let page = match split {
+            Some(layout) => self.theme_page_panels(
+                layout,
+                browser_header(guild).into_any_element(),
+                page,
+                cx,
+            ),
+            None => page,
+        };
         if self.channel.is_none() {
             return page;
         }

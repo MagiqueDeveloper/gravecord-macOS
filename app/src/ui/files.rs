@@ -141,9 +141,22 @@ impl Root {
             .into_any_element()
     }
 
+    /// A text file drawn without its text is asked for as a picture is: now if nothing asked yet, and after its rest
+    /// if its download failed.
+    pub(super) fn want_text(&self, key: &str, url: &str) {
+        if self.images.retries.is_tracked(key) {
+            let _ = self.images.get(key);
+        } else {
+            self.images.want(key.to_owned(), url.to_owned());
+        }
+    }
+
     fn plaintext_card(&self, attachment: &Attachment, cx: &mut Context<Self>) -> AnyElement {
         let key = text_key(attachment);
-        let text = self.texts.get(&key).cloned().unwrap_or_default();
+        let text = self.texts.get(&key).cloned().unwrap_or_else(|| {
+            self.want_text(&key, &attachment.url);
+            String::new()
+        });
         let shown: Vec<&str> = super::file_text::lines(&text)
             .into_iter()
             .take(COLLAPSED_LINES)
@@ -201,7 +214,7 @@ impl Root {
                     // The Markdown view is not clamped to the collapsed lines (`KQ` only without it).
                     .when(!markdown, |code| code.h(px(height)))
                     .overflow_hidden()
-                    .rounded_t(px(8.))
+                    .rounded_t(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-base-lower"))
@@ -223,7 +236,7 @@ impl Root {
                 div()
                     .h(px(59.))
                     .p(px(12.))
-                    .rounded_b(px(8.))
+                    .rounded_b(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_t_0()
                     .border_color(color("--border-subtle"))
@@ -444,7 +457,7 @@ impl Root {
             .absolute()
             .top(px(-8.))
             .right(px(-8.))
-            .rounded(px(5.))
+            .rounded(px(crate::ui::theme_radius(5.)))
             .overflow_hidden()
             .flex()
             .bg(color("--background-base-low"))
@@ -703,5 +716,121 @@ mod tests {
         assert_eq!(assets[2].0, "text:1");
         message.attachments[0].title = Some("Renamed archive".into());
         assert_eq!(wanted(&message)[0], assets[0]);
+    }
+}
+
+/// The preview of a text file someone sends into the open chat.
+#[cfg(all(test, feature = "capture"))]
+mod preview_tests {
+    use super::super::Root;
+    use super::super::image_retry::{Failure, MAX_RETRIES, now_ms};
+    use crate::net::{Request, RequestQueue, Update, request_channel};
+    use gpui::{Entity, VisualTestContext, px, size};
+    use serde_json::json;
+
+    const KEY: &str = "text:77";
+
+    /// The open DM with a JSON file of the account's own just sent into it, and what was asked for.
+    fn with_file(test: impl FnOnce(&Entity<Root>, &mut RequestQueue, &mut VisualTestContext) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, mut queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                cx.simulate_resize(size(px(1280.), px(720.)));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "me"},
+                            "guilds": [],
+                            "private_channels": [
+                                {"id": "41", "type": 1, "recipients": [{"id": "4", "username": "a"}]}
+                            ]
+                        }),
+                    );
+                    root.ready = true;
+                    root.select_home(Some(41));
+                    root.update(Update::Messages { channel: 41, page: json!([]), started_ms: 0 }, cx);
+                    root.update(
+                        Update::Dispatch {
+                            name: "MESSAGE_CREATE".into(),
+                            data: json!({
+                                "id": "1400000000000000000", "channel_id": "41", "type": 0, "content": "",
+                                "author": {"id": "1", "username": "me"},
+                                "timestamp": "2026-12-22T12:48:00Z",
+                                "attachments": [{
+                                    "id": "77", "filename": "plugins.json", "size": 47_800,
+                                    "content_type": "application/json; charset=utf-8",
+                                    "url": "https://cdn.discordapp.com/attachments/41/77/plugins.json?ex=1&is=2&hm=3",
+                                }],
+                            }),
+                        },
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                test(&root, &mut queue, cx);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn asked(queue: &mut RequestQueue) -> usize {
+        std::iter::from_fn(|| queue.try_recv())
+            .filter(|request| matches!(request, Request::Image { key, .. } if key == KEY))
+            .count()
+    }
+
+    #[test]
+    fn a_sent_text_file_is_asked_for_once_and_kept() {
+        with_file(|root, queue, cx| {
+            assert_eq!(asked(queue), 1);
+            root.update(cx, |root, cx| {
+                let bytes = b"{\n  \"plugins\": {}\n}".to_vec();
+                root.update(Update::Image { key: KEY.into(), bytes }, cx);
+                root.request_images();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(asked(queue), 0);
+            root.read_with(cx, |root, _| {
+                assert!(root.texts[KEY].starts_with("{\n"));
+                let first_line = (77, crate::inline::FILE_PREVIEW_BLOCK_OFFSET);
+                assert!(root.selection.borrow().drawn_bounds(first_line).is_some(), "the card shows it");
+            });
+        });
+    }
+
+    /// A download that gave up rests; the empty card asks again once the network works, with nobody touching the chat.
+    #[test]
+    fn a_text_file_that_failed_to_load_is_asked_for_again() {
+        with_file(|root, queue, cx| {
+            assert_eq!(asked(queue), 1);
+            root.update(cx, |root, cx| {
+                let retries = &mut root.images.retries;
+                for _ in 0..MAX_RETRIES {
+                    retries.failed(KEY, Failure::Transient, now_ms(), 0.);
+                    retries.resend(KEY).unwrap();
+                }
+                let failure = Failure::Transient;
+                root.update(Update::ImageFailed { key: KEY.into(), failure }, cx);
+                assert!(root.image_has_failed(KEY));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(asked(queue), 0, "it rests");
+            root.update(cx, |root, cx| {
+                root.images.retries.online(now_ms() + 1);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(asked(queue), 1);
+        });
     }
 }

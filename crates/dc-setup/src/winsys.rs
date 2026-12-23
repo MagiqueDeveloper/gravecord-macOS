@@ -20,8 +20,10 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::SystemServices::MAXIMUM_WAIT_OBJECTS;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Programs, FileOpenDialog, IFileOpenDialog, IShellItem, IShellLinkW,
@@ -637,9 +639,29 @@ pub fn ask_to_close(exe: &Path, wait: Duration) -> bool {
             posted += post_close_to_known(&alive);
             last_post = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(250));
+        wait_for_exit(&alive, Duration::from_millis(250));
     }
     running_pids(exe).is_empty()
+}
+
+/// Waits until one of `processes` has gone, at most `most`.
+fn wait_for_exit(processes: &[Running], most: Duration) {
+    use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForMultipleObjects};
+    let handles: Vec<OwnedHandle> = processes
+        .iter()
+        .take(MAXIMUM_WAIT_OBJECTS as usize)
+        .filter_map(|process| {
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process.pid) }
+                .ok()
+                .map(OwnedHandle)
+        })
+        .collect();
+    if handles.is_empty() {
+        std::thread::sleep(most);
+        return;
+    }
+    let raw: Vec<_> = handles.iter().map(OwnedHandle::raw).collect();
+    unsafe { WaitForMultipleObjects(&raw, false, most.as_millis() as u32) };
 }
 
 /// The helper that deletes the uninstaller after the process that started it has exited. Paths and the pid come
@@ -681,8 +703,19 @@ pub fn delete_self_later(exe: &Path, dir: &Path) {
         .spawn();
 }
 
-pub fn launch(exe: &Path, dir: &Path) {
-    let _ = std::process::Command::new(exe).current_dir(dir).spawn();
+pub fn launch(exe: &Path, dir: &Path) -> Option<std::process::Child> {
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+    // Without a class Windows would hand down the low one of a setup that was itself started from the background.
+    let child = std::process::Command::new(exe)
+        .current_dir(dir)
+        .creation_flags(NORMAL_PRIORITY_CLASS.0)
+        .spawn()
+        .ok()?;
+    // Setup is in front; without this the new window may open behind the others.
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
+    Some(child)
 }
 
 pub fn open_url(url: &str) {
@@ -859,29 +892,81 @@ pub fn bring_to_front(hwnd: HWND) {
     }
 }
 
-/// Waits briefly until `exe` has a running process (plus a short paint grace), so the updater splash
-/// hands off seamlessly without a blank desktop flash.
-pub fn wait_for_app_start(exe: &Path, max_wait: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < max_wait {
-        if !running_pids(exe).is_empty() {
-            let remaining = max_wait.saturating_sub(start.elapsed());
-            std::thread::sleep(remaining.min(Duration::from_millis(450)));
-            return;
+/// Tells when the app started after an update has its first window on screen (`dc_release::app_drawn_event_name`).
+pub struct AppDrawn(OwnedHandle);
+
+impl AppDrawn {
+    /// Call before the app is started: it only signals an event that exists.
+    pub fn listen(install_dir: &Path) -> Option<Self> {
+        let canonical = crate::paths::canonical_lenient(install_dir);
+        Self::listen_named(&dc_release::app_drawn_event_name(&canonical))
+    }
+
+    fn listen_named(name: &str) -> Option<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        let name = windows::core::HSTRING::from(name);
+        let event = unsafe { CreateEventW(None, true, false, &name) }.ok()?;
+        Some(Self(OwnedHandle(event)))
+    }
+
+    /// Waits until the app has drawn or has quit again, at most `most`. An older version, installed by a change of
+    /// channel, never tells: there its window has to have been open for a second.
+    pub fn wait(&self, app: &std::process::Child, most: Duration) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::WaitForMultipleObjects;
+        const OLDER_VERSION: Duration = Duration::from_secs(1);
+        let handles = [self.0.raw(), HANDLE(app.as_raw_handle())];
+        let started = Instant::now();
+        let mut seen: Option<Instant> = None;
+        while started.elapsed() < most {
+            if unsafe { WaitForMultipleObjects(&handles, false, 100) } != WAIT_TIMEOUT {
+                return;
+            }
+            if seen.is_none() && has_app_window(app.id()) {
+                seen = Some(Instant::now());
+            }
+            if seen.is_some_and(|seen| seen.elapsed() >= OLDER_VERSION) {
+                return;
+            }
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-struct OwnedEvent(windows::Win32::Foundation::HANDLE);
-unsafe impl Send for OwnedEvent {}
-unsafe impl Sync for OwnedEvent {}
-impl OwnedEvent {
+/// Whether process `pid` shows one of the app's windows.
+fn has_app_window(pid: u32) -> bool {
+    struct Scan {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn look(window: HWND, param: LPARAM) -> windows::core::BOOL {
+        let scan = unsafe { &mut *(param.0 as *mut Scan) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        if pid == scan.pid && unsafe { IsWindowVisible(window).as_bool() } {
+            let mut name = [0u16; 64];
+            let length = unsafe { GetClassNameW(window, &mut name) } as usize;
+            scan.found |= String::from_utf16_lossy(&name[..length.min(name.len())])
+                .eq_ignore_ascii_case(GPUI_APP_WINDOW_CLASS);
+        }
+        TRUE
+    }
+    let mut scan = Scan { pid, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(look), LPARAM(&raw mut scan as isize));
+    }
+    scan.found
+}
+
+struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+impl OwnedHandle {
     fn raw(&self) -> windows::Win32::Foundation::HANDLE {
         self.0
     }
 }
-impl Drop for OwnedEvent {
+impl Drop for OwnedHandle {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(self.0);
@@ -892,8 +977,8 @@ impl Drop for OwnedEvent {
 /// Single-installer kernel claim for one install directory. Releasing or killing the process frees the
 /// named event immediately in the Windows kernel so an End-Tasked update never leaves a stale lockfile.
 pub struct SetupLock {
-    stop: std::sync::Arc<OwnedEvent>,
-    _active: OwnedEvent,
+    stop: std::sync::Arc<OwnedHandle>,
+    _active: OwnedHandle,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -920,9 +1005,9 @@ impl SetupLock {
 
         let active_h = unsafe { CreateEventW(None, true, false, &HSTRING::from(active_name)) }.ok()?;
         let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        let active = OwnedEvent(active_h);
+        let active = OwnedHandle(active_h);
         let show_h = unsafe { CreateEventW(None, false, false, &HSTRING::from(show_name)) }.ok()?;
-        let show = OwnedEvent(show_h);
+        let show = OwnedHandle(show_h);
         if existed {
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -931,7 +1016,7 @@ impl SetupLock {
             return None;
         }
         let stop_h = unsafe { CreateEventW(None, true, false, None) }.ok()?;
-        let stop = std::sync::Arc::new(OwnedEvent(stop_h));
+        let stop = std::sync::Arc::new(OwnedHandle(stop_h));
         let cancel = stop.clone();
         let worker = std::thread::Builder::new()
             .name("setup-wake".into())
@@ -993,6 +1078,37 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         drop(first);
         assert!(SetupLock::try_claim_named(&active, &show, || {}).is_some());
+    }
+
+    #[test]
+    fn the_wait_for_the_app_ends_when_it_has_drawn_or_quit() {
+        use windows::Win32::System::Threading::SetEvent;
+        let name = |tag: &str| format!("Local\\gravecord-test-drawn-{}-{tag}", std::process::id());
+        let child = |seconds: u32| {
+            std::process::Command::new("ping")
+                .args(["-n", &(seconds + 1).to_string(), "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        let most = Duration::from_secs(20);
+        let mut long = child(30);
+        let drawn = AppDrawn::listen_named(&name("drawn")).unwrap();
+        let started = Instant::now();
+        unsafe { SetEvent(drawn.0.raw()) }.unwrap();
+        drawn.wait(&long, most);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Neither happens: the limit.
+        let silent = AppDrawn::listen_named(&name("silent")).unwrap();
+        let started = Instant::now();
+        silent.wait(&long, Duration::from_millis(300));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        long.kill().unwrap();
+        long.wait().unwrap();
+        let started = Instant::now();
+        silent.wait(&long, most);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1061,6 +1177,27 @@ mod tests {
         }
         std::fs::remove_file(link).unwrap();
         std::fs::remove_dir(scratch).unwrap();
+    }
+
+    #[test]
+    fn the_app_starts_at_normal_priority_from_a_low_priority_setup() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+            SetPriorityClass,
+        };
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let me = unsafe { GetCurrentProcess() };
+        let before = PROCESS_CREATION_FLAGS(unsafe { GetPriorityClass(me) });
+        unsafe { SetPriorityClass(me, IDLE_PRIORITY_CLASS) }.unwrap();
+        let child = launch(&system.join("whoami.exe"), &system);
+        unsafe { SetPriorityClass(me, before) }.unwrap();
+        let mut child = child.unwrap();
+        let class = unsafe { GetPriorityClass(HANDLE(child.as_raw_handle())) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(class, NORMAL_PRIORITY_CLASS.0);
     }
 
     #[test]

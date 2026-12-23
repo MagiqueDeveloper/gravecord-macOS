@@ -1032,21 +1032,7 @@ impl Root {
                             )
                             .child(
                                 div().pl(px(12.)).flex_1().min_w(px(0.)).child(
-                                    crate::inline::inline(
-                                        super::first_spans(text)
-                                            .iter()
-                                            .map(|span| {
-                                                self.piece(
-                                                    span,
-                                                    super::hsla("--text-default"),
-                                                    16.,
-                                                    400.,
-                                                    16.,
-                                                )
-                                            })
-                                            .collect(),
-                                        px(20.),
-                                    ),
+                                    self.rule_text(guild, at, text, (16., 400., 16.), px(20.), cx),
                                 ),
                             )
                     });

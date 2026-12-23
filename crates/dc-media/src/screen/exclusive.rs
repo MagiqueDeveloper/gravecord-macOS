@@ -1,0 +1,1057 @@
+//! Capture of a shared window that owns its whole monitor in exclusive fullscreen mode.
+//!
+//! Such a window presents straight to the display, so Windows Graphics Capture, `PrintWindow` and `BitBlt` only see
+//! black. The official client stops graphics capture when `SHQueryUserNotificationState` reports
+//! `QUNS_RUNNING_D3D_FULL_SCREEN` and duplicates the monitor for the window instead (`wumpus::sources::dxgi::window` in
+//! `discord_voice.node`). A duplicated monitor shows whatever is on it, so the pictures are only used while
+//! [`check`] holds: the window is in the foreground, covers the monitor, owns it exclusively and has nothing above it.
+//! Each picture is checked again after it was taken, and the first failed check ends the duplication.
+#![allow(unsafe_code)]
+
+use super::SourceId;
+use super::black_frame::{FrameClass, SAMPLE_INTERVAL};
+use super::duplication::Method;
+use super::gdi::{self, ScreenRect, WindowIdentity};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use windows::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
+    System::Performance::QueryPerformanceCounter,
+    UI::{
+        Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
+        WindowsAndMessaging::{
+            GW_HWNDNEXT, GWL_EXSTYLE, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW,
+            IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+        },
+    },
+};
+
+/// Reason string for switching to the duplicated monitor.
+pub(crate) const ENTER_REASON: &str = "exclusive_fullscreen_black";
+
+/// How often a window share looks for exclusive fullscreen.
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the window must own its monitor without a break before the monitor is duplicated. Covers the mode switch
+/// and any desktop picture still on its way to the display.
+const SETTLE: Duration = Duration::from_millis(500);
+/// Black samples in a row, taken while the window owns its monitor, that show the current method cannot see it.
+const BLACK_SAMPLES: u32 = 2;
+/// How long a new duplication may stay without a picture presented after it started.
+const FIRST_PICTURE: Duration = Duration::from_secs(2);
+/// A duplication that ends sooner than this counts as failed and delays the next one.
+const SHORT_RUN: Duration = Duration::from_secs(2);
+const RETRY_MIN: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Windows looked at above the shared one before giving up on the Z-order.
+const MAX_ABOVE: usize = 4096;
+
+/// What sits above the shared window on its monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Above {
+    Clear,
+    Covered,
+    /// Only by windows the mouse passes through, such as performance overlays. They are drawn over the game too.
+    ClickThrough,
+    /// The Z-order changed while it was read, or a window's position could not be read.
+    Unknown,
+}
+
+/// The shared window as Windows describes it right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowState {
+    pub same_window: bool,
+    pub visible: bool,
+    pub minimized: bool,
+    pub cloaked: bool,
+    pub capture_allowed: bool,
+    pub see_through: bool,
+    pub foreground: bool,
+    pub rect: Option<ScreenRect>,
+    /// The `HMONITOR` the window is on and its rectangle.
+    pub monitor: Option<(usize, ScreenRect)>,
+    pub exclusive: bool,
+    pub above: Above,
+}
+
+/// Why the monitor must not be shown for the shared window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Blocked {
+    Gone,
+    Hidden,
+    Minimized,
+    NotForeground,
+    NotCovering,
+    CaptureNotAllowed,
+    SeeThrough,
+    NotExclusive,
+    Covered,
+    ClickThroughAbove,
+    UnknownAbove,
+}
+
+impl Blocked {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Gone => "window_gone",
+            Self::Hidden => "window_hidden",
+            Self::Minimized => "window_minimized",
+            Self::NotForeground => "not_foreground",
+            Self::NotCovering => "not_covering_monitor",
+            Self::CaptureNotAllowed => "capture_not_allowed",
+            Self::SeeThrough => "window_see_through",
+            Self::NotExclusive => "not_exclusive",
+            Self::Covered => "covered",
+            Self::ClickThroughAbove => "covered_by_click_through_window",
+            Self::UnknownAbove => "windows_above_unknown",
+        }
+    }
+
+    /// Whether the window was a foreground window over its whole monitor, so the reason is worth a line in the log.
+    fn fullscreen(self) -> bool {
+        matches!(
+            self,
+            Self::CaptureNotAllowed
+                | Self::SeeThrough
+                | Self::NotExclusive
+                | Self::Covered
+                | Self::ClickThroughAbove
+                | Self::UnknownAbove
+        )
+    }
+}
+
+/// The monitor a shared window currently owns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Owned {
+    pub monitor: usize,
+    pub rect: ScreenRect,
+}
+
+pub(crate) type Gate = Result<Owned, Blocked>;
+
+/// Whether every pixel of the monitor belongs to the shared window. Anything unknown counts as no.
+pub(crate) fn check(state: &WindowState) -> Gate {
+    if !state.same_window {
+        return Err(Blocked::Gone);
+    }
+    if !state.visible || state.cloaked {
+        return Err(Blocked::Hidden);
+    }
+    if state.minimized {
+        return Err(Blocked::Minimized);
+    }
+    if !state.foreground {
+        return Err(Blocked::NotForeground);
+    }
+    let (Some(rect), Some((monitor, screen))) = (state.rect, state.monitor) else {
+        return Err(Blocked::NotCovering);
+    };
+    if screen.is_empty()
+        || rect.left > screen.left
+        || rect.top > screen.top
+        || rect.right < screen.right
+        || rect.bottom < screen.bottom
+    {
+        return Err(Blocked::NotCovering);
+    }
+    if !state.capture_allowed {
+        return Err(Blocked::CaptureNotAllowed);
+    }
+    if state.see_through {
+        return Err(Blocked::SeeThrough);
+    }
+    if !state.exclusive {
+        return Err(Blocked::NotExclusive);
+    }
+    match state.above {
+        Above::Clear => Ok(Owned {
+            monitor,
+            rect: screen,
+        }),
+        Above::Covered => Err(Blocked::Covered),
+        Above::ClickThrough => Err(Blocked::ClickThroughAbove),
+        Above::Unknown => Err(Blocked::UnknownAbove),
+    }
+}
+
+/// Reads the window's state and [`check`]s it.
+pub(crate) fn window_gate(handle: u64, identity: WindowIdentity) -> Gate {
+    #[cfg(test)]
+    if let Some(gate) = simulated_gate(handle) {
+        return gate;
+    }
+    check(&read_window(handle, identity))
+}
+
+fn read_window(handle: u64, identity: WindowIdentity) -> WindowState {
+    let hwnd = HWND(handle as usize as _);
+    // SAFETY: read-only queries on a handle that may have closed; a dead handle answers with failure values.
+    let (visible, minimized, foreground, style, monitor) = unsafe {
+        (
+            IsWindowVisible(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+            GetForegroundWindow() == hwnd,
+            GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL),
+        )
+    };
+    let monitor = gdi::monitor_rect(monitor).map(|rect| (monitor.0 as usize, rect));
+    // The remaining questions cost more and only matter for the foreground window.
+    let (exclusive, above) = match monitor {
+        Some((_, screen)) if foreground => (exclusive_fullscreen(), above(hwnd, screen)),
+        _ => (false, Above::Unknown),
+    };
+    WindowState {
+        same_window: gdi::window_matches_identity(gdi::window_identity(hwnd), identity),
+        visible,
+        minimized,
+        cloaked: gdi::is_window_cloaked(hwnd),
+        capture_allowed: gdi::window_display_affinity_allowed(hwnd),
+        see_through: style & (WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0) != 0,
+        foreground,
+        rect: gdi::window_extended_rect(hwnd),
+        monitor,
+        exclusive,
+        above,
+    }
+}
+
+fn exclusive_fullscreen() -> bool {
+    // SAFETY: plain query without arguments.
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Looks from the top of the Z-order down to `target` for visible windows on `screen`. Walking the order itself also
+/// passes the shell's own windows (notifications, volume), and only counts once `target` was reached.
+fn above(target: HWND, screen: ScreenRect) -> Above {
+    let mut found = Above::Clear;
+    // SAFETY: read-only Z-order and window queries; a handle that closed meanwhile ends the walk before `target`.
+    unsafe {
+        let mut next = GetTopWindow(None);
+        for _ in 0..MAX_ABOVE {
+            let Ok(hwnd) = next else {
+                return Above::Unknown;
+            };
+            if hwnd == target {
+                return found;
+            }
+            if IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && !gdi::is_window_cloaked(hwnd)
+            {
+                let Some(rect) = gdi::window_extended_rect(hwnd) else {
+                    return Above::Unknown;
+                };
+                if rect.intersects(screen) {
+                    if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 == 0 {
+                        return Above::Covered;
+                    }
+                    found = Above::ClickThrough;
+                }
+            }
+            next = GetWindow(hwnd, GW_HWNDNEXT);
+        }
+    }
+    Above::Unknown
+}
+
+/// The performance counter `DXGI_OUTDUPL_FRAME_INFO::LastPresentTime` is measured with.
+pub(crate) fn present_clock() -> i64 {
+    let mut now = 0;
+    // SAFETY: the out-pointer refers to an initialized local.
+    if unsafe { QueryPerformanceCounter(&raw mut now) }.is_ok() {
+        now
+    } else {
+        i64::MAX
+    }
+}
+
+/// One wait for a picture of the monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    Nothing,
+    /// A picture last presented at `presented` ([`present_clock`]; 0 when only the pointer moved), held until the next
+    /// wait.
+    Picture {
+        presented: i64,
+        size: (u32, u32),
+    },
+    Lost,
+}
+
+/// The duplicated monitor [`run`] reads.
+pub(crate) trait Desk {
+    /// Waits a few milliseconds at most.
+    fn next(&mut self) -> Next;
+    /// Hands the held picture to the share.
+    fn deliver(&mut self);
+}
+
+/// Why a duplication ended by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    Blocked(Blocked),
+    /// The window moved to another monitor, or the monitor changed its mode.
+    MonitorChanged,
+    /// Windows took the duplication back, as it does on a mode switch or a change of the fullscreen application.
+    Lost,
+    NoPicture,
+}
+
+impl Why {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Blocked(blocked) => blocked.label(),
+            Self::MonitorChanged => "monitor_changed",
+            Self::Lost => "duplication_lost",
+            Self::NoPicture => "no_picture",
+        }
+    }
+}
+
+/// Delivers pictures of the monitor `owned` until `stop` is set (`None`) or the window stops owning it.
+///
+/// A picture is only delivered between two passed checks, was presented after `started`, and has the size of the
+/// monitor. Nothing is delivered after the first check that fails.
+pub(crate) fn run(
+    desk: &mut impl Desk,
+    owned: Owned,
+    started: i64,
+    mut gate: impl FnMut() -> Gate,
+    want: &(dyn Fn() -> bool + Send + Sync),
+    stop: &AtomicBool,
+) -> Option<Why> {
+    let begun = Instant::now();
+    let mut pictures = 0u64;
+    let mut delivered = 0u64;
+    let mut early = 0u64;
+    let why = loop {
+        if stop.load(Ordering::Acquire) {
+            break None;
+        }
+        let next = desk.next();
+        // The picture no longer changes, so this check covers everything it can show.
+        match gate() {
+            Ok(now) if now == owned => {}
+            Ok(_) => break Some(Why::MonitorChanged),
+            Err(blocked) => break Some(Why::Blocked(blocked)),
+        }
+        match next {
+            Next::Lost => break Some(Why::Lost),
+            Next::Picture { size, .. } if size != (owned.rect.width(), owned.rect.height()) => {
+                break Some(Why::MonitorChanged);
+            }
+            Next::Picture { presented, .. } if presented > started => {
+                pictures += 1;
+                if want() {
+                    desk.deliver();
+                    delivered += 1;
+                }
+            }
+            Next::Picture { .. } => early += 1,
+            Next::Nothing => {}
+        }
+        if pictures == 0 && begun.elapsed() >= FIRST_PICTURE {
+            break Some(Why::NoPicture);
+        }
+    };
+    tracing::info!(
+        reason = why.map_or("stopped", Why::label),
+        ran_ms = begun.elapsed().as_millis() as u64,
+        pictures,
+        delivered,
+        skipped_old = early,
+        "stopped duplicating the monitor of the fullscreen window"
+    );
+    why
+}
+
+/// A change of capture method asked for by [`ExclusiveWatch::poll`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Switch {
+    pub to: Method,
+    /// Whether Windows Graphics Capture may run after the switch.
+    pub graphics_capture: bool,
+    pub reason: &'static str,
+}
+
+/// Decides when a window share moves to the duplicated monitor and back.
+#[derive(Debug)]
+pub(crate) struct ExclusiveWatch {
+    enabled: bool,
+    last_check: Option<Instant>,
+    last_label: &'static str,
+    owned_since: Option<Instant>,
+    last_sample: Option<Instant>,
+    black: u32,
+    /// The method in use before could not see this window in exclusive fullscreen, so it is not asked again.
+    confirmed: bool,
+    /// The method to go back to.
+    before: Method,
+    entered: Option<Instant>,
+    retry: Duration,
+    retry_at: Option<Instant>,
+}
+
+impl ExclusiveWatch {
+    pub(crate) fn new(source: SourceId) -> Self {
+        Self {
+            enabled: matches!(source, SourceId::Window(_)),
+            last_check: None,
+            last_label: "",
+            owned_since: None,
+            last_sample: None,
+            black: 0,
+            confirmed: false,
+            before: Method::GraphicsCapture,
+            entered: None,
+            retry: RETRY_MIN,
+            retry_at: None,
+        }
+    }
+
+    /// Whether the window has owned its monitor for [`SETTLE`], as of the last look.
+    pub(crate) fn settled(&self, now: Instant) -> bool {
+        self.owned_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= SETTLE)
+    }
+
+    /// Whether a picture of the current method should be sampled at `now` to see if it is black.
+    pub(crate) fn should_sample(&self, now: Instant) -> bool {
+        !self.confirmed
+            && self.settled(now)
+            && self
+                .last_sample
+                .is_none_or(|at| now.saturating_duration_since(at) >= SAMPLE_INTERVAL)
+    }
+
+    pub(crate) fn mark_sample_started(&mut self, now: Instant) {
+        if self.settled(now) {
+            self.last_sample = Some(now);
+        }
+    }
+
+    pub(crate) fn record_sample(&mut self, class: FrameClass) {
+        if self.last_sample.is_none() {
+            return;
+        }
+        self.black = match class {
+            FrameClass::Real => 0,
+            FrameClass::Black | FrameClass::BlackWithCursor => self.black.saturating_add(1),
+        };
+    }
+
+    /// Looks at the share at `now`. `gate` reads the window, and `ended` says why the running duplication ended.
+    pub(crate) fn poll(
+        &mut self,
+        now: Instant,
+        method: Method,
+        gate: impl FnOnce() -> Gate,
+        ended: Option<Why>,
+    ) -> Option<Switch> {
+        if !self.enabled {
+            return None;
+        }
+        if method == Method::ExclusiveWindow {
+            let why = ended?;
+            let ran = self
+                .entered
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            self.left(now, ran < SHORT_RUN || why == Why::NoPicture);
+            return Some(Switch {
+                to: self.before,
+                graphics_capture: self.before == Method::GraphicsCapture,
+                reason: why.label(),
+            });
+        }
+        if self
+            .last_check
+            .is_some_and(|at| now.saturating_duration_since(at) < CHECK_INTERVAL)
+        {
+            return None;
+        }
+        self.last_check = Some(now);
+        let gate = gate();
+        self.log(gate);
+        if gate.is_err() {
+            self.owned_since = None;
+            self.last_sample = None;
+            self.black = 0;
+            return None;
+        }
+        self.owned_since.get_or_insert(now);
+        if !self.settled(now)
+            || self.retry_at.is_some_and(|at| now < at)
+            || !(self.confirmed || self.black >= BLACK_SAMPLES)
+        {
+            return None;
+        }
+        self.confirmed = true;
+        self.before = method;
+        self.entered = Some(now);
+        Some(Switch {
+            to: Method::ExclusiveWindow,
+            graphics_capture: method == Method::GraphicsCapture,
+            reason: ENTER_REASON,
+        })
+    }
+
+    /// Tells the watch which method runs after a [`Switch`] to `asked`.
+    pub(crate) fn switched(&mut self, now: Instant, asked: Method, method: Method) {
+        if asked == Method::ExclusiveWindow && method != asked {
+            self.left(now, true);
+        }
+    }
+
+    fn left(&mut self, now: Instant, failed: bool) {
+        self.owned_since = None;
+        self.last_sample = None;
+        self.black = 0;
+        self.last_check = None;
+        self.last_label = "";
+        if failed {
+            self.retry_at = Some(now + self.retry);
+            self.retry = (self.retry * 2).min(RETRY_MAX);
+        } else {
+            self.retry_at = None;
+            self.retry = RETRY_MIN;
+        }
+    }
+
+    fn log(&mut self, gate: Gate) {
+        let label = gate.map_or_else(Blocked::label, |_| "owned");
+        if label == self.last_label {
+            return;
+        }
+        let before = std::mem::replace(&mut self.last_label, label);
+        match gate {
+            Ok(owned) => tracing::info!(
+                width = owned.rect.width(),
+                height = owned.rect.height(),
+                "the shared window owns its monitor in exclusive fullscreen"
+            ),
+            Err(blocked) if blocked.fullscreen() || before == "owned" => tracing::info!(
+                reason = label,
+                "the monitor of the shared window is not used"
+            ),
+            Err(_) => tracing::debug!(
+                reason = label,
+                "the monitor of the shared window is not used"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+fn simulated() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Gate>> {
+    static SIMULATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Gate>>> =
+        std::sync::OnceLock::new();
+    SIMULATED.get_or_init(Default::default)
+}
+
+/// Answers [`window_gate`] for a test window, which never owns a real monitor.
+#[cfg(test)]
+pub(crate) fn simulate_gate(handle: u64, gate: Gate) {
+    simulated()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, gate);
+}
+
+#[cfg(test)]
+pub(crate) fn simulated_gate(handle: u64) -> Option<Gate> {
+    simulated()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    const FULL_HD: ScreenRect = ScreenRect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    const QHD: ScreenRect = ScreenRect {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1440,
+    };
+    const OWNED: Owned = Owned {
+        monitor: 7,
+        rect: FULL_HD,
+    };
+
+    fn game() -> WindowState {
+        WindowState {
+            same_window: true,
+            visible: true,
+            minimized: false,
+            cloaked: false,
+            capture_allowed: true,
+            see_through: false,
+            foreground: true,
+            rect: Some(FULL_HD),
+            monitor: Some((7, FULL_HD)),
+            exclusive: true,
+            above: Above::Clear,
+        }
+    }
+
+    #[test]
+    fn only_an_exclusive_foreground_window_over_its_whole_monitor_is_shown() {
+        assert_eq!(check(&game()), Ok(OWNED));
+        let one_by_one = ScreenRect {
+            right: 1,
+            bottom: 1,
+            ..FULL_HD
+        };
+        let blocked = [
+            (
+                WindowState {
+                    same_window: false,
+                    ..game()
+                },
+                Blocked::Gone,
+            ),
+            (
+                WindowState {
+                    visible: false,
+                    ..game()
+                },
+                Blocked::Hidden,
+            ),
+            (
+                WindowState {
+                    cloaked: true,
+                    ..game()
+                },
+                Blocked::Hidden,
+            ),
+            (
+                WindowState {
+                    minimized: true,
+                    ..game()
+                },
+                Blocked::Minimized,
+            ),
+            (
+                WindowState {
+                    foreground: false,
+                    ..game()
+                },
+                Blocked::NotForeground,
+            ),
+            (
+                WindowState {
+                    rect: Some(one_by_one),
+                    ..game()
+                },
+                Blocked::NotCovering,
+            ),
+            (
+                WindowState {
+                    rect: None,
+                    ..game()
+                },
+                Blocked::NotCovering,
+            ),
+            (
+                WindowState {
+                    monitor: None,
+                    ..game()
+                },
+                Blocked::NotCovering,
+            ),
+            // The desktop is back at its own mode while the window still has the size of the game's mode.
+            (
+                WindowState {
+                    monitor: Some((7, QHD)),
+                    ..game()
+                },
+                Blocked::NotCovering,
+            ),
+            (
+                WindowState {
+                    capture_allowed: false,
+                    ..game()
+                },
+                Blocked::CaptureNotAllowed,
+            ),
+            (
+                WindowState {
+                    see_through: true,
+                    ..game()
+                },
+                Blocked::SeeThrough,
+            ),
+            (
+                WindowState {
+                    exclusive: false,
+                    ..game()
+                },
+                Blocked::NotExclusive,
+            ),
+            (
+                WindowState {
+                    above: Above::Covered,
+                    ..game()
+                },
+                Blocked::Covered,
+            ),
+            (
+                WindowState {
+                    above: Above::ClickThrough,
+                    ..game()
+                },
+                Blocked::ClickThroughAbove,
+            ),
+            (
+                WindowState {
+                    above: Above::Unknown,
+                    ..game()
+                },
+                Blocked::UnknownAbove,
+            ),
+        ];
+        for (state, reason) in blocked {
+            assert_eq!(check(&state), Err(reason), "{state:?}");
+        }
+        // One missing pixel column shows the desktop behind it.
+        let narrow = ScreenRect {
+            right: 1919,
+            ..FULL_HD
+        };
+        assert_eq!(
+            check(&WindowState {
+                rect: Some(narrow),
+                ..game()
+            }),
+            Err(Blocked::NotCovering)
+        );
+    }
+
+    #[test]
+    fn windows_above_the_shared_one_are_found_in_the_z_order() {
+        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WS_EX_NOACTIVATE};
+        let _lock = gdi::gdi_test_lock();
+        gdi::tests::on_hidden_desktop(|| {
+            let window = |x, ex_style: WINDOW_EX_STYLE| gdi::tests::TestWindowSpec {
+                x,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (0, 90, 0),
+                ex_style,
+            };
+            // Later windows are created on top of earlier ones.
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![
+                window(40, WS_EX_NOACTIVATE),
+                window(60, WS_EX_NOACTIVATE | WS_EX_TRANSPARENT),
+                window(400, WS_EX_NOACTIVATE),
+                window(420, WS_EX_NOACTIVATE),
+            ]);
+            let area = |x| ScreenRect {
+                left: x,
+                top: 40,
+                right: x + 160,
+                bottom: 160,
+            };
+            assert_eq!(above(host.hwnds[3], area(420)), Above::Clear);
+            assert_eq!(above(host.hwnds[2], area(400)), Above::Covered);
+            assert_eq!(above(host.hwnds[1], area(60)), Above::Clear);
+            assert_eq!(above(host.hwnds[0], area(40)), Above::ClickThrough);
+            assert_eq!(
+                above(HWND(std::ptr::null_mut()), area(5_000)),
+                Above::Unknown
+            );
+
+            // The real reading of a window nobody sees never allows its monitor.
+            let identity = gdi::window_identity(host.hwnds[3]).expect("identity");
+            assert!(window_gate(host.hwnds[3].0 as usize as u64, identity).is_err());
+        });
+    }
+
+    struct FakeDesk {
+        next: VecDeque<Next>,
+        held: Next,
+        shown: Vec<i64>,
+    }
+
+    impl FakeDesk {
+        fn new(next: impl IntoIterator<Item = Next>) -> Self {
+            Self {
+                next: next.into_iter().collect(),
+                held: Next::Nothing,
+                shown: Vec::new(),
+            }
+        }
+    }
+
+    impl Desk for FakeDesk {
+        fn next(&mut self) -> Next {
+            self.held = self.next.pop_front().unwrap_or(Next::Lost);
+            self.held
+        }
+
+        fn deliver(&mut self) {
+            if let Next::Picture { presented, .. } = self.held {
+                self.shown.push(presented);
+            }
+        }
+    }
+
+    fn picture(presented: i64) -> Next {
+        Next::Picture {
+            presented,
+            size: (1920, 1080),
+        }
+    }
+
+    /// Runs over `next`, answering each check with `gates` in turn and then with the last of them.
+    fn run_with(next: &[Next], gates: &[Gate]) -> (Option<Why>, Vec<i64>) {
+        let mut desk = FakeDesk::new(next.iter().copied());
+        let asked = Cell::new(0);
+        let why = run(
+            &mut desk,
+            OWNED,
+            100,
+            || {
+                let i = asked.replace(asked.get() + 1);
+                gates[i.min(gates.len() - 1)]
+            },
+            &|| true,
+            &AtomicBool::new(false),
+        );
+        (why, desk.shown)
+    }
+
+    #[test]
+    fn a_picture_taken_before_a_failed_check_is_dropped_and_nothing_follows() {
+        for blocked in [
+            Blocked::NotForeground,
+            Blocked::Covered,
+            Blocked::NotCovering,
+            Blocked::Minimized,
+        ] {
+            let (why, shown) = run_with(
+                &[picture(101), picture(102), picture(103), picture(104)],
+                &[Ok(OWNED), Ok(OWNED), Err(blocked), Ok(OWNED)],
+            );
+            assert_eq!(why, Some(Why::Blocked(blocked)));
+            assert_eq!(shown, vec![101, 102]);
+        }
+    }
+
+    #[test]
+    fn a_window_that_comes_to_the_front_during_the_wait_is_not_shown() {
+        struct Covered<'a>(FakeDesk, &'a Cell<Gate>);
+        impl Desk for Covered<'_> {
+            fn next(&mut self) -> Next {
+                let next = self.0.next();
+                if next == picture(103) {
+                    self.1.set(Err(Blocked::Covered));
+                }
+                next
+            }
+
+            fn deliver(&mut self) {
+                self.0.deliver();
+            }
+        }
+        let gate = Cell::new(Ok(OWNED));
+        let mut desk = Covered(FakeDesk::new((101..110).map(picture)), &gate);
+        let stop = AtomicBool::new(false);
+        let why = run(&mut desk, OWNED, 100, || gate.get(), &|| true, &stop);
+        assert_eq!(why, Some(Why::Blocked(Blocked::Covered)));
+        assert_eq!(desk.0.shown, vec![101, 102]);
+    }
+
+    #[test]
+    fn pictures_from_before_the_window_owned_the_monitor_are_never_shown() {
+        let (why, shown) = run_with(
+            &[picture(0), picture(99), picture(100), picture(101)],
+            &[Ok(OWNED)],
+        );
+        assert_eq!(why, Some(Why::Lost));
+        assert_eq!(shown, vec![101]);
+    }
+
+    #[test]
+    fn a_mode_switch_ends_the_duplication() {
+        let desktop = Next::Picture {
+            presented: 102,
+            size: (2560, 1440),
+        };
+        let (why, shown) = run_with(&[picture(101), desktop, picture(103)], &[Ok(OWNED)]);
+        assert_eq!((why, shown), (Some(Why::MonitorChanged), vec![101]));
+
+        let bigger = Owned { rect: QHD, ..OWNED };
+        let (why, shown) = run_with(&[picture(101), picture(102)], &[Ok(OWNED), Ok(bigger)]);
+        assert_eq!((why, shown), (Some(Why::MonitorChanged), vec![101]));
+
+        let (why, shown) = run_with(&[picture(101), Next::Lost, picture(103)], &[Ok(OWNED)]);
+        assert_eq!((why, shown), (Some(Why::Lost), vec![101]));
+    }
+
+    #[test]
+    fn a_stopped_share_and_an_unwanted_picture_show_nothing() {
+        let mut desk = FakeDesk::new([picture(101)]);
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            run(&mut desk, OWNED, 100, || Ok(OWNED), &|| true, &stop),
+            None
+        );
+        assert!(desk.shown.is_empty());
+
+        let mut desk = FakeDesk::new([picture(101)]);
+        let stop = AtomicBool::new(false);
+        let why = run(&mut desk, OWNED, 100, || Ok(OWNED), &|| false, &stop);
+        assert_eq!(why, Some(Why::Lost));
+        assert!(desk.shown.is_empty());
+    }
+
+    /// Drives an [`ExclusiveWatch`] with worker-like steps of 50 ms.
+    struct Driver {
+        watch: ExclusiveWatch,
+        now: Instant,
+        method: Method,
+        log: RefCell<Vec<Switch>>,
+    }
+
+    impl Driver {
+        fn new() -> Self {
+            Self {
+                watch: ExclusiveWatch::new(SourceId::Window(1)),
+                now: Instant::now(),
+                method: Method::GraphicsCapture,
+                log: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn step(&mut self, gate: Gate, class: FrameClass, ended: Option<Why>) {
+            self.now += Duration::from_millis(50);
+            if self.watch.should_sample(self.now) {
+                self.watch.mark_sample_started(self.now);
+                self.watch.record_sample(class);
+            }
+            if let Some(switch) = self.watch.poll(self.now, self.method, || gate, ended) {
+                self.method = switch.to;
+                self.watch.switched(self.now, switch.to, switch.to);
+                self.log.borrow_mut().push(switch);
+            }
+        }
+
+        fn steps(&mut self, millis: u64, gate: Gate, class: FrameClass) {
+            for _ in 0..millis / 50 {
+                self.step(gate, class, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_black_exclusive_game_switches_and_returns_when_it_loses_the_monitor() {
+        let mut share = Driver::new();
+        // Black pictures of a window that does not own the monitor never lead to the monitor.
+        share.steps(20_000, Err(Blocked::NotForeground), FrameClass::Black);
+        share.steps(20_000, Err(Blocked::Covered), FrameClass::Black);
+        assert_eq!(share.method, Method::GraphicsCapture);
+
+        share.steps(450, Ok(OWNED), FrameClass::BlackWithCursor);
+        assert_eq!(share.method, Method::GraphicsCapture, "not settled yet");
+        share.steps(2_000, Ok(OWNED), FrameClass::BlackWithCursor);
+        assert_eq!(share.method, Method::ExclusiveWindow);
+
+        // Alt-Tab: back to the method used before.
+        share.steps(5_000, Ok(OWNED), FrameClass::Real);
+        let lost = Why::Blocked(Blocked::NotForeground);
+        share.step(Err(Blocked::NotForeground), FrameClass::Black, Some(lost));
+        assert_eq!(share.method, Method::GraphicsCapture);
+        assert_eq!(share.log.borrow().last().unwrap().reason, "not_foreground");
+        share.steps(5_000, Err(Blocked::Minimized), FrameClass::Black);
+        assert_eq!(share.method, Method::GraphicsCapture);
+
+        // Back in the game: known to be black, so only the settle time passes.
+        share.steps(700, Ok(OWNED), FrameClass::Black);
+        assert_eq!(share.method, Method::ExclusiveWindow);
+    }
+
+    #[test]
+    fn a_fullscreen_window_with_real_pictures_keeps_its_method() {
+        let mut share = Driver::new();
+        share.steps(60_000, Ok(OWNED), FrameClass::Real);
+        assert!(share.log.borrow().is_empty());
+        let mut display = ExclusiveWatch::new(SourceId::Display(1));
+        let now = Instant::now();
+        assert_eq!(
+            display.poll(now, Method::GraphicsCapture, || Ok(OWNED), None),
+            None
+        );
+    }
+
+    #[test]
+    fn the_monitor_is_never_a_fallback_for_another_method() {
+        use super::super::capture::fallback_chain;
+        let window = SourceId::Window(1);
+        for wgc in [false, true] {
+            for method in [
+                Method::GraphicsCapture,
+                Method::WindowFallback,
+                Method::Duplication,
+                Method::GdiDisplay,
+            ] {
+                for source in [window, SourceId::Display(1)] {
+                    let chain = fallback_chain(method, source, wgc);
+                    assert!(!chain.contains(&Method::ExclusiveWindow), "{method:?}");
+                }
+            }
+            // A refused monitor leaves the share running on the methods that only see the window.
+            let chain = fallback_chain(Method::ExclusiveWindow, window, wgc);
+            assert_eq!(chain[0], Method::ExclusiveWindow);
+            assert_eq!(chain.last(), Some(&Method::WindowFallback));
+            assert_eq!(chain.contains(&Method::GraphicsCapture), wgc);
+            assert!(!chain.contains(&Method::Duplication) && !chain.contains(&Method::GdiDisplay));
+        }
+    }
+
+    #[test]
+    fn an_interrupted_monitor_starts_settling_again() {
+        let mut share = Driver::new();
+        share.watch.confirmed = true;
+        for _ in 0..20 {
+            share.steps(400, Ok(OWNED), FrameClass::Black);
+            share.steps(100, Err(Blocked::NotCovering), FrameClass::Black);
+        }
+        assert_eq!(share.method, Method::GraphicsCapture);
+    }
+
+    #[test]
+    fn a_duplication_that_keeps_failing_is_tried_less_and_less_often() {
+        let mut share = Driver::new();
+        let start = share.now;
+        let mut entered = Vec::new();
+        while share.now - start < Duration::from_secs(120) {
+            share.step(Ok(OWNED), FrameClass::Black, None);
+            if share.method == Method::ExclusiveWindow {
+                entered.push(share.now);
+                share.step(Ok(OWNED), FrameClass::Black, Some(Why::Lost));
+            }
+        }
+        let gaps: Vec<_> = entered.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!((5..=8).contains(&entered.len()), "{gaps:?}");
+        assert!(
+            gaps[0] >= RETRY_MIN && *gaps.last().unwrap() >= RETRY_MAX,
+            "{gaps:?}"
+        );
+    }
+}

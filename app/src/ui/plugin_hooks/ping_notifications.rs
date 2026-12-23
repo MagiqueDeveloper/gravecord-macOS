@@ -105,6 +105,9 @@ impl Root {
         already_native_desktop: bool,
         cx: &mut Context<Self>,
     ) {
+        if super::passcode_lock::locked() {
+            return;
+        }
         let Some(settings) = current() else {
             return;
         };

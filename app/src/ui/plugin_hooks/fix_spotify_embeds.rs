@@ -1,28 +1,24 @@
-//! FixSpotifyEmbeds UI hook (`Vencord/src/plugins/fixSpotifyEmbeds.desktop`).
+//! FixSpotifyEmbeds UI hook (`Vencord/src/plugins/fixSpotifyEmbeds.desktop`): the volume of the Spotify card's
+//! previews (`voice_message.rs` applies it).
 
-use crate::plugins::fix_spotify_embeds::{is_spotify_embed_url, volume_script};
+use crate::plugins::State;
+use crate::plugins::fix_spotify_embeds::normalized_volume;
 
 pub(crate) const ID: &str = "FixSpotifyEmbeds";
 
-pub(in crate::ui) fn on() -> bool {
-    !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
+/// The share of the players' volume a Spotify preview plays at: all of it without the plugin.
+pub(in crate::ui) fn share() -> f32 {
+    if crate::plugins::bypassed() {
+        return 1.;
+    }
+    crate::plugins::with(share_of)
 }
 
-pub(in crate::ui) fn configured_volume() -> Option<f64> {
-    if !on() {
-        return None;
+fn share_of(state: &State) -> f32 {
+    if !state.is_on(ID) {
+        return 1.;
     }
-    let val = crate::plugins::with(|s| s.value(ID, "volume").as_f64()).unwrap_or(10.0);
-    Some(val.clamp(0.0, 100.0))
-}
-
-pub(in crate::ui) fn script_for_url(url: &str) -> Option<(u32, String)> {
-    if !is_spotify_embed_url(url) {
-        return None;
-    }
-    let vol = configured_volume()?;
-    let pct = vol.round().clamp(0.0, 100.0) as u32;
-    Some((pct, volume_script(vol)))
+    normalized_volume(state.value(ID, "volume").as_f64().unwrap_or(10.)) as f32
 }
 
 #[cfg(test)]
@@ -30,11 +26,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn off_state_returns_no_script() {
-        assert_eq!(configured_volume(), None);
-        assert_eq!(
-            script_for_url("https://open.spotify.com/embed/track/123"),
-            None
-        );
+    fn only_the_plugin_lowers_a_spotify_preview() {
+        let mut state = State::default();
+        assert_eq!(share_of(&state), 1.);
+        state.set_enabled(ID, true);
+        assert_eq!(share_of(&state), 0.1, "the plugin's default");
+        state.set_value(ID, "volume", &serde_json::json!(40));
+        assert_eq!(share_of(&state), 0.4);
     }
 }

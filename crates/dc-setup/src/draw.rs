@@ -99,6 +99,8 @@ pub struct Fonts {
     pub title: HFONT,
     pub body: HFONT,
     pub strong: HFONT,
+    pub heading: HFONT,
+    pub detail: HFONT,
     pub caption: HFONT,
     pub link: HFONT,
 }
@@ -127,6 +129,8 @@ impl Fonts {
             title: make(24, 600, false),
             body: make(14, 400, false),
             strong: make(14, 600, false),
+            heading: make(16, 600, false),
+            detail: make(13, 400, false),
             caption: make(12, 400, false),
             link: make(12, 400, true),
         }
@@ -136,7 +140,15 @@ impl Fonts {
 impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
-            for font in [self.title, self.body, self.strong, self.caption, self.link] {
+            for font in [
+                self.title,
+                self.body,
+                self.strong,
+                self.heading,
+                self.detail,
+                self.caption,
+                self.link,
+            ] {
                 let _ = DeleteObject(font.into());
             }
         }

@@ -1045,6 +1045,61 @@ impl Root {
                 content = content.child(section);
             }
         }
+        let layout = super::theme_layout();
+        let header_bar = div()
+            .parity_below("guide-header", 1.)
+            .h(px(super::channel_header_height()))
+            .flex_none()
+            .px(px(24.))
+            .when(layout.is_none(), |header| {
+                header.border_b_1().border_color(color("--border-subtle"))
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(icon("ob_signpost", 16., "--icon-muted"))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-strong"))
+                    .child("Server Guide"),
+            );
+        let page = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .child(
+                div()
+                    .id("guild-guide-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.guild_guide_scroll)
+                    .pr(px(16.))
+                    .child(
+                        div()
+                            .p(px(32.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(32.))
+                            .child(header)
+                            .child(content),
+                    ),
+            )
+            .child(super::settings::auto_scrollbar(
+                self.guild_guide_scroll.clone(),
+            ));
+        // midnight's `.homeWrapper_8iSxT3 > .container_ybUK7Z` and `.mainPageScroller_IRnLy8`.
+        if let Some(layout) = layout {
+            return self.theme_page_panels(
+                layout,
+                header_bar.into_any_element(),
+                page.into_any_element(),
+                cx,
+            );
+        }
         div()
             .flex_1()
             .min_w(px(0.))
@@ -1056,54 +1111,8 @@ impl Root {
             } else {
                 "--background-base-lower"
             }))
-            .child(
-                div()
-                    .parity_below("guide-header", 1.)
-                    .h(px(49.))
-                    .flex_none()
-                    .px(px(24.))
-                    .border_b_1()
-                    .border_color(color("--border-subtle"))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon("ob_signpost", 16., "--icon-muted"))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child("Server Guide"),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(
-                        div()
-                            .id("guild-guide-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.guild_guide_scroll)
-                            .pr(px(16.))
-                            .child(
-                                div()
-                                    .p(px(32.))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(32.))
-                                    .child(header)
-                                    .child(content),
-                            ),
-                    )
-                    .child(super::settings::auto_scrollbar(
-                        self.guild_guide_scroll.clone(),
-                    )),
-            )
+            .child(header_bar)
+            .child(page)
             .into_any_element()
     }
 }

@@ -183,7 +183,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(dc_intl::t("xkVQPN"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_nitro_referral();
@@ -227,7 +227,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .text_size(px(14.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child(dc_intl::t("wpSqAW"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.close_nitro_referral();
@@ -532,7 +532,7 @@ impl Root {
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
+                                    .text_color(color("--control-primary-text-default"))
                                     .child(primary_label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if can_send
