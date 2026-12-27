@@ -492,8 +492,13 @@ fn wants_lossless_webp(url: &reqwest::Url) -> bool {
 
 /// Where to ask for a picture again whose file `bytes` is an AVIF: one uploaded as `.gif` or `.png` comes from the media
 /// proxy as it is, which a browser shows and `image` cannot read. The proxy converts it as it does one named `.avif`.
-pub(crate) fn webp_of_avif(url: &str, bytes: &[u8]) -> Option<String> {
-    if bytes.get(4..8) != Some(b"ftyp") {
+pub(crate) fn webp_of_avif(key: &str, url: &str, bytes: &[u8]) -> Option<String> {
+    // ImageIO can read AVIF directly. Picker tiles keep the original animation, and a video
+    // poster has an ISO file-type box too, so only ask for a conversion on an actual AVIF.
+    if cfg!(target_os = "macos")
+        || crate::net::is_picker_image(key)
+        || !crate::avif_format::is_avif(bytes)
+    {
         return None;
     }
     let mut url = reqwest::Url::parse(url).ok()?;
@@ -1937,17 +1942,22 @@ mod tests {
     }
 
     #[test]
-    fn an_avif_under_another_name_is_asked_for_as_webp() {
-        let avif = b"\0\0\0\x20ftypavis\0\0\0\0";
+    fn only_unsupported_avif_is_retried_as_webp() {
+        let avif = include_bytes!("../../../tests/fixtures/avif_two_frames.avif");
         let gif = "https://media.discordapp.net/attachments/1/2/dance.gif?ex=a&is=b&hm=c&width=400&height=300";
+        let retry = |url: &str, bytes: &[u8]| webp_of_avif("attachment:1", url, bytes);
         assert_eq!(
-            webp_of_avif(gif, avif).as_deref(),
-            Some("https://media.discordapp.net/attachments/1/2/dance.gif?ex=a&is=b&hm=c&width=400&height=300&animated=true&format=webp")
+            retry(gif, avif).as_deref(),
+            (!cfg!(target_os = "macos")).then_some("https://media.discordapp.net/attachments/1/2/dance.gif?ex=a&is=b&hm=c&width=400&height=300&animated=true&format=webp")
         );
-        assert_eq!(webp_of_avif(gif, b"GIF89a\x01\0\x01\0"), None);
-        // Asked for as WebP already, or from a host that does not convert.
-        assert_eq!(webp_of_avif(&format!("{gif}&format=webp"), avif), None);
-        assert_eq!(webp_of_avif("https://example.com/dance.gif", avif), None);
+        assert_eq!(webp_of_avif("gif:picker", gif, avif), None);
+        assert_eq!(retry(gif, b"GIF89a"), None);
+        assert_eq!(
+            retry(gif, include_bytes!("../../../tests/fixtures/av1_clip.mp4")),
+            None
+        );
+        assert_eq!(retry(&format!("{gif}&format=webp"), avif), None);
+        assert_eq!(retry("https://example.com/dance.gif", avif), None);
     }
 
     #[test]

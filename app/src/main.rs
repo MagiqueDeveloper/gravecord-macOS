@@ -6,6 +6,7 @@
 mod autostart;
 #[cfg(target_os = "macos")]
 mod avif;
+mod avif_format;
 mod bidi;
 mod branding;
 mod bug_report;

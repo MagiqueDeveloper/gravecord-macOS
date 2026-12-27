@@ -1246,8 +1246,8 @@ async fn download_image(
             asked,
         )
         .await?;
-        match crate::ui::media_image::webp_of_avif(&address, &bytes) {
-            Some(webp) if !is_picker_image(key) => address = webp.into(),
+        match crate::ui::media_image::webp_of_avif(key, &address, &bytes) {
+            Some(webp) => address = webp.into(),
             _ => return Ok(bytes),
         }
     }
@@ -6118,9 +6118,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             .flatten()
                         };
                         if let Some(cached) = cached {
-                            let needs_mp4_decode =
-                                is_picker_image(&key) && cached.bytes.get(4..8) == Some(b"ftyp");
-                            let decoded = if lottie_still || needs_mp4_decode {
+                            let needs_decode = needs_media_decode(&key, &cached.bytes);
+                            let decoded = if lottie_still || needs_decode {
                                 let image_key = key.clone();
                                 let (_still, _draw) = if lottie_still {
                                     (LOTTIE_STILLS.slot(lane, &key, &url).await, None)
@@ -6136,9 +6135,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             } else {
                                 cached_image_bytes(&key, false, cached.bytes)
                             };
-                            // An AVIF kept before the app asked for those as WebP is fetched again.
+                            // Retry only if a fresh download would need the same conversion.
                             let decoded = decoded.filter(|bytes| {
-                                crate::ui::media_image::webp_of_avif(&url, bytes).is_none()
+                                crate::ui::media_image::webp_of_avif(&key, &url, bytes).is_none()
                             });
                             if let Some(bytes) = decoded {
                                 if lottie_still {
@@ -6322,13 +6321,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                 }
                             }
                         }
-                        Ok(bytes)
-                            if is_avif_picture(&bytes)
-                                || is_video_poster(&key, &bytes)
-                                || (is_picker_image(&key)
-                                    && bytes.len() >= 12
-                                    && &bytes[4..8] == b"ftyp") =>
-                        {
+                        Ok(bytes) if needs_media_decode(&key, &bytes) => {
                             if cache_raw {
                                 let (at, written) = (url.clone(), bytes.clone());
                                 save_to_disk_cache(move || {
@@ -6808,16 +6801,15 @@ fn cached_image_bytes(key: &str, lottie_still: bool, bytes: Vec<u8>) -> Option<V
     })
 }
 
+/// Keep native image and poster decoding off the async executor on both cache hits and downloads.
+fn needs_media_decode(key: &str, bytes: &[u8]) -> bool {
+    is_avif_picture(bytes)
+        || is_video_poster(key, bytes)
+        || (is_picker_image(key) && bytes.get(4..8) == Some(b"ftyp"))
+}
+
 fn is_avif_picture(bytes: &[u8]) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        crate::avif::is_avif(bytes)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = bytes;
-        false
-    }
+    cfg!(target_os = "macos") && crate::avif_format::is_avif(bytes)
 }
 
 /// Prepare a raw download or cache hit for the image renderer. Keep AVIF sequences encoded for GIF tiles.
@@ -8914,6 +8906,15 @@ Connection: close
     #[test]
     fn cached_gif_video_is_decoded_before_it_becomes_an_image() {
         let video = crate::video_vod::synthetic_mp4(32, 32, 30, &[[220, 40, 20]], 1).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let key = "embed:1:0:thumbnail";
+            let url = "https://media.discordapp.net/attachments/1/2/video.mp4";
+            assert!(super::needs_media_decode(key, &video));
+            assert!(crate::ui::media_image::webp_of_avif(key, url, &video).is_none());
+            let poster = super::decode_media_picture(key, &video).unwrap();
+            assert!(poster.starts_with(b"\x89PNG"));
+        }
         let poster = super::cached_image_bytes("gif:favorite", false, video).unwrap();
         assert!(poster.starts_with(b"\x89PNG"));
         let image = image::load_from_memory(&poster).unwrap();
@@ -9077,7 +9078,10 @@ Connection: close
         for key in ["gif:picker", "embed:1:0:image", "attachment:1"] {
             let original = super::decode_media_picture(key, animated).unwrap();
             assert!(matches!(original, std::borrow::Cow::Borrowed(_)));
-            assert_eq!(super::cached_image_bytes(key, false, animated.to_vec()).unwrap(), animated);
+            let cached = super::cached_image_bytes(key, false, animated.to_vec()).unwrap();
+            assert_eq!(cached, animated);
+            let url = "https://media.discordapp.net/attachments/1/2/dance.gif";
+            assert!(crate::ui::media_image::webp_of_avif(key, url, &cached).is_none());
         }
 
         let still = include_bytes!("../../tests/fixtures/avif_still.avif");
