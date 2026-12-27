@@ -1,6 +1,7 @@
 //! Forum browsing: modules 473503 (preview batches), 7909 (archive/search), 207777 (active sorting),
 //! 422844 (local filters), and the list geometry in channel/pt-forum-bugs-darker-cozy.
 mod new_post;
+pub(super) mod states;
 
 use super::{Root, color, editor_style, icon};
 use crate::editor::{Editor, EditorEvent};
@@ -24,6 +25,11 @@ enum ForumRow {
     Card(Id),
     GalleryRow(Vec<Id>),
     OlderDivider,
+    /// A card, or a gallery row of them, that stands for a page on its way.
+    Loading(usize),
+    /// The account may not read the history: there are no older posts, or no search.
+    NoHistory,
+    NoSearch,
 }
 
 impl ForumRow {
@@ -31,7 +37,7 @@ impl ForumRow {
         match self {
             Self::Card(id) => Some(*id),
             Self::GalleryRow(ids) => ids.first().copied(),
-            Self::Header | Self::OlderDivider => None,
+            _ => None,
         }
     }
 
@@ -39,7 +45,7 @@ impl ForumRow {
         match self {
             Self::Card(post) => *post == id,
             Self::GalleryRow(ids) => ids.contains(&id),
-            Self::Header | Self::OlderDivider => false,
+            _ => false,
         }
     }
 }
@@ -56,6 +62,7 @@ struct ForumRowsKey {
     match_all: bool,
     archived_len: usize,
     results_len: Option<usize>,
+    below: states::Below,
 }
 
 pub(super) struct Forum {
@@ -72,7 +79,10 @@ pub(super) struct Forum {
     menu: Option<&'static str>,
     posts: HashMap<Id, Message>,
     requested: HashSet<Id>,
+    /// The posts of the loaded archive pages, in the order they came ([`older_threads`] draws the group).
     archived: Vec<Id>,
+    /// Where the next archive page starts: 25 further for each page that arrived, as `ArchivedThreadsStore` counts.
+    next_offset: usize,
     results: Option<Vec<Id>>,
     loading: bool,
     has_more: bool,
@@ -97,6 +107,7 @@ pub(super) struct Forum {
     /// Whether the list wanted to ack the forum when it was last drawn: the ack goes out only when this turns true,
     /// as module 435470 `V3`'s effect runs when its condition changes.
     ack_wanted: bool,
+    guide: states::Guide,
 }
 
 struct NewPost {
@@ -104,6 +115,8 @@ struct NewPost {
     body: Entity<Editor>,
     tags: BTreeSet<Id>,
     sending: bool,
+    /// The account tried to post before the title and the message were there.
+    incomplete: bool,
     error: Option<String>,
     /// The post's files (`UploadStore.getUploads(id, FirstThreadMessage)`).
     files: Vec<super::uploads::Pending>,
@@ -217,13 +230,45 @@ fn active_threads(
     threads.sort_by_key(|t| {
         (
             std::cmp::Reverse(t.pinned()),
-            std::cmp::Reverse(if sort == 0 {
-                t.last_message_id.unwrap_or(t.id)
-            } else {
-                t.id
-            }),
+            std::cmp::Reverse(sort_key(t, sort)),
         )
     });
+    threads.into_iter().map(|t| t.id).collect()
+}
+
+fn sort_key(thread: &Thread, sort: u64) -> Id {
+    if sort == 0 {
+        thread.last_message_id.unwrap_or(thread.id)
+    } else {
+        thread.id
+    }
+}
+
+/// The "Older Posts": the loaded archive pages and every other closed post this client knows, so a post closed after
+/// the page was loaded moves down here instead of vanishing (`m` of module 45494). While the server has more pages,
+/// a closed post older than the last loaded one waits for its page.
+fn older_threads(
+    threads: &[Thread],
+    parent: Id,
+    sort: u64,
+    tags: &BTreeSet<Id>,
+    all: bool,
+    loaded: &[Id],
+    has_more: bool,
+) -> Vec<Id> {
+    let last = loaded
+        .last()
+        .filter(|_| has_more)
+        .and_then(|last| threads.iter().find(|t| t.id == *last))
+        .map(|last| sort_key(last, sort));
+    let mut threads: Vec<_> = threads
+        .iter()
+        .filter(|t| t.parent_id == parent && t.archived && matching(t, tags, all))
+        .filter(|t| {
+            last.is_none_or(|last| sort_key(t, sort) >= last) || loaded.contains(&t.id)
+        })
+        .collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(sort_key(t, sort)));
     threads.into_iter().map(|t| t.id).collect()
 }
 
@@ -297,7 +342,8 @@ fn build_forum_rows(
         push_group(results, false);
     } else {
         push_group(active, false);
-        push_group(archived, true);
+        // The divider stands between the two groups: alone, the older posts have no title (`sP` of module 745431).
+        push_group(archived, active.iter().any(|id| known.contains_key(id)));
     }
     rows
 }
@@ -335,6 +381,8 @@ fn estimate_forum_row_height(row: &ForumRow, card_width: f32, media: bool) -> Pi
         ForumRow::Card(_) => px(142.),
         ForumRow::GalleryRow(_) => px(gallery_height(card_width, media) + 16.),
         ForumRow::OlderDivider => px(40.),
+        ForumRow::Loading(_) => px(states::LOADING_CARD),
+        ForumRow::NoHistory | ForumRow::NoSearch => px(44.),
     }
 }
 
@@ -926,23 +974,27 @@ impl Root {
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder("Title".into());
             editor.set_keeps_text(true);
-            editor.set_reports_all_edits(true);
             editor
         });
         let body = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_placeholder("Enter a message...".into());
+            editor.set_markdown_preview(true);
             editor.set_max_height(px(360.));
             editor.set_enter_inserts_newline(true);
-            editor.set_reports_all_edits(true);
             editor
         });
         let events = [&title, &body]
             .into_iter()
             .map(|editor| {
                 cx.subscribe(editor, move |this, _, event: &EditorEvent, cx| {
-                    if matches!(event, EditorEvent::Cancel) {
-                        this.close_post_form(id);
+                    match event {
+                        EditorEvent::Cancel => {
+                            this.close_post_form(id);
+                        }
+                        // Enter in the title sends the form (`onSubmit` of module 745431 `ij`).
+                        EditorEvent::Submit(_) => this.submit_forum_post(id, cx),
+                        _ => {}
                     }
                     cx.notify();
                 })
@@ -956,6 +1008,7 @@ impl Root {
                 body,
                 tags: BTreeSet::new(),
                 sending: false,
+                incomplete: false,
                 error: None,
                 files: Vec::new(),
                 media: Default::default(),
@@ -978,6 +1031,8 @@ impl Root {
         };
         let name = form.title.read(cx).text().trim().to_owned();
         let content = form.body.read(cx).text().trim().to_owned();
+        form.incomplete =
+            name.is_empty() || (content.is_empty() && form.files.is_empty());
         if form.sending
             || !new_post::ready(
                 &name,
@@ -1032,7 +1087,6 @@ impl Root {
                 style.font.weight = FontWeight(600.);
                 let mut editor = Editor::new(style, cx);
                 editor.set_scrolling_single_line();
-                editor.set_reports_all_edits(true);
                 editor.set_placeholder(
                     if can_post {
                         "Search or create a post..."
@@ -1107,6 +1161,7 @@ impl Root {
                 posts: HashMap::new(),
                 requested: HashSet::new(),
                 archived: Vec::new(),
+                next_offset: 0,
                 results: None,
                 loading: false,
                 has_more: true,
@@ -1125,6 +1180,7 @@ impl Root {
                 new_post: None,
                 can_ack: true,
                 ack_wanted: false,
+                guide: states::Guide::default(),
             });
             self.load_forum_page(id);
         }
@@ -1140,6 +1196,7 @@ impl Root {
         if let Some(view) = self.forums.get_mut(&id) {
             view.synced_revision = Some(rev_key);
         }
+        self.check_guide(channel, cx);
         let known: Vec<_> = self
             .current_guild()
             .into_iter()
@@ -1232,6 +1289,7 @@ impl Root {
         if let Some(view) = self.forums.get_mut(&channel) {
             view.generation += 1;
             view.archived.clear();
+            view.next_offset = 0;
             view.results = None;
             view.loading = false;
             view.has_more = true;
@@ -1249,6 +1307,13 @@ impl Root {
     }
 
     fn load_forum_page(&mut self, channel: Id) {
+        // Module 424798 `loadMore`: no history, no archive.
+        if self
+            .forum_channel(channel)
+            .is_some_and(|forum| !self.can_read_forum(forum))
+        {
+            return;
+        }
         let Some(view) = self.forums.get_mut(&channel) else {
             return;
         };
@@ -1264,7 +1329,7 @@ impl Root {
             &view.query,
             &view.tags,
             view.match_all,
-            view.archived.len(),
+            view.next_offset,
         );
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("forum-page:{channel}:{}", view.generation)),
@@ -1377,6 +1442,7 @@ impl Root {
         }
         if kind == "forum-page" {
             view.loading = false;
+            view.rows_key = None;
         }
         if report["ok"].as_bool() != Some(true) {
             if kind == "forum-page" {
@@ -1430,6 +1496,7 @@ impl Root {
                         view.archived.push(id);
                     }
                 }
+                view.next_offset += 25;
                 view.has_more = body["has_more"].as_bool().unwrap_or(false) && !threads.is_empty();
             } else {
                 view.results = Some(ids);
@@ -1482,9 +1549,6 @@ impl Root {
                 .users
                 .insert(message.author.id, message.author.clone());
             view.posts.insert(message.channel_id, message);
-        }
-        if kind == "forum-page" {
-            view.rows_key = None;
         }
         for (key, url) in images {
             self.request_image(key, url);
@@ -1678,6 +1742,8 @@ impl Root {
                             .border_color(color("--border-strong"))
                     })
             })
+            .relative()
+            .children(super::settings::client_theme::high_cover(11.))
             .cursor_pointer()
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::keep_input_for_background_tab))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
@@ -2070,7 +2136,7 @@ impl Root {
                         .aria_label(dc_intl::t("hqwnc2"))
                         .size(px(72.))
                         .rounded(px(8.))
-                        .bg(color("--background-base-lowest"))
+                        .bg(super::settings::client_theme::solid("--background-base-lowest"))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .flex()
@@ -2097,7 +2163,7 @@ impl Root {
                         .aria_label(dc_intl::t("FlNoSV"))
                         .size(px(72.))
                         .rounded(px(8.))
-                        .bg(color("--background-base-lowest"))
+                        .bg(super::settings::client_theme::solid("--background-base-lowest"))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .flex()
@@ -2133,8 +2199,12 @@ impl Root {
         } else {
             super::threads::short_ago(elapsed)
         };
-        let first_hidden = message
-            .is_some_and(|m| self.is_blocked(m.author.id) || self.stores.is_ignored(m.author.id));
+        let hidden_text = message.and_then(|m| match self.hidden_for_message(m) {
+            (true, _) => Some(dc_intl::t("Lkp2fB")),
+            (_, true) => Some(dc_intl::t("yWK7ZM")),
+            _ => None,
+        });
+        let first_hidden = hidden_text.is_some();
         let first_att = (!first_hidden)
             .then(|| {
                 message.and_then(|m| {
@@ -2181,6 +2251,8 @@ impl Root {
             .border_color(color("--border-subtle"))
             .rounded(px(12.))
             .bg(color("--background-base-low"))
+            .relative()
+            .children(super::settings::client_theme::high_cover(11.))
             .overflow_hidden()
             .cursor_pointer()
             .on_mouse_down(
@@ -2325,7 +2397,7 @@ impl Root {
                             .id(format!("forum-gallery-obscured-{id}"))
                             .aria_label(dc_intl::t("hqwnc2"))
                             .size_full()
-                            .bg(color("--background-base-lowest"))
+                            .bg(super::settings::client_theme::solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2353,7 +2425,7 @@ impl Root {
                             .id(format!("forum-gallery-video-{id}"))
                             .aria_label(dc_intl::t("FlNoSV"))
                             .size_full()
-                            .bg(color("--background-base-lowest"))
+                            .bg(super::settings::client_theme::solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2361,6 +2433,17 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-muted"))
                             .child(dc_intl::t("FlNoSV"))
+                            .into_any_element()
+                    } else if let Some(hidden) = hidden_text {
+                        // `iV` of module 745431.
+                        div()
+                            .p(px(12.))
+                            .italic()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-muted"))
+                            .child(hidden)
                             .into_any_element()
                     } else {
                         div()
@@ -2527,7 +2610,11 @@ impl Root {
                 header
                     .border_b_1()
                     .border_color(color("--background-mod-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .when_some(super::settings::client_theme::over_chat_fill(), |header, fill| {
+                        header.bg(fill)
+                    })
+                    .relative()
+                    .children(super::settings::client_theme::header_bar_cover())
             })
             .pl(px(16.))
             // The toolbar ends 9px short of the panel edge (1271 of 1280 in pt-forum-post-open).
@@ -3067,7 +3154,9 @@ impl Root {
             .flex()
             .flex_col()
             .child(self.forum_post_actions_bar(false, width, None, cx))
-            .child(div().h(px(8.)).bg(color("--background-base-lowest")))
+            .child(div().h(px(8.)).bg(super::settings::client_theme::solid(
+                "--background-base-lowest",
+            )))
             .into_any_element()
     }
 
@@ -3114,6 +3203,11 @@ impl Root {
                 .block_mouse_except_scroll()
                 .bg(fill)
                 .shadow(super::unread::elevation_low())
+                // `.container_HeWz1C`: the chat's surface.
+                .children(super::settings::client_theme::token_cover(
+                    "--background-base-lower",
+                    0.,
+                ))
                 .child(self.forum_post_actions_bar(true, width, side, cx))
                 .into_any_element(),
         )
@@ -3157,7 +3251,11 @@ impl Root {
                 header
                     .border_b_1()
                     .border_color(color("--background-mod-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .when_some(super::settings::client_theme::over_chat_fill(), |header, fill| {
+                        header.bg(fill)
+                    })
+                    .relative()
+                    .children(super::settings::client_theme::header_bar_cover())
             })
             .pl(px(15.))
             .pr(px(8.))
@@ -3287,6 +3385,17 @@ impl Root {
         let id = channel.id;
         let media = channel.is_media();
         let (columns, card_width) = gallery_columns(list_width - 48.);
+        let history = self.can_read_forum(channel);
+        let below = {
+            let view = &self.forums[&id];
+            let window = self.viewport.1;
+            states::below(
+                history,
+                !view.query.is_empty(),
+                view.loading
+                    .then(|| states::loading_rows(view.gallery, window, card_width)),
+            )
+        };
         let threads = self.current_guild().map_or(&[][..], |g| &g.threads);
         let (rows_key, header_key, width_changed, skip_rows) = {
             let view = &self.forums[&id];
@@ -3310,6 +3419,7 @@ impl Root {
                 match_all: view.match_all,
                 archived_len: view.archived.len(),
                 results_len: view.results.as_ref().map(Vec::len),
+                below,
             };
             let skip_rows = !width_changed && view.rows_key.as_ref() == Some(&rows_key);
             (rows_key, header_key, width_changed, skip_rows)
@@ -3323,7 +3433,7 @@ impl Root {
             }
             return;
         }
-        let (active, new_rows, thread_index) = {
+        let (new_rows, thread_index) = {
             let view = &self.forums[&id];
             let active = active_threads(threads, id, view.sort, &view.tags, view.match_all);
             let mut thread_index = HashMap::with_capacity(threads.len());
@@ -3332,17 +3442,31 @@ impl Root {
                     thread_index.insert(thread.id, ix);
                 }
             }
-            let new_rows = build_forum_rows(
+            // Nothing older before the first page has answered: its posts would push in between the known ones.
+            let older = if !history || (view.next_offset == 0 && !view.failed) {
+                Vec::new()
+            } else {
+                older_threads(
+                    threads,
+                    id,
+                    view.sort,
+                    &view.tags,
+                    view.match_all,
+                    &view.archived,
+                    view.has_more,
+                )
+            };
+            let mut new_rows = build_forum_rows(
                 &active,
-                &view.archived,
+                &older,
                 view.results.as_deref(),
                 &thread_index,
                 view.gallery,
                 columns,
             );
-            (active, new_rows, thread_index)
+            states::push_below(&mut new_rows, below);
+            (new_rows, thread_index)
         };
-        let _ = active;
         let view = self.forums.get_mut(&id).unwrap();
         let header_changed = view.header_key != header_key || view.new_post.is_some();
         view.list_width = list_width;
@@ -3358,16 +3482,18 @@ impl Root {
             return;
         }
 
-        // Pure tail append (e.g. archived page loaded): splice without disturbing measured heights or scroll offset.
-        if !width_changed
-            && !view.rows.is_empty()
-            && new_rows.len() > view.rows.len()
-            && new_rows[..view.rows.len()] == view.rows[..]
-        {
+        // Only the tail changed (an archive page, or the cards that stood for it): splice without disturbing measured
+        // heights or scroll offset.
+        let kept = view
+            .rows
+            .iter()
+            .take_while(|row| !matches!(row, ForumRow::Loading(_)))
+            .count();
+        if !width_changed && kept > 0 && new_rows.starts_with(&view.rows[..kept]) {
             let old_len = view.rows.len();
-            let added = new_rows.len() - old_len;
+            let added = new_rows.len() - kept;
             view.rows = new_rows;
-            view.list.splice(old_len..old_len, added);
+            view.list.splice(kept..old_len, added);
             if header_changed {
                 view.list.remeasure_items(0..1);
             }
@@ -3474,6 +3600,14 @@ impl Root {
                     .child("Older Posts")
                     .into_any_element()
             }
+            ForumRow::Loading(row) => {
+                let gallery = self.forums.get(&forum).filter(|view| view.gallery);
+                let gallery =
+                    gallery.map(|view| (gallery_columns(view.list_width - 48.).0, view.card_width));
+                states::loading_row(row, gallery)
+            }
+            ForumRow::NoHistory => states::notice_row("TycmzM", &channel.name),
+            ForumRow::NoSearch => states::notice_row("OWZJdS", &channel.name),
             ForumRow::Card(post) => {
                 if let Some(view) = self.forums.get(&forum) {
                     view.cards_built.set(view.cards_built.get() + 1);
@@ -3693,7 +3827,7 @@ impl Root {
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .rounded(px(12.))
-                            .bg(color("--background-base-low"))
+                            .bg(super::settings::client_theme::solid("--background-base-low"))
                             .child(
                                 div()
                                     .flex()
@@ -3710,64 +3844,33 @@ impl Root {
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
                                             .child(icon("ob_book_check", 20., "--text-strong"))
-                                            .child("Post Guidelines"),
+                                            .child("Post Guidelines")
+                                            // `vk` of module 257701: the pencil opens the forum's settings.
+                                            .when(can_manage_channel, |title| {
+                                                title.child(
+                                                    div()
+                                                        .id("forum-guidelines-edit")
+                                                        .cursor_pointer()
+                                                        .child(icon(
+                                                            "ob_pencil",
+                                                            16.,
+                                                            "--interactive-text-default",
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.open_channel_settings(
+                                                                    id, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(8.))
-                                            .when(can_manage_channel, |row| {
-                                                row.child({
-                                                    let guild_id = self.guild.unwrap_or(1);
-                                                    div()
-                                                        .id("forum-post-perms-trigger")
-                                                        .cursor_pointer()
-                                                        .px(px(10.))
-                                                        .h(px(24.))
-                                                        .rounded(px(6.))
-                                                        .bg(color(
-                                                            "--control-secondary-background-default",
-                                                        ))
-                                                        .flex()
-                                                        .items_center()
-                                                        .text_size(px(12.))
-                                                        .font_weight(FontWeight(500.))
-                                                        .text_color(color("--text-strong"))
-                                                        .child(dc_intl::t("TFGnmk"))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.open_forum_post_perms(
-                                                                    guild_id, id, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                })
-                                                .child(
-                                                    div()
-                                                        .id("forum-default-reaction-trigger")
-                                                        .cursor_pointer()
-                                                        .px(px(10.))
-                                                        .h(px(24.))
-                                                        .rounded(px(6.))
-                                                        .bg(color(
-                                                            "--control-secondary-background-default",
-                                                        ))
-                                                        .flex()
-                                                        .items_center()
-                                                        .text_size(px(12.))
-                                                        .font_weight(FontWeight(500.))
-                                                        .text_color(color("--text-strong"))
-                                                        .child(dc_intl::t("XlDE3k"))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.open_forum_default_reaction(
-                                                                    id, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            })
                                             .child(
                                                 div()
                                                     .id("forum-guidelines-close")
@@ -4033,6 +4136,7 @@ impl Root {
                         )
                     }),
             )
+            .children(self.forum_state(channel, cx))
             .into_any_element()
     }
 
@@ -4072,7 +4176,11 @@ impl Root {
             (view.gallery, view.list.clone(), near_end)
         };
         if near_end {
+            let was_loading = self.forums[&id].loading;
             self.load_forum_page(id);
+            if self.forums[&id].loading && !was_loading {
+                self.sync_forum_rows(&channel, list_width);
+            }
         }
         let rows = list(
             list_state.clone(),
@@ -4150,11 +4258,22 @@ impl Root {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .pt(px(1.))
-            .bg(color("--background-base-lower"))
+            // Under a colour theme the header carries its own layer over the window's gradient, as in a chat.
+            .map(|page| {
+                if super::settings::client_theme::active().is_some() {
+                    page.child(super::settings::client_theme::frame_border_row(
+                        super::settings::client_theme::BorderOver::ChatOnLower,
+                    ))
+                } else {
+                    page.pt(px(1.)).bg(color("--background-base-lower"))
+                }
+            })
             .child(header)
             .child(
                 div()
+                    .when(super::settings::client_theme::active().is_some(), |body| {
+                        body.bg(color("--background-base-lower"))
+                    })
                     .relative()
                     .flex()
                     .flex_1()
@@ -4746,6 +4865,37 @@ mod tests {
         );
     }
     #[test]
+    fn older_posts_hold_every_closed_post_the_loaded_pages_reach() {
+        let post = |id: Id, last: Id, archived: bool| Thread {
+            id,
+            parent_id: 2,
+            last_message_id: Some(last),
+            applied_tags: vec![4],
+            archived,
+            ..Thread::default()
+        };
+        // 20 and 21 came with the page; 22 was closed afterwards; 21 was opened again; 5 is on a later page.
+        let list = [
+            post(20, 200, true),
+            post(21, 300, false),
+            post(22, 250, true),
+            post(5, 50, true),
+            Thread {
+                parent_id: 3,
+                ..post(23, 400, true)
+            },
+        ];
+        let none = BTreeSet::new();
+        let older = |tags: &BTreeSet<Id>, has_more| {
+            older_threads(&list, 2, 0, tags, false, &[21, 20], has_more)
+        };
+        assert_eq!(older(&none, true), [22, 20]);
+        assert_eq!(older(&none, false), [22, 20, 5]);
+        assert!(older(&BTreeSet::from([7]), false).is_empty());
+        // An archive that was empty when the forum opened.
+        assert_eq!(older_threads(&list, 2, 1, &none, false, &[], false), [22, 20, 5]);
+    }
+    #[test]
     fn a_failed_page_stops_scroll_loading_until_retried() {
         let now = Instant::now();
         assert!(can_retry(false, None, now));
@@ -4866,8 +5016,44 @@ mod tests {
         assert_eq!(max_forum_reactions(Some(884.)), 10);
     }
 
+    pub(in crate::ui::forums) fn make_channel(
+        id: Id,
+        kind: dc_state::ChannelKind,
+        name: &str,
+        default_reaction: Option<&str>,
+    ) -> Channel {
+        Channel {
+            id,
+            name: name.to_owned(),
+            kind,
+            position: 0,
+            parent_id: None,
+            last_message_id: None,
+            overwrites: Vec::new(),
+            user_limit: 0,
+            bitrate: 0,
+            video_quality_mode: 0,
+            extras: dc_state::ChannelExtras {
+                default_reaction_emoji: default_reaction.map(|emoji| {
+                    dc_state::DefaultReactionEmoji {
+                        emoji_id: None,
+                        emoji_name: Some(emoji.to_owned()),
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+            topic: None,
+            rate_limit_per_user: 0,
+            flags: 0,
+            nsfw: false,
+            default_auto_archive_duration: None,
+            application_id: None,
+        }
+    }
+
     #[cfg(feature = "capture")]
-    mod strip_window_tests {
+    pub(super) mod strip_window_tests {
         use super::*;
         use crate::net::request_channel;
         use crate::ui::Row;
@@ -4912,42 +5098,6 @@ mod tests {
                 "reactions": reactions,
             }))
             .unwrap()
-        }
-
-        fn make_channel(
-            id: Id,
-            kind: dc_state::ChannelKind,
-            name: &str,
-            default_reaction: Option<&str>,
-        ) -> Channel {
-            Channel {
-                id,
-                name: name.to_owned(),
-                kind,
-                position: 0,
-                parent_id: None,
-                last_message_id: None,
-                overwrites: Vec::new(),
-                user_limit: 0,
-                bitrate: 0,
-                video_quality_mode: 0,
-                extras: dc_state::ChannelExtras {
-                    default_reaction_emoji: default_reaction.map(|emoji| {
-                        dc_state::DefaultReactionEmoji {
-                            emoji_id: None,
-                            emoji_name: Some(emoji.to_owned()),
-                        }
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-                topic: None,
-                rate_limit_per_user: 0,
-                flags: 0,
-                nsfw: false,
-                default_auto_archive_duration: None,
-                application_id: None,
-            }
         }
 
         fn seed_forum_env(root: &mut Root) {
@@ -5406,8 +5556,14 @@ mod tests {
                 // Verify the last post is reachable and laid out inside the viewport.
                 let (last_bounds, viewport, loading) = root.read_with(cx, |r, _| {
                     let view = &r.forums[&FORUM_ID];
-                    let last_ix = view.rows.len() - 1;
+                    // The cards of the page on its way stand under it.
+                    let last_ix = view
+                        .rows
+                        .iter()
+                        .rposition(|row| matches!(row, ForumRow::Card(_)))
+                        .unwrap();
                     assert_eq!(view.rows[last_ix], ForumRow::Card(*ids.last().unwrap()));
+                    assert!(matches!(view.rows.last(), Some(ForumRow::Loading(_))));
                     (
                         view.list.bounds_for_item(last_ix),
                         view.list.viewport_bounds(),
@@ -5433,6 +5589,162 @@ mod tests {
                     saw_page_request,
                     "load_forum_page must issue a threads/search request"
                 );
+            });
+        }
+
+        #[test]
+        fn a_post_closed_after_the_forum_opened_moves_to_the_older_posts() {
+            window_test(|app| {
+                let (requests, _queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                let (forum, ids) = root.update(app, |root, _| seed_many_forum_posts(root, 3));
+                let shown = root.clone();
+                let (_host, cx) = app.add_window_view(|_, cx| {
+                    cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+                    ForumListHost {
+                        root: shown,
+                        channel: forum.clone(),
+                        split: None,
+                    }
+                });
+                cx.run_until_parked();
+                let rows = |cx: &mut gpui::VisualTestContext| {
+                    root.read_with(cx, |r, _| r.forums[&FORUM_ID].rows.clone())
+                };
+                let set_archived = |cx: &mut gpui::VisualTestContext, archived: bool| {
+                    root.update(cx, |root, cx| {
+                        let threads = &mut root.stores.guilds[0].threads;
+                        threads.iter_mut().find(|t| t.id == ids[1]).unwrap().archived = archived;
+                        root.data_revision += 1;
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
+                };
+                // The archive is empty when the forum opens.
+                root.update(cx, |root, cx| {
+                    let page = json!({"ok": true, "status": 200,
+                        "body": {"threads": [], "has_more": false}});
+                    assert!(root.forum_fetched(&format!("forum-page:{FORUM_ID}:0"), &page, cx));
+                });
+                cx.run_until_parked();
+                let open = vec![
+                    ForumRow::Header,
+                    ForumRow::Card(ids[0]),
+                    ForumRow::Card(ids[1]),
+                    ForumRow::Card(ids[2]),
+                ];
+                assert_eq!(rows(cx), open);
+                set_archived(cx, true);
+                assert_eq!(
+                    rows(cx),
+                    [
+                        ForumRow::Header,
+                        ForumRow::Card(ids[0]),
+                        ForumRow::Card(ids[2]),
+                        ForumRow::OlderDivider,
+                        ForumRow::Card(ids[1]),
+                    ]
+                );
+                // Opened again, it is back in its place and only there.
+                set_archived(cx, false);
+                assert_eq!(rows(cx), open);
+            });
+        }
+
+        #[test]
+        fn a_forum_without_posts_or_without_history_says_so() {
+            window_test(|app| {
+                let (requests, mut queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                let (forum, _) = root.update(app, |root, _| seed_many_forum_posts(root, 0));
+                let shown = root.clone();
+                let (_host, cx) = app.add_window_view(|_, cx| {
+                    cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+                    ForumListHost {
+                        root: shown,
+                        channel: forum.clone(),
+                        split: None,
+                    }
+                });
+                cx.run_until_parked();
+                let rows = |cx: &mut gpui::VisualTestContext| {
+                    root.read_with(cx, |r, _| r.forums[&FORUM_ID].rows.clone())
+                };
+                // A page on its way: cards, and nothing about an empty forum yet.
+                assert!(matches!(rows(cx)[1..], [ForumRow::Loading(0), ..]));
+                assert!(cx.debug_bounds("forum-empty").is_none());
+                let page = json!({"ok": true, "status": 200,
+                    "body": {"threads": [], "has_more": false}});
+                root.update(cx, |root, cx| {
+                    root.forum_fetched(&format!("forum-page:{FORUM_ID}:0"), &page, cx)
+                });
+                cx.run_until_parked();
+                assert_eq!(rows(cx), [ForumRow::Header]);
+                assert!(cx.debug_bounds("forum-empty").is_some());
+
+                // Someone who may see the forum but not its history.
+                while queue.try_recv().is_some() {}
+                root.update(cx, |root, cx| {
+                    let guild = &mut root.stores.guilds[0];
+                    guild.owner_id = Some(77);
+                    guild
+                        .role_permissions
+                        .insert(guild.id, dc_state::permissions::VIEW_CHANNEL);
+                    root.data_revision += 1;
+                    root.reload_forum(FORUM_ID);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                assert_eq!(rows(cx), [ForumRow::Header, ForumRow::NoHistory]);
+                assert!(cx.debug_bounds("forum-no-history").is_some());
+                assert!(cx.debug_bounds("forum-empty").is_none());
+                while let Some(request) = queue.try_recv() {
+                    assert!(
+                        !matches!(&request, Request::Rest { route, .. } if route.contains("/threads/search?")),
+                        "the archive is not asked for without the permission"
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn who_may_post_stays_open_until_every_write_went_through() {
+            window_test(|app| {
+                let (requests, mut queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                root.update(app, |root, cx| {
+                    seed_forum_env(root);
+                    root.open_forum_post_perms(GUILD_ID, FORUM_ID, cx);
+                    let modal = root.forum_post_perms_modal.as_mut().unwrap();
+                    modal.let_everyone_post = true;
+                    modal.selected_roles.insert(9);
+                });
+                let mut save = |app: &mut TestAppContext, answers: [bool; 2]| {
+                    root.update(app, |root, cx| {
+                        while queue.try_recv().is_some() {}
+                        root.save_forum_post_perms(cx);
+                        root.save_forum_post_perms(cx);
+                        let mut keys = Vec::new();
+                        while let Some(request) = queue.try_recv() {
+                            if let Request::Rest { key: Some(key), .. } = request {
+                                keys.push(key);
+                            }
+                        }
+                        assert_eq!(keys.len(), 2, "one write per role, once");
+                        for (key, ok) in keys.iter().zip(answers) {
+                            assert!(root.forum_post_perms_modal.is_some());
+                            root.forum_post_perms_answered(key, ok, cx);
+                        }
+                        root.forum_post_perms_modal
+                            .as_ref()
+                            .map(|modal| modal.has_error)
+                    })
+                };
+                assert_eq!(save(app, [false, true]), Some(true));
+                assert_eq!(save(app, [true, true]), None);
             });
         }
 

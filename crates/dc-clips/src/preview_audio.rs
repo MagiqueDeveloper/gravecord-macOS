@@ -130,6 +130,9 @@ impl PreviewTrack {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    fn is_stereo(&self) -> bool {
+        matches!(&self.source, Source::Indexed { stereo: true, .. })
+    }
 }
 
 struct Reader {
@@ -137,6 +140,8 @@ struct Reader {
     cursor: Option<Cursor>,
     start: usize,
     mono: [f32; PACKET_SAMPLES],
+    /// Half of what the left channel has over the right one, beside `mono`.
+    side: [f32; PACKET_SAMPLES],
 }
 
 fn clean(s: f32) -> f32 {
@@ -156,10 +161,12 @@ impl Reader {
             cursor: None,
             start: 0,
             mono: [0.; PACKET_SAMPLES],
+            side: [0.; PACKET_SAMPLES],
         }
     }
 
-    fn mix_into(&mut self, mut at: usize, out: &mut [f32]) {
+    /// `side` is as long as `out`, or empty when only the mono mix is wanted.
+    fn mix_into(&mut self, mut at: usize, out: &mut [f32], mut side: &mut [f32]) {
         let len = self.track.len.saturating_sub(at).min(out.len());
         if len == 0 {
             return;
@@ -213,6 +220,9 @@ impl Reader {
                     for (dst, &[left, right]) in kept.iter_mut().zip(pairs) {
                         *dst = (clean(left) + clean(right)) * 0.5;
                     }
+                    for (dst, &[left, right]) in self.side.iter_mut().zip(pairs) {
+                        *dst = (clean(left) - clean(right)) * 0.5;
+                    }
                 } else {
                     for (dst, &sample) in kept.iter_mut().zip(&frame[range]) {
                         *dst = clean(sample);
@@ -221,6 +231,11 @@ impl Reader {
             }
             let (now, rest) = out.split_at_mut(out.len().min(cursor.position - at));
             add(now, &self.mono[at - self.start..]);
+            if stereo && !side.is_empty() {
+                let (beside, rest) = side.split_at_mut(now.len());
+                add(beside, &self.side[at - self.start..]);
+                side = rest;
+            }
             at += now.len();
             out = rest;
         }
@@ -254,7 +269,22 @@ impl PreviewMix {
     pub fn read(&mut self, start: usize, dst: &mut [f32]) {
         dst.fill(0.);
         for reader in &mut self.readers {
-            reader.mix_into(start, dst);
+            reader.mix_into(start, dst, &mut []);
+        }
+    }
+
+    /// Whether any track has two channels.
+    pub fn is_stereo(&self) -> bool {
+        self.readers.iter().any(|reader| reader.track.is_stereo())
+    }
+
+    /// Like [`Self::read`], with half of what the left channel has over the right one in `side`, which is as long as
+    /// `dst`: the left channel is their sum, the right one their difference.
+    pub fn read_stereo(&mut self, start: usize, dst: &mut [f32], side: &mut [f32]) {
+        dst.fill(0.);
+        side.fill(0.);
+        for reader in &mut self.readers {
+            reader.mix_into(start, dst, side);
         }
     }
 }
@@ -272,6 +302,23 @@ mod tests {
             })
             .collect::<Vec<f32>>();
         encode_stereo_packets(&pcm).1
+    }
+
+    #[test]
+    fn a_stereo_track_reads_back_as_its_two_channels() {
+        let packets = packets();
+        let both = crate::audio::decode_track_stereo(2, 312, &packets);
+        let track = PreviewTrack::build(2, 312, packets, || false).unwrap();
+        let mut mix = PreviewMix::new(vec![track]);
+        assert!(mix.is_stereo());
+        let (mut mono, mut side) = ([0.; 1237], [0.; 1237]);
+        for at in [0, 1237, 60_000, 960, 48_311] {
+            mix.read_stereo(at, &mut mono, &mut side);
+            let pairs = both[at * 2..(at + mono.len()) * 2].as_chunks::<2>().0;
+            for ((mono, side), [left, right]) in mono.iter().zip(&side).zip(pairs) {
+                assert!((mono + side - left).abs() < 1e-6 && (mono - side - right).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

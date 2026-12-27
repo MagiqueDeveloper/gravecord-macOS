@@ -9,16 +9,17 @@
 use super::audio_menu::{slider_to_volume, volume_to_slider};
 use super::{Root, color, icon, motion};
 use crate::parity::Parity;
+use crate::video_source::Source;
 use dc_state::{Attachment, Message};
-use dc_voice::voice_player::Clip;
+use dc_voice::voice_player::{Clip, Status};
 use dc_voice::voice_wave::{self, Segment};
 use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, FontFeatures, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, canvas, div, fill, point,
     prelude::*, px, size,
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tracing::{info, warn};
 
 /// The prefix of the hub key of a Spotify card's preview (`spotify_card.rs`): an audio file whose volume the
@@ -33,6 +34,20 @@ pub(super) enum Load {
     Failed,
 }
 
+/// What the hub keeps of a file it was asked for.
+struct Loaded {
+    load: Load,
+    /// Which request it answers: the thread of one that was let go of since leaves it alone.
+    run: u64,
+    /// Grows with every request and play: the smallest was used the longest ago.
+    used: u64,
+    /// The file while it is fetched for or read by a clip that decodes as it plays; the clip holds it.
+    source: Weak<Source>,
+}
+
+/// So many audio files stay open in a channel; one more closes the one used the longest ago.
+const OPEN_FILES: usize = 4;
+
 pub(super) struct Drag {
     /// Playing when the drag began: it carries on from the new place on release (module 383055 pauses while dragging).
     resume: bool,
@@ -45,6 +60,8 @@ pub(super) struct Pill {
     /// Seconds into the message while it is not the one playing (`MEDIA_PLAYBACK_POSITION_UPDATE`).
     pub(super) cached: f64,
     pub(super) want_play: bool,
+    /// The number of the last play given to the engine, until its status answers it.
+    asked: Option<u64>,
     segments: Vec<Segment>,
     pub(super) drag: Option<Drag>,
     pub(super) wave: Bounds<Pixels>,
@@ -62,6 +79,8 @@ pub(super) struct Pill {
     pub(super) bar: Bounds<Pixels>,
     /// An audio attachment card: the motion time the length became known (the buffered part of the rail follows).
     pub(super) ready_at: Option<f64>,
+    /// An audio attachment card: the length its file told, kept when the file is closed.
+    pub(super) length: Option<f64>,
 }
 
 impl Pill {
@@ -171,8 +190,9 @@ fn level_of(key: &str, volume: f32, share: f32) -> f32 {
 
 /// Everything the pills share.
 pub(super) struct Hub {
-    loads: Arc<Mutex<HashMap<String, Load>>>,
-    requested: HashSet<String>,
+    loads: Arc<Mutex<HashMap<String, Loaded>>>,
+    /// The last number given to a request or a play ([`Loaded::used`]).
+    uses: u64,
     pub(super) pills: HashMap<String, Pill>,
     /// Playback rate of voice messages, kept for all of them (`MEDIA_PLAYBACK_RATE_UPDATE`, type VOICE_MESSAGE).
     speed: f32,
@@ -192,7 +212,7 @@ impl Hub {
         let (volume, muted) = stored_volume();
         Self {
             loads: Arc::new(Mutex::new(HashMap::new())),
-            requested: HashSet::new(),
+            uses: 0,
             pills: HashMap::new(),
             speed: 1.,
             volume,
@@ -205,54 +225,130 @@ impl Hub {
     }
 
     pub(super) fn preload(&mut self, key: &str, clip: Arc<Clip>) {
-        self.requested.insert(key.to_owned());
+        self.insert(key, Load::Ready(clip), Weak::new());
+    }
+
+    /// Keeps `load` for `key`; returns the number of the request.
+    fn insert(&mut self, key: &str, load: Load, source: Weak<Source>) -> u64 {
+        self.uses += 1;
+        let loaded = Loaded {
+            load,
+            run: self.uses,
+            used: self.uses,
+            source,
+        };
         if let Ok(mut loads) = self.loads.lock() {
-            loads.insert(key.to_owned(), Load::Ready(clip));
+            loads.insert(key.to_owned(), loaded);
         }
+        self.uses
     }
 
     pub(super) fn load(&self, key: &str) -> Option<Load> {
         self.loads
             .lock()
             .ok()
-            .and_then(|loads| loads.get(key).cloned())
+            .and_then(|loads| Some(loads.get(key)?.load.clone()))
+    }
+
+    /// The file of `key` while a clip that decodes as it plays reads it.
+    pub(super) fn source(&self, key: &str) -> Option<Arc<Source>> {
+        self.loads.lock().ok()?.get(key)?.source.upgrade()
     }
 
     /// Downloads and decodes the file of `key` once; a load that failed is tried again by the next request (the next
     /// press of play), as an `<audio>` element loads its source again.
     pub(super) fn request(&mut self, key: &str, url: &str) {
-        let failed = matches!(self.load(key), Some(Load::Failed));
-        if !self.requested.insert(key.to_owned()) && !failed {
+        if !matches!(self.load(key), None | Some(Load::Failed)) {
             return;
         }
-        if let Ok(mut loads) = self.loads.lock() {
-            loads.insert(key.to_owned(), Load::Loading);
-        }
+        // An audio attachment is any file, of any length; a voice message is Ogg Opus, or any audio another client
+        // sent under the voice message's name.
+        let source = key
+            .starts_with(super::audio_attachment::KEY)
+            .then(Source::pending);
+        let held = source.as_ref().map(Arc::downgrade).unwrap_or_default();
+        let run = self.insert(key, Load::Loading, held);
+        self.close_oldest();
         let (loads, key, url) = (self.loads.clone(), key.to_owned(), url.to_owned());
         let _ = std::thread::Builder::new()
             .name("dc-voice-fetch".into())
             .spawn(move || {
-                // A message of the audio attachment kind decodes any file; a voice message is Ogg Opus, or any
-                // audio another client sent under the voice message's name.
-                let made = fetch(&url).and_then(|bytes| {
-                    if key.starts_with(super::audio_attachment::KEY) {
-                        Clip::from_file(bytes).map_err(str::to_owned)
-                    } else {
-                        Clip::from_voice_message(bytes).map_err(str::to_owned)
-                    }
-                });
-                let made = match made {
-                    Ok(clip) => Load::Ready(Arc::new(clip)),
-                    Err(error) => {
-                        // `VOICE_MESSAGE_PLAYBACK_FAILED` (module 548146): the player itself shows nothing.
-                        warn!("voice message not loaded: {error}");
-                        Load::Failed
-                    }
+                let made = match &source {
+                    Some(source) => crate::sound_file::open_attachment(&url, source),
+                    None => fetch(&url)
+                        .and_then(|bytes| Clip::from_voice_message(bytes).map_err(str::to_owned)),
                 };
-                if let Ok(mut loads) = loads.lock() {
-                    loads.insert(key, made);
+                drop(source);
+                let (made, error) = match made {
+                    Ok(clip) => (Load::Ready(Arc::new(clip)), None),
+                    Err(error) => (Load::Failed, Some(error)),
+                };
+                if let Ok(mut loads) = loads.lock()
+                    && let Some(loaded) = loads.get_mut(&key)
+                    && loaded.run == run
+                {
+                    loaded.load = made;
+                    if let Some(error) = error {
+                        // `VOICE_MESSAGE_PLAYBACK_FAILED` (module 548146): the player itself shows nothing.
+                        warn!("voice message or audio file not loaded: {error}");
+                    }
                 }
             });
+    }
+
+    /// Lets go of what was loaded for `key` and ends its download; the engine holds what it plays itself.
+    fn release(&mut self, key: &str) {
+        let released = self.loads.lock().ok().and_then(|mut loads| loads.remove(key));
+        if let Some(source) = released.and_then(|loaded| loaded.source.upgrade()) {
+            source.close();
+        }
+        if let Some(pill) = self.pills.get_mut(key) {
+            pill.ready_at = None;
+        }
+    }
+
+    /// The audio attachments whose file is open, the one used the longest ago first.
+    fn open_files(&self) -> Vec<String> {
+        let Ok(loads) = self.loads.lock() else {
+            return Vec::new();
+        };
+        let mut open: Vec<_> = loads
+            .iter()
+            .filter(|(key, loaded)| {
+                key.starts_with(super::audio_attachment::KEY)
+                    && !key.starts_with(SPOTIFY_KEY)
+                    && loaded.source.strong_count() > 0
+            })
+            .map(|(key, loaded)| (loaded.used, key.clone()))
+            .collect();
+        open.sort_unstable();
+        open.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Closes audio files until [`OPEN_FILES`] are left, but none that plays, waits to play or is being sought.
+    fn close_oldest(&mut self) {
+        let open = self.open_files();
+        let mut over = open.len().saturating_sub(OPEN_FILES);
+        if over == 0 {
+            return;
+        }
+        let playing = crate::sounds::voice_player().status().key;
+        for key in open {
+            let used = playing.as_ref() == Some(&key)
+                || (self.pills.get(&key)).is_some_and(|pill| pill.want_play || pill.drag.is_some());
+            if over > 0 && !used {
+                self.release(&key);
+                over -= 1;
+            }
+        }
+    }
+
+    /// Closes the files of the audio attachments, which are no longer drawn.
+    pub(super) fn close_files(&mut self) {
+        for key in self.open_files() {
+            self.release(&key);
+            crate::sounds::voice_player().stop_if_current(key);
+        }
     }
 
     /// Loads the file of `key` before play is pressed. One that failed is left to the next press.
@@ -276,12 +372,8 @@ impl Hub {
         let Ok(mut loads) = self.loads.lock() else {
             return;
         };
-        loads.retain(|key, load| {
-            let kept = key == keep || !key.starts_with(prefix) || matches!(load, Load::Loading);
-            if !kept {
-                self.requested.remove(key);
-            }
-            kept
+        loads.retain(|key, loaded| {
+            key == keep || !key.starts_with(prefix) || matches!(loaded.load, Load::Loading)
         });
     }
 
@@ -333,6 +425,9 @@ impl Hub {
         if !self.pills.get(key).is_some_and(|pill| pill.want_play) {
             return;
         }
+        if let Some(source) = self.source(key) {
+            source.want();
+        }
         match self.load(key) {
             Some(Load::Ready(clip)) => {
                 self.apply_output(key);
@@ -359,7 +454,7 @@ impl Hub {
                     pill.cached
                 };
                 pill.played = true;
-                crate::sounds::voice_player().play(key, clip, from);
+                pill.asked = Some(crate::sounds::voice_player().play(key, clip, from));
             }
             Some(Load::Failed) => {
                 self.pill(key).want_play = false;
@@ -375,15 +470,39 @@ impl Hub {
         }
     }
 
+    /// Whether an audio attachment's play was pressed and its sound has not started: it still loads, or the engine
+    /// has not answered yet.
+    pub(super) fn starting(&self, key: &str, status: &Status) -> bool {
+        key.starts_with(super::audio_attachment::KEY)
+            && !key.starts_with(SPOTIFY_KEY)
+            && self.pills.get(key).is_some_and(|pill| {
+                pill.want_play || pill.asked.is_some_and(|asked| status.play_seq < asked)
+            })
+    }
+
     /// The play or pause button.
     pub(super) fn toggle(&mut self, key: &str, url: &str, duration: f64) {
         self.sync_stored_volume();
         let status = crate::sounds::voice_player().status();
-        if status.key.as_deref() == Some(key) && status.playing {
-            crate::sounds::voice_player().pause();
+        if self.starting(key, &status) || status.key.as_deref() == Some(key) && status.playing {
+            let pill = self.pill(key);
+            pill.asked = None;
+            // A play still loading is taken back; whatever the engine plays meanwhile goes on.
+            if !std::mem::take(&mut pill.want_play) {
+                crate::sounds::voice_player().pause();
+            }
             return;
         }
+        if matches!(self.load(key), Some(Load::Ready(clip)) if clip.failure().is_some()) {
+            self.release(key);
+        }
         self.request(key, url);
+        self.uses += 1;
+        if let Ok(mut loads) = self.loads.lock()
+            && let Some(loaded) = loads.get_mut(key)
+        {
+            loaded.used = self.uses;
+        }
         self.pill(key).want_play = true;
         self.start_if_ready(key, duration);
     }
@@ -413,10 +532,12 @@ impl Hub {
 
     pub(super) fn drag_start(&mut self, key: &str) {
         let status = crate::sounds::voice_player().status();
-        let resume = status.key.as_deref() == Some(key) && status.playing;
-        if resume {
+        let playing = status.key.as_deref() == Some(key) && status.playing;
+        if playing {
             crate::sounds::voice_player().pause();
         }
+        let waited = std::mem::take(&mut self.pill(key).want_play);
+        let resume = playing || waited;
         self.pill(key).drag = Some(Drag { resume });
     }
 
@@ -511,8 +632,8 @@ struct WaveSpec<'a> {
 /// `Update::Fetched` key of a voice message send, followed by the channel.
 pub(super) const VOICE_SEND_KEY: &str = "voice-send:";
 
-/// Bytes of an attachment; a `file:` address (capture runs) is read from disk.
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
+/// Bytes of a voice message; a `file:` address (capture runs) is read from disk.
+pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
     if let Some(path) = url.strip_prefix("file:") {
         return std::fs::read(path.trim_start_matches("//")).map_err(|error| error.to_string());
     }
@@ -1781,7 +1902,7 @@ impl Root {
                             .flex_none()
                             .rounded_full()
                             .overflow_hidden()
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .when_some(picture, |this, picture| {
                                 this.child(gpui::img(picture).size(px(32.)).rounded_full())
                             }),
@@ -2622,6 +2743,96 @@ mod tests {
             }
             _ => panic!("the second request did not load the file"),
         }
+    }
+
+    /// The address of a local file server with fifteen minutes of sound that never arrives whole.
+    fn endless_audio() -> String {
+        let file = crate::sound_file::tests::stepped_wav(900, 8_000);
+        let answer = |number, _: &str| (206, "a", if number == 0 { 5_000_000 } else { 0 });
+        crate::video_source::tests::serve(file, answer).0
+    }
+
+    #[test]
+    fn a_long_audio_file_is_ready_before_it_is_in_and_closed_with_its_channel() {
+        let mut hub = Hub::new();
+        hub.request("audio:7:1", &endless_audio());
+        let Some(Load::Ready(clip)) = wait_load(&hub, "audio:7:1") else {
+            panic!("not opened");
+        };
+        assert!(clip.is_streamed());
+        assert_eq!(hub.clip_seconds("audio:7:1"), Some(900.));
+        // Another one is still being opened when the channel is left.
+        hub.request("audio:7:2", &endless_audio());
+        let sources = ["audio:7:1", "audio:7:2"].map(|key| Arc::downgrade(&hub.source(key).unwrap()));
+        drop(clip);
+        hub.close_files();
+        assert!(hub.load("audio:7:1").is_none() && hub.load("audio:7:2").is_none());
+        crate::sound_file::tests::until("the files to close", || {
+            sources.iter().all(|source| source.strong_count() == 0)
+        });
+        // The one that was let go of while it opened does not come back.
+        assert!(hub.load("audio:7:2").is_none());
+    }
+
+    #[test]
+    fn a_press_of_play_shows_at_once_and_a_file_that_cannot_be_played_gives_the_button_back() {
+        let mut hub = Hub::new();
+        let shown = |hub: &mut Hub| hub.audio_view("audio:10:1").playing;
+        let (broken, _) =
+            crate::video_source::tests::serve(vec![7; 100_000], |_, _| (206, "a", usize::MAX));
+        assert!(!shown(&mut hub));
+        hub.toggle("audio:10:1", &broken, 0.);
+        assert!(hub.pill("audio:10:1").want_play || matches!(hub.load("audio:10:1"), Some(Load::Failed)));
+        crate::sound_file::tests::until("the failure", || !shown(&mut hub));
+        assert!(matches!(hub.load("audio:10:1"), Some(Load::Failed)));
+        // The next press asks again, and one while it loads takes the play back.
+        hub.toggle("audio:10:1", &endless_audio(), 0.);
+        assert!(hub.starting("audio:10:1", &Status::default()));
+        hub.toggle("audio:10:1", "", 0.);
+        assert!(!hub.starting("audio:10:1", &Status::default()));
+        assert!(matches!(wait_load(&hub, "audio:10:1"), Some(Load::Ready(_))));
+        assert!(!shown(&mut hub));
+        hub.close_files();
+    }
+
+    #[test]
+    fn a_fifth_open_audio_file_closes_the_one_used_the_longest_ago() {
+        let mut hub = Hub::new();
+        let keys: Vec<String> = (0..=OPEN_FILES).map(|at| format!("audio:8:{at}")).collect();
+        for (at, key) in keys.iter().enumerate() {
+            if at == OPEN_FILES {
+                // The first one waits to be played.
+                hub.pill(&keys[0]).want_play = true;
+            }
+            hub.request(key, &endless_audio());
+            assert!(matches!(wait_load(&hub, key), Some(Load::Ready(_))));
+        }
+        let open: Vec<bool> = keys.iter().map(|key| hub.source(key).is_some()).collect();
+        assert_eq!(open, [true, false, true, true, true]);
+        hub.close_files();
+    }
+
+    #[test]
+    fn a_file_whose_download_broke_is_fetched_anew_by_the_next_press() {
+        let mut hub = Hub::new();
+        hub.request("audio:9:1", &endless_audio());
+        let Some(Load::Ready(broken)) = wait_load(&hub, "audio:9:1") else {
+            panic!("not opened");
+        };
+        hub.source("audio:9:1").unwrap().close();
+        crate::sound_file::tests::until("the failure", || {
+            broken.ready(800., 1.);
+            broken.failure().is_some()
+        });
+        let file = crate::sound_file::tests::stepped_wav(900, 8_000);
+        let (url, _) = crate::video_source::tests::serve(file, |_, _| (206, "a", usize::MAX));
+        hub.toggle("audio:9:1", &url, 900.);
+        let Some(Load::Ready(clip)) = wait_load(&hub, "audio:9:1") else {
+            panic!("not opened again");
+        };
+        assert!(!Arc::ptr_eq(&clip, &broken));
+        crate::sound_file::tests::until("the sound", || clip.ready(800., 1.));
+        hub.close_files();
     }
 
     #[test]

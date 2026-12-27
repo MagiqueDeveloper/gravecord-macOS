@@ -37,7 +37,7 @@ const FADE: Css = motion::css(FADE_MS, Ease::EaseOut);
 /// The seconds Left and Right move the preview.
 const KEY_SEEK: f64 = 5.;
 
-fn opaque([r, g, b]: [u8; 3]) -> Rgba {
+pub(in crate::ui) fn opaque([r, g, b]: [u8; 3]) -> Rgba {
     Rgba {
         r: f32::from(r) / 255.,
         g: f32::from(g) / 255.,
@@ -46,7 +46,7 @@ fn opaque([r, g, b]: [u8; 3]) -> Rgba {
     }
 }
 
-fn white(alpha: f32) -> Rgba {
+pub(in crate::ui) fn white(alpha: f32) -> Rgba {
     Rgba {
         r: 1.,
         g: 1.,
@@ -55,7 +55,7 @@ fn white(alpha: f32) -> Rgba {
     }
 }
 
-fn glyph(name: &str, size: f32, tint: Rgba) -> gpui::Svg {
+pub(in crate::ui) fn glyph(name: &str, size: f32, tint: Rgba) -> gpui::Svg {
     svg()
         .path(format!("icons/{name}.svg"))
         .size(px(size))
@@ -442,7 +442,7 @@ impl Root {
             return button.into_any_element();
         }
         let button = self
-            .spotify_stop(button, &part, 14., cx)
+            .card_stop(button, &part, 14., cx)
             .cursor_pointer()
             .hover(|style| style.bg(white(0.14)))
             .active(|style| style.bg(white(0.24)))
@@ -456,7 +456,7 @@ impl Root {
 
     /// Makes `element` a tab stop, with a frame around its corners while the keyboard is on it: most of the card's
     /// controls have nothing behind them that a shadow would show around.
-    fn spotify_stop(
+    pub(in crate::ui) fn card_stop(
         &self,
         element: Stateful<Div>,
         part: &str,
@@ -532,7 +532,7 @@ impl Root {
         if face.covered {
             return button;
         }
-        self.spotify_stop(button, &part, 14., cx)
+        self.card_stop(button, &part, 14., cx)
             .cursor_pointer()
             .hover(|style| style.bg(white(0.88)))
             .active(|style| style.bg(white(0.76)))
@@ -673,7 +673,7 @@ impl Root {
         }
         let (link, near) = (face.link.clone(), face.link.clone());
         let button = self
-            .spotify_stop(button, &part, 16., cx)
+            .card_stop(button, &part, 16., cx)
             .cursor_pointer()
             .hover(|style| style.bg(white(0.9)))
             .active(|style| style.bg(white(0.78)))
@@ -777,7 +777,7 @@ impl Root {
         let (link, down_key) = (face.link.clone(), sound.key.clone());
         let (seek_key, position) = (sound.key.clone(), sound.position);
         let (near, chosen) = (face.link.clone(), face.chosen);
-        self.spotify_stop(bar, &part, 4., cx)
+        self.card_stop(bar, &part, 4., cx)
             .cursor_pointer()
             .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
                 this.voice_hub.borrow_mut().pill(&over_key).bar_over = *inside;
@@ -854,7 +854,7 @@ impl Root {
         }
         let hover_key = key.clone();
         let button = self
-            .spotify_stop(button, &part, 14., cx)
+            .card_stop(button, &part, 14., cx)
             .cursor_pointer()
             .hover(|style| style.bg(white(0.14)))
             .active(|style| style.bg(white(0.24)))
@@ -913,7 +913,7 @@ impl Root {
         }
         let link = face.link.clone();
         let button = self
-            .spotify_stop(button, &part, 9., cx)
+            .card_stop(button, &part, 9., cx)
             .cursor_pointer()
             .hover(|style| style.bg(white(0.26)))
             .active(|style| style.bg(white(0.36)))

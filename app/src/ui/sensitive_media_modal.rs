@@ -395,7 +395,7 @@ impl Root {
                                                 .h(px(160.))
                                                 .rounded(px(8.))
                                                 .overflow_hidden()
-                                                .bg(color("--background-base-lower"))
+                                                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                                 .border_1()
                                                 .border_color(color("--border-subtle"))
                                                 .flex()

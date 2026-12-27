@@ -316,6 +316,8 @@ impl Root {
         };
         let field = search.field.read(cx);
         let text = field.text().to_owned();
+        // A long search ends in "…" at the popout's edge.
+        let line = || div().flex_1().min_w(px(0.)).truncate();
         let row = |id: String| {
             div()
                 .id(SharedString::from(id))
@@ -359,9 +361,15 @@ impl Root {
                             r.bg(color("--background-mod-normal"))
                         })
                         .children(avatar.map(|a| img(a).size(px(20.)).rounded_full()))
-                        .child(option.label.clone())
+                        .child(div().min_w(px(0.)).truncate().child(option.label.clone()))
                         .when(option.user.is_some() && option.value != option.label, |r| {
-                            r.child(div().text_color(color("--text-subtle")).child(option.value))
+                            r.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(color("--text-subtle"))
+                                    .child(option.value),
+                            )
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.accept_inline_choice(range.clone(), &token, window, cx)
@@ -402,7 +410,7 @@ impl Root {
                                 ));
                             }
                         }
-                        gpui::StyledText::new(label).with_highlights(highlights)
+                        line().child(gpui::StyledText::new(label).with_highlights(highlights))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.run_search(query.clone(), cx);
@@ -423,7 +431,7 @@ impl Root {
             );
             row("search-current-dm".into())
                 .child(icon("search", 18., "--text-subtle"))
-                .child(dc_intl::t!("VGEH/0", channelName = label))
+                .child(line().child(dc_intl::t!("VGEH/0", channelName = label)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if text.trim().is_empty() {
                         this.accept_inline_choice(0..0, &token, window, cx);

@@ -212,7 +212,7 @@ impl Root {
             .overflow_hidden()
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .flex()
             .flex_col()
             .child(
@@ -570,7 +570,7 @@ impl Root {
                         .right(px(16.))
                         .size(px(32.))
                         .rounded(px(8.))
-                        .bg(color("--background-base-lower"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1555,7 +1555,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-base-low"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                 .shadow(vec![BoxShadow {
                     color: gpui::hsla(0., 0., 0., 0.35),
                     offset: point(px(0.), px(8.)),
@@ -1640,7 +1640,7 @@ impl Root {
                         .id(id)
                         .size(px(32.))
                         .rounded_full()
-                        .bg(color("--background-base-lower"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .flex()

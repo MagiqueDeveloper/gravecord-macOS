@@ -119,6 +119,13 @@ pub(super) fn check(
     Ok(())
 }
 
+/// What a command whose files are over the limit says (`s` in module 545152): one of them, or all of them together. It
+/// names the limit of one file in both cases.
+pub(super) fn command_refusal(sizes: &[u64], limit: u64) -> Option<String> {
+    let over = sizes.iter().any(|&size| size > limit) || sizes.iter().sum::<u64>() > MESSAGE_LIMIT;
+    over.then(|| dc_intl::t!("fxEKdS", maxSize = file_size(limit)))
+}
+
 /// The dialog of an upload the server refused (module 458914; the codes of module 652215): `None` for any other code.
 /// `limit` is the size a file may have here.
 pub(super) fn refused_by_server(code: u64, limit: u64) -> Option<UploadError> {

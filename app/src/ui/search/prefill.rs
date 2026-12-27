@@ -77,8 +77,13 @@ impl Root {
             return;
         }
         let text = editor.text().to_owned();
-        let spans = tokens::tokenize(&text, &Known(self));
+        let spans = self.search_tokens(&text);
         field.update(cx, |editor, _| editor.set_tokens(&text, spans));
+    }
+
+    /// The filters and answers of a query, each answer checked against the known names.
+    pub(super) fn search_tokens(&self, text: &str) -> Vec<crate::editor::TokenSpan> {
+        tokens::tokenize(text, &Known(self))
     }
 
     /// The text Ctrl+F puts in the box (`FOCUS_SEARCH` with `prefillCurrentChannel`, module 586944 `ee`): the filter

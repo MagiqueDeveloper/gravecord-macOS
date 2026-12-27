@@ -201,6 +201,12 @@ fn all_hashes() -> Vec<&'static str> {
         .collect()
 }
 
+/// The cached medium weight of `gg sans`, for a web page the app draws in. Reads the disk.
+pub fn cached_medium() -> Option<Vec<u8>> {
+    let dir = crate::storage::data_dir()?.join("fonts");
+    std::fs::read(dir.join(format!("{}.ttf", CORE_FACES[1]))).ok()
+}
+
 /// Reads cached font bytes for transient off-thread rasterizers (`gif_maker`, `quoter`).
 pub fn load_cached() -> Option<Vec<Vec<u8>>> {
     let dir = crate::storage::data_dir()?.join("fonts");

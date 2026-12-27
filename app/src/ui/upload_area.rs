@@ -394,6 +394,10 @@ impl Root {
         if self.refuse_dropped_folder(raw_paths, cx) {
             return;
         }
+        // The window has no upload area while a command is open: only the cards of its file options take a drop.
+        if self.command_takes_files() {
+            return;
+        }
         let instant = shift && self.upload_area_allowed();
         let Some(channel) = self.channel.filter(|_| instant) else {
             self.on_drop_files(paths, cx);

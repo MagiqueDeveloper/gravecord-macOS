@@ -6,9 +6,9 @@
 //! GAP: the app has no on-device speech model runner yet. The original runs Whisper (transformers.js on ONNX
 //! Runtime Web) with the model chosen in `selectedModel`; here [`engine`] finds none, and a transcription ends with
 //! [`NO_ENGINE`]. What remains for a runner: the Whisper encoder and decoder graphs on an ONNX runtime the app can
-//! carry (tract 0.21, already in the tree for DeepFilterNet, is not proven to load them), the log-mel features (80
-//! bins, 25 ms windows every 10 ms), the tokenizer's byte-level decoding, greedy decoding with the timestamp tokens and
-//! language detection from the first step's logits, the compression-ratio retry, and the model files downloaded on
+//! carry, the log-mel features (80 bins, 25 ms windows every 10 ms), the tokenizer's byte-level decoding, greedy
+//! decoding with the timestamp tokens and language detection from the first step's logits, the compression-ratio
+//! retry, and the model files downloaded on
 //! demand into [`models_dir`] by a button the user presses.
 
 use std::path::PathBuf;

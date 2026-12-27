@@ -346,7 +346,7 @@ impl Root {
                     .h(px(180.))
                     .rounded(px(crate::ui::theme_radius(32.)))
                     .overflow_hidden()
-                    .bg(color("--background-base-low"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.shop_open_collection(&id, cx)))
                     .children(banner)
@@ -515,7 +515,7 @@ impl Root {
                     .h(px(180.))
                     .rounded(px(crate::ui::theme_radius(16.)))
                     .overflow_hidden()
-                    .bg(color("--background-base-low"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .children(banner)
                     .child(
                         div()
@@ -648,7 +648,7 @@ impl Root {
                     } else {
                         "--border-subtle"
                     }))
-                    .bg(color("--background-base-low"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -693,7 +693,7 @@ impl Root {
             .rounded(px(crate::ui::theme_radius(8.)))
             .border(px(1.))
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .overflow_hidden()
             .child(
                 div()

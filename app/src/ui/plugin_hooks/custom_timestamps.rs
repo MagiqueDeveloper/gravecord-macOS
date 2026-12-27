@@ -226,7 +226,7 @@ impl Root {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 window.focus(&focus, cx);
                             }))
@@ -244,7 +244,7 @@ impl Root {
                 div()
                     .p(px(12.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .flex()

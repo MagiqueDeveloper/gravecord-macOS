@@ -41,7 +41,7 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
-    static ZONE: String = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_owned());
+    static ZONE: String = dc_proto::identity::timezone();
 }
 
 fn with<R>(read: impl FnOnce(&mut State) -> R) -> R {

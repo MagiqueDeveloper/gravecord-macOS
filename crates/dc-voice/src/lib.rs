@@ -59,6 +59,7 @@ mod bwe;
 mod cameras;
 pub use cameras::{camera_devices, camera_devices_now};
 mod capture;
+mod clip_command;
 mod clock;
 mod dave;
 mod dereverb;
@@ -91,22 +92,19 @@ pub use signal::{
 #[cfg(test)]
 mod capture_lab;
 #[cfg(test)]
-mod deep_lab;
-#[cfg(test)]
 mod level_lab;
 #[cfg(test)]
-mod quiet_lab;
+mod noise_lab;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sound;
 pub mod sound_clip;
 #[cfg(test)]
 mod speech_lab;
+pub mod stream;
 mod stream_conn;
 pub mod streams;
 mod transport_cc;
-#[cfg(test)]
-mod vad_lab;
 mod video;
 pub mod voice_player;
 pub mod voice_recorder;
@@ -120,6 +118,7 @@ pub use audio::{
     Prefs, Preview, default_input_device, default_output_device, input_devices, output_devices,
     prefs, preview,
 };
+pub use clip_command::ClipCommand;
 pub use gate::FLOOR_DB;
 pub use process::{ProcessingPrefs, Suppression};
 pub use rtc_stats::RtcStatsSnapshot;

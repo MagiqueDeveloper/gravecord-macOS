@@ -523,3 +523,94 @@ fn a_view_made_in_the_background_does_not_stay_at_idle_priority() {
     assert!(classes.len() > 1);
     assert!(!classes.contains(&IDLE_PRIORITY_CLASS.0), "{classes:x?}");
 }
+
+/// YouTube's player answers the messages of `youtube_player` and does what they say. Its sound is off twice: by the
+/// address and by the view.
+#[test]
+#[ignore = "needs WebView2 and network; run on the hidden desktop"]
+fn youtubes_player_obeys_the_messages_and_reports_it() {
+    use dc_webhost::youtube_player::{Command, EVENTS, ORIGINS, Report, report};
+    const PLAYING: i64 = 1;
+    const PAUSED: i64 = 2;
+    log_steps();
+    let owner = Owner::sized(900, 700);
+    let dir = std::env::temp_dir().join("gravecord-webhost-youtube");
+    let area = dc_webhost::Area {
+        x: 0.,
+        y: 0.,
+        width: 432.,
+        height: 243.,
+    };
+    let url = "https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1&mute=1&controls=0&enablejsapi=1\
+               &origin=https%3A%2F%2Fdiscord.com&playsinline=1";
+    let host = WebHost::youtube_player(
+        &owner,
+        dir,
+        dc_webhost::Placement::whole(area),
+        url,
+        dc_webhost::YoutubeEmbedPolicy::default(),
+        8.,
+        true,
+    )
+    .expect("the player opens");
+    let send = |command: Command| host.post(&command.message(), ORIGINS[0]);
+    let listen = |until: &mut dyn FnMut(&Report) -> bool, what: &str| {
+        let end = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < end {
+            pump_owner();
+            std::thread::sleep(Duration::from_millis(20));
+            for event in host.poll() {
+                if let HostEvent::Message { origin, data } = &event
+                    && let Some(said) = report(origin, data)
+                    && until(&said)
+                {
+                    note(what);
+                    return;
+                }
+            }
+        }
+        panic!("not reported: {what}");
+    };
+    let answered = (0..120).any(|_| {
+        send(Command::Listen);
+        pump_owner();
+        std::thread::sleep(Duration::from_millis(250));
+        let events = host.poll();
+        events
+            .iter()
+            .any(|event| matches!(event, HostEvent::Message { .. }))
+    });
+    assert!(answered, "the player says nothing");
+    for event in EVENTS {
+        send(Command::Subscribe(event));
+    }
+    // Advertisements before it are waited out.
+    listen(
+        &mut |said| match said {
+            Report::State(state) => *state == PLAYING,
+            Report::Info(info) => info.state == Some(PLAYING),
+            _ => false,
+        },
+        "it plays",
+    );
+    send(Command::Pause);
+    listen(&mut |said| *said == Report::State(PAUSED), "it is paused");
+    send(Command::Seek(60.));
+    let near = |info: &dc_webhost::youtube_player::Info| {
+        info.position.is_some_and(|position| (position - 60.).abs() < 2.)
+    };
+    listen(
+        &mut |said| matches!(said, Report::Info(info) if near(info)),
+        "it stands at 60 seconds",
+    );
+    send(Command::Rate(1.5));
+    listen(
+        &mut |said| matches!(said, Report::Info(info) if info.rate == Some(1.5)),
+        "it runs at one and a half",
+    );
+    send(Command::Volume(40));
+    listen(
+        &mut |said| matches!(said, Report::Info(info) if info.volume == Some(40.)),
+        "its volume is 40",
+    );
+}

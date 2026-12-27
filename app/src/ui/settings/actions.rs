@@ -136,6 +136,8 @@ pub(in crate::ui) struct State {
     pub subpage: Option<Subpage>,
     /// Live private working set readout and refresh timer for Settings > Gravecord.
     pub memory: super::tester::MemoryMonitor,
+    /// The report file of Report a Bug, from the press until the page is opened again.
+    pub report: super::tester::Report,
     /// The Family Center panel's tab: Activity 0, My Family 1, Settings 2.
     pub family_tab: usize,
     /// The Server Boost page's open FAQ item (one at a time).
@@ -159,6 +161,8 @@ pub(in crate::ui) struct State {
     pub activity_sort: super::privacy::Sort,
     /// The last address a link opened (a harness run opens nothing and notes it here and in the log).
     pub last_url: Option<String>,
+    /// Appearance's Typing Indicator (`typing_indicator.rs`).
+    pub typing: super::typing_indicator::State,
     /// `GET /users/@me/connections` and `GET /oauth2/tokens`, once they came back.
     pub connections: Option<Vec<Value>>,
     pub tokens: Option<Vec<Value>>,
@@ -229,6 +233,7 @@ pub(super) fn link_context() -> Option<(WeakEntity<Root>, &'static str)> {
 /// The Help Center article a "Learn more" link of this row opens. Ids are the `MVz` constants of module 652215.
 pub(super) fn article_of(key: &str) -> Option<&'static str> {
     Some(match key {
+        "appearance_typing_indicator_category" => "42962943077271",
         // DATA_PRIVACY_CONTROLS
         "data_usage_statistics_setting" => "360004109911",
         // DATA_USED_FOR_RECOMMENDED
@@ -590,6 +595,11 @@ impl Root {
             || self.messaging_view(key).is_some_and(|view| view.disabled)
     }
 
+    /// "Use data to personalize my Discord experience" outside the settings, with the same question before it goes off.
+    pub(in crate::ui) fn personalization_toggled(&mut self, on: bool) {
+        self.action_switch_changed("data_usage_personalization_setting", on, 0);
+    }
+
     /// A switch of this module was clicked. True when the key was one of its own.
     pub(super) fn action_switch_changed(
         &mut self,
@@ -698,7 +708,7 @@ impl Root {
             self.settings_open_url(API_DOCS, cx);
             return;
         }
-        if text == "Learn more"
+        if matches!(text, "Learn more" | "Learn More")
             && let Some(article) = article_of(key)
         {
             self.settings_open_url(&format!("{HELP}{article}"), cx);
@@ -729,8 +739,9 @@ impl Root {
             return;
         };
         let open = Open::new(entry.page);
+        let typing = self.typing_style_settable();
         if let Some((index, anchor)) = category.and_then(|category| {
-            anchors_of(entry)
+            anchors_of(entry, typing)
                 .into_iter()
                 .enumerate()
                 .find(|(_, anchor)| anchor.label == category)

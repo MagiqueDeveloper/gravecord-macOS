@@ -113,6 +113,18 @@ fn should_clear_toast(current_until: Instant, expected_until: Instant, now: Inst
     current_until == expected_until || current_until <= now
 }
 
+/// The key of a request nothing on the screen waits for: a refusal of it is said in a toast ([`refusal_message`]).
+pub(in crate::ui) const TELL_REFUSAL: &str = "tell-refusal";
+
+/// What a refused `Request::Rest` says: the server's message, else "An error occurred. Please try again."
+pub(in crate::ui) fn refusal_message(answer: &serde_json::Value) -> String {
+    answer["body"]["message"]
+        .as_str()
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| dc_intl::t("xSCvBf"))
+        .to_owned()
+}
+
 impl Root {
     pub(super) fn request_saved(&mut self) {
         let _ = self.requests.send(Request::Fetch {

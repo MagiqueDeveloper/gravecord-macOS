@@ -2,7 +2,7 @@
 //! content `content_3Rvb29`, panel `panel_nNq2Vb`, rows `baseControlItem_FiiQ6I`, buttons `button_F7qvhY`.
 //! Sizes and colors from `design/dom/settings/account-darker-cozy.json`; strings from `STRINGS/en-US.json`.
 
-mod account_dialogs;
+pub(in crate::ui) mod account_dialogs;
 mod account_nested;
 mod account_panels;
 mod mfa;
@@ -35,6 +35,7 @@ mod notifications_page;
 mod overlay_page;
 mod pages;
 pub(super) mod payment_sources;
+mod portal_notices;
 pub(in crate::ui) mod phone_countries;
 pub(super) mod prefs;
 mod preview;
@@ -48,6 +49,7 @@ mod soundboard;
 pub(super) mod streamer;
 mod streamer_cover;
 mod tester;
+pub(in crate::ui) use actions::{CONSENT_KEY, CONSENT_ROUTE};
 pub(in crate::ui) use render::plain_switch_with;
 pub(crate) use render::radio_dot;
 mod high_contrast_tokens;
@@ -56,6 +58,7 @@ mod system;
 pub(in crate::ui) mod theme_mix_tokens;
 mod theme_state;
 mod themes;
+pub(in crate::ui) mod typing_indicator;
 #[cfg(target_os = "windows")]
 pub(in crate::ui) use themes::sync_opaque_window;
 mod voice;
@@ -80,6 +83,7 @@ use gpui::{
     IntoElement, Pixels, ScrollHandle, SharedString, StyleRefinement, StyledText, Subscription,
     WeakEntity, Window, canvas, deferred, div, img, point, prelude::*, px, svg,
 };
+pub(super) use appearance::get_nitro_button;
 pub(super) use model::Choice;
 use model::{ButtonKind, Runs};
 pub(in crate::ui) use scroll_spring::ScrollSpring;
@@ -570,7 +574,8 @@ impl Root {
 }
 
 /// The Account page lists its own anchors; every other page lists its titled sections.
-fn anchors_of(entry: &Entry) -> Vec<Anchor> {
+/// `typing`: Appearance has the Typing Indicator category too.
+fn anchors_of(entry: &Entry, typing: bool) -> Vec<Anchor> {
     if !entry.anchors.is_empty() {
         return entry
             .anchors
@@ -591,8 +596,8 @@ fn anchors_of(entry: &Entry) -> Vec<Anchor> {
             })
             .collect();
     }
-    pages::nodes(entry.page)
-        .iter()
+    typing_indicator::nodes(entry.page, typing)
+        .into_iter()
         .enumerate()
         .filter_map(|(target, node)| match node {
             model::Node::Category {
@@ -1034,6 +1039,11 @@ pub(super) fn new_badge() -> impl IntoElement {
     badge(dc_intl::tr("NEW"))
 }
 
+/// The BETA pill.
+pub(super) fn beta_badge() -> impl IntoElement {
+    badge("BETA")
+}
+
 /// `badge_...`: a pill beside a title, NEW or BETA.
 fn badge(text: &'static str) -> impl IntoElement {
     div()
@@ -1061,9 +1071,11 @@ fn tile(icon_name: &str, background: &str, tint: &str) -> impl IntoElement {
         .child(mask_icon(icon_name, 24., tint))
 }
 
-/// `heading-xl/medium` with its note 4px under it, 20px of space, then a 1px spacer before the rows.
+/// `heading-xl/medium` with its note 4px under it, 20px of space, then a 1px spacer before the rows. `beta` puts the
+/// BETA pill after the title.
 fn category_header(
     title: &'static str,
+    beta: bool,
     description: Runs,
     marker: Option<AnyElement>,
 ) -> impl IntoElement {
@@ -1078,11 +1090,15 @@ fn category_header(
                 .gap(px(4.))
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .text_size(px(24.))
                         .line_height(px(32.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child(dc_intl::tr(title)),
+                        .child(dc_intl::tr(title))
+                        .when(beta, |this| this.child(beta_badge())),
                 )
                 .when(!description.is_empty(), |this| {
                     // `runs_text` takes the link presses for the category `link_owner` named (Profile Privacy's
@@ -1099,7 +1115,7 @@ fn category(title: Option<&'static str>, rows: Vec<Row>) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .children(title.map(|title| category_header(title, &[], None)))
+        .children(title.map(|title| category_header(title, false, &[], None)))
         .child(
             div()
                 .flex()
@@ -1115,7 +1131,7 @@ fn category_marked(title: &'static str, marker: AnyElement, rows: Vec<Row>) -> A
     div()
         .flex()
         .flex_col()
-        .child(category_header(title, &[], Some(marker)))
+        .child(category_header(title, false, &[], Some(marker)))
         .child(
             div()
                 .flex()
@@ -1242,7 +1258,7 @@ impl Root {
         for (key, url) in languages::flag_requests() {
             self.request_image(key, url);
         }
-        for glyph in ["\u{1f940}", "\u{1faa4}"] {
+        for glyph in ["\u{1f940}", "\u{1faa4}", render::EMOTICON_EXAMPLE] {
             self.request_emoji_image(glyph);
         }
         for index in 0..appearance::APP_ICONS.len() {
@@ -1326,13 +1342,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.open_settings(cx);
+        let typing = self.typing_style_settable();
         let entry = sections()
             .flat_map(|(_, entries)| entries.iter())
             .filter(|entry| self.settings_page_available(entry.page))
             .find(|entry| entry.label == page_label);
         if let (Some(open), Some(entry)) = (self.settings.as_mut(), entry) {
             *open = Open::new(entry.page);
-            if let Some((index, anchor)) = anchors_of(entry)
+            if let Some((index, anchor)) = anchors_of(entry, typing)
                 .iter()
                 .enumerate()
                 .find(|(_, anchor)| anchor.label == category)
@@ -1390,6 +1407,7 @@ impl Root {
             open.content.set_offset(point(px(0.), px(0.)));
         }
         self.settings_extra.subpage = Some(subpage);
+        self.settings_extra.report.reopened();
         self.sync_gravecord_memory_timer(motion::window_visible(), cx);
         cx.notify();
     }
@@ -1431,6 +1449,7 @@ impl Root {
     /// `motion::driver`.
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.dismiss_high_contrast_badge_on_leave();
+        self.typing_settings_left();
         self.settings = None;
         self.settings_extra.panel = None;
         self.settings_extra.subpage = None;
@@ -1456,6 +1475,10 @@ impl Root {
         if page != Page::Accessibility {
             self.dismiss_high_contrast_badge_on_leave();
         }
+        if page != Page::Appearance {
+            self.typing_settings_left();
+        }
+        let typing = self.typing_style_settable();
         let Some(open) = self.settings.as_mut() else {
             return;
         };
@@ -1467,7 +1490,7 @@ impl Root {
             let entry = sections()
                 .flat_map(|(_, entries)| entries.iter())
                 .find(|entry| entry.page == page);
-            let first = entry.and_then(|entry| anchors_of(entry).into_iter().next());
+            let first = entry.and_then(|entry| anchors_of(entry, typing).into_iter().next());
             match first {
                 Some(anchor) => self.settings_category_clicked(0, anchor.target, anchor.key),
                 None => {
@@ -1562,7 +1585,7 @@ impl Root {
             && self.high_contrast_badge();
         // Every page's categories: the open page's list is drawn, and the one of the page just left while it
         // closes.
-        let anchors = anchors_of(entry);
+        let anchors = anchors_of(entry, self.typing_style_settable());
         let page = entry.page;
         let nav_id = entry.nav_id();
         let slide =
@@ -2280,10 +2303,12 @@ impl Root {
         let base: gpui::Hsla = client_theme::solid("--background-base-lower").into();
         let profile_card = self.settings_profile(cx);
         let query = self.settings_query(cx);
+        let typing = self.typing_style_settable();
         // The search keeps the items whose panel matches, and the section labels above them (module 122088).
         let kept = |entry: &&Entry| {
             self.settings_page_available(entry.page)
-                && search::page_matches(entry.page, entry.label, &query)
+                && (search::page_matches(entry.page, entry.label, &query)
+                    || (typing && typing_indicator::matches(entry.page, &query)))
         };
         let visible: Vec<_> = sections()
             .filter(|(label, entries)| {
@@ -3028,8 +3053,9 @@ impl Root {
                 },
                 Page::Themes => self.themes_page(panel_width, cx),
                 page => {
-                    let mut els: Vec<AnyElement> = pages::nodes(page)
-                        .iter()
+                    let typing = self.typing_style_settable();
+                    let mut els: Vec<AnyElement> = typing_indicator::nodes(page, typing)
+                        .into_iter()
                         .map(|node| {
                             div()
                                 .parity(node.key())
@@ -3166,7 +3192,7 @@ impl Root {
                     )
                 })
                 .when(page == Page::Accessibility, |this| {
-                    this.child(self.accessibility_preview(window))
+                    this.child(self.accessibility_preview(window, cx))
                 })
                 .child(scrollbar::vertical(
                     content_scroll.clone(),
@@ -3185,8 +3211,8 @@ impl Root {
                     } else if page == Page::Account {
                         ACCOUNT_KEYS.to_vec()
                     } else {
-                        pages::nodes(page)
-                            .iter()
+                        typing_indicator::nodes(page, self.typing_style_settable())
+                            .into_iter()
                             .filter_map(|node| match node {
                                 model::Node::Category {
                                     key,
@@ -3816,7 +3842,7 @@ mod tests {
             }
             for entry in entries.iter() {
                 assert!(known(entry.label), "{:?}", entry.label);
-                for anchor in super::anchors_of(entry) {
+                for anchor in super::anchors_of(entry, true) {
                     assert!(known(anchor.label), "{:?}", anchor.label);
                 }
             }

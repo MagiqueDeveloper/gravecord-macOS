@@ -405,6 +405,9 @@ pub(super) struct ToastMarkdown {
     pub spans: Vec<(std::ops::Range<usize>, ToastSpanStyle)>,
 }
 
+/// The icon key of the "Saving clip" animation (`overlay_clip_mark.rs`).
+pub(super) const CLIP_MARK: &str = "clip-mark";
+
 /// A clicked toast's `scaleOverride` (`P` of module 376113): a `{ mass: 1, friction: 8, tension: 300 }` spring to
 /// 0.975. When it first rests it heads back to 1 and the override goes 300 ms later (`onRest` with `setTimeout`).
 pub(super) struct ToastPress {
@@ -416,7 +419,7 @@ pub(super) struct ToastPress {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Toast {
     pub kind: ToastKind,
-    /// The image key of a 40 px picture.
+    /// The image key of a 40 px picture, `icon:{name}`, `game:{id}`, or [`CLIP_MARK`].
     pub icon: Option<String>,
     pub title: Option<Rich>,
     pub body: Option<Rich>,
@@ -518,6 +521,8 @@ pub(super) struct Overlay {
     pub(super) leaving: Vec<(super::overlay_widgets::DrawnToast, f64)>,
     /// The toasts' click springs (`scaleOverride`), while they run.
     pub(super) toast_press: HashMap<u64, ToastPress>,
+    /// When each "Saving clip" toast's animation started (ms on the clock).
+    pub(super) clip_marks: HashMap<u64, f64>,
     /// `disableClickableRegions` as last read: the cursor follower reads no storage.
     pub(super) clickable_disabled: bool,
     /// When the follower last looked at the game's window (ms on the clock).
@@ -613,6 +618,7 @@ impl Default for Overlay {
             toasts_drawn: Vec::new(),
             leaving: Vec::new(),
             toast_press: HashMap::new(),
+            clip_marks: HashMap::new(),
             clickable_disabled: false,
             last_check: 0.,
             failed: false,
@@ -1327,7 +1333,8 @@ impl Root {
     }
 
     /// Whether the overlay window should be left out of captures now (`dc_overlay::decision::capture_excluded`): our
-    /// own stream of a window, or Streamer Mode's content protection. A harness run never changes the real window.
+    /// own stream of a window, a clip recording of an exclusive fullscreen game, whose picture comes from the monitor,
+    /// or Streamer Mode's content protection. A harness run never changes the real window.
     fn overlay_capture_wanted(&self) -> bool {
         if crate::storage::is_capture_run() {
             return false;
@@ -1335,7 +1342,15 @@ impl Root {
         let window_stream = self.own_started().is_some_and(|started| {
             matches!(started.screen_id(), Some(dc_media::screen::SourceId::Window(_)))
         });
-        decision::capture_excluded(window_stream, self.streamer_content_protection())
+        #[cfg(windows)]
+        let recorded = self.clips.engine.capture.is_some()
+            && self
+                .overlay
+                .focused
+                .is_some_and(|focused| focused.fullscreen == decision::FullscreenType::Fullscreen);
+        #[cfg(not(windows))]
+        let recorded = false;
+        decision::capture_excluded(window_stream || recorded, self.streamer_content_protection())
     }
 
     /// Sets the window's capture affinity when it differs from what was last set.
@@ -1385,7 +1400,7 @@ impl Root {
         }
         let target = possible.then(|| self.overlay_target()).flatten();
         match target {
-            Some((_, rect)) => {
+            Some((method, rect)) => {
                 if self.overlay.window.is_none() {
                     self.overlay_open_window(cx);
                     return;
@@ -1399,8 +1414,9 @@ impl Root {
                 self.overlay.through = None;
                 #[cfg(windows)]
                 if let Some(hwnd) = self.overlay.hwnd {
+                    let limited = method == OverlayMethod::OutOfProcessLimitedInteraction;
                     Self::overlay_window_op(cx, move || {
-                        dc_overlay::platform::style(hwnd, locked);
+                        dc_overlay::platform::style(hwnd, locked, limited);
                         if !dc_overlay::platform::place_checked(hwnd, rect) {
                             tracing::warn!(
                                 "overlay: the window does not cover the game after three placements"
@@ -1413,7 +1429,7 @@ impl Root {
                     });
                 }
                 tracing::info!(
-                    "overlay shown {}x{} at {},{} locked={locked} first={first}",
+                    "overlay shown {}x{} at {},{} locked={locked} first={first} {method:?}",
                     rect.width,
                     rect.height,
                     rect.x,
@@ -1622,9 +1638,12 @@ impl Root {
             });
         self.overlay_schedule_tick(cx);
         self.overlay_sync(cx);
-        // Unlocked, the overlay takes the keyboard; locked, the game gets it back.
+        // Unlocked, the overlay takes the keyboard; locked, the game gets it back. In Limited Interaction the game
+        // keeps it all along.
         #[cfg(windows)]
-        if !crate::storage::is_capture_run() {
+        if !crate::storage::is_capture_run()
+            && self.overlay_current_method() != Some(OverlayMethod::OutOfProcessLimitedInteraction)
+        {
             let to = if self.overlay.locked {
                 self.overlay.focused.map(|focused| focused.hwnd)
             } else {
@@ -2855,14 +2874,24 @@ impl Root {
     /// `CLIPS_SAVE_CLIP_START` and `CLIPS_SAVE_CLIP_ERROR` of a manual clip (module 348639 `ts`): "Saving clip"
     /// (`NBMK9m`) or "Unable to save clip" (`1ZbZuh`), the clips icon, the store's default options.
     pub(in crate::ui) fn overlay_clip_notice(&mut self, key: &str, cx: &mut Context<Self>) {
+        let mut toast = clips_toast(dc_intl::t(key).to_owned());
+        // A saved clip's picture is the ghost that turns into the clips icon.
+        if key == "NBMK9m" && !super::motion::reduced() {
+            toast.icon = Some(CLIP_MARK.to_owned());
+        }
+        self.overlay_clip_toast(toast, cx);
+    }
+
+    /// A clips toast with a text of its own.
+    pub(in crate::ui) fn overlay_clip_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.overlay_clip_toast(clips_toast(text), cx);
+    }
+
+    fn overlay_clip_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
         if self.overlay.shown.is_none() {
             return;
         }
-        self.overlay_push(
-            clips_toast(dc_intl::t(key).to_owned()),
-            Options::default(),
-            cx,
-        );
+        self.overlay_push(toast, Options::default(), cx);
         self.overlay_schedule_tick(cx);
         cx.notify();
     }

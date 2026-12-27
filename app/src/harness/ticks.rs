@@ -35,6 +35,38 @@ fn read() -> Totals {
     }
 }
 
+/// `perf totals <label>`: the same numbers since the process started, so that two lines tell what the steps between
+/// them drew.
+pub(super) fn totals(label: &str) -> String {
+    let now = read();
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let mut line = format!(
+        "perf totals {label}: ui_cpu_ms={} renders={} build_ms={:.2} rows={} rows_ms={:.2} draws={} layout_ms={:.2} \
+         prepaint_ms={:.2} paint_ms={:.2} draw_ms={:.2} present_ms={:.2} presents={} atlas_ms={:.2} tasks_ms={:.2}",
+        now.ui_cpu,
+        now.renders,
+        now.build_ms,
+        now.rows,
+        now.rows_ms,
+        now.phases.3,
+        ms(now.phases.0),
+        ms(now.phases.1),
+        ms(now.phases.2),
+        ms(now.frames.0),
+        ms(now.frames.1),
+        now.frames.2,
+        ms(now.tick[4]),
+        ms(now.tick[6]),
+    );
+    for (name, (count, ns)) in crate::ui::regions::NAMES.iter().zip(now.regions) {
+        line.push_str(&format!(" region_{name}={count} region_{name}_ms={:.2}", ms(ns)));
+    }
+    for (name, count) in crate::perf::tallies() {
+        line.push_str(&format!(" why_{name}={count}"));
+    }
+    line
+}
+
 pub(super) async fn run(ms: u64, label: &str, cx: &mut gpui::AsyncApp) -> String {
     let tallies = crate::perf::tallies();
     let before = read();

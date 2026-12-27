@@ -53,6 +53,8 @@ const CLIPS_TITLES: &[&str] = &[
     "Record clips without streaming",
     "Record my microphone",
     "Auto Clipping",
+    // "Save clips with your voice", by its phrase: "voice" keeps the pages the official search keeps.
+    "Gravecord, clip that",
     "Capture Settings",
     "Clip Length",
     "Clip Frame Rate",
@@ -77,10 +79,10 @@ const GRAVECORD_TITLES: &[&str] = &[
     "Memory in use",
     "Memory",
     "Report a Bug",
-    "App logs",
-    "Crash log",
-    "Voice logs",
-    "Keep a log file",
+    "Save Report",
+    "Keep a log",
+    "Open Log Folder",
+    "Version",
     "Logs",
     "Gravecord server",
 ];
@@ -95,13 +97,19 @@ const PLUGINS_TITLES: &[&str] = &[
 ];
 
 fn terms_of(key: &str) -> &'static [&'static str] {
+    if let Some(terms) = super::typing_indicator::search_terms(key) {
+        return terms;
+    }
+    if key == crate::ui::game_time::SETTING {
+        return crate::ui::game_time::TERMS;
+    }
     TERMS
         .iter()
         .find(|(known, _)| *known == key)
         .map_or(&[], |(_, terms)| *terms)
 }
 
-fn node_matches(node: &Node, query: &str) -> bool {
+pub(super) fn node_matches(node: &Node, query: &str) -> bool {
     let mut titles: Vec<&str> = Vec::new();
     let children: &[Node] = match node {
         Node::Category {
@@ -246,6 +254,27 @@ mod tests {
     }
 
     #[test]
+    fn the_game_time_switch_is_found_by_its_title_and_by_what_it_is_for() {
+        let switch = pages::nodes(Page::ActivityPrivacy)
+            .iter()
+            .find_map(|node| match node {
+                Node::Category { children, .. } => children
+                    .iter()
+                    .find(|child| child.key() == crate::ui::game_time::SETTING),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(switch, Node::Switch { on: false, .. }));
+        for query in ["report game time", "game streaks", "recent activity"] {
+            assert!(node_matches(switch, query), "{query}");
+            assert!(
+                page_matches(Page::ActivityPrivacy, "Activity Privacy", query),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn zzzz_keeps_nothing() {
         let any = super::super::SECTIONS
             .iter()
@@ -267,6 +296,12 @@ mod tests {
             "Gravecord",
             "record clips without streaming"
         ));
+    }
+
+    #[test]
+    fn the_voice_commands_phrase_finds_clips_page() {
+        assert!(page_matches(Page::Clips, "Clips", "clip that"));
+        assert!(!page_matches(Page::Clips, "Clips", "voice"));
     }
 
     #[test]

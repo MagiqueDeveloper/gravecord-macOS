@@ -3,8 +3,8 @@
 //! error is the Commands API's "An Error occurred while executing command" from "Equicord". `uwuEveryMessage`
 //! uwuifies every message you send or edit (`crate::plugins::outgoing`). Not part of the pinned client.
 //!
-//! GAP: `/imgtogif` always answers "No Image specified!": the app's slash commands take no file option yet
-//! ("Files cannot be given to a command here yet"), so its image never arrives (the plugin's own answer without one).
+//! GAP: `/imgtogif` always answers "No Image specified!": a plugin's command gets no file options, so its image never
+//! arrives (the plugin's own answer without one).
 //! `uwuEverything` (every text of the interface) is idle. `/systeminfo` reads the network as "4g", Chromium's
 //! estimate on a desktop line, and `/gettime` writes the en-US form of `toLocaleString`.
 

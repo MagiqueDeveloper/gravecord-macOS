@@ -44,9 +44,21 @@ pub(crate) struct Definition {
 
 pub(crate) use super::experiments_table::DEFINITIONS;
 
+/// Experiments of later builds that this client follows and the pinned modules do not register.
+const LATER: &[Definition] = &[Definition {
+    name: "2026-12-custom-typing-indicator-desktop",
+    title: "2026-12-custom-typing-indicator-desktop",
+    kind: Kind::User,
+    system: System::Apex,
+    buckets: &[(0, "Variant 0"), (1, "Variant 1"), (2, "Variant 2")],
+}];
+
+fn definitions() -> impl Iterator<Item = &'static Definition> {
+    DEFINITIONS.iter().chain(LATER)
+}
+
 pub(crate) fn definition(name: &str) -> Option<&'static Definition> {
-    DEFINITIONS
-        .iter()
+    definitions()
         .find(|definition| definition.name == name)
 }
 
@@ -89,7 +101,7 @@ fn date_of(name: &str) -> Option<&str> {
 
 /// Module 96919 `R3`: overridden experiments first, then the newer `YYYY-M` first, then by title.
 pub(crate) fn sorted(overrides: &Overrides) -> Vec<&'static Definition> {
-    let mut list: Vec<&'static Definition> = DEFINITIONS.iter().collect();
+    let mut list: Vec<&'static Definition> = definitions().collect();
     list.sort_by(|a, b| {
         let (over_a, over_b) = (
             overrides.contains_key(a.name),
@@ -190,7 +202,9 @@ mod tests {
                 .count()
                 > 200
         );
-        assert!(DEFINITIONS.iter().all(|d| !d.buckets.is_empty()));
+        assert!(definitions().all(|d| !d.buckets.is_empty()));
+        let typing = definition("2026-12-custom-typing-indicator-desktop").unwrap();
+        assert_eq!(typing.buckets.len(), 3);
     }
 
     #[test]
@@ -214,7 +228,7 @@ mod tests {
         assert!(search(sorted(&Overrides::new()), "zzzz-nothing").is_empty());
         assert_eq!(
             search(sorted(&Overrides::new()), "  ").len(),
-            DEFINITIONS.len()
+            definitions().count()
         );
     }
 

@@ -24,7 +24,7 @@ impl TimelineSampleCache {
         }
 
         let key = ptr::from_ref(value) as usize;
-        if let Some(keyframes) = self.numeric.borrow().get(&key).cloned() {
+        if let Some(keyframes) = self.numeric.borrow().get(&key) {
             return keyframes
                 .as_deref()
                 .and_then(|keyframes| sample_numbers_from_keyframes(keyframes, frame));
@@ -44,7 +44,7 @@ impl TimelineSampleCache {
         }
 
         let key = ptr::from_ref(value) as usize;
-        if let Some(keyframes) = self.numeric.borrow().get(&key).cloned() {
+        if let Some(keyframes) = self.numeric.borrow().get(&key) {
             return keyframes
                 .as_deref()
                 .and_then(|keyframes| sample_scalar_from_keyframes(keyframes, frame));
@@ -64,7 +64,7 @@ impl TimelineSampleCache {
         }
 
         let key = ptr::from_ref(value) as usize;
-        if let Some(keyframes) = self.numeric.borrow().get(&key).cloned() {
+        if let Some(keyframes) = self.numeric.borrow().get(&key) {
             return keyframes
                 .as_deref()
                 .and_then(|keyframes| sample_vec2_from_keyframes(keyframes, frame));
@@ -88,7 +88,7 @@ impl TimelineSampleCache {
         }
 
         let key = ptr::from_ref(value) as usize;
-        if let Some(keyframes) = self.shapes.borrow().get(&key).cloned() {
+        if let Some(keyframes) = self.shapes.borrow().get(&key) {
             return keyframes
                 .as_deref()
                 .and_then(|keyframes| sample_shape_path_from_keyframes(keyframes, frame));

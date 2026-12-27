@@ -754,7 +754,7 @@ impl Root {
                             .px(px(16.))
                             .py(px(10.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-low"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                             .flex()
                             .items_center()
                             .gap(px(8.))

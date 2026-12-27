@@ -89,7 +89,7 @@ mod tests {
     fn a_heartbeat_names_its_reasons_in_sorted_order() {
         assert_eq!(
             Qos::default().payload(),
-            json!({"active": false, "ver": 31, "reasons": []})
+            json!({"active": false, "ver": 32, "reasons": []})
         );
         let both = Qos {
             foregrounded: true,
@@ -97,7 +97,7 @@ mod tests {
         };
         assert_eq!(
             both.payload(),
-            json!({"active": true, "ver": 31, "reasons": ["foregrounded", "rtc_connected"]})
+            json!({"active": true, "ver": 32, "reasons": ["foregrounded", "rtc_connected"]})
         );
         let call = Qos {
             rtc_connected: true,

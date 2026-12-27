@@ -121,7 +121,8 @@ impl Root {
     /// Acks the newest message of the open channel, unless Mark Unread holds it, and keeps where the unread
     /// messages started so the NEW divider stays while the channel is open.
     pub(super) fn read_current_channel(&mut self) {
-        if !self.notification_focused {
+        // The acks of a start drawn from the cache are the last run's.
+        if !self.notification_focused || self.hydrated_from_cache {
             return;
         }
         let Some(channel) = self.channel else {
@@ -396,11 +397,13 @@ impl Root {
 
     /// Module 218461 `rebuildChannelState` (on `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK` and a loaded page that holds
     /// the newest message): it starts by dropping `oldestUnreadMessageId` and sets it again only while the channel is
-    /// unread, so a read channel's lingering NEW line goes. Returns whether it went.
+    /// unread, from the ack it has now. So a read channel's lingering NEW line goes, and one set at an older ack moves
+    /// to the first message unread today. Returns whether it changed.
     pub(super) fn drop_read_line(&mut self, channel: Id) -> bool {
-        if self.divider_after().is_none()
-            || self.channel != Some(channel)
-            || self.stores.is_unread(channel)
+        let Some(line) = self.divider_after() else {
+            return false;
+        };
+        if self.channel != Some(channel)
             || self
                 .stores
                 .read_states
@@ -410,9 +413,13 @@ impl Root {
         {
             return false;
         }
+        let unread = self.stores.is_unread(channel);
         self.unread_from = None;
-        self.unread_stale = false;
-        true
+        self.remember_unread_start(channel);
+        if !unread {
+            self.unread_stale = false;
+        }
+        self.divider_after() != Some(line)
     }
 
     /// Module 218461 `MESSAGE_ACK` (`eZ`) for the open channel from another session: a manual ack puts the NEW line

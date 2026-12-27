@@ -1214,47 +1214,6 @@ impl Root {
             .into_any_element()
     }
 
-    /// Art of an equipped collectible for the panel tiles: an effect's still or a frame's layers.
-    pub(super) fn profile_editor_art(
-        &mut self,
-        sku: Option<u64>,
-        kind: Kind,
-        width: f32,
-        height: f32,
-    ) -> Vec<AnyElement> {
-        let Some(sku) = sku else {
-            return Vec::new();
-        };
-        let key = sku;
-        let open = self.profile_editor.as_ref();
-        let products: Vec<super::Product> = open
-            .map(|open| {
-                open.owned
-                    .iter()
-                    .chain(open.offers.iter())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let found = entries(&products, kind, false, None)
-            .into_iter()
-            .find(|entry| entry.sku == key);
-        let mut out = Vec::new();
-        for url in found.map(|entry| entry.art).unwrap_or_default() {
-            if let Some(image) = self.shop_img(&url) {
-                out.push(
-                    img(image)
-                        .w(px(width))
-                        .h(px(height))
-                        .rounded(px(crate::ui::theme_radius(4.)))
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element(),
-                );
-            }
-        }
-        out
-    }
-
     /// Writes the picker's choice into the pending changes and closes it. A choice equal to the saved value
     /// clears the pending change, as the store's setters do.
     pub(super) fn profile_editor_apply_choice(&mut self, cx: &mut Context<Self>) {

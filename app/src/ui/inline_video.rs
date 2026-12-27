@@ -21,6 +21,8 @@ use std::{
 
 pub(super) const PREFIX: &str = "gifv:";
 const TOTAL_DECODED: usize = 48 * 1024 * 1024;
+/// Clips decoded while they play may use this much on top: they start when whole ones have filled the rest.
+const EXTRA_STREAMED: usize = 16 * 1024 * 1024;
 const TOTAL_ENCODED: usize = 16 * 1024 * 1024;
 const DECODE_RESERVE: usize = crate::video_clip::MAX_DECODED;
 /// A download that fails is tried once more the next time its embed comes into view.
@@ -30,6 +32,11 @@ type Clip = nameplate_animation::Clip<StoredFrame>;
 type Whole = crate::video_clip::Clip<StoredFrame>;
 /// Pictures a streamed clip decodes ahead of the one shown.
 const AHEAD: usize = 3;
+
+/// Those ahead, the one waiting to be queued and the one shown.
+fn streamed_bytes(picture: usize) -> usize {
+    picture.saturating_mul(AHEAD + 2)
+}
 
 /// What a decode job hands back.
 enum Decoded {
@@ -42,8 +49,15 @@ impl Decoded {
     fn bytes(&self) -> usize {
         match self {
             Self::Whole(clip) => clip.bytes,
-            // Those ahead, the one waiting to be queued and the one shown.
-            Self::Streamed(_, picture) => picture.saturating_mul(AHEAD + 2),
+            Self::Streamed(_, picture) => streamed_bytes(*picture),
+        }
+    }
+
+    /// The most all clips may hold with this one.
+    fn most(&self) -> usize {
+        match self {
+            Self::Whole(_) => TOTAL_DECODED,
+            Self::Streamed(..) => TOTAL_DECODED + EXTRA_STREAMED,
         }
     }
 }
@@ -157,10 +171,17 @@ struct DecodeJob {
     bytes: Arc<Vec<u8>>,
     size: (u32, u32),
     ticket: Weak<()>,
+    /// Decoded while it plays, however short it is.
+    streamed: bool,
 }
 
-fn decode_inline(bytes: &[u8], size: (u32, u32), ticket: &Weak<()>) -> Result<Decoded, String> {
-    if let Some((timing, picture)) = crate::video_clip::streamed(bytes, size)? {
+fn decode_inline(
+    bytes: &[u8],
+    size: (u32, u32),
+    ticket: &Weak<()>,
+    streamed: bool,
+) -> Result<Decoded, String> {
+    if let Some((timing, picture)) = crate::video_clip::streamed(bytes, size, streamed)? {
         return Ok(Decoded::Streamed(timing, picture));
     }
     let mut compressor = zstd::bulk::Compressor::new(1).ok();
@@ -188,6 +209,8 @@ struct Entry {
     encoded: Option<Arc<Vec<u8>>>,
     decoding: Option<Arc<()>>,
     failed: bool,
+    /// Decoding it whole failed: it is decoded while it plays instead, on the processor.
+    whole_failed: bool,
     /// Downloads that failed, and whether the next view may try again.
     fetch_failures: u8,
     retry_on_view: bool,
@@ -361,7 +384,7 @@ impl Cache {
 
     /// Drops decoded clips that are not on screen until `needed` more bytes fit; their frames are returned for
     /// the caller to release.
-    fn evict_clips(&mut self, keep: &str, needed: usize) -> Vec<Arc<RenderImage>> {
+    fn evict_clips(&mut self, keep: &str, needed: usize, most: usize) -> Vec<Arc<RenderImage>> {
         let mut retired = Vec::new();
         let mut used = self.decoded_used();
         let keys: Vec<String> = self
@@ -373,7 +396,7 @@ impl Cache {
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
-            if used.saturating_add(needed) <= TOTAL_DECODED {
+            if used.saturating_add(needed) <= most {
                 break;
             }
             if let Some(entry) = self.entries.get_mut(&key) {
@@ -454,6 +477,7 @@ impl Cache {
             encoded: reused,
             decoding: None,
             failed: false,
+            whole_failed: false,
             fetch_failures: 0,
             retry_on_view: false,
             waiting: false,
@@ -542,6 +566,7 @@ impl Cache {
             .map(|entry| entry.bytes)
             .sum::<usize>()
             + self.in_flight * DECODE_RESERVE;
+        let mut held = self.decoded_used();
         let now = self.start.elapsed();
         for (key, entry) in &mut self.entries {
             let visible = self.visible.get(key);
@@ -567,6 +592,7 @@ impl Cache {
                 }
                 if entry.bytes > 0 {
                     reserved -= entry.bytes;
+                    held -= entry.bytes;
                     self.room = true;
                 }
                 entry.clip = None;
@@ -594,19 +620,34 @@ impl Cache {
                     && entry.decoding.is_none()
                     && !entry.waiting
                     && self.in_flight < 2
-                    && reserved + DECODE_RESERVE <= TOTAL_DECODED
                     && let Some(encoded) = &entry.encoded
                 {
+                    // Several clips in a row fill the memory for whole ones. The next one is decoded while it plays
+                    // then, or it would stand still until another leaves the screen.
+                    let streamed =
+                        entry.whole_failed || reserved + DECODE_RESERVE > TOTAL_DECODED;
+                    let needed =
+                        streamed_bytes(entry.size.0 as usize * entry.size.1 as usize * 4);
+                    if streamed && held + needed > TOTAL_DECODED + EXTRA_STREAMED {
+                        continue;
+                    }
                     let ticket = Arc::new(());
                     out.decode.push(DecodeJob {
                         key: key.clone(),
                         bytes: encoded.clone(),
                         size: entry.size,
                         ticket: Arc::downgrade(&ticket),
+                        streamed,
                     });
                     entry.decoding = Some(ticket);
                     self.in_flight += 1;
-                    reserved += DECODE_RESERVE;
+                    if streamed {
+                        reserved += needed;
+                        held += needed;
+                    } else {
+                        reserved += DECODE_RESERVE;
+                        held += DECODE_RESERVE;
+                    }
                 }
             }
         }
@@ -665,9 +706,9 @@ impl Cache {
         entry.decoding = None;
         match decoded {
             Ok(clip) if clip.bytes() <= TOTAL_DECODED => {
-                let bytes = clip.bytes();
-                retired = self.evict_clips(key, bytes);
-                let fits = self.decoded_used().saturating_add(bytes) <= TOTAL_DECODED;
+                let (bytes, most) = (clip.bytes(), clip.most());
+                retired = self.evict_clips(key, bytes, most);
+                let fits = self.decoded_used().saturating_add(bytes) <= most;
                 if let Some(entry) = self.entries.get_mut(key) {
                     if fits {
                         entry.bytes = bytes;
@@ -690,7 +731,8 @@ impl Cache {
                     }
                 }
             }
-            _ => entry.failed = true,
+            _ if entry.whole_failed => entry.failed = true,
+            _ => entry.whole_failed = true,
         }
         retired
     }
@@ -806,13 +848,14 @@ impl Root {
             bytes,
             size,
             ticket,
+            streamed,
         } in work.decode
         {
             cx.spawn(async move |this, cx| {
                 let (ticket, decoded) = cx
                     .background_executor()
                     .spawn(async move {
-                        let decoded = decode_inline(&bytes, size, &ticket);
+                        let decoded = decode_inline(&bytes, size, &ticket, streamed);
                         (ticket, decoded)
                     })
                     .await;
@@ -1206,7 +1249,7 @@ mod tests {
         assert_ne!(decoded.frames[0].1, decoded.frames[15].1);
 
         let token = Arc::new(());
-        let Ok(Decoded::Whole(packed)) = decode_inline(&encoded, size, &Arc::downgrade(&token))
+        let Ok(Decoded::Whole(packed)) = decode_inline(&encoded, size, &Arc::downgrade(&token), false)
         else {
             panic!("a short clip is kept whole");
         };
@@ -1251,7 +1294,7 @@ mod tests {
             cache.prepare(focused, true)
         };
         let job = see(&mut cache, true).decode.pop().unwrap();
-        let decoded = decode_inline(&job.bytes, job.size, &job.ticket);
+        let decoded = decode_inline(&job.bytes, job.size, &job.ticket, job.streamed);
         assert!(matches!(decoded, Ok(Decoded::Streamed(..))));
         cache.finish_decode("long", &job.ticket, decoded);
         assert_eq!(cache.decoded_used(), (AHEAD + 2) * 360 * 300 * 4);
@@ -1288,6 +1331,43 @@ mod tests {
         assert_eq!(cache.decoded_used(), 0);
         assert!(Arc::ptr_eq(&held, &cache.frame("long").unwrap().0));
         assert_eq!(see(&mut cache, true).decode.len(), 1);
+    }
+
+    /// Five short GIFs under each other, each nearly as large as a whole one may be: all of them play, also when the
+    /// window comes back after a while and they are decoded again in another order.
+    #[test]
+    fn every_gifv_on_screen_plays_however_many_there_are() {
+        let size = (400, 208);
+        let encoded =
+            crate::video_vod::synthetic_mp4(size.0, size.1, 15, &[[220, 40, 55]; 50], 15).unwrap();
+        let keys = ["a", "b", "c", "d", "e"];
+        let mut cache = Cache::default();
+        let url = "https://example.com/clip.mp4";
+        let see = |cache: &mut Cache| {
+            for key in keys {
+                cache.register(key, url, size);
+                let entry = cache.entries.get_mut(key).unwrap();
+                entry.fetched = true;
+                entry
+                    .encoded
+                    .get_or_insert_with(|| Arc::new(encoded.clone()));
+                cache.seen.insert(key.into(), true);
+            }
+            cache.prepare(true, true)
+        };
+        for _ in 0..2 {
+            for _ in 0..6 {
+                for job in see(&mut cache).decode {
+                    let decoded = decode_inline(&job.bytes, job.size, &job.ticket, job.streamed);
+                    cache.finish_decode(&job.key, &job.ticket, decoded);
+                }
+            }
+            for key in keys {
+                assert!(cache.entries[key].clip.is_some(), "{key} stands still");
+            }
+            assert!(cache.decoded_used() <= TOTAL_DECODED + EXTRA_STREAMED);
+            cache.suspend();
+        }
     }
 
     #[test]
@@ -1482,6 +1562,8 @@ mod tests {
         let mut huge = clip();
         huge.bytes = TOTAL_DECODED + 1;
         cache.decoded("1", Ok(Decoded::Whole(huge)));
+        assert!(cache.entries["1"].whole_failed && !cache.entries["1"].failed);
+        cache.decoded("1", Err("no decoder".into()));
         assert!(cache.entries["1"].failed);
     }
 
@@ -1493,14 +1575,20 @@ mod tests {
             cache.entries.get_mut(key).unwrap().encoded = Some(Arc::new(vec![]));
             cache.seen.insert(key.into(), true);
         }
-        // Another clip already holds nearly everything: nothing new starts while it plays.
+        // Another clip already holds nearly everything: no whole one starts while it plays.
         cache.register("held", "https://example.com/clip.mp4", (2, 2));
         let held = cache.entries.get_mut("held").unwrap();
         held.bytes = TOTAL_DECODED - DECODE_RESERVE + 1;
         held.clip = Clip::from_frames(clip().frames).map(Loaded::Whole);
         cache.seen.insert("held".into(), true);
-        assert!(cache.prepare(true, true).decode.is_empty());
-        // Scrolled off, its clip goes and the waiting clips start (two at a time).
+        let work = cache.prepare(true, true);
+        assert_eq!(work.decode.len(), 2);
+        for job in work.decode {
+            assert!(job.streamed);
+            cache.entries.get_mut(&job.key).unwrap().decoding = None;
+            cache.in_flight -= 1;
+        }
+        // Scrolled off, its clip goes and the waiting clips start whole (two at a time).
         for key in ["a", "b", "c"] {
             cache.register(key, "https://example.com/clip.mp4", (2, 2));
             cache.seen.insert(key.into(), true);
@@ -1508,6 +1596,7 @@ mod tests {
         cache.register("held", "https://example.com/clip.mp4", (2, 2));
         let work = cache.prepare(true, true);
         assert_eq!(work.decode.len(), 2);
+        assert!(work.decode.iter().all(|job| !job.streamed));
         assert!(cache.entries["held"].clip.is_none());
         // A finished decode that overflows evicts clips that are off screen instead of failing.
         for job in work.decode {

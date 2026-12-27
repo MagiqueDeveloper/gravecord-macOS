@@ -22,6 +22,11 @@ pub(in crate::ui) struct Settings {
     pub remove_server_boost_info: bool,
     pub remove_billing_settings: bool,
     pub remove_gift_button: bool,
+    // Not Equicord's: the text area's other buttons.
+    pub remove_gif_button: bool,
+    pub remove_sticker_button: bool,
+    pub remove_emoji_button: bool,
+    pub remove_apps_button: bool,
     pub remove_unavailable_emoji_picker: bool,
     pub remove_audio_menus: bool,
     pub remove_button_tooltips: bool,
@@ -50,6 +55,10 @@ pub(in crate::ui) fn read_in(state: &State) -> Option<Settings> {
         remove_server_boost_info: state.value(ID, "removeServerBoostInfo") == Value::Bool(true),
         remove_billing_settings: state.value(ID, "removeBillingSettings") == Value::Bool(true),
         remove_gift_button: state.value(ID, "removeGiftButton") == Value::Bool(true),
+        remove_gif_button: state.value(ID, "removeGifButton") == Value::Bool(true),
+        remove_sticker_button: state.value(ID, "removeStickerButton") == Value::Bool(true),
+        remove_emoji_button: state.value(ID, "removeEmojiButton") == Value::Bool(true),
+        remove_apps_button: state.value(ID, "removeAppsButton") == Value::Bool(true),
         remove_unavailable_emoji_picker: state.value(ID, "removeUnavailableEmojiPicker")
             == Value::Bool(true),
         remove_audio_menus: state.value(ID, "removeAudioMenus") == Value::Bool(true),
@@ -119,6 +128,22 @@ pub(in crate::ui) fn hides_gift_button() -> bool {
     check(|s| s.remove_gift_button)
 }
 
+pub(in crate::ui) fn hides_gif_button() -> bool {
+    check(|s| s.remove_gif_button)
+}
+
+pub(in crate::ui) fn hides_sticker_button() -> bool {
+    check(|s| s.remove_sticker_button)
+}
+
+pub(in crate::ui) fn hides_emoji_button() -> bool {
+    check(|s| s.remove_emoji_button)
+}
+
+pub(in crate::ui) fn hides_apps_button() -> bool {
+    check(|s| s.remove_apps_button)
+}
+
 pub(in crate::ui) fn hides_unavailable_emoji_picker() -> bool {
     check(|s| s.remove_unavailable_emoji_picker)
 }
@@ -155,6 +180,9 @@ mod tests {
         let settings = read_in(&st).expect("enabled");
         assert!(settings.remove_nameplate);
         assert!(settings.remove_gift_button);
+        // The buttons Equicord's plugin leaves alone go only when asked to.
+        assert!(!settings.remove_gif_button && !settings.remove_sticker_button);
+        assert!(!settings.remove_emoji_button && !settings.remove_apps_button);
         assert!(!settings.remove_avatar_decoration);
         assert!(!settings.remove_button_tooltips);
     }

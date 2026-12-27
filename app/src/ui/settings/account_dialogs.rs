@@ -356,7 +356,7 @@ fn country_prefix(index: usize) -> String {
 }
 
 /// The active border is two pixels wide in the captures: the 1px border and a 1px ring inside it.
-fn focus_ring() -> gpui::Div {
+pub(in crate::ui) fn focus_ring() -> gpui::Div {
     div()
         .absolute()
         .top_0()

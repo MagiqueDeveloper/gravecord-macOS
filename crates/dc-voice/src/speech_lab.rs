@@ -116,7 +116,7 @@ impl Setup {
     pub(crate) fn defaults() -> Self {
         Self {
             echo: true,
-            suppression: Suppression::DeepFilterNet,
+            suppression: Suppression::Dpdfnet,
             agc: true,
             auto_threshold: true,
             advanced_voice_activity: true,
@@ -133,17 +133,14 @@ impl Setup {
     }
 }
 
-/// A processor whose DeepFilterNet (when chosen) has loaded.
+/// A processor whose network (when chosen, or listened to by the gate) has loaded.
 pub(crate) fn ready_processor(prefs: &ProcessingPrefs) -> Processor {
     let mut processor = Processor::new();
-    let mut frame = [0.0f32; FRAME];
-    processor.capture(&mut frame, prefs);
-    if prefs.suppression() == Suppression::DeepFilterNet {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !processor.deep_ready() {
-            assert!(Instant::now() < deadline, "DeepFilterNet did not load");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    processor.capture_gated(&mut [0.0f32; FRAME], prefs);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !processor.network_ready() {
+        assert!(Instant::now() < deadline, "the network did not load");
+        std::thread::sleep(Duration::from_millis(5));
     }
     processor
 }
@@ -353,9 +350,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_threshold_tracks_the_same_microphone_under_both_filters() {
+    fn manual_threshold_tracks_the_same_microphone_under_every_filter() {
         let (speech, _) = talker(2.0, 115.0, 0.01, 3);
-        for suppression in [Suppression::Standard, Suppression::DeepFilterNet] {
+        for suppression in [Suppression::None, Suppression::Standard, Suppression::Dpdfnet] {
             let prefs = ProcessingPrefs::new();
             prefs.set_auto_threshold(false);
             prefs.set_threshold_db(-62.0);
@@ -367,11 +364,13 @@ mod tests {
             let mut opened = false;
             for index in 0..speech.len() / FRAME {
                 let mut mic = frame_at(&speech, index);
-                let expected = reference.update(&mic, &prefs);
+                let expected = reference.update(&mic, &prefs, None);
                 let sent = crate::audio::process_frame(&mut mic, &mut processor, &mut gate, &prefs);
-                assert_eq!(prefs.meter(), expected);
-                assert_eq!(sent, expected.1);
-                opened |= sent;
+                // The meter shows the microphone, whatever the filter.
+                assert_eq!(prefs.meter().0, expected.0);
+                // The network takes this made-up voice for noise and leaves silence, which must not go out.
+                assert_eq!(sent, expected.1 && suppression != Suppression::Dpdfnet);
+                opened |= expected.1;
             }
             assert!(opened);
         }
@@ -410,7 +409,7 @@ mod tests {
         };
         let aec = Setup { echo: true, ..none };
         let dfn = Setup {
-            suppression: Suppression::DeepFilterNet,
+            suppression: Suppression::Dpdfnet,
             ..none
         };
         let standard = Setup {
@@ -419,7 +418,7 @@ mod tests {
         };
         let aec_dfn = Setup {
             echo: true,
-            suppression: Suppression::DeepFilterNet,
+            suppression: Suppression::Dpdfnet,
             ..none
         };
         let defaults = Setup::defaults();

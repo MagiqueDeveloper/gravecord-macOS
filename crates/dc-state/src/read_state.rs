@@ -3,6 +3,7 @@
 //! a channel's newest message comes from READY's channels and `MESSAGE_CREATE`.
 
 use crate::Id;
+use crate::fields::fields;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -102,33 +103,59 @@ pub fn days_since_epoch(unix_ms: u64) -> u64 {
     unix_ms.saturating_sub(EPOCH_MS) / 86_400_000
 }
 
+/// Puts what was read apart over what is known; into an empty map it goes whole.
+fn absorb<K: Eq + std::hash::Hash, V>(known: &mut HashMap<K, V>, read: &mut HashMap<K, V>) {
+    if known.is_empty() {
+        std::mem::swap(known, read);
+    } else {
+        known.extend(read.drain());
+    }
+}
+
 impl ReadStates {
+    /// Takes the states that `load` read into `read`, and the newest messages there.
+    pub(crate) fn absorb(&mut self, read: &mut Self) {
+        absorb(&mut self.states, &mut read.states);
+        absorb(&mut self.latest, &mut read.latest);
+        absorb(&mut self.typed, &mut read.typed);
+        self.opened.extend(read.opened.drain());
+    }
+
     pub fn load(&mut self, read_state: &Value) {
         for entry in read_state["entries"].as_array().into_iter().flatten() {
-            let kind = entry["read_state_type"].as_u64().unwrap_or(0);
+            fields!(entry =>
+                id: b"id",
+                kind: b"read_state_type",
+                last_message: b"last_message_id",
+                mention_count: b"mention_count",
+                flags: b"flags",
+                last_acked: b"last_acked_id",
+                badge_count: b"badge_count",
+            );
+            let kind = kind.as_u64().unwrap_or(0);
             if kind != 0 {
-                if let Some(resource) = snowflake(&entry["id"]) {
+                if let Some(resource) = snowflake(id) {
                     self.typed.insert(
                         (resource, kind),
                         TypedReadState {
-                            acked: snowflake(&entry["last_acked_id"]).unwrap_or(0),
+                            acked: snowflake(last_acked).unwrap_or(0),
                             last: 0,
-                            mention_count: entry["badge_count"].as_u64().unwrap_or(0),
+                            mention_count: badge_count.as_u64().unwrap_or(0),
                         },
                     );
                 }
                 continue;
             }
-            let Some(channel) = snowflake(&entry["id"]) else {
+            let Some(channel) = snowflake(id) else {
                 continue;
             };
             self.opened.insert(channel);
             self.states.insert(
                 channel,
                 ReadState {
-                    acked: snowflake(&entry["last_message_id"]).unwrap_or(0),
-                    mention_count: entry["mention_count"].as_u64().unwrap_or(0),
-                    low_importance: entry["flags"].as_u64().unwrap_or(0) & 4 != 0,
+                    acked: snowflake(last_message).unwrap_or(0),
+                    mention_count: mention_count.as_u64().unwrap_or(0),
+                    low_importance: flags.as_u64().unwrap_or(0) & 4 != 0,
                     manual: false,
                 },
             );

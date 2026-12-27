@@ -1279,13 +1279,12 @@ impl Root {
                 // The bar reaches above its row, so it has to keep the row's hover alive; leaving it for somewhere
                 // outside its message ends it.
                 if *inside {
-                    this.hovered = Some(id);
+                    this.hover_row(Some(id), cx);
                 } else if this.hovered == Some(id)
                     && !super::hover_bar::row_contains(id, window.mouse_position())
                 {
-                    this.hovered = None;
+                    this.hover_row(None, cx);
                 }
-                cx.notify();
             }))
             .absolute()
             .top(px(top))

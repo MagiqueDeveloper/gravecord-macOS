@@ -10,6 +10,7 @@ use crate::plugins::State;
 use crate::plugins::better_audio_player::{
     Analyser, Frame, bar_columns, bars, parse_color, playback_gain, scope,
 };
+use dc_voice::voice_player::Clip;
 use gpui::{
     AnyElement, Background, IntoElement, PathBuilder, Styled, canvas, fill, linear_color_stop,
     linear_gradient, point, px, rgb,
@@ -85,13 +86,13 @@ fn settings() -> Option<Settings> {
 }
 
 /// The frame to draw for the player `key`: read anew while it plays, the last one while it does not.
-fn frame_of(key: &str, samples: Option<&[f32]>, gain: f32) -> Option<Rc<Frame>> {
+fn frame_of(key: &str, clip: Option<&Clip>, gain: f32) -> Option<Rc<Frame>> {
     let status = crate::sounds::voice_player().status();
     let playing = status.playing && status.key.as_deref() == Some(key);
     PLAYERS.with(|players| {
         let mut players = players.borrow_mut();
         let found = players.iter().position(|player| player.key == key);
-        let (Some(samples), true) = (samples, playing) else {
+        let (Some(clip), true) = (clip, playing) else {
             return found.map(|at| players[at].frame.clone());
         };
         let at = match found {
@@ -111,9 +112,11 @@ fn frame_of(key: &str, samples: Option<&[f32]>, gain: f32) -> Option<Rc<Frame>> 
         let player = &mut players[at];
         let sample = (status.position.max(0.) * 48_000.) as usize;
         // The last frame's drawing has let go of it by now, so this writes in place.
-        player
-            .analyser
-            .read(samples, sample, gain, Rc::make_mut(&mut player.frame));
+        clip.with_mix(|start, samples| {
+            let at = sample.saturating_sub(start);
+            let frame = Rc::make_mut(&mut player.frame);
+            player.analyser.read(samples, at, gain, frame);
+        });
         Some(player.frame.clone())
     })
 }
@@ -138,7 +141,7 @@ impl Root {
             };
             (clip, playback_gain(hub.volume, hub.muted))
         };
-        let frame = frame_of(key, clip.as_ref().map(|clip| clip.samples()), gain)?;
+        let frame = frame_of(key, clip.as_deref(), gain)?;
         crate::plugins::note(ID);
         Some(
             canvas(

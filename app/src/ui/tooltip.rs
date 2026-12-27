@@ -762,7 +762,7 @@ impl Root {
                 }
                 if let Some(timing) = tip.hold {
                     this.hover_held_tip(hovered.clone(), &tip, timing, *inside, window, cx);
-                    cx.notify();
+                    this.wake_tips(cx);
                     return;
                 }
                 let menu_open = this.menu_open_for_tips();
@@ -791,7 +791,7 @@ impl Root {
                         this.tip = None;
                     }
                 }
-                cx.notify();
+                this.wake_tips(cx);
             }))
             .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
                 if held {
@@ -839,7 +839,7 @@ impl Root {
                 }
                 let anchor = anchor.or_else(|| this.tip_anchors.borrow().get(&key).copied());
                 this.tip = anchor.map(|anchor| Active::new(key, tip, anchor).in_window(window));
-                cx.notify();
+                this.wake_tips(cx);
             });
         })
         .detach();
@@ -852,6 +852,12 @@ impl Root {
         self.tip_pending = None;
         self.tip_hover.dismiss();
         self.tip_inner_hover = false;
+        TIPS.with(|tips| tips.borrow_mut().clear());
+    }
+
+    /// The tooltips go at once, without their fade: a web view opens under them, which steps aside for a tooltip.
+    pub(super) fn cut_tips(&mut self) {
+        self.tip = None;
         TIPS.with(|tips| tips.borrow_mut().clear());
     }
 
@@ -932,7 +938,7 @@ impl Root {
                 {
                     this.tip = None;
                     this.tip_inner_hover = false;
-                    cx.notify();
+                    this.wake_tips(cx);
                 }
             });
         })
@@ -979,7 +985,7 @@ impl Root {
                     this.tip_hover.dismiss();
                 }
                 this.sync_held_tip(&key, open);
-                cx.notify();
+                this.wake_tips(cx);
             });
         })
         .detach();
@@ -1434,7 +1440,7 @@ impl Root {
                         let _ = hover_root.update(cx, |this, cx| {
                             if this.tip_inner_hover != inside {
                                 this.tip_inner_hover = inside;
-                                cx.notify();
+                                this.wake_tips(cx);
                             }
                         });
                     })

@@ -15,8 +15,9 @@ aes-gcm.workspace = true
 chacha20poly1305.workspace = true
 cpal.workspace = true
 davey.workspace = true
-deep_filter.workspace = true
 dc-clips.workspace = true
+dc-denoise.workspace = true
+dc-keyword.workspace = true
 dc-media.workspace = true
 dc-proto.workspace = true
 dc-http.workspace = true
@@ -24,7 +25,6 @@ dc-winaudio.workspace = true
 futures-util.workspace = true
 # JPEG for the Go Live preview thumbnail.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-ndarray.workspace = true
 openmls.workspace = true
 opus2.workspace = true
 rand.workspace = true
@@ -35,11 +35,6 @@ rustls.workspace = true
 sonora.workspace = true
 sonora-agc2.workspace = true
 sonora-simd.workspace = true
-# Not used directly: pins libDF's tract to the version it builds with.
-tract-core.workspace = true
-tract-hir.workspace = true
-tract-onnx.workspace = true
-tract-pulse.workspace = true
 serde_json.workspace = true
 socket2 = "0.6"
 tokio.workspace = true

@@ -10,13 +10,15 @@
 //! Nothing here runs in a harness run: the scan thread is never started and [`presence_refused`] stops every
 //! presence update, so a capture can neither detect a game nor change the test account's status.
 
-use dc_detect::matcher::{CURRENT_OS, RawBlocklist, RawDetectableEntry, parse_raw_games_for_os};
+use dc_detect::matcher::{CURRENT_OS, RawBlocklist, RawDetectableEntry, parse_raw_games_for_os, runs_on};
 use dc_detect::{Blocklist, Candidate, DetectableGame, Detectables, Detected};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
+
+pub mod names;
 
 /// How often the process table is read. The native observer's interval is not in the snapshot; Serein scans every
 /// ten seconds (`SCAN_INTERVAL` in `apps/desktop/src/game_activity.rs`).
@@ -28,6 +30,13 @@ const LIST_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// `ConnectionStore`'s presence rate limit (module 225123): five updates in twenty seconds.
 const PRESENCE_BURST: usize = 5;
 const PRESENCE_WINDOW_MS: u64 = 20_000;
+/// Of those, how many a small change of the playing track may use: the rest is for another track.
+const PRESENCE_BURST_SMALL: usize = 3;
+/// How long after the last update the next one goes, by how many went out in the window. Tracks skipped in a row
+/// would use up the window otherwise, and the one that stays would be seen when it is almost over.
+const PRESENCE_SPACING_MS: [u64; PRESENCE_BURST] = [0, 0, 1_000, 2_500, 5_000];
+/// A Spotify track whose start moves by less than this has not been sought.
+const SMALL_START_SHIFT_MS: i64 = 1_500;
 
 /// The three lists and their endpoints.
 pub const GAMES_KEY: &str = "games-detectable";
@@ -45,6 +54,8 @@ pub struct GameScan {
     pub non_games: Vec<Detected>,
     pub candidates: Vec<Candidate>,
     pub foreground: Option<u32>,
+    /// The foreground window is fullscreen or borderless ([`dc_detect::foreground_fills_screen`]).
+    pub fills_screen: bool,
     /// Running OBS, XSplit and the other streamer tools (`RUNNING_STREAMER_TOOLS_CHANGE`'s count).
     pub streamer_tools: usize,
 }
@@ -454,7 +465,7 @@ impl Runtime {
                 GAMES_KEY => {
                     let mut parsed = DetectableGame::list_from_json(body);
                     for game in &mut parsed {
-                        game.executables.retain(|exe| exe.os == CURRENT_OS);
+                        game.executables.retain(|exe| runs_on(&exe.os, CURRENT_OS));
                     }
                     lists.games = parsed;
                     shared.games_from_net = true;
@@ -462,7 +473,7 @@ impl Runtime {
                 NON_GAMES_KEY => {
                     let mut parsed = DetectableGame::list_from_json(body);
                     for game in &mut parsed {
-                        game.executables.retain(|exe| exe.os == CURRENT_OS);
+                        game.executables.retain(|exe| runs_on(&exe.os, CURRENT_OS));
                     }
                     lists.non_games = parsed;
                     shared.non_games_from_net = true;
@@ -497,6 +508,13 @@ impl Runtime {
         notify_wake(&self.wake);
     }
 
+    /// The id of the game in the list that a game without one is (`findGame`, module 760751).
+    pub fn find_game_id(&self, game: &dc_state::running_games::Game) -> Option<String> {
+        let lists = Arc::clone(&self.shared.lock().ok()?.lists);
+        let found = lists.find_game(game.name.as_deref(), &game.exe_path)?;
+        Some(found.id.to_string())
+    }
+
     /// Starts the scan thread, once. A harness run never scans.
     pub fn start(&mut self) {
         if self.started || (crate::storage::is_capture_run() && !live_presence_allowed()) {
@@ -513,6 +531,7 @@ impl Runtime {
                 let mut cached_lists = Arc::new(Detectables::default());
                 let mut cached_index = dc_detect::Index::default();
                 let mut seen_windowed = std::collections::HashSet::new();
+                let mut processes = dc_detect::ProcessList::default();
                 loop {
                     let seq = wake.0.lock().map_or(0, |s| *s);
                     if let Ok(guard) = shared.lock()
@@ -523,7 +542,12 @@ impl Runtime {
                         drop(guard);
                         cached_index = dc_detect::Index::build(&cached_lists, CURRENT_OS);
                     }
-                    let scan = scan_with(&cached_lists, &cached_index, &mut seen_windowed);
+                    let scan = scan_with(
+                        &cached_lists,
+                        &cached_index,
+                        &mut processes,
+                        &mut seen_windowed,
+                    );
                     if updates
                         .send(crate::net::Update::Games(Box::new(scan)))
                         .is_err()
@@ -792,6 +816,45 @@ fn append_steam_detected_games(
     }
 }
 
+/// Adds the games Steam runs on Linux ([`dc_detect::steam_games`]), told by their app id: the lists name next to no
+/// program of Linux. A game its file told already stays as it is.
+fn append_steam_launches(
+    lists: &Detectables,
+    index: &dc_detect::Index,
+    processes: &[dc_detect::Process],
+    windows: &std::collections::HashSet<u32>,
+    observed_pids: &std::collections::HashSet<u32>,
+    games: &mut Vec<Detected>,
+) {
+    for (app_id, pid) in dc_detect::steam_games(processes, windows) {
+        let Some(game) = index.match_steam_app_id(app_id, lists) else {
+            continue;
+        };
+        if observed_pids.contains(&pid)
+            || lists.non_games.iter().any(|other| other.id == game.id)
+            || games
+                .iter()
+                .any(|known| known.pid == pid || known.id.as_deref() == Some(game.id.as_ref()))
+        {
+            continue;
+        }
+        let Some(process) = processes.iter().find(|process| process.pid == pid) else {
+            continue;
+        };
+        let exe_path = dc_detect::normalize_path(&process.path);
+        games.push(Detected {
+            pid,
+            pid_path: vec![pid],
+            exe_name: exe_path.rsplit('/').next().unwrap_or(&exe_path).to_owned(),
+            exe_path,
+            id: Some(game.id.to_string()),
+            name: game.name.to_string(),
+            is_launcher: false,
+            elevated: false,
+        });
+    }
+}
+
 /// Updates `seen_windowed` with currently windowed live processes and prunes exited PIDs.
 /// Keeps a running exclusive-fullscreen game detected when Alt-Tab temporarily hides its window.
 fn merge_seen_windowed(
@@ -817,6 +880,51 @@ struct ScanSnapshot<'a> {
     steam_app_ids: &'a [u32],
     window_titles: &'a std::collections::HashMap<u32, String>,
     foreground: Option<u32>,
+    fills_screen: bool,
+}
+
+/// Adds the games that run in a shared runtime and are told by their window title only, and names one that was added
+/// by hand as the bare runtime.
+fn name_runtime_games(
+    lists: &Detectables,
+    snapshot: &ScanSnapshot<'_>,
+    scan: &mut dc_detect::Scan,
+) {
+    for process in snapshot.processes {
+        let exe_name = process.name.to_ascii_lowercase();
+        let Some(game) = snapshot
+            .windows
+            .contains(&process.pid)
+            .then(|| snapshot.window_titles.get(&process.pid))
+            .flatten()
+            .and_then(|title| names::game_in_runtime(lists, &exe_name, title))
+        else {
+            continue;
+        };
+        let exe_path = dc_detect::normalize_path(&process.path);
+        if lists.should_block(Some(&game.id), &exe_path, dc_detect::matcher::WINDOWS)
+            || scan.observed.iter().any(|(app, _)| app.pid == process.pid)
+        {
+            continue;
+        }
+        match scan.games.iter_mut().find(|known| known.pid == process.pid) {
+            Some(known) if known.id.is_none() && exe_name.strip_suffix(".exe").unwrap_or(&exe_name) == known.name => {
+                known.id = Some(game.id.to_string());
+                known.name = game.name.to_string();
+            }
+            Some(_) => {}
+            None => scan.games.push(Detected {
+                pid: process.pid,
+                pid_path: vec![process.pid],
+                exe_path,
+                exe_name,
+                id: Some(game.id.to_string()),
+                name: game.name.to_string(),
+                is_launcher: false,
+                elevated: process.elevated,
+            }),
+        }
+    }
 }
 
 fn scan_with_inputs(
@@ -827,8 +935,18 @@ fn scan_with_inputs(
 ) -> GameScan {
     let effective_windows =
         merge_seen_windowed(snapshot.processes, snapshot.windows, seen_windowed);
-    let scan = lists.scan_with_index(snapshot.processes, CURRENT_OS, index);
-    let candidates = lists.candidates(snapshot.processes, snapshot.windows, &scan, CURRENT_OS);
+    let mut scan = lists.scan_with_index(snapshot.processes, CURRENT_OS, index);
+    name_runtime_games(lists, snapshot, &mut scan);
+    let mut candidates = lists.candidates(
+        snapshot.processes,
+        snapshot.windows,
+        &scan,
+        CURRENT_OS,
+    );
+    for candidate in &mut candidates {
+        let title = snapshot.window_titles.get(&candidate.pid);
+        candidate.name = names::name_program(&candidate.name, title.map(String::as_str));
+    }
     let streamer_tools = scan
         .observed
         .iter()
@@ -861,6 +979,7 @@ fn scan_with_inputs(
         snapshot.steam_app_ids,
         snapshot.window_titles,
     );
+    append_steam_launches(lists, index, snapshot.processes, &effective_windows, &observed_pids, &mut games);
     let spotify_running = scan.observed.iter().any(|(app, _)| app.name == "Spotify");
     // Prefer real game executables over launchers in visible-game selection.
     games.sort_by_key(|game| game.is_launcher);
@@ -871,18 +990,20 @@ fn scan_with_inputs(
         non_games,
         candidates,
         foreground: snapshot.foreground,
+        fills_screen: snapshot.fills_screen,
     }
 }
 
 fn scan_with(
     lists: &Detectables,
     index: &dc_detect::Index,
+    processes: &mut dc_detect::ProcessList,
     seen_windowed: &mut std::collections::HashSet<u32>,
 ) -> GameScan {
-    let Ok(processes) = dc_detect::running_processes() else {
+    let Ok(processes) = processes.refresh() else {
         return GameScan::default();
     };
-    let windows = dc_detect::visible_window_pids();
+    let (windows, window_titles) = dc_detect::windowed_programs();
     let steam_running = processes
         .iter()
         .any(|process| process.name.eq_ignore_ascii_case("steam.exe"));
@@ -891,13 +1012,13 @@ fn scan_with(
     } else {
         Vec::new()
     };
-    let window_titles = dc_detect::window_titles_by_pid();
     let snapshot = ScanSnapshot {
-        processes: &processes,
+        processes,
         windows: &windows,
         steam_app_ids: &steam_app_ids,
         window_titles: &window_titles,
         foreground: dc_detect::foreground_pid(),
+        fills_screen: dc_detect::foreground_fills_screen(),
     };
     scan_with_inputs(lists, index, &snapshot, seen_windowed)
 }
@@ -1052,6 +1173,28 @@ pub fn presence_changed(sent: &(String, Vec<Value>), status: &str, activities: &
     sent.1 != activities || (!sent.0.is_empty() && sent.0 != status)
 }
 
+/// Whether all that is new since the last update sent is where exactly the same Spotify track began, or the playlist
+/// it is played from.
+pub fn small_presence_change(sent: &(String, Vec<Value>), status: &str, activities: &[Value]) -> bool {
+    let time = |value: &Value| value.as_i64().or_else(|| value.as_str()?.parse().ok());
+    let same_track = |old: &Value, new: &Value| {
+        let start = |activity: &Value| time(&activity["timestamps"]["start"]);
+        old["sync_id"].is_string()
+            && old["sync_id"] == new["sync_id"]
+            && old["party"] == new["party"]
+            && start(old)
+                .zip(start(new))
+                .is_some_and(|(old, new)| (old - new).abs() < SMALL_START_SHIFT_MS)
+    };
+    sent.0 == status
+        && sent.1.len() == activities.len()
+        && sent
+            .1
+            .iter()
+            .zip(activities)
+            .all(|(old, new)| old == new || same_track(old, new))
+}
+
 /// Op 3's payload as `presenceUpdate` writes it (module 868): `{status, since, activities, afk}`.
 pub fn presence_body(status: &str, activities: &[Value]) -> Value {
     json!({
@@ -1078,23 +1221,39 @@ pub fn presence_refused(capture: bool) -> bool {
 }
 
 /// Five updates in twenty seconds (module 225123 `didCommit`): past that, the latest update goes out when the oldest
-/// of the five leaves the window (`setTimeout(…, n[0] - l)`, each newer call replacing the waiting one).
+/// of the five leaves the window (`setTimeout(…, n[0] - l)`, each newer call replacing the waiting one). Not in the
+/// pinned client: `PRESENCE_SPACING_MS` and `PRESENCE_BURST_SMALL`.
 #[derive(Default)]
 pub struct SendLimiter {
     sent: Vec<u64>,
 }
 
 impl SendLimiter {
-    /// How long a refused update waits for a free slot.
-    pub fn wait_ms(&self, now_ms: u64) -> u64 {
-        self.sent.iter().min().map_or(0, |first| {
-            (first + PRESENCE_WINDOW_MS).saturating_sub(now_ms)
-        })
+    /// How long an update waits until it may go out; `small` as `small_presence_change` says.
+    pub fn wait_ms(&self, now_ms: u64, small: bool) -> u64 {
+        // The clock can have been set back: an update from later says nothing.
+        let mut sent: Vec<u64> = self
+            .sent
+            .iter()
+            .copied()
+            .filter(|at| *at <= now_ms && *at + PRESENCE_WINDOW_MS > now_ms)
+            .collect();
+        sent.sort_unstable();
+        let most = if small { PRESENCE_BURST_SMALL } else { PRESENCE_BURST };
+        let slot = sent
+            .len()
+            .checked_sub(most)
+            .map_or(0, |index| sent[index] + PRESENCE_WINDOW_MS);
+        let spaced = sent.last().map_or(0, |last| {
+            last + PRESENCE_SPACING_MS.get(sent.len()).copied().unwrap_or(0)
+        });
+        slot.max(spaced).saturating_sub(now_ms)
     }
 
-    pub fn allow(&mut self, now_ms: u64) -> bool {
-        self.sent.retain(|at| *at + PRESENCE_WINDOW_MS > now_ms);
-        if self.sent.len() >= PRESENCE_BURST {
+    pub fn allow(&mut self, now_ms: u64, small: bool) -> bool {
+        self.sent
+            .retain(|at| *at <= now_ms && *at + PRESENCE_WINDOW_MS > now_ms);
+        if self.wait_ms(now_ms, small) > 0 {
             return false;
         }
         self.sent.push(now_ms);
@@ -1240,15 +1399,49 @@ mod tests {
     #[test]
     fn at_most_five_updates_in_twenty_seconds() {
         let mut limiter = SendLimiter::default();
-        for step in 0..5 {
-            assert!(limiter.allow(step * 1000));
+        for at in [0, 1_000, 2_000, 4_500, 9_500] {
+            assert!(limiter.allow(at, false), "{at}");
         }
-        assert!(!limiter.allow(5_000));
+        assert!(!limiter.allow(10_000, false));
         // The refused update waits for the oldest slot (`n[0] - l`).
-        assert_eq!(limiter.wait_ms(5_000), 15_000);
-        assert!(!limiter.allow(19_999));
-        assert!(limiter.allow(20_000));
-        assert_eq!(SendLimiter::default().wait_ms(1), 0);
+        assert_eq!(limiter.wait_ms(10_000, false), 10_000);
+        assert!(!limiter.allow(19_999, false));
+        assert!(limiter.allow(20_000, false));
+        assert_eq!(SendLimiter::default().wait_ms(1, false), 0);
+        // A clock set back does not hold updates until it has caught up.
+        assert!(limiter.allow(500, false));
+    }
+
+    /// Eight tracks skipped in a row, each with its start corrected twice: the one that stays is seen soon.
+    #[test]
+    fn the_track_that_stays_after_skipping_is_sent_soon() {
+        let spotify = |track: u64, start: u64| {
+            json!({"type": 2, "name": "Spotify", "sync_id": track.to_string(), "party": {"id": "spotify:1"},
+                   "timestamps": {"start": start, "end": start + 200_000}})
+        };
+        let (mut limiter, mut sent) = (SendLimiter::default(), (String::from("online"), Vec::new()));
+        let mut seen = None;
+        for now in (0..30_000).step_by(100) {
+            let track = (now / 900).min(7);
+            let since = now - track * 900;
+            let nudge = u64::from(since >= 300) * 200 + u64::from(since >= 700) * 300;
+            let activities = vec![spotify(track, track * 900 + nudge)];
+            let small = small_presence_change(&sent, "online", &activities);
+            if presence_changed(&sent, "online", &activities) && limiter.allow(now, small) {
+                sent.1 = activities;
+                if track == 7 {
+                    seen.get_or_insert(now - 7 * 900);
+                }
+            }
+        }
+        assert!(seen.is_some_and(|ms| ms <= 5_000), "{seen:?}");
+        // Another track, a seek and another party are no small changes.
+        let sent = (String::from("online"), vec![spotify(1, 10_000)]);
+        assert!(small_presence_change(&sent, "online", &[spotify(1, 10_700)]));
+        assert!(!small_presence_change(&sent, "online", &[spotify(1, 40_000)]));
+        assert!(!small_presence_change(&sent, "online", &[spotify(2, 10_000)]));
+        assert!(!small_presence_change(&sent, "idle", &[spotify(1, 10_700)]));
+        assert!(!small_presence_change(&sent, "online", &[]));
     }
 
     #[test]
@@ -1453,6 +1646,7 @@ mod tests {
                 steam_app_ids: &[3219630],
                 window_titles: &titles,
                 foreground: Some(4242),
+                fills_screen: false,
             },
             &mut seen,
         );
@@ -1505,6 +1699,7 @@ mod tests {
                 steam_app_ids: &[1144200, 534380],
                 window_titles: &std::collections::HashMap::new(),
                 foreground: None,
+                fills_screen: false,
             },
             &mut seen,
         );
@@ -1560,6 +1755,7 @@ mod tests {
                 steam_app_ids: &[534380],
                 window_titles: &titles,
                 foreground: Some(2001),
+                fills_screen: false,
             },
             &mut seen,
         );
@@ -1601,6 +1797,7 @@ mod tests {
                 steam_app_ids: &[],
                 window_titles: &std::collections::HashMap::new(),
                 foreground: None,
+                fills_screen: false,
             },
             &mut seen,
         );
@@ -1656,6 +1853,7 @@ mod tests {
                 steam_app_ids: &[],
                 window_titles: &std::collections::HashMap::new(),
                 foreground: Some(6328),
+                fills_screen: false,
             },
             &mut seen,
         );
@@ -1676,6 +1874,7 @@ mod tests {
                 steam_app_ids: &[],
                 window_titles: &std::collections::HashMap::new(),
                 foreground: Some(100),
+                fills_screen: false,
             },
             &mut seen,
         );
@@ -1693,6 +1892,7 @@ mod tests {
                 steam_app_ids: &[],
                 window_titles: &std::collections::HashMap::new(),
                 foreground: Some(7892),
+                fills_screen: false,
             },
             &mut seen,
         );

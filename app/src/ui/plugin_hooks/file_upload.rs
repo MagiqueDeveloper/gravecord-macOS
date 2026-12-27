@@ -738,7 +738,7 @@ impl Root {
                         .w_full()
                         .h(px(6.))
                         .rounded(px(3.))
-                        .bg(color("--background-base-low"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                         .overflow_hidden()
                         .child(
                             div()
@@ -1324,7 +1324,7 @@ impl Root {
                     .px(px(8.))
                     .py(px(4.))
                     .rounded(px(4.))
-                    .bg(color("--background-base-low"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .flex()
                     .items_center()
                     .justify_between()

@@ -250,7 +250,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-low"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .flex()
                     .items_center()
                     .justify_between()

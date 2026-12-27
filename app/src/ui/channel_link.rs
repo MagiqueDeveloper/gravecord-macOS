@@ -691,7 +691,7 @@ impl Root {
                 div()
                     .px(px(24.))
                     .py(px(16.))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .border_t_1()
                     .border_color(color("--border-subtle"))
                     .rounded_b(px(12.))

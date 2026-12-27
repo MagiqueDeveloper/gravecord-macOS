@@ -34,6 +34,7 @@ pub(crate) mod keyword_notify;
 pub(crate) mod limitless_screenshare;
 pub(crate) mod message_logger_enhanced;
 pub(crate) mod more_user_tags;
+pub(crate) mod orbolay_bridge;
 pub(crate) mod outgoing_text;
 pub(crate) mod questify;
 pub(crate) mod quoter;

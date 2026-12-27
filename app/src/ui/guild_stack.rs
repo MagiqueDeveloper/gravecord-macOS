@@ -118,7 +118,7 @@ impl Root {
     }
 
     /// One 24px squircle tile with `content`, its mask laid over it.
-    fn guild_stack_tile(
+    pub(super) fn guild_stack_tile(
         &self,
         content: AnyElement,
         width: f32,

@@ -658,6 +658,8 @@ struct Motion {
     painted: Vec<gpui::EntityId>,
     /// Set while values are read for something that is not drawn (`unseen`): their movement asks for no frame.
     unseen: bool,
+    /// Whether something read in the last `unseen` was still moving.
+    unseen_moved: bool,
     /// The main view, once it was built.
     main_view: Option<gpui::EntityId>,
     /// Set while the main view builds a layer that no region reads (`over_regions`): what moves there redraws the
@@ -714,6 +716,7 @@ impl Motion {
             return self.mark_local();
         }
         if self.unseen {
+            self.unseen_moved = true;
             return;
         }
         if let Some(view) = self.painting.filter(|_| self.frozen.is_none()) {
@@ -736,6 +739,7 @@ impl Motion {
     /// As `mark_active`, for something drawn entirely by the view being built.
     fn mark_local(&mut self) {
         if self.unseen {
+            self.unseen_moved = true;
             return;
         }
         match self.view {
@@ -749,6 +753,7 @@ impl Motion {
     /// As `mark_local`, for a drawing that does not change before the clock reads `at`.
     fn mark_local_from(&mut self, at: f64) {
         if self.unseen {
+            self.unseen_moved = true;
             return;
         }
         match self.view {
@@ -1678,10 +1683,23 @@ pub fn unseen<R>(read: impl FnOnce() -> R) -> R {
     if crate::perf::legacy("far_frames") {
         return read();
     }
-    let was = with(|motion| std::mem::replace(&mut motion.unseen, true));
+    let was = with(|motion| {
+        motion.unseen_moved = false;
+        std::mem::replace(&mut motion.unseen, true)
+    });
     let out = read();
     with(|motion| motion.unseen = was);
     out
+}
+
+/// Whether something the last `unseen` read was still moving.
+pub fn unseen_moved() -> bool {
+    with(|motion| motion.unseen_moved)
+}
+
+/// Whether `view`, once built, asks for its next frame at once: something in it moves.
+pub fn redraws(view: gpui::EntityId) -> bool {
+    with(|motion| motion.frozen.is_none() && motion.wants_frame(view))
 }
 
 /// Reads the motion of a layer that lies over the regions and that no region reads (a tooltip, a popout, a dialog and

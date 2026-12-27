@@ -317,7 +317,6 @@ impl Root {
             style.line_height = if kind == Kind::Nickname { 20. } else { 21. };
             let mut input = Editor::new(style, cx);
             input.set_keeps_text(true);
-            input.set_reports_all_edits(true);
             input.set_max_utf16(REASON_LIMIT);
             if kind == Kind::Nickname {
                 input.set_scrolling_single_line();

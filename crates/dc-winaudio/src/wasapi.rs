@@ -1,12 +1,14 @@
 //! The Windows audio session backend: every other application's session on every active playback device, through
 //! `IMMDeviceEnumerator` -> `IAudioSessionManager2` -> `IAudioSessionControl2`, and their volumes through
-//! `ISimpleAudioVolume`. Sessions of this process and the system sounds session are never listed.
+//! `ISimpleAudioVolume`. Sessions of this process and the system sounds session are never listed. [`AppSounds`] reads
+//! which of those applications the user silenced.
 #![allow(unsafe_code)]
 
 use crate::attenuation::{Backend, Session};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
+    AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
     IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eRender,
 };
 use windows::Win32::System::Com::{
@@ -36,6 +38,59 @@ impl Drop for Com {
     }
 }
 
+/// The sessions the attenuation took down to nothing: their silence is not the user's.
+static ATTENUATED_AWAY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn attenuated_away<R>(with: impl FnOnce(&mut HashSet<String>) -> R) -> R {
+    let mut ids = ATTENUATED_AWAY.lock().unwrap_or_else(|e| e.into_inner());
+    with(ids.get_or_insert_default())
+}
+
+/// One audio session of another application, and whether anything of it can be heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppSound {
+    pub pid: u32,
+    /// Muted, or turned all the way down, in the volume mixer.
+    pub silent: bool,
+    /// Plays now (a silenced application still does).
+    pub active: bool,
+}
+
+/// Reads [`AppSound`]s. Must be used on the thread that made it.
+pub struct AppSounds(SystemBackend);
+
+impl AppSounds {
+    pub fn new() -> Result<Self, String> {
+        SystemBackend::new().map(Self)
+    }
+
+    pub fn read(&self) -> Result<Vec<AppSound>, String> {
+        let mut found = Vec::new();
+        self.0
+            .each(|session| {
+                let away = session.level <= 0.
+                    && attenuated_away(|ids| ids.contains(session.id.as_str()));
+                let muted = unsafe { session.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
+                found.push(AppSound {
+                    pid: session.pid,
+                    silent: muted || (session.level <= 0. && !away),
+                    active: session.active,
+                });
+            })
+            .map_err(|error| format!("audio sessions could not be read: {error}"))?;
+        Ok(found)
+    }
+}
+
+/// A session as [`SystemBackend::each`] finds it.
+struct Found {
+    id: String,
+    pid: u32,
+    active: bool,
+    level: f32,
+    volume: ISimpleAudioVolume,
+}
+
 pub struct SystemBackend {
     enumerator: IMMDeviceEnumerator,
     own: u32,
@@ -62,7 +117,19 @@ impl SystemBackend {
 
     fn read(&mut self) -> windows::core::Result<Vec<Session>> {
         let mut found = Vec::new();
-        self.controls.clear();
+        let mut controls = HashMap::new();
+        let read = self.each(|session| {
+            found.push(Session {
+                id: session.id.clone(),
+                volume: session.level,
+            });
+            controls.insert(session.id, session.volume);
+        });
+        self.controls = controls;
+        read.map(|()| found)
+    }
+
+    fn each(&self, mut take: impl FnMut(Found)) -> windows::core::Result<()> {
         let devices = unsafe {
             self.enumerator
                 .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?
@@ -90,11 +157,14 @@ impl SystemBackend {
                 if unsafe { detail.IsSystemSoundsSession() }.0 == 0 {
                     continue;
                 }
-                if unsafe { detail.GetProcessId() }.is_ok_and(|pid| pid == self.own) {
+                let pid = unsafe { detail.GetProcessId() }.unwrap_or(0);
+                if pid == self.own {
                     continue;
                 }
-                if unsafe { control.GetState() }
-                    .is_ok_and(|state| state == AudioSessionStateExpired)
+                let state = unsafe { control.GetState() };
+                if state
+                    .as_ref()
+                    .is_ok_and(|state| *state == AudioSessionStateExpired)
                 {
                     continue;
                 }
@@ -112,14 +182,16 @@ impl SystemBackend {
                 let Ok(level) = (unsafe { volume.GetMasterVolume() }) else {
                     continue;
                 };
-                found.push(Session {
-                    id: id.clone(),
-                    volume: level,
+                take(Found {
+                    id,
+                    pid,
+                    active: state.is_ok_and(|state| state == AudioSessionStateActive),
+                    level,
+                    volume,
                 });
-                self.controls.insert(id, volume);
             }
         }
-        Ok(found)
+        Ok(())
     }
 }
 
@@ -134,6 +206,13 @@ impl Backend for SystemBackend {
             .controls
             .get(id)
             .ok_or_else(|| "the audio session is gone".to_owned())?;
+        attenuated_away(|ids| {
+            if volume <= 0. {
+                ids.insert(id.to_owned());
+            } else {
+                ids.remove(id);
+            }
+        });
         unsafe { control.SetMasterVolume(volume.clamp(0., 1.), std::ptr::null()) }
             .map_err(|error| format!("audio session volume could not be set: {error}"))
     }

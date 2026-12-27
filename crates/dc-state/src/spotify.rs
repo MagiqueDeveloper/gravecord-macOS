@@ -328,6 +328,9 @@ pub const HOST_PAUSE_MIDTRACK_DELAY_MS: i64 = 1_000;
 pub const STARTING_SETTLE_MS: i64 = 1_500;
 /// Upper bound spent in `SyncPhase::Starting` before normal divergence detection resumes.
 pub const STARTING_TIMEOUT_MS: i64 = 12_000;
+/// How long after a sync command failed it is sent again, by how often it failed in a row on this track. After the
+/// last one the host's next move is waited for.
+const RETRY_AFTER_MS: [i64; 4] = [500, 2_000, 5_000, 10_000];
 /// Same-track host start shift smaller than this is treated as presence clock jitter.
 pub const SAME_TRACK_SEEK_JITTER_MS: i64 = 750;
 /// A host start that moves by less than this while the track is still being started does not interrupt the command in
@@ -356,6 +359,12 @@ pub const MAX_AUTO_SEEKS_PER_TRACK: u8 = 2;
 /// Transitions a listener's own playback may get wrong before the host's album or playlist is no longer followed
 /// (the host shuffles).
 const MAX_CONTEXT_MISSES: u8 = 2;
+/// The playlists Spotify makes for one person (daily mixes, a year's top songs). Another account gets its own songs
+/// under the same address, or none, so a listener asked to play there hears a different track.
+const PERSONAL_PLAYLISTS: [&str; 2] = [
+    "spotify:playlist:37i9dQZF1E",
+    "spotify:playlist:37i9dQZF1F",
+];
 /// Margin kept before the end of a track when clamping target `position_ms`.
 pub const POSITION_END_MARGIN_MS: i64 = 500;
 
@@ -480,6 +489,8 @@ pub struct SyncingWith {
     /// Whether the listener has been on the host's position since the host last started or moved. Until then no drift
     /// is taken for the listener's own scrubbing.
     settled: bool,
+    /// How often in a row a command for this track failed.
+    failures: u8,
 }
 
 /// A start the host has moved on from. Every shared server sends the host's presence on its own, and one of them can
@@ -845,33 +856,46 @@ impl SpotifyStore {
 
     /// A sync play or seek of `generation` failed. Only the session's current command moves it to
     /// `Reconnecting`: a failure of an older, preempted command or of any other player command changes nothing.
+    /// It is tried again after a moment (`RETRY_AFTER_MS`), unless there is no device to try it on.
     pub fn sync_command_failed(
         &mut self,
         generation: u64,
         reason: SyncIssue,
         retry_at_ms: Option<i64>,
+        now_ms: i64,
     ) -> bool {
+        let no_device = self.active_device().is_none();
         let Some(sync) = self.syncing.as_mut() else {
             return false;
         };
         if generation == 0 || sync.generation != generation || !Self::interruptible(&sync.phase) {
             return false;
         }
+        let retry_at_ms = retry_at_ms.or_else(|| {
+            let wait = RETRY_AFTER_MS.get(usize::from(sync.failures))?;
+            (!no_device).then(|| now_ms.saturating_add(*wait))
+        });
+        sync.failures = sync.failures.saturating_add(1);
         sync.phase = SyncPhase::Reconnecting {
             reason,
             retry_at_ms,
         };
         sync.command_until_ms = None;
-        let no_device = self.active_device().is_none();
-        if let Some(sync) = self.syncing.as_mut() {
-            sync.device_lost = no_device;
-        }
+        sync.device_lost = no_device;
         true
     }
 
-    /// Whether a `Reconnecting` session should try again now, consumed when it says yes: a rate limit once its
-    /// wait is over, a missing device once a device is active again after none was. A lost player connection
-    /// retries when it reconnects and a failed command when the host's presence next moves.
+    /// When a failed sync command is due again (`take_reconnect`).
+    pub fn sync_retry_ms(&self) -> Option<i64> {
+        match self.syncing.as_ref()?.phase {
+            SyncPhase::Reconnecting { retry_at_ms, .. } => retry_at_ms.filter(|at| *at != i64::MAX),
+            _ => None,
+        }
+    }
+
+    /// Whether a `Reconnecting` session should try again now, consumed when it says yes: a rate limit or a failed
+    /// command once its wait is over, a missing device once a device is active again after none was. A lost player
+    /// connection retries when it reconnects.
     pub fn take_reconnect(&mut self, now_ms: i64) -> bool {
         let has_device = self.active_device().is_some();
         let Some(sync) = self.syncing.as_mut() else {
@@ -890,6 +914,10 @@ impl SpotifyStore {
                     return false;
                 }
                 *retry_at_ms = Some(i64::MAX);
+                true
+            }
+            _ if retry_at_ms.is_some_and(|at| now_ms >= at) => {
+                *retry_at_ms = None;
                 true
             }
             SyncIssue::DeviceUnavailable => {
@@ -918,6 +946,7 @@ impl SpotifyStore {
             sync.settled = true;
         }
         sync.command_until_ms = None;
+        sync.failures = 0;
         sync.settle_until_ms = Some(now_ms.saturating_add(STARTING_SETTLE_MS));
         if matches!(
             sync.phase,
@@ -1206,6 +1235,16 @@ impl SpotifyStore {
                     for device in &mut socket.devices {
                         device.active = data["deviceId"] == device.id;
                     }
+                }
+            }
+            "SPOTIFY_SYNC_ALONE" => {
+                // The shared track was started outside the host's album or playlist: nothing plays after it by itself.
+                if let Some(sync) = self
+                    .syncing
+                    .as_mut()
+                    .filter(|sync| data["generation"].as_u64() == Some(sync.generation))
+                {
+                    sync.context_uri = None;
                 }
             }
             "SPOTIFY_PLAYER_PLAY" => {
@@ -1552,6 +1591,10 @@ impl SpotifyStore {
                         .as_deref()
                         .is_some_and(|prev| prev != sync.track_id && t.matches_id(prev))
                 });
+            // A failed command is about to be sent again: the track still playing is not the listener's choice.
+            let retrying = playing
+                && matches!(sync.phase, SyncPhase::Reconnecting { retry_at_ms: Some(at), .. }
+                    if at != i64::MAX && now_ms <= at.saturating_add(STARTING_SETTLE_MS));
             let near_end_until = Self::near_host_track_end(sync, now_ms);
             let stopped_or_lost = (!playing && position > 0) || data["device"].is_null();
 
@@ -1565,7 +1608,7 @@ impl SpotifyStore {
                 ) {
                     sync.phase = SyncPhase::Synced;
                 }
-            } else if sync.is_starting(now_ms) || stale_prev_track {
+            } else if sync.is_starting(now_ms) || stale_prev_track || retrying {
                 // Ignore previous-track and stopped dealer frames while a play/switch command settles.
             } else if matches!(sync.phase, SyncPhase::HostLocalFile) {
                 // Host is playing a local file; do not punish listener while waiting for next cloud track.
@@ -1799,6 +1842,9 @@ impl SpotifyStore {
                 held_context = None;
             }
         }
+        let failures = previous
+            .filter(|prev| prev.track_id == play.track_id)
+            .map_or(0, |prev| prev.failures);
         play.context_uri = self
             .playable_context(&play.account_id, effective_meta)
             .filter(|_| context_misses < MAX_CONTEXT_MISSES);
@@ -1867,6 +1913,7 @@ impl SpotifyStore {
             context_misses,
             command_start_ms: host_start_ms,
             settled: false,
+            failures,
         });
         Some(play)
     }
@@ -1881,6 +1928,7 @@ impl SpotifyStore {
             .as_str()
             .filter(|_| !shuffled)
             .filter(|uri| uri.starts_with("spotify:album:") || uri.starts_with("spotify:playlist:"))
+            .filter(|uri| !PERSONAL_PLAYLISTS.iter().any(|prefix| uri.starts_with(prefix)))
             .map(str::to_owned)
     }
 
@@ -2690,6 +2738,14 @@ mod tests {
         let playlist = json!({"type": "track", "context_uri": "spotify:playlist:p"});
         assert_eq!(store.take_sync_context(play.generation + 1, &playlist), None);
         assert_eq!(
+            store.take_sync_context(
+                play.generation,
+                &json!({"context_uri": "spotify:playlist:37i9dQZF1F0000000000aa"})
+            ),
+            None,
+            "a playlist made for the host"
+        );
+        assert_eq!(
             store.take_sync_context(play.generation, &json!({"context_uri": "spotify:artist:a"})),
             None
         );
@@ -3441,15 +3497,18 @@ mod tests {
                 other => panic!("{other:?}"),
             };
         // A failure of the preempted command, or of a command that is not a sync command, changes nothing.
-        assert!(!store.sync_command_failed(first.generation, SyncIssue::Transport, None));
-        assert!(!store.sync_command_failed(0, SyncIssue::Transport, None));
+        assert!(!store.sync_command_failed(first.generation, SyncIssue::Transport, None, 30_600));
+        assert!(!store.sync_command_failed(0, SyncIssue::Transport, None, 30_600));
         assert!(matches!(
             store.syncing_with().unwrap().phase,
             SyncPhase::Starting { .. }
         ));
-        assert!(store.sync_command_failed(second.generation, SyncIssue::Transport, None));
-        // A failed command waits for an event: nothing retries it on its own.
+        assert!(store.sync_command_failed(second.generation, SyncIssue::Transport, None, 30_600));
+        // A failed command is sent again after a moment, once.
+        assert_eq!(store.sync_retry_ms(), Some(31_100));
         assert!(!store.take_reconnect(31_000));
+        assert!(store.take_reconnect(31_100));
+        assert!(!store.take_reconnect(31_200));
         // The host's next presence plays the track again.
         let again = json!({"user":{"id":"2"},"activities":[store_activity("next", 30_000)]});
         assert!(matches!(
@@ -3459,7 +3518,7 @@ mod tests {
 
         // A rate limit retries once its wait is over, and only once.
         let generation = store.syncing_with().unwrap().generation;
-        assert!(store.sync_command_failed(generation, SyncIssue::RateLimited, Some(40_000)));
+        assert!(store.sync_command_failed(generation, SyncIssue::RateLimited, Some(40_000), 32_100));
         assert!(!store.take_reconnect(39_999));
         assert!(store.take_reconnect(40_000));
         assert!(!store.take_reconnect(40_001));
@@ -3469,7 +3528,7 @@ mod tests {
             SyncStep::Replay(play) => play.generation,
             other => panic!("{other:?}"),
         };
-        assert!(store.sync_command_failed(generation, SyncIssue::DeviceUnavailable, None));
+        assert!(store.sync_command_failed(generation, SyncIssue::DeviceUnavailable, None, 41_100));
         assert!(!store.take_reconnect(41_500));
         store.dispatch(
             "SPOTIFY_SET_DEVICES",
@@ -3603,8 +3662,54 @@ mod tests {
         ));
         let generation_after = store.syncing_with().unwrap().generation;
         assert_ne!(generation, generation_after);
-        assert!(store.sync_command_failed(generation_after, SyncIssue::Transport, None));
+        assert!(store.sync_command_failed(generation_after, SyncIssue::Transport, None, 23_100));
         assert!(store.syncing_with().unwrap().command_until_ms.is_none());
+    }
+
+    /// The host picks another track and Spotify refuses the listener's play for a while. The track before goes on, and
+    /// the session is still there when the play is sent again.
+    #[test]
+    fn a_failed_track_change_is_tried_again_while_the_old_track_plays_on() {
+        let mut store = playable();
+        let first = store.start_sync(2, &activity(), 20_000).unwrap();
+        player(&mut store, "track", 10_000, 20_100);
+        store.confirm_sync(first.generation, Some(0), 20_200);
+        let mut presences = PresenceStore::default();
+        presences.dispatch(
+            "PRESENCE_UPDATE",
+            &json!({"user":{"id":"2"},"status":"online","activities":[store_activity("next", 40_000)]}),
+        );
+        let mut now = 40_000;
+        for wait in RETRY_AFTER_MS {
+            let SyncStep::Replay(play) = store.evaluate_host_presence(&presences, now) else {
+                panic!("not played at {now}");
+            };
+            assert_eq!(play.track_id, "next");
+            now += 300;
+            assert!(store.sync_command_failed(play.generation, SyncIssue::Transport, None, now));
+            assert_eq!(store.sync_retry_ms(), Some(now + wait));
+            player(&mut store, "track", now - 10_000, now + wait / 2);
+            assert_eq!(store.listen_along_stop_ms(), None, "ended while waiting");
+            now += wait;
+            assert!(store.take_reconnect(now));
+        }
+        let SyncStep::Replay(play) = store.evaluate_host_presence(&presences, now) else {
+            panic!("not played at {now}");
+        };
+        // It works this time: the next failure starts from the shortest wait.
+        store.confirm_sync(play.generation, Some(0), now + 100);
+        assert_eq!(store.syncing_with().unwrap().failures, 0);
+        // Given up, the old track counts as the listener's own again.
+        let Some(SyncStep::Seek(_) | SyncStep::Replay(_)) = store.prepare_resync(now + 200) else {
+            panic!("no re-sync");
+        };
+        let sync = store.syncing.as_mut().unwrap();
+        sync.failures = RETRY_AFTER_MS.len() as u8;
+        let generation = sync.generation;
+        assert!(store.sync_command_failed(generation, SyncIssue::Transport, None, now + 300));
+        assert_eq!(store.sync_retry_ms(), None);
+        player(&mut store, "track", 60_000, now + 20_000);
+        assert!(store.listen_along_stop_ms().is_some());
     }
 
     /// Joining reads the host's timeline as it is now: the host started the track 52 s ago and scrubbed, and the

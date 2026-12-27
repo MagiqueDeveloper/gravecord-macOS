@@ -160,7 +160,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let _ = self.requests.send(crate::net::Request::Rest {
-            key: None,
+            key: Some(super::saved::TELL_REFUSAL.to_owned()),
             method: reqwest::Method::DELETE,
             route: format!("/oauth2/tokens/{token}"),
             body: None,

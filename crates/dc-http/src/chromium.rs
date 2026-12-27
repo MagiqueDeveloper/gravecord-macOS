@@ -380,6 +380,7 @@ pub const FETCH_ORDER: &[&str] = &[
     "x-captcha-key",
     "x-captcha-rqtoken",
     "x-captcha-session-id",
+    "x-discord-mfa-authorization",
     "x-audit-log-reason",
     "user-agent",
     "content-type",

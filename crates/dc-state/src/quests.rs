@@ -513,6 +513,8 @@ impl QuestConfig {
     fn from_value(value: &Value) -> Self {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let opt_text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        // A quest without one of its pictures names it PLACEHOLDER, and the CDN has no such file.
+        let opt_asset = |value: &Value| opt_text(value).filter(|name| name != "PLACEHOLDER");
         let task_cfg = value["task_config_v2"]
             .get("tasks")
             .and_then(Value::as_object)
@@ -584,17 +586,17 @@ impl QuestConfig {
             cta_button_label: text(&value["cta_config"]["button_label"]),
             cta_subtitle: opt_text(&value["cta_config"]["subtitle"]),
             cosponsor_name: opt_text(&value["cosponsor_metadata"]["name"]),
-            assets_hero: opt_text(&assets["hero"]),
-            assets_logotype: opt_text(&assets["logotype"]),
-            assets_logotype_dark: opt_text(&assets["logotype_dark"]),
-            assets_game_tile: opt_text(&assets["game_tile"]),
-            assets_reward_tile: opt_text(&assets["reward_tile"]).or_else(|| {
+            assets_hero: opt_asset(&assets["hero"]),
+            assets_logotype: opt_asset(&assets["logotype"]),
+            assets_logotype_dark: opt_asset(&assets["logotype_dark"]),
+            assets_game_tile: opt_asset(&assets["game_tile"]),
+            assets_reward_tile: opt_asset(&assets["reward_tile"]).or_else(|| {
                 value["rewards_config"]["rewards"]
                     .as_array()
                     .and_then(|list| list.first())
-                    .and_then(|r| opt_text(&r["asset"]))
+                    .and_then(|r| opt_asset(&r["asset"]))
             }),
-            assets_video_thumbnail: opt_text(&assets["video_player_thumbnail"]),
+            assets_video_thumbnail: opt_asset(&assets["video_player_thumbnail"]),
             video_metadata_url: opt_text(&vm_assets["video_player_video"]["url"]),
             video_metadata_low_res_url: opt_text(&vm_assets["video_player_video_low_res"]["url"]),
             video_metadata_hls_url: opt_text(&vm_assets["video_player_video_hls"]["url"]),
@@ -2216,6 +2218,20 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn a_placeholder_is_no_picture() {
+        let config = QuestConfig::from_value(&json!({"assets": {
+            "hero": "PLACEHOLDER", "logotype": "logo.png", "logotype_dark": "PLACEHOLDER",
+            "game_tile": "tile.png", "reward_tile": "PLACEHOLDER", "video_player_thumbnail": "",
+        }}));
+        assert_eq!(config.assets_hero, None);
+        assert_eq!(config.assets_logotype.as_deref(), Some("logo.png"));
+        assert_eq!(config.assets_logotype_dark, None);
+        assert_eq!(config.assets_game_tile.as_deref(), Some("tile.png"));
+        assert_eq!(config.assets_reward_tile, None);
+        assert_eq!(config.assets_video_thumbnail, None);
+    }
 
     fn quest(id: &str, starts: &str, expires: &str, tasks: &[&str], rewards: &[u64]) -> Value {
         json!({

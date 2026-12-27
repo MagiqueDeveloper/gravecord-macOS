@@ -119,6 +119,9 @@ fn embed_has_visual_media(embed: &Embed) -> bool {
         || embed.thumbnail.is_some()
         || embed.video.is_some()
         || !embed.images.is_empty()
+        || super::components::embed_components(embed)
+            .iter()
+            .any(dc_state::components::Component::has_media)
 }
 
 fn redaction_column(is_guild: bool, is_friend_dm: bool) -> usize {
@@ -825,13 +828,13 @@ impl Root {
 
     /// A description of an embed that is not rich: `renderEmbedDescription` hands it over unparsed; `pre-line`
     /// keeps its line breaks.
-    fn embed_plain_text(text: &str) -> AnyElement {
+    fn embed_plain_text(text: &str, tone: gpui::Rgba) -> AnyElement {
         div()
             .flex()
             .flex_col()
             .text_size(px(14.))
             .line_height(px(18.))
-            .text_color(color("--text-default"))
+            .text_color(tone)
             .children(
                 text.split('\n')
                     .map(|line| div().min_h(px(18.)).child(line.trim().to_owned())),
@@ -933,7 +936,7 @@ impl Root {
         embed: Option<&Embed>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reason = self.embed_obscure_reason(message, embed.unwrap_or(&Embed::default()));
+        let reason = self.embed_obscure_reason(message, index, embed.unwrap_or(&Embed::default()), cx);
         let visible = reason.is_none_or(|_| is_embed_revealed(message.id, index));
         let card = self.spotify_card(message.id, index, link, embed, !visible, cx);
         let Some(reason) = reason else {
@@ -956,6 +959,188 @@ impl Root {
         .into_any_element()
     }
 
+    /// A link embed made of components (`componentEmbedContainer_bbq5_D`), under its spoiler or sensitive content cover
+    /// when it has one.
+    fn component_embed(
+        &self,
+        message: &Message,
+        index: usize,
+        embed: &Embed,
+        parts: &[dc_state::components::Component],
+        suppress: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = message.id;
+        let reason = self.embed_obscure_reason(message, index, embed, cx);
+        let visible = reason.is_none_or(|_| is_embed_revealed(id, index));
+        let list = self.embed_component_list(message, parts, !visible, cx)?;
+        let radius = super::theme_radii().sm_or(8.);
+        let group = SharedString::from(format!("component-embed-{id}-{index}"));
+        let card = div()
+            .parity("component-embed")
+            .group(group.clone())
+            .relative()
+            .self_start()
+            .max_w_full()
+            .child(list)
+            .children(suppress.then(|| self.embed_suppress_button(message, &group, cx)));
+        let Some(reason) = reason else {
+            return Some(card.into_any_element());
+        };
+        if !reason.is_sensitive() {
+            return Some(
+                card.when(!visible, |card| {
+                    card.child(self.spoiler_overlay(&group, id, index, radius, false, cx))
+                })
+                .into_any_element(),
+            );
+        }
+        Some(
+            card.when(!visible, |card| {
+                card.child(Self::sensitive_cover(reason, &group, radius))
+            })
+            .child(self.embed_sensitive_toggle_button(&group, id, index, visible, false, cx))
+            .into_any_element(),
+        )
+    }
+
+    /// The card of a YouTube video (`youtube_card.rs`), under its spoiler or sensitive content cover when it has one.
+    fn youtube_embed(
+        &self,
+        message: &Message,
+        index: usize,
+        embed: &Embed,
+        video: &super::youtube_card::Video,
+        suppress: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = message.id;
+        let reason = self.embed_obscure_reason(message, index, embed, cx);
+        let visible = reason.is_none_or(|_| is_embed_revealed(id, index));
+        let poster = self
+            .dearrow_thumbnail_key(id, index, embed, cx)
+            .unwrap_or_else(|| image_key(id, index, "thumbnail"));
+        if self.images.get(&poster).is_none()
+            && let Some(url) = wanted_url_for(
+                message,
+                &poster,
+                self.pref_on("animate_gifs", true) && !super::motion::reduced(),
+            )
+        {
+            self.images.want(poster.clone(), url);
+        }
+        let dress = super::youtube_card::Dress {
+            title: self
+                .dearrow_title(id, index, embed, cx)
+                .or_else(|| embed.title.clone())
+                .unwrap_or_else(|| "YouTube".to_owned()),
+            channel: embed.author.clone(),
+            poster,
+            chip: self
+                .dearrow_toggle_chip(id, index, embed, cx)
+                .filter(|_| visible),
+            description: self
+                .video_description(id, index, embed, super::spotify_card::white(0.72), cx)
+                .filter(|_| visible)
+                .map(|text| div().px(px(12.)).pb(px(8.)).child(text).into_any_element()),
+            covered: !visible,
+        };
+        let radius = super::theme_radii().sm_or(8.);
+        let group = SharedString::from(format!("youtube-cover-{id}-{index}"));
+        let card = self
+            .youtube_card((id, index), video, dress, cx)
+            .group(group.clone())
+            .children(suppress.then(|| self.embed_suppress_button(message, &group, cx)));
+        let Some(reason) = reason else {
+            return card.into_any_element();
+        };
+        if !reason.is_sensitive() {
+            return card
+                .when(!visible, |card| {
+                    card.child(self.spoiler_overlay(&group, id, index, radius, false, cx))
+                })
+                .into_any_element();
+        }
+        // While it plays, nothing of the app's own may lie over the player's lower edge or its row.
+        let over_row = self.provider_playing(&format!("embed:{id}:{index}"));
+        card.when(!visible, |card| {
+            card.child(Self::sensitive_cover(reason, &group, radius))
+        })
+        .when(!visible || !over_row, |card| {
+            card.child(self.embed_sensitive_toggle_button(&group, id, index, visible, false, cx))
+        })
+        .into_any_element()
+    }
+
+    /// `embedSuppressButton_XyW1ZT`: 2px round a 16px cross, 2px above the card and 20px past its end, seen while
+    /// the card (`group`) is hovered.
+    fn embed_suppress_button(
+        &self,
+        message: &Message,
+        group: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let clicked = message.clone();
+        div()
+            .id(SharedString::from(format!("{group}-suppress")))
+            .absolute()
+            .top(px(-1.))
+            .right(px(-19.))
+            .w(px(20.))
+            .h(px(26.))
+            .p(px(2.))
+            .cursor_pointer()
+            .opacity(0.)
+            .group_hover(group.clone(), |style| style.opacity(1.))
+            .text_color(color("--interactive-text-default"))
+            .hover(|style| style.text_color(color("--interactive-text-hover")))
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                this.suppress_embeds(&clicked, event.modifiers().shift, cx);
+            }))
+            .child(
+                gpui::svg()
+                    .path("icons/x_small.svg")
+                    .size(px(16.))
+                    .text_color(color("--interactive-text-default")),
+            )
+    }
+
+    /// Not in the pinned client: FixYoutubeEmbeds' `youtubeDescription` (`plugin_hooks/fix_youtube_embeds.rs`), its
+    /// whole text in `tone`.
+    fn video_description(
+        &self,
+        message_id: Id,
+        index: usize,
+        embed: &Embed,
+        tone: gpui::Rgba,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let description = embed.description.as_deref()?;
+        let shown = super::plugin_hooks::video_description(message_id, index, description)?;
+        let folded = matches!(shown, super::plugin_hooks::VideoDescription::Folded(_));
+        let inner = match shown {
+            super::plugin_hooks::VideoDescription::Whole => {
+                div().mt(px(8.)).child(Self::embed_plain_text(description, tone))
+            }
+            super::plugin_hooks::VideoDescription::Folded(text) => div().child(text),
+        };
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "yt-description-{message_id}-{index}"
+                )))
+                .cursor_pointer()
+                .when(folded, |this| this.mt(px(8.)))
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .child(inner)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    super::plugin_hooks::toggle_video_description(message_id, index);
+                    cx.notify();
+                })),
+        )
+    }
+
     /// "When posted as links to chat" off: `hideMedia`, no media and no thumbnail in any embed.
     fn embed_media_hidden(&self) -> bool {
         !self.pref_on("chat_inline_media_links", true)
@@ -975,11 +1160,23 @@ impl Root {
         }
     }
 
-    fn embed_obscure_reason(&self, message: &Message, embed: &Embed) -> Option<ObscureReason> {
+    fn embed_obscure_reason(
+        &self,
+        message: &Message,
+        index: usize,
+        embed: &Embed,
+        cx: &mut Context<Self>,
+    ) -> Option<ObscureReason> {
         let harm_flags = sensitive_harm_flags(&self.stores, message);
         let spoiler_embeds =
             message_has_spoiler_link(&message.content) && self.should_obscure_spoilers();
-        obscure_reason_for(embed, message.author.bot, spoiler_embeds, harm_flags)
+        let reason = obscure_reason_for(embed, message.author.bot, spoiler_embeds, harm_flags);
+        if reason == Some(ObscureReason::PotentialExplicitContent)
+            && !self.embed_scan_waits(message, index, embed, cx)
+        {
+            return spoiler_embeds.then_some(ObscureReason::Spoiler);
+        }
+        reason
     }
 
     fn spoiler_overlay(
@@ -1262,6 +1459,7 @@ impl Root {
         // Module 251843 / 774702: `.imageWrapperBackground_W6wEGA` (`b.LF`) only applies when
         // `readyState !== READY`; drop the opaque placeholder fill once the picture is ready.
         let ready = self.media_tile_ready(picture.as_deref(), &key, uses_gif_tile);
+        let broken = uses_gif_tile && self.media_tile_broken(picture.as_deref(), &key);
         let picture_box = div()
             .id(SharedString::from(format!("picture-{key}")))
             .flex_none()
@@ -1270,7 +1468,7 @@ impl Root {
             .h(height)
             .rounded(px(crate::ui::theme_radius(4.)))
             .overflow_hidden()
-            .when(!ready, |this| this.bg(color("--background-base-low")))
+            .when(!ready, |this| this.bg(crate::ui::settings::client_theme::solid("--background-base-low")))
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
@@ -1303,7 +1501,7 @@ impl Root {
             })
             .children(self.picture_loading(
                 &key,
-                !ready && !self.image_has_failed(&key),
+                !ready && !broken && !self.image_has_failed(&key),
                 placeholder_for(message, &key),
                 [crate::ui::theme_radius(4.); 4],
                 cx,
@@ -1312,7 +1510,7 @@ impl Root {
             // The same Image component draws an embed's picture: one that did not load shows its error state
             // instead of an empty box.
             .when(
-                self.images.get(&key).is_none() && self.image_has_failed(&key),
+                broken || self.images.get(&key).is_none() && self.image_has_failed(&key),
                 |this| this.child(self.image_failed(cx)),
             );
         match filename_tip {
@@ -1536,7 +1734,7 @@ impl Root {
                 .h(height)
                 .rounded(px(if proxied { 3. } else { 4. }))
                 .overflow_hidden()
-                .bg(color("--background-base-lower"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                 .on_mouse_up(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
@@ -1891,7 +2089,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let message_id = message.id;
-        let reason = self.embed_obscure_reason(message, embed);
+        let reason = self.embed_obscure_reason(message, index, embed, cx);
         if let Some(link) = super::spotify_card::Link::of_embed(embed) {
             return Some(self.spotify_embed(message, index, &link, Some(embed), cx));
         }
@@ -1938,7 +2136,14 @@ impl Root {
             }
             return Some(player);
         }
+        let parts = super::components::embed_components(embed);
+        if !parts.is_empty() {
+            return self.component_embed(message, index, embed, parts, suppress, cx);
+        }
         let hide_media = self.embed_media_hidden();
+        if let Some(video) = super::youtube_card::Video::of_embed(embed, hide_media) {
+            return Some(self.youtube_embed(message, index, embed, &video, suppress, cx));
+        }
         if embed_layout::is_inline(embed, hide_media) {
             return self
                 .inline_media(message, index, embed, reason, cx)
@@ -2131,38 +2336,15 @@ impl Root {
             let text = if embed.kind == "rich" {
                 self.embed_text(description, text_key)
             } else {
-                Self::embed_plain_text(description)
+                Self::embed_plain_text(description, color("--text-default"))
             };
             column = column.child(div().mt(px(8.)).child(text));
         } else if embed.kind == "video"
-            && let Some(description) = &embed.description
-            && let Some(shown) =
-                super::plugin_hooks::video_description(message_id, index, description)
+            && let Some(description) =
+                self.video_description(message_id, index, embed, color("--text-default"), cx)
         {
-            // Not in the pinned client: FixYoutubeEmbeds' `youtubeDescription` (`plugin_hooks/fix_youtube_embeds.rs`).
             has_content = true;
-            let folded = matches!(shown, super::plugin_hooks::VideoDescription::Folded(_));
-            let inner = match shown {
-                super::plugin_hooks::VideoDescription::Whole => {
-                    div().mt(px(8.)).child(Self::embed_plain_text(description))
-                }
-                super::plugin_hooks::VideoDescription::Folded(text) => div().child(text),
-            };
-            column = column.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "yt-description-{message_id}-{index}"
-                    )))
-                    .cursor_pointer()
-                    .when(folded, |this| this.mt(px(8.)))
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .child(inner)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        super::plugin_hooks::toggle_video_description(message_id, index);
-                        cx.notify();
-                    })),
-            );
+            column = column.child(description);
         }
         // `embedFields_XyW1ZT`: rows of up to three inline fields, 8px apart both ways.
         if !embed.fields.is_empty() {
@@ -2193,7 +2375,7 @@ impl Root {
                                     (text_key.0, text_key.1 + 50 + placed.index as u32),
                                 )
                             } else {
-                                Self::embed_plain_text(&field.value)
+                                Self::embed_plain_text(&field.value, color("--text-default"))
                             };
                             div()
                                 .flex_grow((placed.end - placed.start) as f32)
@@ -2252,33 +2434,7 @@ impl Root {
             .children(media)
             .children(footer);
         let group = SharedString::from(format!("embed-{message_id}-{index}"));
-        // `embedSuppressButton_XyW1ZT`: 2px round a 16px cross, 2px above the card and 20px past its end, seen while
-        // the card is hovered.
-        let suppress_button = suppress.then(|| {
-            let clicked = message.clone();
-            div()
-                .id(SharedString::from(format!("{group}-suppress")))
-                .absolute()
-                .top(px(-1.))
-                .right(px(-19.))
-                .w(px(20.))
-                .h(px(26.))
-                .p(px(2.))
-                .cursor_pointer()
-                .opacity(0.)
-                .group_hover(group.clone(), |style| style.opacity(1.))
-                .text_color(color("--interactive-text-default"))
-                .hover(|style| style.text_color(color("--interactive-text-hover")))
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    this.suppress_embeds(&clicked, event.modifiers().shift, cx);
-                }))
-                .child(
-                    gpui::svg()
-                        .path("icons/x_small.svg")
-                        .size(px(16.))
-                        .text_color(color("--interactive-text-default")),
-                )
-        });
+        let suppress_button = suppress.then(|| self.embed_suppress_button(message, &group, cx));
         let hidden_spoiler = reason == Some(ObscureReason::Spoiler) && !visible;
         let hidden_sensitive = reason.is_some_and(ObscureReason::is_sensitive) && !visible;
         let hide_accent = hidden_spoiler || hidden_sensitive;
@@ -2312,7 +2468,12 @@ impl Root {
                 .border_1()
                 .border_l_0()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-surface-high"))
+                // `.custom-theme-background .embedFull_XyW1ZT`: a colour theme gives it the translucent layer.
+                .bg(color(if crate::ui::settings::client_theme::active().is_some() {
+                    "--background-mod-subtle"
+                } else {
+                    "--background-surface-high"
+                }))
                 .child(grid)
         };
         if hidden_spoiler {
@@ -2331,7 +2492,8 @@ impl Root {
             ));
         }
 
-        // The coloured edge is the card's own background showing through 4px at the start (suppressed while obscured).
+        // `border-inline-start: 4px` (suppressed while obscured). It is a border and not a background under the body: a
+        // colour theme's surfaces let what is under them through.
         let card = div()
             .id(SharedString::from(format!("{group}-card")))
             .group(group.clone())
@@ -2339,7 +2501,7 @@ impl Root {
             .relative()
             .flex_none()
             .rounded(px(radius))
-            .when(!hide_accent, |this| this.bg(edge).pl(px(4.)))
+            .when(!hide_accent, |this| this.border_l_4().border_color(edge))
             .when_some(fixed, |this, width| this.w(px(width)))
             .max_w(px(outer))
             .child(body)

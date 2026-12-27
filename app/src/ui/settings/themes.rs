@@ -1250,7 +1250,6 @@ impl Root {
                     e.set_single_line(false);
                     e.set_enter_inserts_newline(true);
                     e.set_spellcheck(false);
-                    e.set_reports_all_edits(true);
                     e.set_tab_stop(true, cx);
                     e.set_placeholder(if quick {
                     ":root {\n  --background-base-low: #1e1e2e;\n  --text-default: #cdd6f4;\n}"

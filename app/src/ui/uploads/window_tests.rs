@@ -13,7 +13,7 @@ impl Render for Host {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let card = self.0.update(cx, |root, cx| {
             let pending = root.pending_files.remove(0);
-            let card = root.upload_card(0, &pending, cx);
+            let card = root.upload_card(0, &pending, None, cx);
             root.pending_files.insert(0, pending);
             card
         });
@@ -49,7 +49,7 @@ fn the_action_bar_does_not_open_the_picture_under_it() {
                 kind: "image",
                 preview: Some(Arc::new(Image::from_bytes(ImageFormat::Png, vec![]))),
                 picture: Some((400, 400)),
-                blurred: None,
+                blurred: Default::default(),
                 description: None,
                 anonymise: None,
                 thumbnail: false,
@@ -252,12 +252,16 @@ fn pick_files_guards_attach_files_and_preserves_valid_contexts() {
                 focused: Some("file".into()),
                 selected: 0,
                 navigated: false,
+                channel: root.channel,
+                serial: 0,
+                files: Vec::new(),
+                opened_files: Vec::new(),
             });
             assert!(!root.upload_area_allowed());
             assert!(root.can_pick_files());
             assert!(try_pick(root, cx));
             assert_eq!(open_calls.get(), 2);
-            // Without ATTACH_FILES, slash attachment card also stays blocked.
+            // Without ATTACH_FILES the menu's upload stays blocked with a command open.
             root.select(100, Some(102));
             assert!(!root.can_pick_files());
             assert!(!try_pick(root, cx));

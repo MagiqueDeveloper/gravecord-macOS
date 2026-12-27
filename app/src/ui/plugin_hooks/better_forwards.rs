@@ -623,7 +623,7 @@ impl Root {
                         .flex_none()
                         .rounded(px(4.))
                         .overflow_hidden()
-                        .bg(color("--background-base-lower"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                         .text_color(color("--text-default"))
                         .text_size(px(9.6))
                         .line_height(px(16.))

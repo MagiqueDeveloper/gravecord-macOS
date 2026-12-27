@@ -321,7 +321,8 @@ impl Root {
     }
 
     /// The placeholder block over the empty chat while the channel's first page loads, its bottom where the list's
-    /// last row would end (above the 40px spacer).
+    /// last row would end (above the 40px spacer). It has no fill: nothing but the spacer is listed under it, and a
+    /// translucent surface colour (a colour theme's) would darken the chat's own a second time.
     pub(super) fn chat_skeleton(&mut self, window_height: f32) -> Option<AnyElement> {
         let channel = self.chat_loading()?;
         let _ = self.ensure_chat_skeleton(channel, window_height);
@@ -340,7 +341,6 @@ impl Root {
                 .flex()
                 .flex_col()
                 .justify_end()
-                .bg(color("--background-base-lower"))
                 .children(held.groups.iter().flat_map(|group| {
                     (0..group.lines.len())
                         .map(move |index| line(group, index, compact, spacing, font))

@@ -1344,7 +1344,7 @@ pub(super) fn progress_badge(size: f32, pct_int: u64, completed: bool) -> AnyEle
         .rounded_full()
         .border_2()
         .border_color(ring_color)
-        .bg(color("--background-base-lowest"))
+        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
         .flex()
         .items_center()
         .justify_center()

@@ -110,7 +110,6 @@ impl Root {
             );
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
-            editor.set_reports_all_edits(true);
             editor
         });
         let feedback = cx.new(|cx| {
@@ -122,7 +121,6 @@ impl Root {
             editor.set_enter_inserts_newline(true);
             editor.set_max_height(px(4. * 21.));
             editor.set_keeps_text(true);
-            editor.set_reports_all_edits(true);
             editor.set_max_utf16(FEEDBACK_MAX);
             editor
         });

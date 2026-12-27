@@ -367,6 +367,16 @@ fn is_private(visibility: u64) -> bool {
     )
 }
 
+/// The open Delete Server dialog.
+pub(super) struct DeleteServer {
+    /// The field the server's name is typed in; none for an account with 2FA and for the plugin's question.
+    pub(super) name: Option<(Entity<Editor>, Subscription)>,
+    /// Not in the pinned client: the question is AlwaysTrust's.
+    plugin: bool,
+    /// The wrong name, or the server's refusal.
+    error: Option<gpui::SharedString>,
+}
+
 pub(crate) struct ServerSettings {
     pub guild: Id,
     pub page: Page,
@@ -389,9 +399,10 @@ pub(crate) struct ServerSettings {
     loaded: bool,
     /// The profile could not be fetched: the page is `IJ`'s Something went wrong with Retry.
     profile_failed: bool,
-    /// Delete Server's name field while it is open, and whether the typed name was wrong.
-    pub(super) delete_name: Option<(Entity<Editor>, Subscription)>,
-    delete_wrong: bool,
+    /// Delete Server's dialog while it is open.
+    pub(super) deleting: Option<DeleteServer>,
+    /// The delete was sent and not answered yet.
+    delete_sent: bool,
     /// The Bans page's search and open ban, made when the page first opens.
     pub(super) bans: Option<super::server_settings_pages::BansState>,
     /// The Emoji page's name fields.
@@ -677,8 +688,8 @@ impl Root {
             saved: Values::default(),
             loaded: false,
             profile_failed: false,
-            delete_name: None,
-            delete_wrong: false,
+            deleting: None,
+            delete_sent: false,
             bans: None,
             emoji: None,
             role: None,
@@ -851,39 +862,133 @@ impl Root {
     }
 
     pub(super) fn open_delete_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_delete_server(super::plugin_hooks::server_delete_safety(), window, cx);
+    }
+
+    fn ask_delete_server(
+        &mut self,
+        safety: super::plugin_hooks::DeleteSafety,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::plugin_hooks::DeleteSafety;
         // Not in the pinned client: AlwaysTrust's `noDeleteSafety` without its question deletes at once
         // (`plugin_hooks.rs`).
-        if super::plugin_hooks::server_delete_safety() == super::plugin_hooks::DeleteSafety::Skip
-            && let Some(guild) = self.server_settings.as_ref().map(|open| open.guild)
-        {
-            let _ = self.requests.send(delete_guild_request(guild));
-            self.server_settings = None;
-            self.select_home(None);
+        if safety == DeleteSafety::Skip {
+            self.send_delete_server();
             cx.notify();
             return;
         }
-        let field = cx.new(|cx| {
-            let mut editor = Editor::new(super::editor_style(), cx);
-            editor.set_scrolling_single_line();
-            editor
-        });
-        let events = cx.subscribe(&field, |this, _, event: &EditorEvent, cx| {
-            if let Some(open) = this.server_settings.as_mut() {
+        // `mfaEnabled` (module 989433): the account with 2FA is asked for that instead of the name.
+        let plugin = safety == DeleteSafety::Confirm;
+        let types_name = !plugin && !self.stores.account.mfa_enabled;
+        let name = types_name.then(|| {
+            let field = cx.new(|cx| {
+                let mut editor = Editor::new(super::editor_style(), cx);
+                editor.set_scrolling_single_line();
+                editor.set_keeps_text(true);
+                editor
+            });
+            let events = cx.subscribe(&field, |this, _, event: &EditorEvent, cx| {
                 match event {
-                    EditorEvent::Cancel => open.delete_name = None,
-                    EditorEvent::Edited => open.delete_wrong = false,
-                    EditorEvent::Submit(_) => {}
+                    EditorEvent::Cancel => this.close_delete_server(),
+                    EditorEvent::Edited => {
+                        if let Some(dialog) = this.delete_dialog() {
+                            dialog.error = None;
+                        }
+                    }
+                    EditorEvent::Submit(_) => this.submit_delete_server(cx),
                 }
-            }
-            cx.notify();
+                cx.notify();
+            });
+            let handle = gpui::Focusable::focus_handle(field.read(cx), cx);
+            window.focus(&handle, cx);
+            (field, events)
         });
-        let handle = gpui::Focusable::focus_handle(field.read(cx), cx);
-        window.focus(&handle, cx);
         if let Some(open) = self.server_settings.as_mut() {
-            open.delete_name = Some((field, events));
-            open.delete_wrong = false;
+            open.deleting = Some(DeleteServer {
+                name,
+                plugin,
+                error: None,
+            });
         }
         cx.notify();
+    }
+
+    fn delete_dialog(&mut self) -> Option<&mut DeleteServer> {
+        self.server_settings.as_mut()?.deleting.as_mut()
+    }
+
+    fn close_delete_server(&mut self) {
+        if let Some(open) = self.server_settings.as_mut() {
+            open.deleting = None;
+        }
+    }
+
+    /// The form's `onSubmit` (module 310482): Enter in the field and the button. The name is compared without case.
+    fn submit_delete_server(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.server_settings.as_ref() else {
+            return;
+        };
+        let typed = open
+            .deleting
+            .as_ref()
+            .and_then(|dialog| dialog.name.as_ref())
+            .map(|(field, _)| field.read(cx).text().to_lowercase());
+        let name = self
+            .stores
+            .guilds
+            .iter()
+            .find(|known| known.id == open.guild)
+            .map(|known| known.name.to_lowercase());
+        let wrong = typed.is_some() && typed != name;
+        if let Some(dialog) = self.delete_dialog() {
+            dialog.error = wrong.then(|| dc_intl::t("c2/DS/").into());
+        }
+        if !wrong {
+            self.send_delete_server();
+        }
+    }
+
+    /// Sends the delete once; the settings stay until the server answers ([`Self::server_delete_answered`]).
+    fn send_delete_server(&mut self) {
+        if let Some(open) = self.server_settings.as_mut()
+            && !open.delete_sent
+        {
+            open.delete_sent = true;
+            let _ = self.requests.send(delete_guild_request(open.guild));
+        }
+    }
+
+    /// `deleteGuild(...).then(close)` (module 727419): the settings close on yes. A refusal is said in the dialog, or
+    /// in a toast when that was closed or never shown.
+    pub(super) fn server_delete_answered(
+        &mut self,
+        guild: Id,
+        answer: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let open = self
+            .server_settings
+            .as_mut()
+            .filter(|open| open.guild == guild);
+        if answer["ok"] == true {
+            if open.is_some() {
+                self.server_settings = None;
+                self.select_home(None);
+            }
+            return;
+        }
+        let message = super::saved::refusal_message(answer);
+        if let Some(open) = open {
+            open.delete_sent = false;
+            if let Some(dialog) = open.deleting.as_mut() {
+                dialog.error = Some(message.into());
+                return;
+            }
+        }
+        self.put_app_toast(message, false, cx);
     }
 
     fn reset_server_settings(&mut self, cx: &mut Context<Self>) {
@@ -1891,159 +1996,127 @@ impl Root {
     }
 
     /// "Delete '{name}'" (`design/dom/modals/delete-server-darker-cozy.json`): the server's name typed back under
-    /// "Enter server name", then `POST /guilds/{id}/delete`; a wrong name says `c2/DS/`.
+    /// "Enter server name", or for an account with 2FA the plain question (module 314116), then
+    /// `POST /guilds/{id}/delete`.
     pub(super) fn delete_server_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.server_settings.as_ref()?;
-        let (field, _) = open.delete_name.as_ref()?;
-        let guild = open.guild;
+        let dialog = open.deleting.as_ref()?;
         let name = self
             .stores
             .guilds
             .iter()
-            .find(|known| known.id == guild)?
+            .find(|known| known.id == open.guild)?
             .name
             .clone();
-        // Not in the pinned client: AlwaysTrust's `noDeleteSafety` asks its own question, with no name to type.
-        if super::plugin_hooks::server_delete_safety() == super::plugin_hooks::DeleteSafety::Confirm
-        {
-            return Some(Self::plugin_delete_server_modal(guild, cx));
-        }
-        let wrong = open.delete_wrong;
-        let body = div()
-            .flex()
-            .flex_col()
-            .child(Self::field_label("Enter server name"))
-            .child(
+        // Not in the pinned client: AlwaysTrust's `HandleGuildDeleteModal` with `confirmModal` (Vencord
+        // `src/plugins/alwaysTrust`) asks its own question, with no name to type.
+        let plugin = dialog.plugin;
+        let error = dialog.error.clone().map(|message| {
+            div()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(color("--text-feedback-critical"))
+                .child(message)
+        });
+        let body = match dialog.name.as_ref() {
+            Some((field, _)) => Some(
                 div()
-                    .h(px(40.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if wrong {
-                        color("--text-feedback-critical")
-                    } else {
-                        color("--input-border-default")
-                    })
-                    .bg(color("--input-background-default"))
-                    .px(px(12.))
                     .flex()
-                    .items_center()
-                    .child(div().w_full().min_w(px(0.)).overflow_hidden().child(field.clone())),
-            )
-            .when(wrong, |this| {
-                this.child(
-                    div()
-                        .mt(px(8.))
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .text_color(color("--text-feedback-critical"))
-                        .child("You didn't enter the server name correctly"),
-                )
-            })
-            .into_any_element();
-        let typed_name = name.clone();
-        Some(super::modal::render(
-            super::modal::Spec {
-                id: "delete-server-modal",
-                title: format!("Delete '{name}'").into(),
-                subtitle: Some(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .child("Are you sure you want to delete\u{a0}")
-                        .child(div().font_weight(FontWeight(600.)).child(name.clone()))
-                        .child("? This action cannot be undone.")
-                        .into_any_element(),
-                ),
-                body: Some(body),
-                buttons: vec![
-                    super::modal::button(
-                        "delete-server-cancel",
-                        "Cancel",
-                        super::modal::Tone::Secondary,
-                        |this, _, _| {
-                            if let Some(open) = this.server_settings.as_mut() {
-                                open.delete_name = None;
-                                open.delete_wrong = false;
-                            }
-                        },
-                    ),
-                    super::modal::button(
-                        "delete-server-confirm",
-                        "Delete Server",
-                        super::modal::Tone::Critical,
-                        move |this, _, cx| {
-                            let Some(open) = this.server_settings.as_mut() else {
-                                return;
-                            };
-                            let typed = open
-                                .delete_name
-                                .as_ref()
-                                .map(|(field, _)| field.read(cx).text().to_owned())
-                                .unwrap_or_default();
-                            if typed != typed_name {
-                                open.delete_wrong = true;
-                                return;
-                            }
-                            let _ = this.requests.send(delete_guild_request(guild));
-                            this.server_settings = None;
-                            this.select_home(None);
-                        },
-                    ),
-                ],
-                close: Box::new(|this, _, _| {
-                    if let Some(open) = this.server_settings.as_mut() {
-                        open.delete_name = None;
-                        open.delete_wrong = false;
-                    }
-                }),
-            },
-            cx,
-        ))
-    }
-}
-
-impl Root {
-    /// AlwaysTrust's `HandleGuildDeleteModal` with `confirmModal` (Vencord `src/plugins/alwaysTrust`): "Delete server?",
-    /// then the same delete as the pinned dialog.
-    fn plugin_delete_server_modal(guild: Id, cx: &mut Context<Self>) -> AnyElement {
-        let close = |this: &mut Root| {
-            if let Some(open) = this.server_settings.as_mut() {
-                open.delete_name = None;
-                open.delete_wrong = false;
-            }
+                    .flex_col()
+                    .child(Self::field_label(dc_intl::t("abprOC")))
+                    .child(
+                        div()
+                            .h(px(40.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if error.is_some() {
+                                color("--text-feedback-critical")
+                            } else {
+                                color("--input-border-default")
+                            })
+                            .bg(color("--input-background-default"))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(field.clone()),
+                            ),
+                    )
+                    .children(error.map(|error| error.mt(px(8.))))
+                    .into_any_element(),
+            ),
+            None => error.map(IntoElement::into_any_element),
         };
-        super::modal::render(
-            super::modal::Spec {
-                id: "delete-server-plugin-modal",
-                title: "Delete server?".into(),
-                subtitle: Some(
-                    div()
-                        .child("It's permanent, if that wasn't obvious.")
-                        .into_any_element(),
-                ),
-                body: None,
-                buttons: vec![
-                    super::modal::button(
-                        "delete-server-plugin-cancel",
-                        "Cancel",
-                        super::modal::Tone::Secondary,
-                        move |this, _, _| close(this),
-                    ),
-                    super::modal::button(
-                        "delete-server-plugin-confirm",
-                        "Delete",
-                        super::modal::Tone::Critical,
-                        move |this, _, _| {
-                            let _ = this.requests.send(delete_guild_request(guild));
-                            this.server_settings = None;
-                            this.select_home(None);
+        let subtitle = if plugin {
+            div()
+                .child("It's permanent, if that wasn't obvious.")
+                .into_any_element()
+        } else {
+            let mut text = String::new();
+            let mut bold = Vec::new();
+            for (run, tag) in dc_intl::format_runs("Zuo+Vd", &[("name", name.as_str().into())]) {
+                let start = text.len();
+                text.push_str(&run);
+                if tag.is_some() {
+                    bold.push((
+                        start..text.len(),
+                        gpui::HighlightStyle {
+                            font_weight: Some(FontWeight(600.)),
+                            ..Default::default()
                         },
-                    ),
-                ],
-                close: Box::new(move |this, _, _| close(this)),
+                    ));
+                }
+            }
+            gpui::StyledText::new(text)
+                .with_highlights(bold)
+                .into_any_element()
+        };
+        let spec = super::modal::Spec {
+            id: if plugin {
+                "delete-server-plugin-modal"
+            } else {
+                "delete-server-modal"
             },
-            cx,
-        )
+            title: if plugin {
+                "Delete server?".into()
+            } else {
+                dc_intl::format("us7mC1", &[("name", name.as_str().into())]).into()
+            },
+            subtitle: Some(subtitle),
+            body,
+            buttons: vec![
+                super::modal::button(
+                    "delete-server-cancel",
+                    dc_intl::t("ETE/oC"),
+                    super::modal::Tone::Secondary,
+                    |this, _, _| this.close_delete_server(),
+                ),
+                super::modal::button(
+                    "delete-server-confirm",
+                    if plugin {
+                        "Delete"
+                    } else {
+                        dc_intl::t("l3hWP6")
+                    },
+                    if open.delete_sent {
+                        super::modal::Tone::CriticalLoading
+                    } else {
+                        super::modal::Tone::Critical
+                    },
+                    |this, _, cx| this.submit_delete_server(cx),
+                ),
+            ],
+            close: Box::new(|this, _, _| this.close_delete_server()),
+        };
+        Some(if dialog.name.is_none() && !plugin {
+            super::modal::render_small(spec, cx)
+        } else {
+            super::modal::render(spec, cx)
+        })
     }
 }
 
@@ -2223,11 +2296,19 @@ pub(super) fn close_tools(
         )
 }
 
+/// The answer of a delete comes back under this and the server's id.
+const DELETE_KEY: &str = "server-delete:";
+
+/// The server whose delete `key` answers.
+pub(super) fn deleted_guild(key: &str) -> Option<Id> {
+    key.strip_prefix(DELETE_KEY)?.parse().ok()
+}
+
 /// `deleteGuild` (module 727419): `POST /guilds/{id}/delete` (`GUILD_DELETE`, module 652215), which is the route that
 /// takes the MFA step; the plain `DELETE /guilds/{id}` is not what the official client sends.
 fn delete_guild_request(guild: Id) -> Request {
     Request::Rest {
-        key: None,
+        key: Some(format!("{DELETE_KEY}{guild}")),
         method: reqwest::Method::POST,
         route: format!("/guilds/{guild}/delete"),
         body: None,
@@ -2395,5 +2476,201 @@ mod tests {
         }
         motion::freeze(None);
         panic!("save notice never finished leaving");
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod delete_tests {
+    use super::super::plugin_hooks::DeleteSafety;
+    use super::*;
+    use crate::net::{RequestQueue, request_channel};
+    use gpui::{TestAppContext, VisualTestContext};
+    use serde_json::{Value, json};
+
+    const GUILD: Id = 100;
+
+    /// The settings of a server of this account, called "My Server", in a window.
+    fn run(
+        mfa_enabled: bool,
+        test: impl FnOnce(&Entity<Root>, &mut RequestQueue, &mut VisualTestContext) + Send + 'static,
+    ) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let mut app = TestAppContext::single();
+                let (requests, mut queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) =
+                    app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "me", "mfa_enabled": mfa_enabled},
+                            "guilds": [{
+                                "id": GUILD.to_string(),
+                                "properties": {"name": "My Server", "owner_id": "1"},
+                                "roles": [{"id": GUILD.to_string(), "name": "@everyone", "permissions": "0"}],
+                                "channels": [{"id": "101", "type": 0, "name": "general", "position": 0}],
+                                "members": [{"user": {"id": "1", "username": "me"}, "roles": []}],
+                            }],
+                            "private_channels": [],
+                            "user_settings_proto": "",
+                        }),
+                    );
+                    root.stores.account.mfa_enabled = mfa_enabled;
+                    root.open_server_settings(GUILD, cx);
+                    assert!(root.server_settings.is_some());
+                });
+                test(&root, &mut queue, cx);
+                cx.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn ask(root: &Entity<Root>, safety: DeleteSafety, cx: &mut VisualTestContext) {
+        root.update_in(cx, |root, window, cx| {
+            root.ask_delete_server(safety, window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn type_name(root: &Entity<Root>, name: &str, cx: &mut VisualTestContext) {
+        root.update(cx, |root, cx| {
+            let (field, _) = root.delete_dialog().unwrap().name.as_ref().unwrap();
+            let field = field.clone();
+            field.update(cx, |field, _| field.set_text(name));
+        });
+    }
+
+    /// How many deletes were sent since the last call.
+    fn deletes(queue: &mut RequestQueue) -> usize {
+        std::iter::from_fn(|| queue.try_recv())
+            .filter(|request| {
+                matches!(request, Request::Rest { method, route, .. }
+                    if *method == reqwest::Method::POST && route == "/guilds/100/delete")
+            })
+            .count()
+    }
+
+    fn answer(root: &Entity<Root>, body: Value, cx: &mut VisualTestContext) {
+        root.update(cx, |root, cx| {
+            root.update(
+                crate::net::Update::Fetched {
+                    key: format!("{DELETE_KEY}{GUILD}"),
+                    body,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    }
+
+    fn refused() -> Value {
+        json!({"ok": false, "status": 401, "body": {"message": "Two factor is required", "code": 60003}})
+    }
+
+    fn error(root: &Entity<Root>, cx: &mut VisualTestContext) -> Option<String> {
+        root.update(cx, |root, _| {
+            root.delete_dialog()?.error.as_ref().map(ToString::to_string)
+        })
+    }
+
+    #[test]
+    fn enter_submits_the_name_in_any_case_and_yes_closes_the_settings() {
+        run(false, |root, queue, cx| {
+            ask(root, DeleteSafety::Official, cx);
+            type_name(root, "my serve", cx);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(deletes(queue), 0);
+            assert_eq!(
+                error(root, cx).as_deref(),
+                Some("You didn't enter the server name correctly")
+            );
+            type_name(root, "my SERVER", cx);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_keystrokes("enter");
+            assert_eq!(deletes(queue), 1);
+            // Nothing closes before the answer.
+            root.read_with(cx, |root, _| assert!(root.server_settings.is_some()));
+            answer(root, json!({"ok": true, "status": 200, "body": null}), cx);
+            root.read_with(cx, |root, _| assert!(root.server_settings.is_none()));
+        });
+    }
+
+    #[test]
+    fn a_refusal_is_shown_and_the_dialog_works_again() {
+        run(false, |root, queue, cx| {
+            ask(root, DeleteSafety::Official, cx);
+            type_name(root, "My Server", cx);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(deletes(queue), 1);
+            answer(root, refused(), cx);
+            assert_eq!(error(root, cx).as_deref(), Some("Two factor is required"));
+            root.update(cx, |root, cx| root.submit_delete_server(cx));
+            assert_eq!(deletes(queue), 1);
+        });
+    }
+
+    #[test]
+    fn an_account_with_2fa_types_no_name() {
+        run(true, |root, queue, cx| {
+            ask(root, DeleteSafety::Official, cx);
+            root.update(cx, |root, cx| {
+                assert!(root.delete_dialog().unwrap().name.is_none());
+                root.submit_delete_server(cx);
+            });
+            assert_eq!(deletes(queue), 1);
+        });
+    }
+
+    #[test]
+    fn the_plugin_ways_wait_for_the_answer_too() {
+        run(false, |root, queue, cx| {
+            ask(root, DeleteSafety::Confirm, cx);
+            root.update(cx, |root, cx| {
+                assert!(root.delete_dialog().unwrap().name.is_none());
+                root.submit_delete_server(cx);
+            });
+            assert_eq!(deletes(queue), 1);
+            answer(root, refused(), cx);
+            assert_eq!(error(root, cx).as_deref(), Some("Two factor is required"));
+            root.update(cx, |root, _| root.close_delete_server());
+            // Without a dialog the refusal is a toast.
+            ask(root, DeleteSafety::Skip, cx);
+            assert_eq!(deletes(queue), 1);
+            root.read_with(cx, |root, _| assert!(root.app_toast.is_none()));
+            answer(root, refused(), cx);
+            root.read_with(cx, |root, _| {
+                assert!(root.server_settings.is_some());
+                assert_eq!(
+                    root.app_toast.as_ref().map(|toast| toast.message.as_str()),
+                    Some("Two factor is required")
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn a_refused_request_nothing_waits_for_is_a_toast() {
+        run(false, |root, _, cx| {
+            let tell = |body: Value, root: &mut Root, cx: &mut Context<Root>| {
+                let key = super::super::saved::TELL_REFUSAL.to_owned();
+                root.update(crate::net::Update::Fetched { key, body }, cx);
+            };
+            root.update(cx, |root, cx| {
+                tell(json!({"ok": true, "status": 200, "body": null}), root, cx);
+                assert!(root.app_toast.is_none());
+                tell(refused(), root, cx);
+                assert_eq!(
+                    root.app_toast.as_ref().map(|toast| toast.message.as_str()),
+                    Some("Two factor is required")
+                );
+            });
+        });
     }
 }

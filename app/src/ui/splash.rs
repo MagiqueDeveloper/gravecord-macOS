@@ -885,6 +885,7 @@ impl Root {
                 at,
                 Instant::now(),
                 self.vv.notices.retrying_now,
+                self.vv.notices.no_network,
             )
         });
         let problems_slide = if offline_label.is_some() {

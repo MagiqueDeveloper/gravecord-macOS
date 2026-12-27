@@ -6,7 +6,7 @@
 //! Create goes through `group_dm_create.rs`: one person opens the DM, more make a group, non-friends get an invite link.
 //! Measured in `design/dom/friends/group-dm-darker-cozy.json` and `group-dm-selected-darker-cozy.json`.
 
-use super::{Root, avatar_source, color, editor_style, icon, modal, status_dot};
+use super::{Root, avatar_source, color, editor_style, icon, modal};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -352,12 +352,7 @@ impl Root {
         let checked = member || picker.selected.contains(&id);
         let full = member || (!checked && members.len() + picker.selected.len() + 1 >= GROUP_LIMIT);
         let highlighted = picker.row == index;
-        let (avatar_key, avatar_url) = avatar_source(user);
-        let avatar = self.images.get(&avatar_key).cloned();
-        if avatar.is_none() {
-            self.want_image(avatar_key, avatar_url, cx);
-        }
-        let loading_avatar = avatar.is_none();
+        let loading_avatar = !self.images.contains_key(&avatar_source(user).0);
         let status = self.stores.status(user.id).to_owned();
         div()
             .id(SharedString::from(format!("group-dm-row-{id}")))
@@ -389,8 +384,13 @@ impl Root {
                     .when(loading_avatar, |this| {
                         this.rounded_full().bg(color("--background-mod-subtle"))
                     })
-                    .children(avatar.map(|image| img(image).size(px(32.)).rounded_full()))
-                    .child(status_dot(&status, "--background-surface-high")),
+                    .child(self.status_avatar(
+                        user,
+                        &status,
+                        super::member_avatars::Size::Member,
+                        "group-dm-picker",
+                        cx,
+                    )),
             )
             .child(
                 div()

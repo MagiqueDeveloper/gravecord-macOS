@@ -307,7 +307,7 @@ impl Root {
                                 .px(px(8.))
                                 .h(px(26.))
                                 .rounded(px(6.))
-                                .bg(color("--background-base-lower"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))

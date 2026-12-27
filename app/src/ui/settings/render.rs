@@ -9,7 +9,7 @@ use crate::parity::Parity;
 use crate::ui::motion;
 use gpui::{
     AnyElement, Context, Font, FontWeight, HighlightStyle, IntoElement, Pixels, SharedString,
-    StyledText, TextRun, Window, div, font, prelude::*, px, relative,
+    StyledText, TextRun, Window, div, font, img, prelude::*, px,
 };
 
 /// The panel's inner width: `panel_nNq2Vb` max-width 696.
@@ -263,8 +263,9 @@ fn toggle_switch(this: &mut Root, key: &'static str, on: bool, cx: &mut Context<
     }
     this.setting_choices.insert(key, Choice::On(!on));
     this.voice_setting_changed(key);
-    #[cfg(any(windows, target_os = "macos"))]
     if super::clips::is_clips_setting(key) {
+        this.clips_tick_if_needed(cx);
+        #[cfg(any(windows, target_os = "macos"))]
         this.clips_sync_capture(cx);
     }
     cx.notify();
@@ -697,7 +698,7 @@ const SELECT_OPTIONS: &[(&str, &str, &[&str])] = &[
     (
         "voice_noise_suppression_setting",
         "voice_noise_suppression_setting/open",
-        &["DeepFilterNet", "Standard", "None"],
+        &["DPDFNet", "Standard", "None"],
     ),
     // Module 158935 `nu`: `render_spoilers` ON_CLICK, ALWAYS, IF_MODERATOR.
     (
@@ -770,17 +771,17 @@ const SELECT_OPTIONS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// Noise Suppression's description names what runs. The official one says "Powered by Krisp", which cannot run here;
-/// DeepFilterNet, which does, is named in the same design.
+/// DPDFNet, which does, is named in the same design.
 const NOISE_DESCRIPTION: Runs = &[
     ("Reduces background noise from your mic. Powered by ", false),
-    ("DeepFilterNet", true),
+    ("DPDFNet", true),
     (".", false),
 ];
 
 /// The select's option index as the processors take it: Krisp, Standard, None.
 pub(super) fn suppression(index: usize) -> dc_voice::Suppression {
     match index {
-        0 => dc_voice::Suppression::DeepFilterNet,
+        0 => dc_voice::Suppression::Dpdfnet,
         1 => dc_voice::Suppression::Standard,
         _ => dc_voice::Suppression::None,
     }
@@ -842,6 +843,10 @@ pub(super) fn zoom_description() -> Runs {
     runs
 }
 
+/// The switch whose description ends in an emoji, and that emoji.
+const EMOTICONS: &str = "chat_emoji_convert_emoticons";
+pub(super) const EMOTICON_EXAMPLE: &str = "\u{1f642}";
+
 pub(super) fn slider(
     marks: &'static [(&'static str, f32)],
     default_mark: Option<usize>,
@@ -858,18 +863,11 @@ pub(super) fn slider(
         .w_full()
         .children(marks.iter().enumerate().map(|(index, (text, at))| {
             let x = 5. + track * at;
+            // `.defaultValue_OnqacX .markValue_OnqacX`: `--text-default` since build 685495, green before it.
             let label_color = if Some(index) == default_mark {
-                "--text-feedback-positive"
+                "--text-default"
             } else {
                 "--text-subtle"
-            };
-            // The first and last labels are pulled in so they end at the track's edges.
-            let shift = if index == 0 {
-                0.5
-            } else if index == last {
-                -0.5
-            } else {
-                0.
             };
             div()
                 .absolute()
@@ -884,14 +882,27 @@ pub(super) fn slider(
                 .child(
                     div()
                         .relative()
-                        .left(relative(shift))
-                        .pl(px(1.))
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color(label_color))
-                        .whitespace_nowrap()
-                        .child(mark_text(text)),
+                        .w_full()
+                        .h(px(16.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex_none()
+                                // The first label starts and the last one ends `--custom-track-inset` (5px) past its
+                                // mark: `translateX(calc(±50% ∓ 5px))` from the middle of the 24px mark.
+                                .when(index == 0, |this| this.absolute().left(px(7.)))
+                                .when(index == last && index != 0, |this| {
+                                    this.absolute().right(px(7.))
+                                })
+                                .pl(px(1.))
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color(label_color))
+                                .whitespace_nowrap()
+                                .child(mark_text(text)),
+                        ),
                 )
                 .child(
                     div()
@@ -1128,7 +1139,9 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.setting_choices.insert(key, Choice::Index(index));
                         this.setting_choices.insert(open_key, Choice::On(false));
-                        this.voice_setting_changed(key);
+                        if !this.typing_select_changed(key, index, cx) {
+                            this.voice_setting_changed(key);
+                        }
                         cx.notify();
                     }))
                     .into_any_element()
@@ -1333,6 +1346,7 @@ impl Root {
                             .into_any_element();
                         let header = category_header(
                             title,
+                            super::typing_indicator::has_beta_badge(key),
                             self.detect_description(key, description),
                             Some(marker),
                         );
@@ -1905,6 +1919,7 @@ impl Root {
                     .billing_custom(key, cx)
                     .or_else(|| self.voice_custom(key, width, window, cx))
                     .or_else(|| self.detect_custom(key, window, cx))
+                    .or_else(|| self.typing_custom(key, cx))
                     .unwrap_or_else(|| div().h(px(*height)).into_any_element()),
             },
         }
@@ -2014,7 +2029,18 @@ impl Root {
                     ),
             ),
             None => block(description, cx),
-        };
+        }
+        .when(key == EMOTICONS, |this| {
+            // The description ends in the emoji itself (`emojiHook` of `GejoQK`), a block of 1.375em under its line.
+            this.child(
+                div()
+                    .mt(px(-4.))
+                    .size(px(19.25))
+                    .children(self.images.get(&format!("emoji:{EMOTICON_EXAMPLE}")).map(
+                        |image| img(image.clone()).size(px(19.25)),
+                    )),
+            )
+        });
         div()
             .flex()
             .when(description.is_empty(), |this| this.items_center())
@@ -2088,8 +2114,8 @@ mod voice_tests {
             .iter()
             .find(|(key, ..)| *key == "voice_noise_suppression_setting")
             .expect("the select opens");
-        assert_eq!(*options, ["DeepFilterNet", "Standard", "None"]);
-        assert_eq!(suppression(0), dc_voice::Suppression::DeepFilterNet);
+        assert_eq!(*options, ["DPDFNet", "Standard", "None"]);
+        assert_eq!(suppression(0), dc_voice::Suppression::Dpdfnet);
         assert_eq!(suppression(1), dc_voice::Suppression::Standard);
         assert_eq!(suppression(2), dc_voice::Suppression::None);
     }

@@ -78,10 +78,12 @@ fn drawn(
 }
 
 /// How long each picture of a clip that is too large to keep decoded is shown, and the bytes of
-/// one picture. `None` for a clip that [`decode_while`] can keep whole.
+/// one picture. `None` for a clip that [`decode_while`] can keep whole, unless there is no room for
+/// that (`always`).
 pub(crate) fn streamed(
     bytes: &[u8],
     maximum: (u32, u32),
+    always: bool,
 ) -> Result<Option<(Vec<Duration>, usize)>, String> {
     if bytes.len() > MAX_ENCODED {
         return Err("encoded clip exceeds budget".into());
@@ -92,7 +94,10 @@ pub(crate) fn streamed(
         .and_then(|(width, height)| fitted(width, height, maximum))
         .unwrap_or(maximum);
     let picture = width as usize * height as usize * 4;
-    if track.len() <= MAX_FRAMES && picture.saturating_mul(track.len()) <= MAX_DECODED {
+    if !always
+        && track.len() <= MAX_FRAMES
+        && picture.saturating_mul(track.len()) <= MAX_DECODED
+    {
         return Ok(None);
     }
     let durations = track.durations().ok_or("invalid clip timing")?;
@@ -337,10 +342,11 @@ mod tests {
         let picture = 360 * 300 * 4;
         let most = MAX_DECODED / picture;
         let short = clip(most);
-        assert!(streamed(&short, size).unwrap().is_none());
+        assert!(streamed(&short, size, false).unwrap().is_none());
+        assert!(streamed(&short, size, true).unwrap().is_some());
         let kept = decode(&short, size).unwrap();
         assert!(kept.frames.iter().all(|(_, f)| f.dimensions() == size));
-        let (durations, bytes) = streamed(&clip(most + 1), size).unwrap().unwrap();
+        let (durations, bytes) = streamed(&clip(most + 1), size, false).unwrap().unwrap();
         assert_eq!((durations.len(), bytes), (most + 1, picture));
     }
 

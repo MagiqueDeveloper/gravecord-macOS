@@ -208,7 +208,7 @@ impl Root {
                             .id(SharedString::from(format!("custom-sound-row-{sid}")))
                             .p(px(8.))
                             .rounded(px(6.))
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .flex()
                             .items_center()
                             .justify_between()

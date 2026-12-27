@@ -32,19 +32,41 @@ fn reply_line_from(runs: Vec<(String, Option<Box<str>>)>) -> (String, Vec<std::o
     (text, hooks)
 }
 
-/// The reply bar's label: one text element, so the ellipsis lands at the end of the whole line.
-pub(super) fn reply_label(name: &str, name_color: Option<gpui::Hsla>) -> gpui::StyledText {
+/// The reply bar's label: one text element, so the ellipsis lands at the end of the whole line. `font` is the family
+/// and weight of the name's own style (`displayNameStylesFont`).
+pub(super) fn reply_label(
+    name: &str,
+    name_color: Option<gpui::Hsla>,
+    font: Option<(gpui::SharedString, f32)>,
+) -> gpui::StyledText {
     let (text, hooks) = reply_line(name);
-    gpui::StyledText::new(text).with_highlights(hooks.into_iter().map(|range| {
-        (
-            range,
-            gpui::HighlightStyle {
-                font_weight: Some(FontWeight(600.)),
-                color: name_color,
-                ..Default::default()
-            },
-        )
-    }))
+    let weight = font.as_ref().map_or(600., |(_, weight)| *weight);
+    let families: Vec<_> = font
+        .iter()
+        .flat_map(|(family, _)| hooks.iter().map(|range| (range.clone(), family.clone())))
+        .collect();
+    gpui::StyledText::new(text)
+        .with_highlights(hooks.into_iter().map(|range| {
+            (
+                range,
+                gpui::HighlightStyle {
+                    font_weight: Some(FontWeight(weight)),
+                    color: name_color,
+                    ..Default::default()
+                },
+            )
+        }))
+        .with_font_family_overrides(families)
+}
+
+/// `.stackedBars_2x8-Qn`: the reply bar's background and the 1px line under it. Under a colour theme the background is
+/// the window's gradient under the `lowest` layer (dark) or the `lower` one (light), darker than the text area.
+pub(super) fn reply_bar_fill(bar: gpui::Div) -> gpui::Div {
+    let bar = bar.border_b_1().border_color(color("--border-subtle"));
+    match super::settings::client_theme::stacked_bar_cover(8.) {
+        Some(cover) => bar.child(cover),
+        None => bar.bg(color("--background-surface-higher")),
+    }
 }
 
 /// The panel's width at its default size (`design/dom/channel/thread-view`: 480 of the 905px page).
@@ -222,10 +244,10 @@ impl Default for SideDraft {
 }
 
 impl SideDraft {
-    /// Starts a reply to `message` in this view, pinging its author as a new reply does.
-    pub(super) fn reply_to(&mut self, message: dc_state::Message) {
+    /// Starts a reply to `message` in this view, `ping` saying whether it mentions the author.
+    pub(super) fn reply_to(&mut self, message: dc_state::Message, ping: bool) {
         self.replying = Some(message);
-        self.reply_ping = true;
+        self.reply_ping = ping;
     }
 
     /// Takes what the composer's Submit sends with `content`: the files waiting and the reply (in `guild`), leaving
@@ -547,6 +569,7 @@ impl Root {
     pub(super) fn begin_thread_reply(
         &mut self,
         message: &dc_state::Message,
+        ping: bool,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -558,7 +581,7 @@ impl Root {
         let Some(side) = self.side_view_mut(kind) else {
             return false;
         };
-        side.draft.reply_to(message.clone());
+        side.draft.reply_to(message.clone(), ping);
         let focus = gpui::Focusable::focus_handle(side.composer.read(cx), cx);
         window.focus(&focus, cx);
         cx.notify();
@@ -647,7 +670,7 @@ impl Root {
         };
         let mut files = std::mem::take(&mut side.draft.pending_files);
         std::mem::swap(&mut self.pending_files, &mut files);
-        self.attach_files(paths, cx);
+        self.attach_files_to_row(paths, cx);
         std::mem::swap(&mut self.pending_files, &mut files);
         if let Some(side) = self.side_view_mut(kind) {
             side.draft.pending_files = files;
@@ -1096,8 +1119,9 @@ impl Root {
             let own = own_id == Some(message.author.id);
             gpui::div()
                 .h(px(36.))
+                .relative()
                 .rounded_t(px(8.))
-                .bg(color("--background-surface-higher"))
+                .map(reply_bar_fill)
                 .flex()
                 .items_center()
                 .pl(px(16.))
@@ -1111,7 +1135,11 @@ impl Root {
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .child(reply_label(message.author.display_name(), None)),
+                        .child(reply_label(
+                            message.author.display_name(),
+                            None,
+                            self.name_font(&message.author),
+                        )),
                 )
                 .children((!own).then(|| {
                     gpui::div()
@@ -1688,12 +1716,12 @@ mod tests {
             "embeds": []
         }))
         .unwrap();
-        // A fresh draft holds nothing; a reply pings by default.
+        // A fresh draft holds nothing.
         let mut draft = SideDraft::default();
         assert!(draft.replying.is_none() && draft.reply_ping && draft.pending_files.is_empty());
-        draft.reply_to(theirs.clone());
+        draft.reply_to(theirs.clone(), true);
         assert!(draft.reply_ping);
-        draft.reply_ping = false;
+        draft.reply_to(theirs.clone(), false);
         // Nothing goes without text or a file, and the reply stays.
         assert!(draft.take_send("  ", guild).is_none());
         assert!(draft.replying.is_some());
@@ -1922,7 +1950,7 @@ mod layout_tests {
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .child(reply_label(self.name, None))
+                        .child(reply_label(self.name, None, None))
                         .child(
                             canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {})
                                 .absolute()

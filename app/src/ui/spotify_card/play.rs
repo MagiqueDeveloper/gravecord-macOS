@@ -195,7 +195,7 @@ impl Root {
         hub.start_if_ready(&key, seconds);
         drop(hub);
         // A YouTube, TikTok or Twitch player has a sound of its own.
-        self.provider_player_close();
+        self.provider_player_quiet();
         self.watch_spotify_sound(cx);
         self.wake_spotify_cards(cx);
     }

@@ -368,10 +368,13 @@ fn the_current_locale_switches_and_falls_back() {
     assert_eq!(t_in("fr", &japanese), None);
     assert_eq!(t_in("fr", "cduTBL"), Some("Paramètres utilisateur"));
     assert_eq!(t("no-such-key"), "");
+    judge_lookups();
     assert!(set_locale("en-US"));
+    judge_lookups();
     assert_eq!(t("cduTBL"), "User Settings");
     assert!(set_locale("fr"));
     assert_eq!(t("cduTBL"), "Paramètres utilisateur", "kept after a switch");
+    judge_lookups();
     assert!(set_locale("en-US"));
     let Some(json) = dump("de") else { return };
     let before = generation();
@@ -386,6 +389,7 @@ fn the_current_locale_switches_and_falls_back() {
         t!("u2qHzE", name = "Ann", count = 2),
         "Ann hinzugefügt. 2 Empfänger ausgewählt."
     );
+    judge_lookups();
     assert_eq!(number(1234.5), "1.234,5");
     assert_eq!(localized_locale_name("de"), "Deutsch");
     // A key the locale lacks comes from en-US.
@@ -404,6 +408,45 @@ fn the_current_locale_switches_and_falls_back() {
     assert!(set_locale("xx-unknown"));
     assert_eq!(locale(), "en-US");
     assert_eq!(tr("User Settings"), "User Settings");
+}
+
+/// [`t`] and [`tr`] in the current locale against a lookup in the catalogs each time: known names, cut and lengthened
+/// ones, over and over in a random order, so names of one slot take turns.
+fn judge_lookups() {
+    let (locale, catalog) = current();
+    let looked_up = |key: &str| match message_in(locale, catalog, key) {
+        Some((_, Message { text: Some(text), .. })) => text.to_string(),
+        Some((locale, message)) => format::plain(&message.nodes, &[], locale_data::formatters(locale)),
+        None => String::new(),
+    };
+    let translated = |text: &str| match resolve(text, catalog) {
+        _ if locale == DEFAULT_LOCALE => text.to_owned(),
+        Resolved::Unknown => text.to_owned(),
+        Resolved::One(found) | Resolved::Ambiguous(found) => found.to_owned(),
+    };
+    let mut seed: u64 = std::env::var("INTL_SEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or(5);
+    let mut random = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let mut recent = Vec::new();
+    for _ in 0..20_000 {
+        let (text, key) = if recent.len() > 300 && random(2) == 0 {
+            recent[recent.len() - 1 - random(300)]
+        } else {
+            reverse::REVERSE[random(reverse::REVERSE.len())]
+        };
+        recent.push((text, key));
+        for name in [text, key] {
+            let cut = &name[..name.floor_char_boundary(random(name.len() + 1))];
+            for name in [name.to_owned(), cut.to_owned(), format!("{name} ")] {
+                assert_eq!(t(&name), looked_up(&name), "{name:?} in {locale}");
+                assert_eq!(tr(&name), translated(&name), "{name:?} in {locale}");
+            }
+        }
+    }
 }
 
 #[test]

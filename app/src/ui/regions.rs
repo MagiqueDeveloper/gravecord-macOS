@@ -316,6 +316,31 @@ pub(crate) fn wake_main(cx: &mut App) {
     }
 }
 
+impl Root {
+    /// Redraws the message rows of the main window for a change that shows on nothing else (the row the pointer is
+    /// on): the chat's region, and with it the main view, which draws the rows of a thread beside the chat and of a
+    /// call's chat itself. Another window may show rows of its own, so with one open everything is redrawn.
+    #[track_caller]
+    pub(super) fn wake_rows(&self, cx: &mut Context<Self>) {
+        if !main_apart() || cx.windows().len() > 1 || !wake_kinds(cx, &[Kind::Messages]) {
+            cx.notify();
+            return;
+        }
+        wake_main(cx);
+    }
+
+    /// Redraws the tooltips, which the main view draws over its regions; every window with another one open, where
+    /// they are drawn by that window's own view.
+    #[track_caller]
+    pub(super) fn wake_tips(&self, cx: &mut Context<Self>) {
+        if !main_apart() || cx.windows().len() > 1 {
+            cx.notify();
+            return;
+        }
+        wake_main(cx);
+    }
+}
+
 /// Whether the main view can be redrawn without its regions (`wake_main`).
 pub(crate) fn main_apart() -> bool {
     PULSE.get().is_some()

@@ -84,6 +84,7 @@ mod irc_colors;
 pub(in crate::ui) mod keyboard_navigation;
 pub(in crate::ui) mod keyboard_sounds;
 pub(in crate::ui) mod last_active;
+pub(in crate::ui) mod last_online;
 pub(in crate::ui) mod loading_quotes;
 pub(in crate::ui) mod login_with_qr;
 pub(in crate::ui) mod markdown_tables;
@@ -109,6 +110,7 @@ pub(in crate::ui) mod no_profile_themes;
 pub(in crate::ui) mod no_role_headers;
 pub(in crate::ui) mod no_rpc;
 pub(crate) use no_rpc::disabled as no_rpc_disabled;
+pub(in crate::ui) mod orbolay_bridge;
 pub(in crate::ui) mod override_forum_defaults;
 pub(in crate::ui) mod party_mode;
 pub(crate) mod passcode_lock;
@@ -239,7 +241,7 @@ pub(in crate::ui) use gif_provider_switcher::{
 mod global_badges;
 mod greet_sticker_picker;
 pub(in crate::ui) mod home_typing;
-mod ignore_activities;
+pub(in crate::ui) mod ignore_activities;
 mod image_filename;
 pub(in crate::ui) mod jump_to;
 pub(in crate::ui) use image_filename::image_filename_tip;
@@ -294,12 +296,12 @@ mod notification_volume;
 pub(crate) use notification_volume::notification_volume_factor;
 mod open_in_app;
 pub(in crate::ui) mod pause_invites_forever;
-mod permissions_viewer;
+pub(in crate::ui) mod permissions_viewer;
 pub(in crate::ui) use permissions_viewer::{permissions_viewer, permissions_viewer_popout_open};
 mod pin_dms;
 mod platform_indicators;
 mod plugin_commands;
-mod plugin_notifications;
+pub(in crate::ui) mod plugin_notifications;
 mod preview_message;
 mod quick_reply;
 mod quoter;
@@ -1301,6 +1303,7 @@ pub(in crate::ui) fn has_own_section(id: &str) -> bool {
             | "GifCollections"
             | "KeyboardNavigation"
             | "MessageLinkEmbeds"
+            | "OrbolayBridge"
             | "ReviewDB"
             | "RichPresence"
             | "VcNarrator"
@@ -1403,6 +1406,7 @@ impl super::Root {
             "GifCollections" => Some(self.gif_collections_settings(cx)),
             "KeyboardNavigation" => Some(self.keyboard_navigation_settings(cx)),
             "MessageLinkEmbeds" => Some(self.message_link_embeds_settings(cx)),
+            "OrbolayBridge" => Some(self.orbolay_settings(cx)),
             "ReviewDB" => Some(self.review_db_settings(cx)),
             "RichPresence" => Some(self.rich_presence_settings(cx)),
             "VcNarrator" => Some(self.vc_narrator_settings(cx)),

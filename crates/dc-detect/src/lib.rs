@@ -5,19 +5,21 @@
 //! separators, an executable name matches when the path ends with it at a path boundary (`eU` in 397369, `PQ` in
 //! module 973522), the OS must be the running one, and the blocklist of `shouldBlock` (module 760751) applies.
 //!
-//! [`processes`] reads the running process list on Windows. Nothing is opened for writing and no process memory is
+//! [`processes`] reads the running process list, [`linux`] tells what Linux says about a program. Nothing is opened for writing and no process memory is
 //! read: only the image path of each process this user may query.
 
+pub mod linux;
 pub mod matcher;
 pub mod processes;
 
+pub use linux::steam_games;
 pub use matcher::{
     Blocklist, Candidate, DetectableGame, Detectables, Detected, Executable, Index, Kind, Scan,
     ThirdPartySku, normalize_path,
 };
 pub use processes::{
-    Process, WindowCandidate, build_pid_paths, foreground_pid, is_current_process_elevated,
-    is_process_elevated, is_system_helper_class, is_windowed_process_candidate, main_window,
-    process_age, running_processes, select_main_window, steam_running_app_ids,
-    visible_window_pids, window_pid, window_titles_by_pid,
+    Process, ProcessList, WindowCandidate, build_pid_paths, foreground_fills_screen,
+    foreground_pid, is_current_process_elevated, is_process_elevated, is_system_helper_class,
+    is_windowed_process_candidate, main_window, process_age, running_processes, select_main_window,
+    steam_running_app_ids, window_pid, windowed_programs,
 };

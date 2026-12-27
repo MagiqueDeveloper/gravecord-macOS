@@ -81,28 +81,20 @@ fn pair_at(text: &str, at: usize, hi: usize) -> Option<Pair> {
         ("~~", STRIKE, true),
     ];
     for (delimiter, style, light) in doubles {
-        if rest.starts_with(delimiter) {
-            let content_start = at + delimiter.len();
-            // The text right after the opening delimiter is not blank.
-            if next_char(text, content_start).is_none_or(char::is_whitespace) {
-                continue;
+        if rest.starts_with(delimiter)
+            && let Some(mut close) = find_pair(text, at, hi, delimiter)
+        {
+            // `***x***`: the closing pair is the last two stars of the run, so an italic can close inside.
+            if delimiter == "**" {
+                let run = text[close..hi].chars().take_while(|c| *c == '*').count();
+                close += run.saturating_sub(2);
             }
-            if let Some(mut close) = find_pair(text, at, hi, delimiter) {
-                // `***x***`: the closing pair is the last two stars of the run, so an italic can close inside.
-                if delimiter == "**" {
-                    let run = text[close..hi].chars().take_while(|c| *c == '*').count();
-                    close += run.saturating_sub(2);
-                }
-                if prev_char(text, close).is_none_or(char::is_whitespace) {
-                    continue;
-                }
-                return Some(Pair {
-                    open: delimiter.len(),
-                    close,
-                    style,
-                    light,
-                });
-            }
+            return Some(Pair {
+                open: delimiter.len(),
+                close,
+                style,
+                light,
+            });
         }
     }
     let first = rest.chars().next()?;
@@ -349,6 +341,16 @@ mod tests {
         assert_eq!(at(text, "bold"), BOLD);
         assert_eq!(flags(text)[8], SYNTAX);
         assert_eq!(at(text, " b"), 0);
+    }
+
+    /// Module 478676's `strong` takes any text, blanks at its ends included, as the sent message does.
+    #[test]
+    fn doubled_delimiters_may_touch_blanks() {
+        for text in ["d**o u ** b", "d** o u** b"] {
+            assert_eq!(at(text, "**"), SYNTAX, "{text}");
+            assert_eq!(at(text, "o u"), BOLD, "{text}");
+            assert_eq!(at(text, " b"), 0, "{text}");
+        }
     }
 
     #[test]

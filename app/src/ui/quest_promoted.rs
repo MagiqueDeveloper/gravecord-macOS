@@ -453,7 +453,7 @@ impl Root {
                     .size(px(80.))
                     .rounded(px(9.4))
                     .overflow_hidden()
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .border_2()
                     .border_color(if completed {
                         color("--green-360")

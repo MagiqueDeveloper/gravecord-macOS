@@ -77,6 +77,13 @@ impl Bidi {
             .map_or(0, |(_, level)| *level)
     }
 
+    /// The one level of all of `text`, which starts at `offset`; `None` when it has several, or none.
+    pub fn level_of(&self, text: &str, offset: usize) -> Option<u8> {
+        let mut levels = text.char_indices().map(|(at, _)| self.level_at(offset + at));
+        let first = levels.next()?;
+        levels.all(|level| level == first).then_some(first)
+    }
+
     /// `text` cut wherever the level changes, each part's byte range in `text` with its level. `offset` is where
     /// `text` starts in the text the levels were resolved for.
     pub fn runs(&self, text: &str, offset: usize) -> Vec<(Range<usize>, u8)> {
@@ -215,6 +222,17 @@ mod tests {
         let bidi = Bidi::new(text, true).unwrap();
         assert_eq!(bidi.paragraph_level_at(0), 0);
         assert_eq!(bidi.paragraph_level_at(text.find('م').unwrap()), 1);
+    }
+
+    #[test]
+    fn text_has_one_level_or_none() {
+        let text = "שלום (edited)";
+        let bidi = Bidi::new(text, true).unwrap();
+        let at = text.find('(').unwrap();
+        assert_eq!(bidi.level_of("(", at), Some(1));
+        assert_eq!(bidi.level_of("edited", at + 1), Some(2));
+        assert_eq!(bidi.level_of("(edited)", at), None);
+        assert_eq!(bidi.level_of("", at), None);
     }
 
     #[test]

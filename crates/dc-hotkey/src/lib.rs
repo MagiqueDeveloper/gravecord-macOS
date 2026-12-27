@@ -14,6 +14,7 @@ pub mod linux_keys;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod matcher;
+pub mod portal;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod unsupported;
 #[cfg(windows)]

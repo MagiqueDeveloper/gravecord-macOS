@@ -646,9 +646,11 @@ impl Root {
                                                     .text_size(px(13.))
                                                     .line_height(px(18.))
                                                     .text_color(color("--text-muted"))
-                                                    .child(format!(
-                                                        "{enabled_count} of {total_count} on"
-                                                    )),
+                                                    .child(if state.master {
+                                                        format!("{enabled_count} of {total_count} on")
+                                                    } else {
+                                                        "All off".to_owned()
+                                                    }),
                                             ),
                                     )
                                     .child(subtle(
@@ -1295,6 +1297,8 @@ impl Root {
             },
             cx,
         )
+        // Its own switch does nothing while the one over all plugins is off.
+        .when(!state.master, |toggle| toggle.opacity(0.4))
         .into_any_element();
         // Not in the plugins' settings model: a plugin's own section (`COMPONENT` settings, `plugin_hooks.rs`).
         let own = super::super::plugin_hooks::has_own_section(id);
@@ -1354,6 +1358,19 @@ impl Root {
                                     .text_color(color("--text-muted"))
                                     .child(def.origin.name()),
                             )
+                            .when(enabled && !state.master, |hdr| {
+                                hdr.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.))
+                                        .rounded(px(4.))
+                                        .bg(color("--background-mod-normal"))
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(color("--text-feedback-warning"))
+                                        .child("Not running, all plugins are off"),
+                                )
+                            })
                             .when(is_plugin_new(id), |hdr| {
                                 hdr.child(
                                     div()

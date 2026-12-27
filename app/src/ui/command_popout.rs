@@ -387,7 +387,7 @@ pub(super) fn fetch_route(channel: Id, message: Id) -> String {
     format!("/channels/{channel}/messages/{message}/interaction-data")
 }
 
-fn shadow_high() -> gpui::BoxShadow {
+pub(super) fn shadow_high() -> gpui::BoxShadow {
     let light = theme() == Theme::Light;
     gpui::BoxShadow {
         color: gpui::hsla(0., 0., 0., if light { 0.12 } else { 0.24 }),
@@ -1260,6 +1260,7 @@ mod window_tests {
                             }
                         }
                     }),
+                    Vec::new(),
                     cx,
                 );
             });

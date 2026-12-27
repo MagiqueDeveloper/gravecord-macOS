@@ -18,7 +18,7 @@ use gpui::{
     AnyElement, Context, Corners, EntityId, IntoElement, RenderImage, Window, canvas, div,
     prelude::*, px,
 };
-use image::{AnimationDecoder, RgbaImage, imageops::FilterType};
+use image::{AnimationDecoder, RgbaImage};
 use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
@@ -425,6 +425,8 @@ struct Tile {
     view: Option<EntityId>,
     /// Whether this tile is actively advancing frames after the last `prepare`.
     playing_now: bool,
+    /// Whether the last `prepare` went on to another frame.
+    moved: bool,
     /// Kept for the harness's report.
     clock: Playback,
     /// The render (`Cache::epoch`) it was last on screen in: of the posters kept off screen, the one away longest goes
@@ -507,6 +509,8 @@ type DecodeJob = (
 struct Work {
     posters: Vec<DecodeJob>,
     retired: Vec<Arc<RenderImage>>,
+    /// The views of the tiles that went on to another frame.
+    moved: Vec<EntityId>,
     deadline: Option<Instant>,
 }
 
@@ -621,6 +625,7 @@ impl Cache {
             frame: None,
             view,
             playing_now: false,
+            moved: false,
             clock: Playback::default(),
             shown_at: epoch,
             parked: false,
@@ -1071,6 +1076,7 @@ impl Cache {
                     cached.due = Some(starts + delay);
                     cached.shown += 1;
                     tile.frame = Some(img.clone());
+                    tile.moved = true;
                     stepped += 1;
                 }
                 tile.playing_now = true;
@@ -1150,6 +1156,7 @@ impl Cache {
                         stream.shown += 1;
                         stream.shortest = stream.shortest.min(delay);
                         let img = render_image(frame);
+                        tile.moved = true;
                         if let Some(rec) = stream.recording.as_mut() {
                             let fb = render_image_bytes(&img);
                             if rec.len() < MAX_CACHED_LOOP_FRAMES
@@ -1323,6 +1330,14 @@ impl Cache {
             // Includes promotion of the last preview to a cached loop.
             self.emoji_workers = None;
         }
+        for tile in self.entries.values_mut() {
+            if std::mem::take(&mut tile.moved)
+                && let Some(view) = tile.view
+                && !work.moved.contains(&view)
+            {
+                work.moved.push(view);
+            }
+        }
         let grid = shortest.map_or(GRID, |s| s.max(GRID));
         work.deadline = work
             .deadline
@@ -1433,6 +1448,13 @@ impl Cache {
     /// Whether the tile has a picture to draw (its poster or a frame).
     pub(super) fn has_frame(&self, key: &str) -> bool {
         self.frame(key).is_some()
+    }
+
+    /// Whether the tile's file could not be decoded, so nothing will be drawn for it.
+    pub(super) fn is_broken(&self, key: &str) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|tile| tile.failed && !self.has_frame(key))
     }
 
     /// Whether the tile already has a decoded picture matching `image`, `size`, and `cover`.
@@ -1573,11 +1595,48 @@ type Frames = Box<dyn Iterator<Item = (Duration, RgbaImage)>>;
 
 /// Zero-copy `AsRef<[u8]>` adapter over a shared `gpui::Image` so animated decoders read compressed bytes directly
 /// without cloning the entire buffer on poster decode or loop wraparound.
+#[derive(Clone)]
 struct ImageBytes(Arc<gpui::Image>);
 
 impl AsRef<[u8]> for ImageBytes {
     fn as_ref(&self) -> &[u8] {
         self.0.bytes()
+    }
+}
+
+/// The frames that can be decoded: a damaged one is left out, as a browser goes on with the next. A file that is cut off
+/// reports the same error for ever, so a few in a row end it with that error.
+fn past_damaged(
+    mut frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+) -> impl Iterator<Item = image::ImageResult<image::Frame>> {
+    const TRIES: usize = 4;
+    std::iter::from_fn(move || {
+        let mut last = None;
+        for _ in 0..TRIES {
+            match frames.next() {
+                Some(Err(error)) => last = Some(Err(error)),
+                Some(frame) => return Some(frame),
+                None => break,
+            }
+        }
+        last
+    })
+}
+
+fn raw_frames(image: &Arc<gpui::Image>) -> Option<Box<dyn Iterator<Item = image::ImageResult<image::Frame>>>> {
+    let bytes = image.bytes();
+    let cursor = Cursor::new(ImageBytes(Arc::clone(image)));
+    if bytes.starts_with(b"GIF8") {
+        let decoder = image::codecs::gif::GifDecoder::new(cursor).ok()?;
+        Some(Box::new(past_damaged(decoder.into_frames())))
+    } else if bytes.starts_with(b"RIFF") {
+        Some(Box::new(crate::pictures::webp_frames(ImageBytes(Arc::clone(image)))?))
+    } else {
+        let decoder = image::codecs::png::PngDecoder::new(cursor).ok()?;
+        if !decoder.is_apng().ok()? {
+            return None;
+        }
+        Some(Box::new(decoder.apng().ok()?.into_frames()))
     }
 }
 
@@ -1609,24 +1668,7 @@ fn frames_of(
     #[cfg(not(target_os = "macos"))]
     let _ = (size, cover_fit);
 
-    let cursor = Cursor::new(ImageBytes(Arc::clone(image)));
-    let frames = if bytes.starts_with(b"GIF8") {
-        let decoder = image::codecs::gif::GifDecoder::new(cursor).ok()?;
-        decoder.into_frames()
-    } else if bytes.starts_with(b"RIFF") {
-        let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).ok()?;
-        if !decoder.has_animation() {
-            return None;
-        }
-        let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
-        decoder.into_frames()
-    } else {
-        let decoder = image::codecs::png::PngDecoder::new(cursor).ok()?;
-        if !decoder.is_apng().ok()? {
-            return None;
-        }
-        decoder.apng().ok()?.into_frames()
-    };
+    let frames = raw_frames(image)?;
     let frames = frames.map_while(|frame| {
         let frame = frame.ok()?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
@@ -1667,7 +1709,20 @@ fn poster(
 ) -> Option<RgbaImage> {
     let (mut frames, _) = frames_of(image, size, cover_fit)?;
     let frame = frames.next()?;
+    if frame.1.is_empty() {
+        return None;
+    }
     Some(prepared(frame, size, cover_fit, post).1)
+}
+
+/// Why `poster` has no picture for `image`.
+fn decode_error(image: &Arc<gpui::Image>) -> String {
+    match raw_frames(image).map(|mut frames| frames.next()) {
+        None => "its header is not readable".into(),
+        Some(None) => "it has no frames".into(),
+        Some(Some(Err(error))) => error.to_string(),
+        Some(Some(Ok(_))) => "its first frame has no size".into(),
+    }
 }
 
 /// A picker can uncover dozens of small loops in one frame. Share two
@@ -1730,6 +1785,9 @@ async fn decode(job: StreamJob) {
         };
         let mut any = false;
         for frame in frames {
+            if frame.1.is_empty() {
+                continue;
+            }
             any = true;
             let (delay, buffer) = prepared(frame, job.size, job.cover, job.post.as_ref());
             if job
@@ -1755,34 +1813,10 @@ async fn decode(job: StreamJob) {
 /// Scales straight-alpha RGBA frames in premultiplied space so translucent edges (profile effects,
 /// stickers, decorations) never darken or wash out when downscaled.
 fn scale_premultiplied(mut image: RgbaImage, width: u32, height: u32) -> RgbaImage {
-    let mut has_partial_alpha = false;
-    for pixel in image.pixels_mut() {
-        let alpha = u32::from(pixel.0[3]);
-        if alpha < 255 {
-            has_partial_alpha = true;
-            if alpha == 0 {
-                pixel.0[0] = 0;
-                pixel.0[1] = 0;
-                pixel.0[2] = 0;
-            } else {
-                for channel in &mut pixel.0[..3] {
-                    *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
-                }
-            }
-        }
-    }
-    let mut scaled = image::imageops::resize(&image, width, height, FilterType::Triangle);
-    if has_partial_alpha {
-        for pixel in scaled.pixels_mut() {
-            let alpha = u32::from(pixel.0[3]);
-            if alpha > 0 && alpha < 255 {
-                for channel in &mut pixel.0[..3] {
-                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-                }
-            }
-        }
-    }
-    scaled
+    let clear = dc_media::scale::premultiply(&mut image);
+    dc_media::scale::scale_down(&image, image.dimensions(), (width, height), clear)
+        .and_then(|pixels| RgbaImage::from_raw(width, height, pixels))
+        .unwrap_or(image)
 }
 
 /// `image` scaled (never up) to fill `size` without cropping.
@@ -1913,6 +1947,15 @@ impl super::Root {
                 .name("gif-stream".into())
                 .spawn(move || stream(job));
         }
+        // Something else had the window drawn while a tile's next frame was due: the view showing the tile is drawn in
+        // the same frame, since the timer that would wake it now waits for the frame after.
+        for view in work.moved {
+            if super::regions::is_region_view(view) {
+                window.render_view_this_frame(view);
+            } else if view != cx.entity_id() {
+                super::regions::wake_views(cx, &[view]);
+            }
+        }
         for image in work.retired {
             cx.drop_image(image, Some(window));
         }
@@ -1920,7 +1963,17 @@ impl super::Root {
             cx.spawn(async move |this, cx| {
                 let decoded = cx
                     .background_executor()
-                    .spawn(async move { poster(&image, size, cover_fit, post.as_ref()) })
+                    .spawn(async move {
+                        let decoded = poster(&image, size, cover_fit, post.as_ref());
+                        if decoded.is_none() {
+                            tracing::warn!(
+                                bytes = image.bytes().len(),
+                                "an animated picture cannot be decoded: {}",
+                                decode_error(&image)
+                            );
+                        }
+                        decoded
+                    })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     let view = this
@@ -2561,6 +2614,39 @@ mod tests {
         assert_eq!(plays(&gif(2, 5, Some(0))), None);
         assert_eq!(plays(&gif(2, 5, Some(2))), Some(3));
         assert_eq!(plays(&gif(2, 5, None)), Some(1));
+    }
+
+    /// A file that cannot be decoded is an error state, not a box that loads for ever.
+    #[test]
+    fn a_picture_that_cannot_be_decoded_is_broken() {
+        let mut bytes = gif(3, 10, Some(0));
+        bytes.truncate(bytes.len() / 6);
+        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Gif, bytes));
+        let mut cache = Cache::default();
+        let key = "media-broken";
+        seen(&mut cache, key, &image, true);
+        let job = step(&mut cache, true, Instant::now()).posters.remove(0);
+        assert!(!cache.is_broken(key), "it is on its way");
+        let decoded = poster(&image, (2, 2), true, None);
+        assert!(decoded.is_none(), "{}", decode_error(&image));
+        cache.poster_decoded(key, job.5, decoded);
+        assert!(cache.is_broken(key));
+    }
+
+    #[test]
+    fn a_damaged_first_frame_does_not_hide_the_rest() {
+        let mut bytes = gif(3, 10, Some(0));
+        // The file loses its colour table and the first image its own.
+        bytes.drain(13..13 + (3 << ((bytes[10] & 7) + 1)));
+        bytes[10] = 0;
+        let frame = 13 + bytes[13..].iter().position(|byte| *byte == 0x2c).unwrap();
+        let flags = bytes[frame + 9];
+        assert_ne!(flags & 0x80, 0);
+        bytes[frame + 9] = 0;
+        bytes.drain(frame + 10..frame + 10 + (3 << ((flags & 7) + 1)));
+        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Gif, bytes));
+        assert_eq!(raw_frames(&image).unwrap().take(9).filter(Result::is_ok).count(), 2);
+        assert!(poster(&image, (2, 2), true, None).is_some());
     }
 
     #[test]
@@ -3319,6 +3405,38 @@ mod tests {
     }
 
     #[test]
+    fn scaled_frames_have_the_bytes_of_the_image_crates_resize() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 20) % u64::from(below)) as u32
+        };
+        for round in 0..150 {
+            let (width, height) = (next(200) + 1, next(200) + 1);
+            let (to_width, to_height) = (next(width) + 1, next(height) + 1);
+            let mut image = RgbaImage::from_fn(width, height, |_, _| {
+                let alpha = if round % 2 == 0 { 255 } else { next(256) as u8 };
+                image::Rgba([next(256) as u8, next(256) as u8, next(256) as u8, alpha])
+            });
+            let ours = scale_premultiplied(image.clone(), to_width, to_height);
+            dc_media::scale::premultiply(&mut image);
+            let mut theirs =
+                image::imageops::resize(&image, to_width, to_height, image::imageops::FilterType::Triangle);
+            for pixel in theirs.pixels_mut() {
+                let alpha = u32::from(pixel.0[3]);
+                if alpha > 0 && alpha < 255 {
+                    for channel in &mut pixel.0[..3] {
+                        *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                    }
+                }
+            }
+            assert!(ours == theirs, "{width}x{height} to {to_width}x{to_height}");
+        }
+    }
+
+    #[test]
     fn scale_premultiplied_preserves_bright_translucent_edges() {
         let mut image = RgbaImage::new(2, 1);
         image.put_pixel(0, 0, image::Rgba([255, 255, 255, 255]));
@@ -3659,5 +3777,80 @@ mod tests {
         let (frames, _) = frames_of(&image, (1, 1), false).expect("animated GIF frames");
         let decoded: Vec<_> = frames.collect();
         assert_eq!(decoded.len(), 3);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod dropped_picture_tests {
+    use super::*;
+    use gpui::StyleRefinement;
+
+    /// One picture, painted by a view of its own.
+    struct Picture(Arc<RenderImage>);
+
+    impl gpui::Render for Picture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = self.0.clone();
+            canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _| {
+                    let _ =
+                        window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    struct Around(gpui::Entity<Picture>);
+
+    impl gpui::Render for Around {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                gpui::AnyView::from(self.0.clone()).cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    /// An animation goes on to its next frame and drops the last one while something else has the window drawn: the
+    /// view that shows it is painted again from the frame before, so its picture has to be there until it is drawn anew.
+    #[gpui::test]
+    fn a_dropped_picture_stays_while_a_frame_shows_it(cx: &mut gpui::TestAppContext) {
+        let picture =
+            |shade| render_image(RgbaImage::from_pixel(8, 8, image::Rgba([shade, 0, 0, 255])));
+        let (first, second) = (picture(10), picture(20));
+        let (around, cx) =
+            cx.add_window_view(|_, cx| Around(cx.new(|_| Picture(first.clone()))));
+        cx.run_until_parked();
+        let held = |cx: &mut gpui::VisualTestContext, image: &RenderImage| {
+            cx.update(|window, _| window.has_image_atlas_entry(image))
+        };
+        assert!(held(cx, &first));
+
+        cx.update(|window, cx| cx.drop_image(first.clone(), Some(window)));
+        around.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(held(cx, &first), "the view painted again lost its picture");
+
+        let view = around.read_with(cx, |around, _| around.0.clone());
+        view.update(cx, |view, cx| {
+            view.0 = second.clone();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(held(cx, &second));
+        assert!(!held(cx, &first), "a picture no frame shows was kept");
+
+        // One that no frame shows goes at once.
+        cx.update(|window, cx| {
+            window.drop_image(second.clone()).unwrap();
+            cx.drop_image(first.clone(), Some(window));
+        });
+        view.update(cx, |view, cx| {
+            view.0 = first.clone();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(held(cx, &first) && !held(cx, &second));
     }
 }

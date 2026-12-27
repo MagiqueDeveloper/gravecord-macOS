@@ -7,12 +7,13 @@
 //! the app named through `org.freedesktop.host.portal.Registry` first, and the keybind's keys offered as the
 //! `preferred_trigger`. A keybind changed in settings gets a new id, so the desktop asks again with the new keys.
 
+use crate::portal::{PortalState, same_trigger};
 use crate::{Matcher, Part, linux_keys};
 use futures_lite::StreamExt as _;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -51,8 +52,8 @@ struct Entry {
     matcher: Mutex<Matcher>,
     /// Held by the portal's `Activated`, apart from the matcher (which reads raw keys on X11).
     portal_held: AtomicBool,
-    /// What the desktop says the trigger is, once it bound one.
-    given: Mutex<Option<String>>,
+    /// What the desktop answered for the keybind, once it has.
+    answer: Mutex<Option<PortalState>>,
     closed: AtomicBool,
     on_change: Box<dyn Fn(bool) + Send + Sync>,
 }
@@ -94,6 +95,33 @@ impl Entry {
             .collect()
     }
 
+    /// Takes the desktop's answer: the trigger it gives the keybind, empty or none where it gave it no trigger.
+    fn answered(&self, trigger: Option<&str>) {
+        let trigger = trigger.filter(|trigger| !trigger.trim().is_empty());
+        let matches = trigger.and_then(|given| {
+            same_trigger(&linux_keys::portal_trigger(&lock(&self.shortcut))?, given)
+        });
+        *lock(&self.answer) = Some(PortalState {
+            bound: trigger.is_some(),
+            trigger: trigger.map(str::to_owned),
+            matches,
+        });
+    }
+
+    /// The desktop reported a press. Some desktops bind a keybind the user set up in their own settings and never name
+    /// a trigger; a press shows it is bound. Whether that is news.
+    fn used(&self) -> bool {
+        let mut answer = lock(&self.answer);
+        if answer.as_ref().is_some_and(|answer| answer.bound) {
+            return false;
+        }
+        *answer = Some(PortalState {
+            bound: true,
+            ..PortalState::default()
+        });
+        true
+    }
+
     fn close(&self) {
         let matcher_held = lock(&self.matcher).release_all() == Some(false);
         let portal_held = self.portal_held.swap(false, Ordering::AcqRel);
@@ -133,7 +161,7 @@ impl Service {
     /// The keybinds changed: the portal binds them again; the X11 matchers already read them.
     fn changed(&self) {
         if let Service::Portal(portal) = self {
-            let _ = portal.changed.try_send(());
+            let _ = portal.wake.try_send(Wake::Keybinds);
         }
     }
 
@@ -181,7 +209,7 @@ pub fn start_named(
         matcher: Mutex::new(Matcher::new(shortcut.clone())),
         shortcut: Mutex::new(shortcut),
         portal_held: AtomicBool::new(false),
-        given: Mutex::new(None),
+        answer: Mutex::new(None),
         closed: AtomicBool::new(false),
         on_change: Box::new(on_change),
     });
@@ -201,10 +229,12 @@ impl Hook {
         let before = self.entry.portal_id();
         *lock(&self.entry.shortcut) = shortcut.clone();
         self.entry.apply(|matcher| matcher.set_shortcut(shortcut));
-        if self.entry.portal_id() != before
-            && let Some(service) = lock(&SERVICE).as_ref()
-        {
-            service.changed();
+        if self.entry.portal_id() != before {
+            // The answer was for the shortcut before.
+            lock(&self.entry.answer).take();
+            if let Some(service) = lock(&SERVICE).as_ref() {
+                service.changed();
+            }
         }
     }
 
@@ -218,9 +248,9 @@ impl Hook {
         lock(&self.entry.matcher).set_trigger_on_main(enabled);
     }
 
-    /// The trigger the desktop bound, in its own words (`Ctrl+Alt+M`), once it has; on X11 none.
-    pub fn trigger_description(&self) -> Option<String> {
-        lock(&self.entry.given).clone()
+    /// What the desktop answered for the keybind, once it has; on X11 nothing is asked.
+    pub fn portal_state(&self) -> Option<PortalState> {
+        lock(&self.entry.answer).clone()
     }
 
     /// Removes the keybind and releases it.
@@ -317,30 +347,108 @@ impl Drop for MouseTap {
 
 // ----- the portal -----
 
+/// The version of the desktop's GlobalShortcuts portal: [`UNASKED`] until it was asked, 0 without one.
+static VERSION: AtomicU32 = AtomicU32::new(UNASKED);
+const UNASKED: u32 = u32::MAX;
+/// The first version with `ConfigureShortcuts`.
+const CONFIGURE_VERSION: u32 = 2;
+static ON_CHANGE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Calls `changed` whenever an answer of [`crate::portal`] or [`Hook::portal_state`] may have changed, from another
+/// thread. The last caller stays.
+pub fn on_change(changed: impl Fn() + Send + Sync + 'static) {
+    *lock(&ON_CHANGE) = Some(Arc::new(changed));
+}
+
+fn tell_change() {
+    let changed = lock(&ON_CHANGE).clone();
+    if let Some(changed) = changed {
+        changed();
+    }
+}
+
+/// The portal's version, 0 without a portal. The first question is answered on a thread of its own, and is "none" until
+/// then.
+fn known_version() -> u32 {
+    if !wayland() {
+        return 0;
+    }
+    let version = VERSION.load(Ordering::Acquire);
+    if version != UNASKED {
+        return version;
+    }
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if !ASKED.swap(true, Ordering::AcqRel) {
+        let asked = std::thread::Builder::new()
+            .name("dc-hotkey-portal-version".into())
+            .spawn(|| {
+                zbus::block_on(portal_version());
+                tell_change();
+            });
+        if asked.is_err() {
+            ASKED.store(false, Ordering::Release);
+        }
+    }
+    0
+}
+
+/// Whether keybinds go through the desktop portal: on Wayland, where the desktop has one.
+pub fn active() -> bool {
+    known_version() > 0
+}
+
+/// Whether [`open_settings`] can open the desktop's own settings of the keybinds: it shows those of a session, so there
+/// must be a keybind.
+pub fn settings_available() -> bool {
+    known_version() >= CONFIGURE_VERSION && matches!(&*lock(&SERVICE), Some(Service::Portal(_)))
+}
+
+/// Asks the desktop to show its settings of the keybinds. Without a session, after the desktop declined or closed it,
+/// the keybinds are asked for again.
+pub fn open_settings() {
+    if let Some(Service::Portal(portal)) = &*lock(&SERVICE) {
+        let _ = portal.wake.try_send(Wake::Settings);
+    }
+}
+
+/// Why the portal's thread is woken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// The keybinds changed.
+    Keybinds,
+    /// The user wants the desktop's settings of the keybinds.
+    Settings,
+}
+
 /// The thread that keeps the portal session; dropping this ends it (the channel closes and the connection with it).
 struct PortalService {
-    changed: async_channel::Sender<()>,
+    wake: async_channel::Sender<Wake>,
 }
 
 impl PortalService {
     fn start() -> Result<Self, &'static str> {
-        if !zbus::block_on(portal_available()) {
+        if zbus::block_on(portal_version()) == 0 {
             return Err(UNAVAILABLE);
         }
-        let (changed, wake) = async_channel::bounded(1);
+        let (wake, woken) = async_channel::unbounded();
         std::thread::Builder::new()
             .name("dc-hotkey-portal".into())
-            .spawn(move || zbus::block_on(keep_bound(wake)))
+            .spawn(move || zbus::block_on(keep_bound(woken)))
             .map_err(|_| UNAVAILABLE)?;
-        Ok(Self { changed })
+        Ok(Self { wake })
     }
 }
 
-/// Whether the session bus has a GlobalShortcuts portal, asked once per service start.
-async fn portal_available() -> bool {
-    let Ok(connection) = zbus::Connection::session().await else {
-        return false;
-    };
+/// Asks the session bus for the version of its GlobalShortcuts portal, 0 without one. Asked at every service start: the
+/// portal may have come since.
+async fn portal_version() -> u32 {
+    let version = ask_version().await.unwrap_or(0);
+    VERSION.store(version, Ordering::Release);
+    version
+}
+
+async fn ask_version() -> Option<u32> {
+    let connection = zbus::Connection::session().await.ok()?;
     let reply = connection
         .call_method(
             Some(PORTAL),
@@ -349,8 +457,12 @@ async fn portal_available() -> bool {
             "Get",
             &(SHORTCUTS, "version"),
         )
-        .await;
-    reply.is_ok()
+        .await
+        .ok()?;
+    let version = reply.body().deserialize::<OwnedValue>().ok();
+    // A portal that answers with anything else is still there.
+    let version = version.and_then(|version| u32::try_from(version).ok());
+    Some(version.unwrap_or(1).max(1))
 }
 
 /// One binding asked of the portal: its id, description, preferred trigger.
@@ -384,7 +496,7 @@ enum Ended {
 }
 
 /// Binds the keybinds, and binds them again whenever they change, until the service stops.
-async fn keep_bound(wake: async_channel::Receiver<()>) {
+async fn keep_bound(wake: async_channel::Receiver<Wake>) {
     loop {
         async_io::Timer::after(SETTLE).await;
         while wake.try_recv().is_ok() {}
@@ -401,6 +513,7 @@ async fn keep_bound(wake: async_channel::Receiver<()>) {
             Ok(Ended::Changed) => true,
             Err(error) => {
                 tracing::warn!("global shortcuts portal: {error:#}");
+                record_answer(&wanted, &HashMap::new());
                 true
             }
         };
@@ -412,7 +525,10 @@ async fn keep_bound(wake: async_channel::Receiver<()>) {
 }
 
 /// One portal session: bound, then held as the desktop says until the keybinds change or the session ends.
-async fn session(wanted: &[Wanted], wake: &async_channel::Receiver<()>) -> anyhow::Result<Ended> {
+async fn session(
+    wanted: &[Wanted],
+    wake: &async_channel::Receiver<Wake>,
+) -> anyhow::Result<Ended> {
     use anyhow::{Context as _, anyhow, bail};
     let connection = zbus::Connection::session().await?;
     // Outside a sandbox the portal cannot tell which app is asking; older portals lack the registry.
@@ -484,20 +600,21 @@ async fn session(wanted: &[Wanted], wake: &async_channel::Receiver<()>) -> anyho
         )
         .await?;
     let results = response(&mut signals, &request("bind")).await?;
-    record_given(&described(&results));
+    record_answer(wanted, &described(&results));
 
     loop {
-        let next = futures_lite::future::or(async { Some(signals.next().await) }, async {
-            match wake.recv().await {
-                Ok(()) => None,
-                Err(_) => Some(None),
-            }
+        let next = futures_lite::future::or(async { Next::Signal(signals.next().await) }, async {
+            Next::Woken(wake.recv().await.ok())
         })
         .await;
         let message = match next {
-            None => return Ok(Ended::Changed),
-            Some(None) => return Ok(Ended::Gone),
-            Some(Some(message)) => message?,
+            Next::Woken(Some(Wake::Keybinds)) => return Ok(Ended::Changed),
+            Next::Woken(Some(Wake::Settings)) => {
+                show_settings(&connection, &session).await?;
+                continue;
+            }
+            Next::Woken(None) | Next::Signal(None) => return Ok(Ended::Gone),
+            Next::Signal(Some(message)) => message?,
         };
         let header = message.header();
         let down = match header.member().map(|member| member.as_str()) {
@@ -509,7 +626,7 @@ async fn session(wanted: &[Wanted], wake: &async_channel::Receiver<()>) -> anyho
                     .deserialize::<(ObjectPath, Vec<(String, HashMap<String, OwnedValue>)>)>()
                     && path == *session
                 {
-                    record_given(&trigger_descriptions(&shortcuts));
+                    record_changed(&trigger_descriptions(&shortcuts));
                 }
                 continue;
             }
@@ -529,11 +646,39 @@ async fn session(wanted: &[Wanted], wake: &async_channel::Receiver<()>) -> anyho
                 .filter(|entry| entry.portal_id() == id)
                 .cloned()
                 .collect();
+            let mut shown = false;
             for entry in entries {
+                shown |= entry.used();
                 entry.set_portal_held(down);
+            }
+            if shown {
+                tell_change();
             }
         }
     }
+}
+
+/// What a running session waits for.
+enum Next {
+    Signal(Option<zbus::Result<zbus::Message>>),
+    /// `None`: the service stopped.
+    Woken(Option<Wake>),
+}
+
+/// Has the desktop show its settings of the session's keybinds. No answer is waited for: the desktop may give it only
+/// when the user closes them, and keys pressed until then still have to be read.
+async fn show_settings(
+    connection: &zbus::Connection,
+    session: &OwnedObjectPath,
+) -> anyhow::Result<()> {
+    let options = HashMap::<&str, Value>::new();
+    let message = zbus::Message::method_call(PORTAL_PATH, "ConfigureShortcuts")?
+        .destination(PORTAL)?
+        .interface(SHORTCUTS)?
+        .with_flags(zbus::message::Flags::NoReplyExpected)?
+        .build(&(session, "", options))?;
+    connection.send(&message).await?;
+    Ok(())
 }
 
 /// Waits for the portal's answer to a request, at its object path.
@@ -587,12 +732,25 @@ fn trigger_descriptions(
         .collect()
 }
 
-fn record_given(given: &HashMap<String, String>) {
-    for entry in lock(&ENTRIES).iter() {
-        if let Some(text) = given.get(&entry.portal_id()) {
-            *lock(&entry.given) = (!text.is_empty()).then(|| text.clone());
+/// The desktop answered for the keybinds asked for; one it left out, or gave no trigger, is not bound.
+fn record_answer(wanted: &[Wanted], given: &HashMap<String, String>) {
+    for entry in entries() {
+        let id = entry.portal_id();
+        if wanted.iter().any(|(asked, ..)| *asked == id) {
+            entry.answered(given.get(&id).map(String::as_str));
         }
     }
+    tell_change();
+}
+
+/// The user gave some keybinds other triggers.
+fn record_changed(given: &HashMap<String, String>) {
+    for entry in entries() {
+        if let Some(trigger) = given.get(&entry.portal_id()) {
+            entry.answered(Some(trigger));
+        }
+    }
+    tell_change();
 }
 
 // ----- X11 -----

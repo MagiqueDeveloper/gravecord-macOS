@@ -153,7 +153,7 @@ pub(super) fn is_old(guild: Id, now_ms: i64) -> bool {
 }
 
 /// `m` of module 95701 as far as server channels go: text, announcement, store, directory, forum, media and guild app.
-fn selectable(kind: &ChannelKind) -> bool {
+pub(super) fn selectable(kind: &ChannelKind) -> bool {
     matches!(
         kind,
         ChannelKind::Text | ChannelKind::Other(5 | 6 | 14 | 15 | 16 | 20)

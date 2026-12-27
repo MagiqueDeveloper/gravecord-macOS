@@ -1050,6 +1050,7 @@ impl Root {
                 favorites: false,
                 nitro: true,
                 guild_guide: false,
+                guild_space: false,
                 channel_browser: false,
                 discover: None,
                 quests: false,
@@ -1064,6 +1065,7 @@ impl Root {
         self.channel = None;
         self.nitro_open = true;
         self.guild_guide_open = false;
+        self.guild_space_open = false;
         self.channel_browser_open = false;
         self.clear_navigation_overlays();
         self.trim_offscreen_on_route_change(cx);

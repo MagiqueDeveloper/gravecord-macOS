@@ -6,6 +6,7 @@
 //! one". Opening the pins popout while it is true acknowledges (module 945830 calls `ackPins`): the app sends
 //! `POST /channels/{id}/pins/ack` and the local acknowledged time becomes the newest.
 
+use crate::fields::fields;
 use crate::{Id, Stores, id};
 use chrono::DateTime;
 use serde_json::Value;
@@ -26,6 +27,34 @@ pub struct PinStates {
 }
 
 impl PinStates {
+    /// READY's channels, threads and read states.
+    pub(crate) fn from_ready(data: &Value) -> Self {
+        let mut read = Self::default();
+        for guild in data["guilds"].as_array().into_iter().flatten() {
+            read.note_channels(&guild["channels"]);
+            read.note_channels(&guild["threads"]);
+        }
+        read.note_channels(&data["private_channels"]);
+        for entry in data["read_state"]["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            fields!(entry =>
+                channel: b"id",
+                kind: b"read_state_type",
+                last_pin: b"last_pin_timestamp",
+            );
+            if kind.as_u64().unwrap_or(0) != 0 {
+                continue;
+            }
+            if let Some(channel) = id(channel) {
+                Self::note(&mut read.acked, channel, time_ms(last_pin));
+            }
+        }
+        read
+    }
+
     /// Channel objects (`last_pin_timestamp`); an absent field is 0, as `ey(null)` is.
     fn note_channels(&mut self, channels: &Value) {
         for channel in channels.as_array().into_iter().flatten() {
@@ -33,10 +62,19 @@ impl PinStates {
         }
     }
 
+    /// A time of 0 is what an absent channel has, so it takes no entry.
+    fn note(times: &mut HashMap<Id, i64>, channel: Id, time: i64) {
+        if time == 0 {
+            times.remove(&channel);
+        } else {
+            times.insert(channel, time);
+        }
+    }
+
     fn note_channel(&mut self, channel: &Value) {
-        if let Some(channel_id) = id(&channel["id"]) {
-            self.last
-                .insert(channel_id, time_ms(&channel["last_pin_timestamp"]));
+        fields!(channel => channel_id: b"id", last_pin: b"last_pin_timestamp");
+        if let Some(channel_id) = id(channel_id) {
+            Self::note(&mut self.last, channel_id, time_ms(last_pin));
         }
     }
 
@@ -64,28 +102,7 @@ impl PinStates {
 
     pub fn dispatch(&mut self, name: &str, data: &Value) {
         match name {
-            "READY" => {
-                self.last.clear();
-                self.acked.clear();
-                for guild in data["guilds"].as_array().into_iter().flatten() {
-                    self.note_channels(&guild["channels"]);
-                    self.note_channels(&guild["threads"]);
-                }
-                self.note_channels(&data["private_channels"]);
-                for entry in data["read_state"]["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
-                    if entry["read_state_type"].as_u64().unwrap_or(0) != 0 {
-                        continue;
-                    }
-                    if let Some(channel) = id(&entry["id"]) {
-                        self.acked
-                            .insert(channel, time_ms(&entry["last_pin_timestamp"]));
-                    }
-                }
-            }
+            "READY" => *self = Self::from_ready(data),
             "GUILD_CREATE" => {
                 self.note_channels(&data["channels"]);
                 self.note_channels(&data["threads"]);

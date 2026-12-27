@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod files;
+
 /// `ApplicationCommandOptionType`.
 pub(in crate::ui) const SUB_COMMAND: u64 = 1;
 const SUB_COMMAND_GROUP: u64 = 2;
@@ -43,8 +45,6 @@ pub(super) const BUILT_IN_APP: &str = "-1";
 const DEFAULT_APP_ICON: &str = "aa9bb230adf0286f.png";
 /// Rows the list shows before it scrolls (`MAX_LIST_HEIGHT` 420 in the capture).
 const LIST_HEIGHT: f32 = 420.;
-/// How tall a query's list grows before it scrolls: the composer's autocomplete card (`autocomplete_popup`).
-const QUERY_LIST_HEIGHT: f32 = 490.;
 /// The list's measures (module 962125 as module 255397 sets it up): `listPadding` top, `sectionHeaderHeight`,
 /// `rowHeight`, and the `sectionMarginBottom` under every section but the last.
 const LIST_TOP: f32 = 8.;
@@ -95,6 +95,11 @@ pub(super) struct Opt {
     pub channel_types: Vec<u64>,
     pub autocomplete: bool,
     pub max_length: Option<usize>,
+    /// The kinds of file an `ATTACHMENT` option takes (`file_types` in module 168186): `image`, `video`, `audio` and
+    /// extensions with their dot. Empty takes every file.
+    pub file_types: Vec<String>,
+    /// `name_localized`, when it differs from the name.
+    pub localized_name: Option<String>,
     pub options: Vec<Opt>,
 }
 
@@ -109,8 +114,15 @@ impl Opt {
             channel_types: Vec::new(),
             autocomplete: false,
             max_length: None,
+            file_types: Vec::new(),
+            localized_name: None,
             options: Vec::new(),
         }
+    }
+
+    /// `displayName` of module 168186.
+    pub(super) fn display_name(&self) -> &str {
+        self.localized_name.as_deref().unwrap_or(&self.name)
     }
 
     fn from_value(value: &Value) -> Self {
@@ -150,6 +162,13 @@ impl Opt {
                 .collect(),
             autocomplete: value["autocomplete"].as_bool().unwrap_or(false),
             max_length: value["max_length"].as_u64().map(|n| n as usize),
+            file_types: value["file_types"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|kind| kind.as_str().map(str::to_owned))
+                .collect(),
+            localized_name: value["name_localized"].as_str().map(str::to_owned),
             options: value["options"]
                 .as_array()
                 .into_iter()
@@ -725,6 +744,15 @@ pub(super) struct Pending {
     pub selected: usize,
     /// The arrows moved the highlight in the current option's list: Enter picks it rather than skipping the option.
     pub navigated: bool,
+    /// The channel the command was opened in.
+    pub channel: Option<Id>,
+    /// Tells this command from one opened after it, for a file dialog that answers late.
+    pub serial: u64,
+    /// The files given to `ATTACHMENT` options, by option name. Kept apart from the message's own files, as the
+    /// `SlashCommand` drafts of module 31717 are.
+    pub files: Vec<(String, super::uploads::Pending)>,
+    /// The file options that were given a file at some point: their card stays once the file is removed.
+    pub opened_files: Vec<String>,
 }
 
 impl Pending {
@@ -845,7 +873,7 @@ impl Pending {
             existing.value = value;
             existing.shown = shown;
         } else {
-            self.filled.push(Filled { opt, value, shown });
+            self.place(Filled { opt, value, shown });
         }
     }
 
@@ -916,6 +944,8 @@ pub(super) fn current_option(cmd: &Cmd, filled: &[Filled]) -> Option<Opt> {
             channel_types: Vec::new(),
             autocomplete: false,
             max_length: None,
+            file_types: Vec::new(),
+            localized_name: None,
             options: Vec::new(),
         });
     }
@@ -937,7 +967,13 @@ fn missing_required(cmd: &Cmd, filled: &[Filled]) -> Option<Opt> {
     let filled = leaf_filled(filled);
     options
         .iter()
-        .find(|option| option.required && !filled.iter().any(|step| step.opt.name == option.name))
+        .find(|option| {
+            // A file option passed with Tab is there without a value.
+            option.required
+                && !filled
+                    .iter()
+                    .any(|step| step.opt.name == option.name && !step.value.is_null())
+        })
         .cloned()
 }
 
@@ -977,7 +1013,8 @@ pub(super) fn autocomplete_options(filled: &[Filled], focused: &Opt, query: &str
                 }));
                 return out;
             }
-            if !step.value.is_null() && step.opt.name != focused.name {
+            // A file is not uploaded before the command runs, so it is left out here (module 545152).
+            if !step.value.is_null() && step.opt.kind != ATTACHMENT && step.opt.name != focused.name {
                 out.push(json!({"type": step.opt.kind, "name": step.opt.name, "value": step.value}));
             }
         }
@@ -1165,7 +1202,7 @@ pub(super) fn parse_value(opt: &Opt, text: &str) -> Result<(Value, String), &'st
             .parse::<f64>()
             .map(|n| (json!(n), n.to_string()))
             .map_err(|_| "Enter a number"),
-        ATTACHMENT => Err("Files cannot be given to a command here yet"),
+        ATTACHMENT => Err(dc_intl::t("GRdFni")),
         _ => Err("Choose one from the list"),
     }
 }
@@ -1356,6 +1393,8 @@ pub(super) struct State {
     pub autocomplete_nonce: Option<String>,
     pub autocomplete_key: Option<(String, String, String)>,
     pub autocomplete_choices: Vec<Choice>,
+    /// How many commands were opened, for [`Pending::serial`].
+    opened: u64,
 }
 
 /// Whether leaving an empty composer should skip `opt` (true only for non-required options).
@@ -1374,6 +1413,79 @@ pub(super) fn skips_option(
     navigated: bool,
 ) -> bool {
     should_skip_optional(opt, text) && !(has_choices && (tab || navigated))
+}
+
+/// The texts of a message that may hold a command mention: its own, and those of its embeds, its components and the
+/// message it forwards.
+pub(super) fn mention_texts(message: &dc_state::Message) -> Vec<&str> {
+    let mut texts = vec![message.content.as_str()];
+    embed_texts(&message.embeds, &mut texts);
+    component_texts(&message.extra.components, &mut texts);
+    if let Some(forwarded) = &message.forwarded {
+        texts.push(&forwarded.content);
+        embed_texts(&forwarded.embeds, &mut texts);
+        component_texts(&forwarded.components, &mut texts);
+    }
+    texts
+}
+
+fn embed_texts<'a>(embeds: &'a [dc_state::Embed], texts: &mut Vec<&'a str>) {
+    for embed in embeds {
+        texts.extend(embed.title.as_deref());
+        texts.extend(embed.description.as_deref());
+        for field in &embed.fields {
+            texts.push(&field.name);
+            texts.push(&field.value);
+        }
+        component_texts(&embed.components, texts);
+    }
+}
+
+fn component_texts<'a>(
+    components: &'a [dc_state::components::Component],
+    texts: &mut Vec<&'a str>,
+) {
+    use dc_state::components::Component;
+    for component in components {
+        match component {
+            Component::TextDisplay { content, .. } => texts.push(content),
+            Component::Container { components, .. } | Component::Section { components, .. } => {
+                component_texts(components, texts);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A command mention that was drawn, and whether it is a link in its channel.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct KnownMention {
+    channel: Id,
+    id: u64,
+    name: String,
+    link: bool,
+}
+
+/// The command with the id and name of a mention, and its application, as module 842209 `D3` and `EW` look it up: in
+/// the user-installed index first, then in the server's or the bot DM's, whatever its own permissions say.
+fn mentioned_command<'a>(
+    user_index: Option<&'a Value>,
+    context_index: Option<&'a Value>,
+    name: &str,
+    id: u64,
+) -> Option<(&'a Value, Option<&'a Value>)> {
+    [user_index, context_index].into_iter().flatten().find_map(|index| {
+        let command = index["application_commands"]
+            .as_array()?
+            .iter()
+            .find(|command| answers_mention(command, name, id))?;
+        let application = index["applications"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|application| application["id"] == command["application_id"]);
+        Some((command, application))
+    })
 }
 
 impl Root {
@@ -1656,7 +1768,8 @@ impl Root {
         self.clear_slash_autocomplete();
         let order = Pending::default_order(&cmd, &[]);
         let focused = order.first().cloned();
-        self.slash.pending = Some(Pending {
+        self.slash.opened += 1;
+        let mut pending = Pending {
             cmd,
             filled: Vec::new(),
             order,
@@ -1666,9 +1779,22 @@ impl Root {
             focused,
             selected: 0,
             navigated: false,
-        });
+            channel: self.channel,
+            serial: self.slash.opened,
+            files: Vec::new(),
+            opened_files: Vec::new(),
+        };
+        let text = if text.trim().is_empty() || pending.pass_to_text_option() {
+            text.to_owned()
+        } else {
+            String::new()
+        };
+        if !text.trim().is_empty() {
+            pending.focus_next_option();
+        }
+        self.slash.pending = Some(pending);
+        self.command_files_opened();
         self.autocomplete.open = None;
-        let text = text.to_owned();
         self.composer
             .update(cx, |composer, _| composer.set_text(&text));
         self.request_slash_member_avatars();
@@ -1913,7 +2039,7 @@ impl Root {
             };
             opt
         };
-        if matches!(opt.kind, SUB_COMMAND) && opt.name == "subcommand" {
+        if opt.kind == ATTACHMENT || (opt.kind == SUB_COMMAND && opt.name == "subcommand") {
             return Ok(());
         }
         if text.trim().is_empty() {
@@ -2123,6 +2249,18 @@ impl Root {
             self.focus_option(Some(target), false, cx);
             return;
         }
+        // A file is supplied by its card, never by committing the editor's text.
+        if pending.active_option().is_some_and(|opt| opt.kind == ATTACHMENT) {
+            self.advance_pending(false, cx);
+            return;
+        }
+        if pending.focused.is_none()
+            && missing_required(&pending.cmd, &pending.filled)
+                .is_some_and(|opt| opt.kind == ATTACHMENT)
+        {
+            self.ask_passed_file(false, cx);
+            return;
+        }
         // Forward Tab
         if pending.focused.is_none() {
             let addable = pending.available_addable();
@@ -2208,12 +2346,8 @@ impl Root {
         self.slash.notice = None;
         self.composer
             .update(cx, |composer, _| composer.set_text(&next_text));
-        if run
-            && !is_sub
-            && let Some(pending) = &self.slash.pending
-            && missing_required(&pending.cmd, &pending.filled).is_none()
-        {
-            self.run_pending(cx);
+        if run && !is_sub {
+            self.finish_if_ready(cx);
         } else {
             self.request_slash_member_avatars();
             self.request_slash_autocomplete(cx);
@@ -2241,6 +2375,10 @@ impl Root {
                     return;
                 }
                 if let Some(missing) = missing_required(&pending.cmd, &pending.filled) {
+                    if missing.kind == ATTACHMENT {
+                        self.ask_passed_file(true, cx);
+                        return;
+                    }
                     if let Some(pending) = self.slash.pending.as_mut() {
                         pending.mark_invalid(
                             &missing.name,
@@ -2259,9 +2397,23 @@ impl Root {
                 } else {
                     self.run_pending(cx);
                 }
+            } else {
+                self.ask_passed_file(false, cx);
             }
             return;
         };
+        if opt.kind == ATTACHMENT {
+            if pending.file(&opt.name).is_some() {
+                if run {
+                    self.finish_if_ready(cx);
+                } else {
+                    self.step_option(1, false, cx);
+                }
+                return;
+            }
+            self.leave_file_option(opt, run, cx);
+            return;
+        }
         let needs_pick = matches!(
             opt.kind,
             SUB_COMMAND | USER | CHANNEL | ROLE | MENTIONABLE | BOOLEAN
@@ -2337,6 +2489,8 @@ impl Root {
             && missing_required(&pending.cmd, &pending.filled).is_none()
         {
             self.run_pending(cx);
+        } else {
+            self.ask_passed_file(true, cx);
         }
     }
 
@@ -2355,6 +2509,8 @@ impl Root {
             return;
         };
         if let Some(cur_name) = pending.focused.take() {
+            pending.files.retain(|(name, _)| name != &cur_name);
+            pending.opened_files.retain(|name| name != &cur_name);
             pending.clear_filled(&cur_name);
             pending.invalid.remove(&cur_name);
             pending.drafts.remove(&cur_name);
@@ -2386,6 +2542,8 @@ impl Root {
             {
                 let sub = pending.filled.remove(sub_pos);
                 pending.filled.truncate(sub_pos);
+                pending.files.clear();
+                pending.opened_files.clear();
                 pending.order.clear();
                 pending.invalid.clear();
                 pending.drafts.clear();
@@ -2418,16 +2576,12 @@ impl Root {
 
     /// Sends the command: an interaction for an app's, the built-in's own effect otherwise.
     fn run_pending(&mut self, cx: &mut Context<Self>) {
+        self.end_command_of_other_channel();
         let Some(pending) = self.slash.pending.take() else {
             return;
         };
         self.clear_slash_autocomplete();
-        let filled: Vec<Filled> = pending
-            .filled
-            .iter()
-            .filter(|step| !step.value.is_null())
-            .cloned()
-            .collect();
+        let (filled, files) = pending.values_and_files();
         let cmd = pending.cmd;
         self.composer
             .update(cx, |composer, _| composer.set_text(""));
@@ -2457,7 +2611,14 @@ impl Root {
                     &session,
                     &crate::net::nonce(),
                 );
-                self.start_command_interaction(&cmd.name, &cmd.app_id, &cmd.app_name, body, cx);
+                self.start_command_interaction(
+                    &cmd.name,
+                    &cmd.app_id,
+                    &cmd.app_name,
+                    body,
+                    files,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -2830,42 +2991,56 @@ impl Root {
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
     }
 
-    /// Whether a painted command mention is a link: read from [`Self::refresh_command_mentions`]'s list.
+    /// Whether a painted command mention is a link. Each is worked out once, until [`Self::load_command_mentions`] or
+    /// a new command index forgets them.
     pub(super) fn command_mention_usable(&self, name: &str, id: u64) -> bool {
-        self.command_mentions
-            .iter()
-            .any(|(known, known_name)| *known == id && known_name == name)
-    }
-
-    /// The command mentions of the open channel's loaded messages that are links, worked out again when the messages
-    /// or the command index change.
-    pub(super) fn refresh_command_mentions(&mut self) {
-        let mentions: Vec<(u64, String)> = self
-            .channel
-            .and_then(|channel| self.stores.messages.get(&channel))
-            .into_iter()
-            .flatten()
-            .filter(|message| message.content.contains("</"))
-            .flat_map(|message| dc_markdown::parse(&message.content))
-            .flat_map(|block| super::block_spans(&block).to_vec())
-            .filter_map(|span| match span.kind {
-                dc_markdown::Kind::Command { name, id } => Some((id, name)),
-                _ => None,
-            })
-            .collect();
-        self.command_mentions = mentions
-            .into_iter()
-            .filter(|(id, name)| self.mention_usable_now(name, *id))
-            .collect();
-    }
-
-    /// Module 990474 `E`: a command mention is a link when the loaded user or context index has its command and
-    /// module 46477 allows it here, never in an archived and locked thread without Manage Threads. Otherwise it is
-    /// plain "/name".
-    fn mention_usable_now(&self, name: &str, id: u64) -> bool {
         let Some(channel) = self.channel else {
             return false;
         };
+        // The inbox shows messages of other channels, whose commands do not go into this one's text area.
+        if self.inbox_message_channel.get().is_some_and(|shown| shown != channel) {
+            return false;
+        }
+        let known = self
+            .command_mentions
+            .borrow()
+            .iter()
+            .find(|known| known.id == id && known.channel == channel && known.name == name)
+            .map(|known| known.link);
+        known.unwrap_or_else(|| {
+            let link = self.mention_usable_now(channel, name, id);
+            self.command_mentions.borrow_mut().push(KnownMention {
+                channel,
+                id,
+                name: name.to_owned(),
+                link,
+            });
+            link
+        })
+    }
+
+    /// Asks for the channel's commands when a loaded message mentions one (module 990474 needs them to know whether it
+    /// is a link), and forgets what was worked out before.
+    pub(super) fn load_command_mentions(&mut self) {
+        self.command_mentions.get_mut().clear();
+        if self
+            .channel
+            .and_then(|channel| self.stores.messages.get(&channel))
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .flat_map(mention_texts)
+                    .any(|text| text.contains("</"))
+            })
+        {
+            self.request_command_index();
+        }
+    }
+
+    /// Module 990474 `E`: a command mention is a link when the loaded user or context index has its command and, in a
+    /// server, the account may send messages and use application commands here; never in an archived and locked thread
+    /// without Manage Threads. Otherwise it is plain "/name".
+    fn mention_usable_now(&self, channel: Id, name: &str, id: u64) -> bool {
         if let Some(guild) = self.current_guild() {
             let Some(me) = self.stores.me() else {
                 return false;
@@ -2882,9 +3057,16 @@ impl Root {
                 return false;
             }
         }
-        self.all_commands()
-            .iter()
-            .any(|command| command.built_in.is_none() && answers_mention(&command.raw, name, id))
+        let place = self.command_place();
+        place.base_access
+            && place.send_messages
+            && mentioned_command(
+                self.user_command_index_value(),
+                self.command_index_value(),
+                name,
+                id,
+            )
+            .is_some()
     }
 
     /// A press on a command mention (`C` of module 990474): with a draft in the composer, "Clear message?" first;
@@ -2912,12 +3094,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id_text = id.to_string();
-        let Some(command) = self
-            .all_commands()
-            .into_iter()
-            .find(|command| command.id == id_text && answers_mention(&command.raw, name, id))
-        else {
+        let me = self.stores.current_user.as_ref().map(|user| user.id);
+        let Some(command) = mentioned_command(
+            self.user_command_index_value(),
+            self.command_index_value(),
+            name,
+            id,
+        )
+        .map(|(command, application)| cmd_from_index_entry(command, application, me)) else {
             return;
         };
         self.begin_command(command, "", cx);
@@ -2977,7 +3161,8 @@ impl Root {
     /// popup from the composer's current text (including when a typed `/query` had zero matches before
     /// the index arrived), and requests app icons for an open launcher.
     pub(super) fn command_index_fetched(&mut self, cx: &mut Context<Self>) {
-        self.refresh_command_mentions();
+        self.command_mentions.get_mut().clear();
+        cx.notify();
         self.refresh_autocomplete(true, cx);
         if self.slash.launcher.is_some() {
             for command in &self.all_commands() {
@@ -3212,7 +3397,7 @@ impl Root {
                 .rounded(px(8.))
                 .cursor_pointer()
                 .rule(super::motion::Rule::SlashRail)
-                .when(marked, |item| item.bg(color("--background-base-low")))
+                .when(marked, |item| item.bg(crate::ui::settings::client_theme::solid("--background-base-low")))
                 .when(!marked, |item| {
                     item.hover(|style| style.bg(color("--interactive-background-hover")))
                 })
@@ -3577,7 +3762,9 @@ impl Root {
             .occlude()
             .overflow_hidden()
             .rounded(px(5.))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .when_some(
                 super::theme_interactions::Popup::Autocomplete.surface(),
                 |panel, surface| surface.paint(panel),
@@ -3598,7 +3785,7 @@ impl Root {
                 div()
                     .id("slash-scroll")
                     .debug_selector(|| "slash-scroll".to_owned())
-                    .max_h(px(QUERY_LIST_HEIGHT))
+                    .max_h(px(self.composer_list_height()))
                     .overflow_y_scroll()
                     .track_scroll(&list.scroll)
                     .children(children),
@@ -3642,6 +3829,9 @@ impl Root {
     }
 
     fn pill_value_el(opt: &Opt, shown: Option<String>, draft: Option<String>) -> AnyElement {
+        let shown = shown.filter(|value| !value.is_empty()).or_else(|| {
+            (opt.kind == ATTACHMENT).then(|| dc_intl::t("GRdFni").to_owned())
+        });
         match (shown, draft) {
             (Some(val), _) if matches!(opt.kind, USER | ROLE | MENTIONABLE | CHANNEL) => {
                 let prefix = if opt.kind == CHANNEL { "#" } else { "@" };
@@ -4511,7 +4701,7 @@ impl Root {
                 .occlude()
                 .rounded(px(8.))
                 .overflow_hidden()
-                .bg(color("--background-base-lower"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                 // `contentWrapper_Z0Mo0M`: a 1px ring outside the box (a shadow, no border), over `--shadow-high`.
                 .shadow(vec![super::shadow_border(), super::shadow_high()])
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -4681,6 +4871,46 @@ mod tests {
                 json!({"type": 1, "name": "show", "options": [{"type": 3, "name": "who", "value": "me"}]})
             ]
         );
+    }
+
+    #[test]
+    fn a_mention_in_an_embed_counts_as_one_of_its_message() {
+        let message = dc_state::Message::from_value(&json!({
+            "id": "5", "channel_id": "10", "content": "<@&7>",
+            "timestamp": "2026-12-24T00:00:00Z", "author": {"id": "2", "username": "bot"},
+            "embeds": [{"title": "Time to </bump:3>!", "description": "Write </bump:3>.",
+                "fields": [{"name": "a", "value": "b"}]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            mention_texts(&message),
+            ["<@&7>", "Time to </bump:3>!", "Write </bump:3>.", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn a_mention_in_a_component_or_a_forward_counts_as_one_of_its_message() {
+        let container = json!([{"type": 17, "id": 1, "components": [
+            {"type": 9, "id": 2, "components": [{"type": 10, "id": 3, "content": "Use </bump:3>"}],
+                "accessory": {"type": 2, "id": 4, "style": 2, "custom_id": "x", "label": "Go"}},
+            {"type": 10, "id": 5, "content": "or </vote:4>"}
+        ]}]);
+        let message = dc_state::Message::from_value(&json!({
+            "id": "5", "channel_id": "10", "content": "", "flags": 32768,
+            "timestamp": "2026-12-24T00:00:00Z", "author": {"id": "2", "username": "bot"},
+            "components": container
+        }))
+        .unwrap();
+        assert_eq!(mention_texts(&message), ["", "Use </bump:3>", "or </vote:4>"]);
+        let message = dc_state::Message::from_value(&json!({
+            "id": "5", "channel_id": "10", "content": "",
+            "timestamp": "2026-12-24T00:00:00Z", "author": {"id": "2", "username": "someone"},
+            "message_reference": {"type": 1, "channel_id": "10", "message_id": "4"},
+            "message_snapshots": [{"message": {"content": "see </bump:3>",
+                "timestamp": "2026-12-24T00:00:00Z", "embeds": [{"title": "</vote:4>"}]}}]
+        }))
+        .unwrap();
+        assert_eq!(mention_texts(&message), ["", "see </bump:3>", "</vote:4>"]);
     }
 
     /// Module 990474: a mention answers to the command with its id and name, and to its sub-command path.
@@ -4863,6 +5093,10 @@ mod tests {
             focused: Some("user".to_owned()),
             selected: 0,
             navigated: false,
+            channel: None,
+            serial: 0,
+            files: Vec::new(),
+            opened_files: Vec::new(),
         };
         assert_eq!(pending.all_available_required().len(), 0);
         assert_eq!(
@@ -4908,6 +5142,10 @@ mod tests {
             focused: Some("count".to_owned()),
             selected: 0,
             navigated: false,
+            channel: None,
+            serial: 0,
+            files: Vec::new(),
+            opened_files: Vec::new(),
         };
         pending.upsert_filled(count_opt.clone(), json!(5), "5".to_owned());
         assert_eq!(pending.filled_for("count").unwrap().value, json!(5));
@@ -4949,6 +5187,10 @@ mod tests {
             focused: None,
             selected: 0,
             navigated: false,
+            channel: None,
+            serial: 0,
+            files: Vec::new(),
+            opened_files: Vec::new(),
         };
         assert_eq!(pending.all_available_required().len(), 1);
         assert_eq!(pending.all_available_optionals().len(), 2);
@@ -5333,7 +5575,7 @@ mod window_tests {
     const BOT: u64 = 500;
     const BOT_DM: u64 = 402;
 
-    fn run_on_big_stack(f: impl FnOnce(&mut gpui::TestAppContext) + Send + 'static) {
+    pub(super) fn run_on_big_stack(f: impl FnOnce(&mut gpui::TestAppContext) + Send + 'static) {
         std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(move || f(&mut gpui::TestAppContext::single()))
@@ -5342,7 +5584,9 @@ mod window_tests {
             .unwrap();
     }
 
-    fn setup(cx: &mut gpui::TestAppContext) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+    pub(super) fn setup(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
         let (requests, rx) = request_channel();
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
@@ -5457,7 +5701,11 @@ mod window_tests {
         cx.run_until_parked();
     }
 
-    fn press_key(root: &Entity<Root>, key: &'static str, cx: &mut VisualTestContext) {
+    pub(super) fn press_key(
+        root: &Entity<Root>,
+        key: &'static str,
+        cx: &mut VisualTestContext,
+    ) {
         let keystroke = gpui::Keystroke::parse(key).unwrap();
         root.update_in(cx, |root, window, cx| {
             root.slash_key(&keystroke, window, cx);
@@ -6305,6 +6553,132 @@ mod window_tests {
                 assert_eq!(list.scroll.offset().y, px(0.));
             });
             assert_eq!(shown_names(&root, cx)[..2], ["download", "cooldowns"]);
+        });
+    }
+
+    /// Puts messages in #general, with their rows.
+    fn show_messages(root: &Entity<Root>, messages: &[Value], cx: &mut VisualTestContext) {
+        root.update(cx, |root, cx| {
+            let messages = messages
+                .iter()
+                .map(|message| dc_state::Message::from_value(message).unwrap())
+                .collect();
+            root.stores.messages.insert(GUILD_CH, messages);
+            root.rebuild_rows();
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn bump_index() -> Value {
+        // Only members who manage the server may run it: `D3` of module 842209 does not look at that.
+        json!({"applications": [{"id": "77", "name": "Bumper"}], "application_commands": [
+            {"id": "3", "application_id": "77", "version": "1", "type": 1, "name": "bump", "description": "Bumps",
+                "contexts": [0], "integration_types": [0], "default_member_permissions": "32"}
+        ]})
+    }
+
+    /// Module 990474 `E` over a bot's message: its embed's mention is a link once the commands came, also after the
+    /// server's commands changed, and only where the account may write and use commands.
+    #[test]
+    fn a_command_mention_in_an_embed_becomes_a_link_and_stays_one() {
+        run_on_big_stack(|cx| {
+            let (root, mut rx, cx) = setup(cx);
+            let _ = drain_command_index_fetches(&mut rx);
+            let usable = |root: &Entity<Root>, cx: &mut VisualTestContext| {
+                root.read_with(cx, |root, _| root.command_mention_usable("bump", 3))
+            };
+            let deliver = |root: &Entity<Root>, cx: &mut VisualTestContext| {
+                root.update(cx, |root, cx| {
+                    let key = format!("command-index:guild:{GUILD}");
+                    root.update(Update::Fetched { key, body: bump_index() }, cx);
+                });
+                cx.run_until_parked();
+            };
+            let asked = |rx: &mut RequestQueue| {
+                drain_command_index_fetches(rx)
+                    .iter()
+                    .any(|(key, _)| *key == format!("command-index:guild:{GUILD}"))
+            };
+            show_messages(
+                &root,
+                &[json!({"id": "9", "channel_id": GUILD_CH.to_string(), "content": "",
+                    "timestamp": "2026-12-24T00:00:00Z",
+                    "author": {"id": BOT.to_string(), "username": "HelperBot", "bot": true},
+                    "embeds": [{"type": "rich", "description": "Write </bump:3>"}]})],
+                cx,
+            );
+            assert!(asked(&mut rx));
+            assert!(!usable(&root, cx));
+            deliver(&root, cx);
+            assert!(usable(&root, cx));
+            assert!(!root.read_with(cx, |root, _| root.command_mention_usable("bumper", 3)));
+
+            root.update(cx, |root, cx| {
+                root.update(
+                    Update::Dispatch {
+                        name: "GUILD_APPLICATION_COMMAND_INDEX_UPDATE".to_owned(),
+                        data: json!({"guild_id": GUILD.to_string(), "version": "2"}),
+                    },
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            assert!(asked(&mut rx), "the changed commands are asked for again");
+            deliver(&root, cx);
+            assert!(usable(&root, cx));
+
+            root.update_in(cx, |root, window, cx| root.use_command_mention("bump", 3, window, cx));
+            root.read_with(cx, |root, _| {
+                let pending = root.slash.pending.as_ref().map(|pending| pending.cmd.name.as_str());
+                assert_eq!(pending, Some("bump"));
+            });
+            root.update(cx, |root, _| root.channel = Some(NO_PERM_CH));
+            assert!(!usable(&root, cx));
+        });
+    }
+
+    /// Module 448368: the replied author's avatar and name open their menu on a right click and their profile on a
+    /// click, and neither jumps to the message replied to (#320).
+    #[test]
+    fn the_author_in_a_reply_has_the_menu_and_the_profile_of_a_message_author() {
+        run_on_big_stack(|cx| {
+            let (root, _rx, cx) = setup(cx);
+            let said = json!({"id": "8", "channel_id": GUILD_CH.to_string(), "content": "original",
+                "timestamp": "2026-12-24T00:00:00Z",
+                "author": {"id": HUMAN.to_string(), "username": "alice"}});
+            let reply = json!({"id": "9", "channel_id": GUILD_CH.to_string(), "type": 19, "content": "thanks",
+                "timestamp": "2026-12-24T00:01:00Z", "author": {"id": "301", "username": "bob"},
+                "message_reference": {"message_id": "8", "channel_id": GUILD_CH.to_string()},
+                "referenced_message": said.clone()});
+            show_messages(&root, &[said, reply], cx);
+            for part in ["reply-avatar-9", "reply-name-9"] {
+                let at = root.read_with(cx, |root, _| {
+                    let anchors = root.tip_anchors.borrow();
+                    anchors.get(part).expect("the reply is laid out").center()
+                });
+                cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+                cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+                cx.run_until_parked();
+                root.update(cx, |root, cx| {
+                    let open = root.context.open.take().expect("a menu is open");
+                    let user = super::super::context_menu::Target::User {
+                        user: HUMAN,
+                        guild: Some(GUILD),
+                    };
+                    assert_eq!(open.target, user, "{part}");
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.simulate_click(at, gpui::Modifiers::none());
+                cx.run_until_parked();
+                root.update(cx, |root, cx| {
+                    let profile = root.profile.take().expect("a profile is open");
+                    assert_eq!(profile.user, HUMAN, "{part}");
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
         });
     }
 

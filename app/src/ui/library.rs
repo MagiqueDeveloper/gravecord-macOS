@@ -539,6 +539,7 @@ impl Root {
         self.message_requests.open = false;
         self.nitro_open = false;
         self.guild_guide_open = false;
+        self.guild_space_open = false;
         self.channel_browser_open = false;
         self.guild = None;
         self.channel = None;

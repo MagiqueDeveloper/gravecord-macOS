@@ -927,7 +927,6 @@ impl Root {
                     ),
             )
             .child(list)
-            .children(self.emoji_processing_modal_layer(cx))
             .into_any_element()
     }
 

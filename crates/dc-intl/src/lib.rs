@@ -24,6 +24,7 @@ mod chunks;
 mod format;
 mod hash;
 mod locale_data;
+mod memo;
 pub mod parts;
 mod relative;
 mod reverse;
@@ -37,8 +38,10 @@ pub use relative::{humanize, humanize_in, humanize_rounded, round_down, set_roun
 
 use serde_json::value::RawValue;
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use memo::Memo;
 use std::sync::{OnceLock, RwLock};
 
 /// The default locale of every loader (`DEFAULT_LOCALE`, module 461217).
@@ -327,14 +330,20 @@ impl Catalog {
     }
 
     fn get(&self, key: &str) -> Option<&Message> {
+        self.get_with_key(key).map(|(_, message)| message)
+    }
+
+    /// The message of a key, with the catalog's own copy of the key.
+    fn get_with_key(&self, key: &str) -> Option<(&str, &Message)> {
         let index = self
             .entries
             .binary_search_by(|entry| key_of(*entry, &self.sources, &self.overflow).cmp(key))
             .ok()?;
         let entry = self.entries[index];
-        self.parsed.get_or_insert(index as u32, || {
+        let message = self.parsed.get_or_insert(index as u32, || {
             Message::parse(raw_of(entry, &self.sources, &self.overflow), self.formatters)
-        })
+        })?;
+        Some((key_of(entry, &self.sources, &self.overflow), message))
     }
 
     /// Every message in catalog order, with its key. A message nothing looked up yet is parsed for the call and not kept,
@@ -458,13 +467,25 @@ pub fn generation() -> u64 {
 
 /// The current locale (`intl.currentLocale`).
 pub fn locale() -> &'static str {
-    state().read().map_or(DEFAULT_LOCALE, |state| state.locale)
+    current().0
 }
 
 fn current() -> (&'static str, Option<&'static Catalog>) {
-    state().read().map_or((DEFAULT_LOCALE, None), |state| {
+    type Seen = (u64, &'static str, Option<&'static Catalog>);
+    thread_local! {
+        /// The state as this thread last read it, and the generation it is of.
+        static SEEN: Cell<Seen> = const { Cell::new((0, DEFAULT_LOCALE, None)) };
+    }
+    let now = generation();
+    let (seen, locale, catalog) = SEEN.get();
+    if seen == now {
+        return (locale, catalog);
+    }
+    let (locale, catalog) = state().read().map_or((DEFAULT_LOCALE, None), |state| {
         (state.locale, state.catalog)
-    })
+    });
+    SEEN.set((now, locale, catalog));
+    (locale, catalog)
 }
 
 /// `intl.setLocale`: a locale the loader does not know falls back to en-US. True when the locale changed.
@@ -529,34 +550,43 @@ fn message_in(
     catalog: Option<&'static Catalog>,
     key: &str,
 ) -> Option<(&'static str, &'static Message)> {
-    if let Some(found) = catalog.and_then(|catalog| catalog.get(key)) {
-        return Some((locale, found));
+    entry_in(locale, catalog, key).map(|(locale, _, message)| (locale, message))
+}
+
+/// [`message_in`] with the catalog's own copy of the key.
+fn entry_in(
+    locale: &'static str,
+    catalog: Option<&'static Catalog>,
+    key: &str,
+) -> Option<(&'static str, &'static str, &'static Message)> {
+    if let Some((key, found)) = catalog.and_then(|catalog| catalog.get_with_key(key)) {
+        return Some((locale, key, found));
     }
-    let found = en_us().get(key);
+    let found = en_us().get_with_key(key);
     if found.is_none() {
         debug_once(|| format!("message {key} has no value in {locale} nor in en-US"));
     }
-    found.map(|found| (DEFAULT_LOCALE, found))
+    found.map(|(key, found)| (DEFAULT_LOCALE, key, found))
 }
 
 /// A message as plain text, by its catalog key (`formatToPlainString` without values). A message that needs values
 /// formats with none (its placeholders print nothing); use [`format`] for those.
 pub fn t(key: &str) -> &'static str {
-    match message(key) {
-        Some((
-            _,
-            Message {
-                text: Some(text), ..
-            },
-        )) => text,
-        Some((locale, message)) => {
+    thread_local! {
+        static TEXTS: RefCell<Memo> = const { Memo::new() };
+    }
+    memo::get(&TEXTS, generation(), key, || {
+        let (locale, catalog) = current();
+        let (locale, key, message) = entry_in(locale, catalog, key)?;
+        let text = message.text.as_deref().unwrap_or_else(|| {
             debug_once(|| format!("message {key} needs values, formatted without"));
             leak_cached(locale, key, || {
                 format::plain(&message.nodes, &[], locale_data::formatters(locale))
             })
-        }
-        None => "",
-    }
+        });
+        Some((key, text))
+    })
+    .unwrap_or("")
 }
 
 fn leak_cached(locale: &'static str, key: &str, make: impl FnOnce() -> String) -> &'static str {
@@ -729,6 +759,13 @@ pub fn keys_of(text: &str) -> impl Iterator<Item = &'static str> {
         .map(|(_, key)| *key)
 }
 
+/// The table's own copy of a literal en-US message's text.
+fn known_text(text: &str) -> Option<&'static str> {
+    let table = reverse::REVERSE;
+    let start = table.partition_point(|(known, _)| *known < text);
+    table.get(start).map(|(known, _)| *known).filter(|known| *known == text)
+}
+
 /// What [`tr`] does with a literal in a locale.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resolved<'a> {
@@ -782,22 +819,30 @@ pub fn tr(text: &str) -> &str {
         }
         return text;
     }
-    match resolve(text, catalog) {
-        Resolved::Unknown => {
-            debug_once(|| format!("tr: no en-US message reads {text:?}"));
-            text
-        }
-        Resolved::One(found) => found,
-        Resolved::Ambiguous(found) => {
-            debug_once(|| {
-                let keys: Vec<_> = keys_of(text).collect();
-                format!(
-                    "tr: {text:?} is {keys:?}, translated differently in {locale}; using the most common"
-                )
-            });
-            found
-        }
+    thread_local! {
+        static TEXTS: RefCell<Memo> = const { Memo::new() };
     }
+    memo::get(&TEXTS, generation(), text, || {
+        let Some(known) = known_text(text) else {
+            debug_once(|| format!("tr: no en-US message reads {text:?}"));
+            return None;
+        };
+        let found = match resolve(known, catalog) {
+            Resolved::Unknown => return None,
+            Resolved::One(found) => found,
+            Resolved::Ambiguous(found) => {
+                debug_once(|| {
+                    let keys: Vec<_> = keys_of(text).collect();
+                    format!(
+                        "tr: {text:?} is {keys:?}, translated differently in {locale}; using the most common"
+                    )
+                });
+                found
+            }
+        };
+        Some((known, found))
+    })
+    .unwrap_or(text)
 }
 
 /// The name of a locale in the current language (module 226536 `getAvailableLocales`, `localizedName`).

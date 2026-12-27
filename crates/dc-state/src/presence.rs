@@ -22,6 +22,8 @@ struct SavedActivities {
     count: usize,
     bytes: usize,
     party: Option<Box<str>>,
+    /// `Activities::has_line`, asked of every row of a member list at each of its frames.
+    line: bool,
 }
 
 impl Default for Activities {
@@ -60,6 +62,14 @@ impl Activities {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Whether a line under the name shows any of these: a custom status with something in it, or an activity that
+    /// `Presence::visible_activities` lists. Does not decode them.
+    pub fn has_line(&self) -> bool {
+        match &self.0 {
+            ActivityData::Ready(values) => values.iter().any(has_line),
+            ActivityData::Saved(saved) => saved.line,
+        }
+    }
     fn may_have_party(&self, matches: impl FnOnce(&str) -> bool) -> bool {
         match &self.0 {
             ActivityData::Ready(_) => true,
@@ -77,6 +87,45 @@ impl Activities {
     }
 
     fn pack(&mut self) {
+        if self.saved_bytes() > 0 {
+            return;
+        }
+        let list: Vec<&Value> = self.iter().collect();
+        if let Some(saved) = SavedActivities::of(&list) {
+            self.0 = ActivityData::Saved(std::sync::Arc::new(saved));
+        }
+    }
+
+    /// The activities as they arrive: encoded until something reads them, as most of the people in a member list are
+    /// never on screen. A list that does not encode is copied.
+    fn arrived(list: &[&Value]) -> Self {
+        Self(match SavedActivities::of(list) {
+            Some(saved) => ActivityData::Saved(std::sync::Arc::new(saved)),
+            None => ActivityData::Ready(list.iter().copied().cloned().collect()),
+        })
+    }
+}
+
+/// `Activities::has_line` of one activity.
+fn has_line(activity: &Value) -> bool {
+    match activity["type"].as_u64() {
+        Some(4) => is_custom(activity),
+        kind => kind != Some(6),
+    }
+}
+
+/// A custom status with a text or an emoji.
+fn is_custom(activity: &Value) -> bool {
+    activity["type"] == 4
+        && (activity["state"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            || activity["emoji"].is_object())
+}
+
+impl SavedActivities {
+    /// `None` for an empty list and for one that would not come back as it was.
+    fn of(list: &[&Value]) -> Option<Self> {
         // Integer timestamps, IDs, booleans and strings round-trip exactly.
         // Leave floating-point payloads and unusually deeply nested data alone.
         fn packable(value: &Value, depth: u8) -> bool {
@@ -90,39 +139,36 @@ impl Activities {
                 _ => true,
             }
         }
-        if self.is_empty()
-            || self.saved_bytes() > 0
-            || !self
+        if list.is_empty()
+            || !list
                 .iter()
                 .all(|value| value.is_object() && packable(value, 0))
         {
-            return;
+            return None;
         }
-        let mut parties = self
+        let mut parties = list
             .iter()
             .filter_map(|activity| activity["party"]["id"].as_str());
         let party = parties.next();
         if parties.next().is_some() {
-            return;
+            return None;
         }
         let party = party.map(Box::<str>::from);
-        let Ok(encoded) = serde_json::to_vec(self.as_slice()) else {
-            return;
-        };
-        let encoded = encoded.into_boxed_slice();
-        let count = self.len();
+        let encoded = serde_json::to_vec(list).ok()?.into_boxed_slice();
+        let count = list.len();
         let bytes = encoded.len() + party.as_deref().map_or(0, str::len);
         // LazyLock consumes the closure, releasing the bytes as soon as the
         // original list has been reconstituted. It is never a second cache.
         let load: LoadActivities = Box::new(move || {
             serde_json::from_slice(&encoded).expect("bounded activity list encoded in memory")
         });
-        self.0 = ActivityData::Saved(std::sync::Arc::new(SavedActivities {
+        Some(Self {
             items: std::sync::LazyLock::new(load),
             count,
             bytes,
             party,
-        }));
+            line: list.iter().any(|activity| has_line(activity)),
+        })
     }
 }
 
@@ -132,6 +178,8 @@ pub struct Presence {
     pub activities: Activities,
     pub clients: Clients,
     revision: u64,
+    /// When Discord handled the change this copy tells of (`processed_at_timestamp`), 0 while no copy said.
+    processed_at: u64,
 }
 
 /// The clients a presence lists (`desktop`, `mobile`, ...) in `client_status`.
@@ -259,6 +307,8 @@ pub struct PresenceStore {
     asked: std::sync::Mutex<HashMap<Id, u32>>,
     /// Set once everyone's presence was read at once (`all`): from then on every update may show.
     asked_all: std::sync::atomic::AtomicBool,
+    /// Not in the pinned client: when people went offline (the app's LastOnline plugin).
+    pub last_online: crate::last_online::LastOnline,
 }
 
 thread_local! {
@@ -321,9 +371,25 @@ fn rich(activity: &Value) -> bool {
         .any(|value| !value.is_null())
 }
 
+/// What an incoming presence tells of.
+#[derive(Clone, Copy)]
+enum Told {
+    /// How things are, as a new session or a list of members answers.
+    State,
+    /// A change that happens now.
+    Change,
+    /// A row of a member list sent whole.
+    Row,
+    /// A row of a member list that changes now.
+    RowChange,
+}
+
 impl PresenceStore {
     /// Tells the store whose presence to ignore (`_.default.getId()` in 290863's `v` and `P`).
     pub fn set_current_user(&mut self, me: Option<Id>) {
+        if self.me != me {
+            self.last_online.forget_all();
+        }
         self.me = me;
         self.own = None;
     }
@@ -336,6 +402,7 @@ impl PresenceStore {
             activities: Activities(ActivityData::Ready(activities)),
             clients: Clients::default(),
             revision: self.revision,
+            processed_at: 0,
         });
     }
 
@@ -349,11 +416,21 @@ impl PresenceStore {
         if let Some(guild) = guild {
             return self.entries.get(&(Some(guild), user));
         }
+        self.newest(user)
+    }
+
+    /// The copy of `user`'s presence that tells of their last change.
+    fn newest(&self, user: Id) -> Option<&Presence> {
         self.by_user
             .get(&user)?
             .iter()
             .filter_map(|scope| self.entries.get(&(*scope, user)))
-            .max_by_key(|presence| (presence.revision, presence.activities.len()))
+            .max_by_key(|presence| presence.age_order())
+    }
+
+    fn seen_online(&self, user: Id) -> bool {
+        self.newest(user)
+            .is_some_and(|presence| !Self::offline(&presence.status))
     }
 
     /// Remembers that a view asked for `user`'s presence, found or not, and which reader it was (`reading`).
@@ -458,20 +535,20 @@ impl PresenceStore {
             })
             .filter(|(_, presence)| !Self::offline(&presence.status))
             .filter_map(|(gid, presence)| {
-                find_spotify(presence).map(|activity| (presence.revision, Some(gid), activity))
+                find_spotify(presence).map(|activity| (presence.age_order(), Some(gid), activity))
             })
-            .max_by_key(|(rev, _, _)| *rev);
+            .max_by_key(|(age, _, _)| *age);
         if let Some(friend) = friend {
             if let Some(activity) = find_spotify(friend) {
                 return match best_guild {
-                    Some((guild_rev, guild_scope, guild_act)) if guild_rev > friend.revision => {
+                    Some((guild_age, guild_scope, guild_act)) if guild_age > friend.age_order() => {
                         Some((guild_scope, guild_act))
                     }
                     _ => Some((None, activity)),
                 };
             }
-            if let Some((guild_rev, guild_scope, guild_act)) = best_guild {
-                return (guild_rev > friend.revision).then_some((guild_scope, guild_act));
+            if let Some((guild_age, guild_scope, guild_act)) = best_guild {
+                return (guild_age > friend.age_order()).then_some((guild_scope, guild_act));
             }
             return None;
         }
@@ -689,7 +766,36 @@ impl PresenceStore {
         })
     }
 
+    /// The time the copies of one change are ordered by. A copy without one is newer than all that is known, but a row
+    /// of a member list, which may have been made earlier, is not.
+    fn processed_at(&self, user: Id, data: &Value, listed: bool) -> u64 {
+        if let Some(at) = id(&data["processed_at_timestamp"]) {
+            return at;
+        }
+        let known = self
+            .by_user
+            .get(&user)
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| self.entries.get(&(*scope, user)))
+            .map(|presence| presence.processed_at)
+            .max()
+            .unwrap_or(0);
+        match known {
+            0 => 0,
+            known if listed => known - 1,
+            known => known + 1,
+        }
+    }
+
     fn update(&mut self, guild: Option<Id>, user: Option<Id>, data: &Value) {
+        self.update_from(guild, user, data, Told::State);
+    }
+
+    /// One change reaches the friend list and every shared server as a copy of its own, some of them half a minute
+    /// late: 290863 `y` shows the one Discord handled last (`processedAtTimestamp`), not the one that came last.
+    fn update_from(&mut self, guild: Option<Id>, user: Option<Id>, data: &Value, told: Told) {
+        let listed = matches!(told, Told::Row | Told::RowChange);
         let Some(user) = user
             .or_else(|| id(&data["user_id"]))
             .or_else(|| id(&data["user"]["id"]))
@@ -703,17 +809,32 @@ impl PresenceStore {
         if !known && data["status"].as_str().is_some_and(Self::offline) {
             return;
         }
+        let processed_at = self.processed_at(user, data, listed);
+        if !listed
+            && self
+                .entries
+                .get(&(guild, user))
+                .is_some_and(|held| 0 < processed_at && processed_at < held.processed_at)
+        {
+            return;
+        }
+        let leaves = matches!(told, Told::Change | Told::RowChange)
+            && data["status"].as_str().is_some_and(Self::offline)
+            && self.me != Some(user)
+            && self.last_online.wanted()
+            && self.seen_online(user);
         self.revision += 1;
         if !known {
             self.by_user.entry(user).or_default().push(guild);
         }
         let presence = self.entries.entry((guild, user)).or_default();
         presence.revision = self.revision;
+        presence.processed_at = processed_at;
         if let Some(status) = data["status"].as_str() {
             presence.status = status.to_owned();
         }
         if let Some(activities) = data.get("activities") {
-            let mut activities = activities.as_array().cloned().unwrap_or_default();
+            let mut activities: Vec<&Value> = activities.as_array().into_iter().flatten().collect();
             activities.sort_by(|a, b| {
                 priority(b)
                     .cmp(&priority(a))
@@ -724,7 +845,7 @@ impl PresenceStore {
                             .cmp(&crate::id(&a["created_at"]).unwrap_or(0))
                     })
             });
-            presence.activities = Activities(ActivityData::Ready(activities));
+            presence.activities = Activities::arrived(&activities);
         }
         if let Some(clients) = data.get("client_status") {
             presence.clients = Clients::from_value(clients);
@@ -733,6 +854,12 @@ impl PresenceStore {
             presence.activities = Activities::default();
             presence.clients = Clients::default();
             self.prune(user);
+            if leaves && !self.seen_online(user) {
+                self.last_online
+                    .went_offline(user, chrono::Utc::now().timestamp_millis());
+            }
+        } else if self.last_online.of(user).is_some() && self.seen_online(user) {
+            self.last_online.forget(user);
         }
     }
 
@@ -779,7 +906,7 @@ impl PresenceStore {
                     }
                 }
             }
-            "PRESENCE_UPDATE" => self.update(guild, None, data),
+            "PRESENCE_UPDATE" => self.update_from(guild, None, data, Told::Change),
             // 290863 `PRESENCES_REPLACE`: the friend scope (`ME`) is emptied (`U`), then every presence of the
             // payload (the gateway sends the array itself) is stored in it.
             "PRESENCES_REPLACE" => {
@@ -800,15 +927,20 @@ impl PresenceStore {
             }
             "GUILD_MEMBER_LIST_UPDATE" => {
                 for op in data["ops"].as_array().into_iter().flatten() {
-                    let items: &[Value] = match op["op"].as_str() {
-                        Some("SYNC") => op["items"].as_array().map_or(&[], Vec::as_slice),
-                        Some("INSERT" | "UPDATE") => std::slice::from_ref(&op["item"]),
-                        _ => &[],
+                    let (items, told): (&[Value], Told) = match op["op"].as_str() {
+                        Some("SYNC") => (
+                            op["items"].as_array().map_or(&[], Vec::as_slice),
+                            Told::Row,
+                        ),
+                        Some("INSERT" | "UPDATE") => {
+                            (std::slice::from_ref(&op["item"]), Told::RowChange)
+                        }
+                        _ => continue,
                     };
                     for item in items {
                         let member = &item["member"];
                         if let Some(presence) = member.get("presence") {
-                            self.update(guild, id(&member["user"]["id"]), presence);
+                            self.update_from(guild, id(&member["user"]["id"]), presence, told);
                         }
                     }
                 }
@@ -831,12 +963,18 @@ impl PresenceStore {
 }
 
 impl Presence {
+    /// Newer copies are greater. Copies of the same change differ only in what a server may not see: the fullest wins.
+    fn age_order(&self) -> (u64, u64, u64) {
+        let of_same_time = if self.processed_at == 0 {
+            self.revision
+        } else {
+            self.activities.len() as u64
+        };
+        (self.processed_at, of_same_time, self.revision)
+    }
+
     pub fn custom(&self) -> Option<&Value> {
-        self.activities.iter().find(|a| {
-            a["type"] == 4
-                && (a["state"].as_str().is_some_and(|s| !s.trim().is_empty())
-                    || a["emoji"].is_object())
-        })
+        self.activities.iter().find(|a| is_custom(a))
     }
 
     pub fn visible_activities(&self) -> Vec<&Value> {
@@ -904,6 +1042,13 @@ mod tests {
         let none = HashSet::new();
         let active = HashSet::from([9]);
         let listed = [(7, 1), (7, 1), (7, 2), (7, 999)];
+        // What was on screen in the selected guild is decoded, and stays so.
+        for user in [1, 3] {
+            assert_eq!(
+                store.get(user, Some(9)).unwrap().activities[0]["name"],
+                "Game"
+            );
+        }
         // An entry sharing a user ID on an unrelated server must not
         // inherit the retention priority of that person's listed row.
         assert_eq!(
@@ -978,6 +1123,52 @@ mod tests {
         assert!(store.get(2, None).unwrap().activities.is_empty());
     }
 
+    /// A friend changes the song: the friend list hears of it at once, and a shared server then still delivers the
+    /// song before. Neither the card nor a Listen Along goes back to it.
+    #[test]
+    fn a_late_copy_from_a_shared_server_does_not_bring_the_last_song_back() {
+        let song = |guild: Option<&str>, track: &str, at: u64| {
+            serde_json::json!({"guild_id":guild,"user":{"id":"2"},"status":"online",
+                "processed_at_timestamp":at.to_string(),
+                "activities":[{"type":2,"name":"Spotify","sync_id":track,"party":{"id":"spotify:1"}}]})
+        };
+        let mut store = PresenceStore::default();
+        let shown = |store: &PresenceStore| {
+            let card = store.get(2, None).unwrap().activities[0]["sync_id"].clone();
+            let (_, synced) = store.spotify_activity_merged(2).unwrap();
+            assert_eq!(card, synced["sync_id"]);
+            card
+        };
+        store.dispatch("PRESENCE_UPDATE", &song(Some("7"), "one", 1_000));
+        store.dispatch("PRESENCE_UPDATE", &song(None, "two", 31_000));
+        assert_eq!(shown(&store), "two");
+        for guild in ["7", "8"] {
+            store.dispatch("PRESENCE_UPDATE", &song(Some(guild), "one", 1_200));
+            assert_eq!(shown(&store), "two");
+        }
+        // Not even within one server.
+        store.dispatch("PRESENCE_UPDATE", &song(None, "one", 1_300));
+        assert_eq!(shown(&store), "two");
+        // A member list row carries no time.
+        let row = |track: &str| {
+            let mut presence = song(None, track, 0);
+            presence.as_object_mut().unwrap().remove("processed_at_timestamp");
+            serde_json::json!({"guild_id":"9","ops":[{"op":"INSERT","item":{"member":{
+                "user":{"id":"2"},"presence":presence}}}]})
+        };
+        store.dispatch("GUILD_MEMBER_LIST_UPDATE", &row("one"));
+        assert_eq!(shown(&store), "two");
+        assert_eq!(store.get(2, Some(9)).unwrap().activities[0]["sync_id"], "one");
+        store.dispatch("PRESENCE_UPDATE", &song(Some("8"), "three", 60_000));
+        assert_eq!(shown(&store), "three");
+
+        // The same change without the song, from a server that may not see it.
+        let mut hidden = song(Some("7"), "", 60_000);
+        hidden["activities"] = serde_json::json!([]);
+        store.dispatch("PRESENCE_UPDATE", &hidden);
+        assert_eq!(shown(&store), "three");
+    }
+
     #[test]
     fn saved_parties_can_be_found_and_protected_scopes_stay_hot() {
         let mut store = PresenceStore::default();
@@ -987,6 +1178,12 @@ mod tests {
                 "activities":[{"name":"Spotify","type":2,"party":{"id":format!("spotify:{user}")}}]
             }));
         }
+        // They arrive encoded; once read, only the unprotected one is encoded again.
+        assert_eq!(store.saved_activity_usage().0, 4);
+        for (guild, user) in [(Some(7), 2), (Some(8), 3), (Some(8), 4), (None, 5)] {
+            assert_eq!(store.get(user, guild).unwrap().activities[0]["type"], 2);
+        }
+        assert_eq!(store.saved_activity_usage().0, 0);
         store.prune_to(10, &HashSet::from([7]), &HashSet::from([3]));
         assert_eq!(store.saved_activity_usage().0, 1);
         assert!(store.party_members("spotify:5-missing").is_empty());
@@ -1001,6 +1198,68 @@ mod tests {
         );
         assert!(store.get(4, Some(8)).is_none());
         assert_eq!(store.saved_activity_usage().0, 0);
+    }
+
+    /// Nobody reads most presences of a member list: they arrive encoded, sorted as before, and decode when read.
+    #[test]
+    fn activities_stay_encoded_until_they_are_read() {
+        let mut store = PresenceStore::default();
+        let song = serde_json::json!({"type":2,"name":"Song","created_at":"5","party":{"id":"spotify:2"}});
+        let game = serde_json::json!({"type":0,"name":"Game","timestamps":{"start":1700000000000u64}});
+        let odd = serde_json::json!({"type":0,"name":"Half","progress":0.5});
+        store.dispatch(
+            "GUILD_MEMBER_LIST_UPDATE",
+            &serde_json::json!({"guild_id":"7","ops":[{"op":"SYNC","range":[0,1],"items":[
+                {"member":{"user":{"id":"2"},"presence":{"status":"online","activities":[song,game]}}},
+                {"member":{"user":{"id":"3"},"presence":{"status":"idle","activities":[odd]}}},
+            ]}]}),
+        );
+        assert_eq!(store.saved_activity_usage().0, 1);
+        assert_eq!(store.get(2, Some(7)).unwrap().activities.len(), 2);
+        assert_eq!(store.saved_activity_usage().0, 1);
+        assert_eq!(
+            store.get(2, Some(7)).unwrap().activities.as_slice(),
+            [game, song]
+        );
+        assert_eq!(store.saved_activity_usage().0, 0);
+        assert_eq!(store.get(3, Some(7)).unwrap().activities.as_slice(), [odd]);
+    }
+
+    #[test]
+    fn a_line_is_known_without_decoding() {
+        let kinds = [
+            serde_json::json!({"type":4,"state":" "}),
+            serde_json::json!({"type":4,"state":"hi"}),
+            serde_json::json!({"type":4,"emoji":{"name":"x"}}),
+            serde_json::json!({"type":6,"name":"Hang"}),
+            serde_json::json!({"type":0,"name":"Game"}),
+            serde_json::json!({"type":0,"name":"Game","progress":0.5}),
+            serde_json::json!({"name":"No type"}),
+            serde_json::json!({"type":"4","state":""}),
+        ];
+        let mut lines = 0;
+        for first in &kinds {
+            for second in kinds.iter().map(Some).chain([None]) {
+                let list: Vec<Value> = std::iter::once(first).chain(second).cloned().collect();
+                let mut store = PresenceStore::default();
+                store.dispatch(
+                    "PRESENCE_UPDATE",
+                    &serde_json::json!({"user":{"id":"2"},"status":"online","activities":list}),
+                );
+                let presence = store.get(2, None).unwrap();
+                let encoded = store.saved_activity_usage().0;
+                let line = presence.activities.has_line();
+                assert_eq!(store.saved_activity_usage().0, encoded);
+                assert_eq!(
+                    line,
+                    presence.custom().is_some() || !presence.visible_activities().is_empty(),
+                    "{list:?}"
+                );
+                assert_eq!(presence.activities.has_line(), line);
+                lines += u32::from(line);
+            }
+        }
+        assert!((10..72).contains(&lines), "{lines}");
     }
 
     #[test]

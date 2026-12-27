@@ -1,5 +1,5 @@
 //! Clicks on unlocked overlay widgets, titles, toolbar, and background, plus locked click-through.
-use super::Root;
+use super::{CLIP_MARK, Root};
 use crate::net::request_channel;
 use dc_overlay::menus::Menu;
 use dc_overlay::zones;
@@ -1103,6 +1103,69 @@ fn text_notifications_stack_leave_and_press_as_module_57019_and_376113() {
                 "the dismiss button of the hovered card dismisses it"
             );
         });
+    });
+}
+
+/// Only the "Saving clip" toast plays the clip animation, and not under reduced motion.
+#[test]
+fn a_saved_clip_plays_its_animation_and_a_failed_one_does_not() {
+    window_test(|app| {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let root = app.new(|cx| Root::new(requests, updates, cx));
+        let icon = |app: &mut gpui::TestAppContext, key: &str| {
+            root.update(app, |root, cx| {
+                let game = dc_overlay::decision::Rect { x: 0, y: 0, width: 1280, height: 720 };
+                root.overlay.shown = Some((game, true));
+                root.overlay_clip_notice(key, cx);
+                let newest = root.overlay.notices.entries().iter().max_by_key(|entry| entry.id);
+                newest.and_then(|entry| entry.content.icon.clone()).unwrap()
+            })
+        };
+        crate::ui::motion::force_reduced(Some(false));
+        crate::ui::motion::begin_frame(false);
+        assert_eq!(icon(app, "NBMK9m"), CLIP_MARK);
+        assert_eq!(icon(app, "1ZbZuh"), "icon:overlay_clips");
+        crate::ui::motion::force_reduced(Some(true));
+        crate::ui::motion::begin_frame(false);
+        assert_eq!(icon(app, "NBMK9m"), "icon:overlay_clips");
+
+        // Of several toasts only the card in front starts its animation.
+        crate::ui::motion::force_reduced(Some(false));
+        crate::ui::motion::begin_frame(false);
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let root = app.new(|cx| Root::new(requests, updates, cx));
+        root.update(app, |root, cx| {
+            root.overlay_change_layout(|layout| {
+                layout.reset(&mut super::test_widget_ids());
+                true
+            });
+            root.overlay.locked = true;
+            let game = dc_overlay::decision::Rect { x: 0, y: 0, width: 1280, height: 720 };
+            root.overlay.shown = Some((game, true));
+            root.overlay_clip_notice("NBMK9m", cx);
+            root.overlay_clip_notice("NBMK9m", cx);
+        });
+        let shown = root.clone();
+        let (_, cx) = app.add_window_view(|_, cx| {
+            cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+            Host(shown)
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        root.update(cx, |root, _| settle_springs(root));
+        cx.refresh().unwrap();
+        root.read_with(cx, |root, _| {
+            let listed = root.overlay.notices.visible(true);
+            assert_eq!(listed.len(), 2);
+            let front = listed[0].1.id;
+            assert_eq!(root.overlay.clip_marks.keys().collect::<Vec<_>>(), [&front]);
+            assert!(root.overlay.animating, "frames come while it plays");
+        });
+        crate::ui::motion::force_reduced(None);
+        crate::ui::motion::begin_frame(false);
     });
 }
 

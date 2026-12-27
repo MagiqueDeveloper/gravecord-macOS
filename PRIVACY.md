@@ -10,7 +10,8 @@ gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/graveco
 - **No servers of ours.** gravecord-macOS has no server, no account system and no analytics service of its own. Nothing is
   sent to the project or to anyone working on it, so there is nothing for us to collect, keep or sell.
 - **Discord gets what the official app sends it, minus the background analytics.** Your messages, actions and
-  presence go to Discord, because that is how Discord works.
+  presence go to Discord, because that is how Discord works. One switch, off by default, adds your game time (see
+  [What Discord receives](#what-discord-receives)).
 - **Your token stays between your computer and Discord.** Windows Credential Manager or macOS Keychain stores it.
 - **Other sites get none of your Discord identity.** The requests gravecord-macOS makes to hosts that are not Discord's
   carry no token, no client information, no language or time zone and no Discord referer. They see your IP address
@@ -81,7 +82,7 @@ This page covers the connections gravecord-macOS's own code makes. Pages shown i
 video players, the captcha, Activities) run in WebView2 on Windows or WKWebView on macOS,
 including whatever they load themselves.
 
-Noise suppression (DeepFilterNet) runs on your PC with its model built in, and downloads nothing.
+Noise suppression (DPDFNet) runs on your PC with its model built in, and downloads nothing.
 
 ### Only when you turn a plugin on
 
@@ -153,7 +154,12 @@ Every plugin below is off by default and contacts nothing until you switch it on
   is in use (`active`) and the protocol version, as the official app's does.
 
 **What gravecord-macOS does not send:** the background analytics the official app sends: its tracking events, performance
-metrics and crash reports.
+metrics and crash reports. The one exception is **Report game time to Discord** (Settings > Activity Privacy), which
+is off by default: while it is on, gravecord-macOS sends Discord's `running_game_heartbeat` event when a detected game
+starts, every five minutes while it runs and when it ends, with the game's name and Discord id, a random id for that
+session, the time since the last event, whether it is the first or last one, that detection is on for the game, two
+empty store fields, the time of sending and the analytics token Discord gives your session. Games you hide from your
+status are never in it.
 
 **Requests you make yourself that send diagnostic information to Discord:**
 
@@ -184,13 +190,15 @@ The client stores this data in `%LOCALAPPDATA%\gravecord` on Windows and in
 
 | What | Contents |
 | - | - |
-| `storage.json` | Your client settings, plugin settings, the Switch Accounts list (names and avatars, no tokens) and the installation id Discord handed out |
+| `storage.json` | Your client settings, plugin settings, the Switch Accounts list (names and avatars, no tokens), your last five message searches in each server and conversation (the bin next to History in the search box empties them, logging out removes them) and the installation id Discord handed out |
 | Start cache | What the first screen needs, so it draws before Discord answers: your servers, channels, friends, settings, the recent messages of the last channel you had open, and the top of its member list |
 | Picture, font, sound and language caches | Files downloaded from Discord |
+| Playing media | An audio or video attachment over 16 MB, in a temporary file while it plays. It is deleted when the player lets go of it |
 | Web view data | Cookies of the captcha, Activities and video players, kept as a browser would keep them |
 | Debug logs | Only while Debug Logging is on (Voice & Video > Advanced), or always in a nightly tester build. The newest five files are kept. They leave your PC only if you click Upload Logs, which sends them to Discord, or attach them to a report yourself. |
 | `panic.log` | The error message and code location of a crash. It is never sent anywhere. |
 | Clips | Clips you save |
+| Clip voice command | Off by default. While clips are being recorded, it looks for "gravecord, clip that" in the sound of the microphone that is already open, also while you are muted. That sound stays in memory for a moment and is never saved, logged or sent. |
 
 **Backup & Restore:**
 

@@ -291,7 +291,11 @@ impl Root {
             return;
         }
         let status = body["status"].as_u64().unwrap_or(0);
-        let (command_error, bad_version) = classify_interaction_error(status, &body["body"]);
+        let (command_error, bad_version) = match body["upload"].as_u64() {
+            // The files did not go up, so nothing was posted (module 545152).
+            Some(count) => (Some(dc_intl::t!("9h1/1p", count = count)), false),
+            None => classify_interaction_error(status, &body["body"]),
+        };
         if bad_version {
             let target = self
                 .interaction_ui
@@ -354,7 +358,7 @@ impl Root {
                     {
                         self.request_command_index();
                     }
-                    self.refresh_command_mentions();
+                    self.load_command_mentions();
                 }
             }
             "USER_APPLICATION_UPDATE" | "USER_APPLICATION_REMOVE" => {
@@ -363,7 +367,7 @@ impl Root {
                 if self.slash.list.is_some() || self.slash.launcher.is_some() {
                     self.request_user_command_index();
                 }
-                self.refresh_command_mentions();
+                self.load_command_mentions();
                 cx.notify();
             }
             "CHANNEL_DELETE" => {
@@ -413,7 +417,6 @@ impl Root {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::editor_style(), cx);
                 editor.set_scrolling_single_line();
-                editor.set_reports_all_edits(true);
                 editor
             });
             let event = cx.subscribe_in(&editor, window, |_, _, event: &EditorEvent, _, cx| {
@@ -541,8 +544,13 @@ impl Root {
         if words == ["command"] {
             self.interaction_ui.hold_posts = true;
             let nonce = crate::net::nonce();
-            self.start_command_interaction("ping", "902", "Helper", json!({"nonce": nonce}), cx);
+            let body = json!({"nonce": nonce});
+            self.start_command_interaction("ping", "902", "Helper", body, Vec::new(), cx);
             return "interaction: command waiting".to_owned();
+        }
+        if words == ["command-files"] {
+            self.open_file_command(cx);
+            return "interaction: command with file options open".to_owned();
         }
         if words == ["command-fail"] {
             let nonce = self.interaction_ui.locals.keys().next().cloned();

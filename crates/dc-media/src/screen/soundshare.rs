@@ -253,6 +253,96 @@ mod tests {
     const TONE_HZ: f32 = 660.0;
     #[cfg(windows)]
     const TONE_SECONDS: f32 = 2.0;
+    #[cfg(windows)]
+    const WINDOW_TEST: &str = "a_window_share_hears_a_tone_from_the_window_s_process_tree";
+    #[cfg(windows)]
+    const SILENCED_TEST: &str = "a_silenced_application_stays_out_of_a_share";
+    /// Three tones nobody hears: one muted, one turned down to nothing, one very quiet and at the edge of hearing.
+    #[cfg(windows)]
+    const MUTED_HZ: f32 = 18_500.0;
+    #[cfg(windows)]
+    const ZERO_HZ: f32 = 17_500.0;
+    #[cfg(windows)]
+    const FAINT_HZ: f32 = 19_500.0;
+
+    /// The amplitude of the tone at `hz` in two seconds of what `start` hears, once it ran for `after`.
+    #[cfg(windows)]
+    fn amplitudes(
+        after: std::time::Duration,
+        start: impl FnOnce(Box<dyn FnMut(super::super::audio::AudioChunk) + Send>) -> Box<dyn std::any::Any>,
+    ) -> [f32; 3] {
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let sink = heard.clone();
+        let running = start(Box::new(move |chunk| {
+            sink.lock().unwrap().extend(chunk.samples.iter().step_by(2))
+        }));
+        std::thread::sleep(after);
+        heard.lock().unwrap().clear();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let samples = std::mem::take(&mut *heard.lock().unwrap());
+        drop(running);
+        println!("{} frames", samples.len());
+        [MUTED_HZ, ZERO_HZ, FAINT_HZ].map(|hz| {
+            // In pieces: a short hole in between would turn the phase of what follows.
+            let pieces: Vec<f32> = samples
+                .chunks_exact(4_800)
+                .map(|piece| (2.0 * tone_energy(piece, hz).0 / piece.len() as f32).sqrt())
+                .collect();
+            pieces.iter().sum::<f32>() / pieces.len().max(1) as f32
+        })
+    }
+
+    /// An application muted or turned down to nothing in the volume mixer is in neither share: the whole screen's,
+    /// which still has the other application, and the window's.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "hardware: plays a muted and an inaudible tone on the default output"]
+    fn a_silenced_application_stays_out_of_a_share() {
+        use super::super::{SourceId, audio::AudioCapture, worker::start_audio};
+        use std::time::Duration;
+        match std::env::var(ROLE).as_deref() {
+            Ok("muted") => return helper::silenced_tone(MUTED_HZ, 0.01, true),
+            Ok("zero") => return helper::silenced_tone(ZERO_HZ, 0.01, false),
+            Ok("faint") => return helper::play(FAINT_HZ, 14.0, 0.0008),
+            Ok(muted) => {
+                // The tones are not this process's children, or the capture of everything would leave them out.
+                let muted: u32 = muted.parse().unwrap();
+                let everything = amplitudes(Duration::from_secs(1), |hear| {
+                    Box::new(AudioCapture::start(hear).unwrap())
+                });
+                let screen = amplitudes(Duration::from_secs(4), |hear| {
+                    let audio = start_audio(SourceId::Display(0), hear);
+                    assert!(!audio.failed);
+                    Box::new(audio)
+                });
+                let window = amplitudes(Duration::from_secs(1), |hear| {
+                    let (watching, hear) =
+                        super::super::app_audio::unless_silenced(muted, hear).unwrap();
+                    let capture = AudioCapture::start_process(muted, hear).unwrap();
+                    Box::new((capture, watching))
+                });
+                println!(
+                    "muted, zero, faint: everything {everything:?}, screen {screen:?}, window {window:?}"
+                );
+                assert!(everything[2] > 0.0004);
+                assert!(screen[0] < 0.0002, "the screen share has the muted tone");
+                assert!(screen[1] < 0.0002, "the screen share has the tone at volume 0");
+                assert!(screen[2] > 0.0004, "the screen share lost the other application");
+                assert!(window[0] < 0.0001, "the window share has the muted tone");
+                return;
+            }
+            Err(_) => {}
+        }
+        let mut faint = helper::spawn(SILENCED_TEST, "faint", false);
+        let mut muted = helper::spawn(SILENCED_TEST, "muted", false);
+        let mut zero = helper::spawn(SILENCED_TEST, "zero", false);
+        std::thread::sleep(Duration::from_millis(700));
+        let listener = helper::spawn(SILENCED_TEST, &muted.id().to_string(), false).wait();
+        for tone in [&mut muted, &mut zero, &mut faint] {
+            assert!(tone.wait().unwrap().success());
+        }
+        assert!(listener.unwrap().success());
+    }
 
     /// A share of a window hears what a child of the window's process plays: the window's process is resolved as the
     /// desktop client resolves it and captured with its tree. The helper's window is never shown; the tone is quiet.
@@ -281,7 +371,7 @@ mod tests {
         use std::io::{BufRead, Write};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
-        let mut owner = helper::spawn("window", true);
+        let mut owner = helper::spawn(WINDOW_TEST, "window", true);
         let mut lines = std::io::BufReader::new(owner.stdout.take().unwrap()).lines();
         let hwnd = lines
             .by_ref()
@@ -307,10 +397,10 @@ mod tests {
             super::super::audio::AudioCapture::start_process_through_audioses(owner.id(), hear)
                 .expect("the audioses export captures the window's process")
         } else {
-            // The share's own start: the window's process tree, no pump for gravecord's media, no fallback.
+            // The share's own start: the window's process tree, no fallback.
             let audio =
                 super::super::worker::start_audio(super::super::SourceId::Window(hwnd), hear);
-            assert!(audio.pump.is_none() && !audio.failed);
+            assert!(!audio.failed);
             audio
                 .capture
                 .expect("process loopback of the window's process")
@@ -348,6 +438,66 @@ mod tests {
         );
         assert!(rms > 0.002, "the tone was not heard (rms {rms})");
         assert!(at_tone / total > 0.5, "what was heard is not the tone");
+    }
+
+    /// How much of what the process `DC_MEDIA_SILENCED_PID` plays, a program the user silenced, is in the capture of
+    /// everything and in a share of the screen: the best correlation of each with a capture of that process alone.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "hardware: listens to a silenced program that runs already"]
+    fn a_running_silenced_program_is_not_in_a_share() {
+        use super::super::{SourceId, audio::AudioCapture, worker::start_audio};
+        use std::sync::{Arc, Mutex};
+        let Some(pid) = std::env::var("DC_MEDIA_SILENCED_PID")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            return;
+        };
+        let heard: [Arc<Mutex<Vec<f32>>>; 3] = Default::default();
+        let sink = |at: usize| {
+            let heard = heard[at].clone();
+            move |chunk: super::super::audio::AudioChunk| {
+                heard
+                    .lock()
+                    .unwrap()
+                    .extend(chunk.samples.iter().step_by(2))
+            }
+        };
+        let share = start_audio(SourceId::Display(0), sink(2));
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let everything = AudioCapture::start(sink(1)).unwrap();
+        let alone = AudioCapture::start_process(pid, sink(0)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // From here all three hold the same moment, but for the time each capture needs.
+        heard.iter().for_each(|heard| heard.lock().unwrap().clear());
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let [alone_heard, everything_heard, share_heard] =
+            [0, 1, 2].map(|at| heard[at].lock().unwrap().clone());
+        drop((share, everything, alone));
+        let peak = alone_heard.iter().fold(0f32, |peak, v| peak.max(v.abs()));
+        let [in_everything, in_share] =
+            [&everything_heard, &share_heard].map(|other| likeness(&alone_heard, other));
+        println!("peak {peak:.3}, in everything {in_everything:.3}, in the share {in_share:.3}");
+        assert!(peak > 0.001, "the program plays nothing now");
+        assert!(in_share < 0.1, "the share has the silenced program");
+    }
+
+    /// The largest normalized correlation of a second of `of` with `within`, up to 250 ms apart.
+    #[cfg(windows)]
+    fn likeness(of: &[f32], within: &[f32]) -> f32 {
+        const LAG: usize = 12_000;
+        const LENGTH: usize = 48_000;
+        let piece = &of[LAG..LAG + LENGTH];
+        let energy = |samples: &[f32]| samples.iter().map(|s| s * s).sum::<f32>();
+        let own = energy(piece);
+        (0..=2 * LAG)
+            .map(|at| {
+                let other = &within[at..at + LENGTH];
+                let product: f32 = piece.iter().zip(other).map(|(a, b)| a * b).sum();
+                product.abs() / (own * energy(other)).sqrt().max(f32::EPSILON)
+            })
+            .fold(0., f32::max)
     }
 
     /// What the system answers for a process that does not exist: either the activation is refused, and its answer
@@ -402,10 +552,10 @@ mod tests {
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        /// This test again, as `role`.
-        pub(super) fn spawn(role: &str, piped: bool) -> Child {
+        /// `test` again, as `role`.
+        pub(super) fn spawn(test: &str, role: &str, piped: bool) -> Child {
             let name = format!(
-                "{}::a_window_share_hears_a_tone_from_the_window_s_process_tree",
+                "{}::{test}",
                 module_path!()
                     .trim_start_matches("dc_media::")
                     .trim_end_matches("::helper")
@@ -433,7 +583,7 @@ mod tests {
             println!("soundshare-window={}", window.0 as usize);
             let mut line = String::new();
             let _ = std::io::stdin().lock().read_line(&mut line);
-            let played = spawn("tone", false).wait().unwrap().success();
+            let played = spawn(WINDOW_TEST, "tone", false).wait().unwrap().success();
             // SAFETY: created above on this thread.
             let _ = unsafe { DestroyWindow(window) };
             assert!(played);
@@ -441,7 +591,43 @@ mod tests {
 
         /// The tone, quiet (-34 dBFS), through the system's own player.
         pub(super) fn tone() {
-            let wav = tone_wav(TONE_HZ, TONE_SECONDS, 0.02);
+            play(TONE_HZ, TONE_SECONDS, 0.02);
+        }
+
+        /// A tone from a process muted, or turned down to nothing, as the volume mixer does it, and put back after.
+        pub(super) fn silenced_tone(hz: f32, amplitude: f32, mute: bool) {
+            use windows::Win32::Media::Audio::{
+                IAudioSessionManager, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+            };
+            use windows::Win32::System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            };
+            // SAFETY: plain COM calls on this thread, whose process ends after them.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+                let devices: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+                let manager: IAudioSessionManager = devices
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .unwrap()
+                    .Activate(CLSCTX_ALL, None)
+                    .unwrap();
+                let volume = manager.GetSimpleAudioVolume(None, 0).unwrap();
+                if mute {
+                    volume.SetMute(true, std::ptr::null()).unwrap();
+                    assert!(volume.GetMute().unwrap().as_bool());
+                } else {
+                    volume.SetMasterVolume(0.0, std::ptr::null()).unwrap();
+                    assert_eq!(volume.GetMasterVolume().unwrap(), 0.0);
+                }
+                play(hz, 14.0, amplitude);
+                volume.SetMute(false, std::ptr::null()).unwrap();
+                volume.SetMasterVolume(1.0, std::ptr::null()).unwrap();
+            }
+        }
+
+        pub(super) fn play(hz: f32, seconds: f32, amplitude: f32) {
+            let wav = tone_wav(hz, seconds, amplitude);
             // SAFETY: the buffer outlives the synchronous call.
             let played =
                 unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_SYNC) };

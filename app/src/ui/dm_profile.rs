@@ -120,12 +120,64 @@ const CIRCLE: (f32, f32, f32) = (-16.5, 6.5, 6.);
 /// the `li`'s content box.
 const MARKER_SPACE: f32 = 3.09375;
 
+/// The most blank lines a bio keeps in a row.
+const BIO_BLANK_LINES: usize = 2;
+
+/// Whether a line shows nothing: spaces, and the characters people use as blank text (Hangul fillers, the empty
+/// Braille cell, zero-width and other format characters, tags).
+fn blank_line(line: &str) -> bool {
+    line.chars().all(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch as u32,
+                0xad | 0x34f
+                    | 0x61c
+                    | 0x115f
+                    | 0x1160
+                    | 0x17b4
+                    | 0x17b5
+                    | 0x180b..=0x180f
+                    | 0x200b..=0x200f
+                    | 0x202a..=0x202e
+                    | 0x2060..=0x206f
+                    | 0x2800
+                    | 0x3164
+                    | 0xfe00..=0xfe0f
+                    | 0xfeff
+                    | 0xffa0
+                    | 0xe0000..=0xe0fff
+            )
+    })
+}
+
+/// Not in the pinned client, which draws every blank line of a bio: one made of 190 of them is over 3000px of nothing
+/// with Member Since and the rest below it. Blank lines at either end go, and at most [`BIO_BLANK_LINES`] stay
+/// between two lines of text.
+fn tidy_bio(bio: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut blank = 0;
+    for line in bio.split('\n') {
+        if blank_line(line) {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.extend(std::iter::repeat_n("", blank.min(BIO_BLANK_LINES)));
+        }
+        blank = 0;
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 /// The bio a profile shows (`R` of module 501925): the changelog account's is the client's own text, "The latest
 /// announcements ..." then "Catch up on past Changelogs here" with "here" linking the product blog, whatever its
-/// profile says; anyone else's is theirs.
+/// profile says; anyone else's is theirs, without the blank lines that only push the rest of the profile away.
 pub(super) fn shown_bio(user: Id, bio: Option<String>) -> Option<String> {
     if user != super::blocked::CHANGELOG_USER {
-        return bio.map(|s| super::plugin_hooks::fake_profile_themes::visible_bio(&s).into_owned());
+        return bio
+            .map(|s| tidy_bio(&super::plugin_hooks::fake_profile_themes::visible_bio(&s)))
+            .filter(|bio| !bio.is_empty());
     }
     let mut catch_up = String::new();
     for (text, tag) in dc_intl::format_runs("RCYeBL", &[]) {
@@ -2635,12 +2687,14 @@ impl Root {
                     .w(px(320.))
                     .h_full()
                     .p(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .when_some(super::settings::client_theme::over_chat_fill(), |aside, fill| {
+                        aside.bg(fill)
+                    })
                     .child(
                         div()
                             .size_full()
                             .rounded(px(8.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                             .child(self.blocked_profile_gate(&user, ignored, cx)),
                     )
                     .into_any_element(),
@@ -3071,7 +3125,7 @@ impl Root {
             .w(px(320. + 2. * margins.side))
             .h_full()
             .p(px(8.))
-            .bg(color("--background-base-lower"))
+            .when_some(super::settings::client_theme::over_chat_fill(), |aside, fill| aside.bg(fill))
             .flex()
             .justify_center()
             .child(framed_card)
@@ -3927,6 +3981,13 @@ mod tests {
             Some("mine")
         );
         assert_eq!(shown_bio(7, None), None);
+        // Nothing but blank lines, plain or made of invisible characters, is no bio.
+        assert_eq!(shown_bio(7, Some("\n".repeat(190))), None);
+        assert_eq!(shown_bio(7, Some("\u{3164}\n\u{2800} \n\u{200b}".to_owned())), None);
+        assert_eq!(
+            shown_bio(7, Some(format!("\n\n one\n\ntwo{}three  \n\n", "\n".repeat(100)))).as_deref(),
+            Some(" one\n\ntwo\n\n\nthree  "),
+        );
         let bio = shown_bio(super::super::blocked::CHANGELOG_USER, None).unwrap();
         assert!(
             bio.starts_with("The latest announcements and updates about what's new at Discord")

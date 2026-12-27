@@ -6,3 +6,7 @@ packaging/arch/PKGBUILD text eol=lf
 packaging/appimage/*.sh text eol=lf
 app/assets/models/*.tflite binary
 app/assets/models/LICENSE text eol=lf
+crates/dc-denoise/model/*.bin binary
+crates/dc-denoise/model/LICENSE text eol=lf
+crates/dc-keyword/model/*.bin binary
+crates/dc-keyword/model/LICENSE text eol=lf

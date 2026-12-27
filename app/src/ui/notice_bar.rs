@@ -125,31 +125,65 @@ pub(super) struct State {
     pub gift_promo_body: Option<String>,
     /// Next scheduled gateway reconnect instant when offline / disconnected (`None` while connected).
     pub reconnect_at: Option<Instant>,
+    /// When the banner may show: a while after the connection was lost, as most of them are back in a second or two.
+    pub offline_from: Option<Instant>,
+    /// The system says no network is connected.
+    pub no_network: bool,
     /// True after the user clicked "Retry now" until the gateway either connects or schedules the next backoff.
     pub retrying_now: bool,
     /// Generation counter so at most one 1-second countdown tick task stays alive while offline.
     pub reconnect_tick_gen: u64,
 }
 
+/// How long a lost gateway connection may take to come back before the banner says so. Discord itself asks for a new
+/// connection now and then, and a call goes on meanwhile.
+const OFFLINE_GRACE: Duration = Duration::from_secs(5);
+
 /// Plain-language status for the offline banner and connecting splash countdown.
 pub(super) fn offline_status_text(
     reconnect_at: Instant,
     now: Instant,
     retrying_now: bool,
+    no_network: bool,
 ) -> String {
     if retrying_now {
         return "Reconnecting to Discord\u{2026}".to_owned();
     }
     let remaining = reconnect_at.saturating_duration_since(now);
     let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
-    if secs == 0 {
-        "No internet connection \u{2014} reconnecting\u{2026}".to_owned()
+    let what = if no_network {
+        "No internet connection"
     } else {
-        format!("No internet connection \u{2014} reconnecting in {secs}s\u{2026}")
+        "Can't reach Discord"
+    };
+    if secs == 0 {
+        format!("{what} \u{2014} reconnecting\u{2026}")
+    } else {
+        format!("{what} \u{2014} reconnecting in {secs}s\u{2026}")
     }
 }
 
 impl State {
+    /// The gateway lost its connection, or failed again to get one, and tries at `at`.
+    pub(super) fn gateway_lost(&mut self, at: Instant, now: Instant) {
+        self.reconnect_at = Some(at);
+        self.offline_from.get_or_insert(now + OFFLINE_GRACE);
+        self.retrying_now = false;
+    }
+
+    /// The gateway is connected; whether it was not before.
+    pub(super) fn gateway_back(&mut self) -> bool {
+        self.offline_from = None;
+        self.retrying_now = false;
+        self.reconnect_at.take().is_some()
+    }
+
+    /// Whether the banner is due: at once without a network, else after [`OFFLINE_GRACE`].
+    fn offline(&self, now: Instant) -> bool {
+        self.reconnect_at.is_some()
+            && (self.no_network || self.offline_from.is_none_or(|from| now >= from))
+    }
+
     /// The notice shown now: the first whose predicate holds.
     pub(super) fn shown(&self) -> Option<Notice> {
         self.remote_disconnect
@@ -171,7 +205,7 @@ impl State {
 impl Root {
     /// The notice shown now, prioritized per module 596339 (`PendingMember` after `GiftPromotionReminder`, before `StreamerMode`).
     pub(super) fn shown_notice(&self) -> Option<Notice> {
-        if self.vv.notices.reconnect_at.is_some() && !self.splash_active() {
+        if self.vv.notices.offline(Instant::now()) && !self.splash_active() {
             return Some(Notice::Offline);
         }
         if let Some(notice) = self.vv.notices.shown() {
@@ -375,7 +409,14 @@ impl Root {
             .vv
             .notices
             .reconnect_at
-            .map(|at| offline_status_text(at, Instant::now(), self.vv.notices.retrying_now))
+            .map(|at| {
+                offline_status_text(
+                    at,
+                    Instant::now(),
+                    self.vv.notices.retrying_now,
+                    self.vv.notices.no_network,
+                )
+            })
             .unwrap_or_else(|| "Reconnecting to Discord\u{2026}".to_owned());
         div()
             .id("app-notice-offline")
@@ -1000,16 +1041,37 @@ mod tests {
     fn offline_status_text_counts_down_and_shows_retrying() {
         let now = Instant::now();
         assert_eq!(
-            offline_status_text(now + Duration::from_secs(5), now, true),
+            offline_status_text(now + Duration::from_secs(5), now, true, false),
             "Reconnecting to Discord\u{2026}"
         );
         assert_eq!(
-            offline_status_text(now + Duration::from_millis(2100), now, false),
+            offline_status_text(now + Duration::from_millis(2100), now, false, true),
             "No internet connection \u{2014} reconnecting in 3s\u{2026}"
         );
         assert_eq!(
-            offline_status_text(now, now, false),
-            "No internet connection \u{2014} reconnecting\u{2026}"
+            offline_status_text(now, now, false, false),
+            "Can't reach Discord \u{2014} reconnecting\u{2026}"
         );
+    }
+
+    #[test]
+    fn a_connection_that_is_back_at_once_shows_no_banner() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut state = State::default();
+        assert!(!state.offline(start));
+        state.gateway_lost(after(1), start);
+        assert!(!state.offline(after(4)));
+        // A second failed attempt does not start the wait again.
+        state.gateway_lost(after(6), after(3));
+        assert!(!state.offline(after(4)));
+        assert!(state.offline(after(5)));
+        assert!(state.gateway_back());
+        assert!(!state.offline(after(60)));
+        // Without a network it shows at once.
+        state.no_network = true;
+        assert!(!state.offline(start));
+        state.gateway_lost(after(1), start);
+        assert!(state.offline(start));
     }
 }

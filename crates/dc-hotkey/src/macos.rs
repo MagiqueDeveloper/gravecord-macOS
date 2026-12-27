@@ -445,6 +445,11 @@ pub fn start(
 }
 
 impl Hook {
+    /// Core Graphics reads the keys directly, without a desktop portal.
+    pub fn portal_state(&self) -> Option<crate::portal::PortalState> {
+        None
+    }
+
     pub fn set_shortcut(&self, shortcut: Vec<Part>) {
         if let Some(updates) = &self.updates {
             let _ = updates.send(shortcut);

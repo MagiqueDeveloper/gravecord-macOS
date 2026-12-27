@@ -542,19 +542,24 @@ pub fn running_pids(exe: &Path) -> Vec<u32> {
 /// GPUI's hidden top-level dispatcher window (`gpui_windows/src/platform.rs`).
 const GPUI_PLATFORM_WINDOW_CLASS: &str = "Zed::PlatformWindow";
 /// GPUI's real application window class (`gpui_windows/src/window.rs`), including tray-hidden main windows.
-const GPUI_APP_WINDOW_CLASS: &str = "Zed::Window";
+/// The second name is what windows had up to 0.7.0-nightly.202612231718.
+const GPUI_APP_WINDOW_CLASSES: [&str; 2] = ["ChromelessWindow", "Zed::Window"];
+
+fn is_app_window(class_name: &str) -> bool {
+    GPUI_APP_WINDOW_CLASSES.iter().any(|class| class_name.eq_ignore_ascii_case(class))
+}
 
 /// Whether setup should post `WM_CLOSE` to a top-level window belonging to `gravecord.exe`.
 ///
 /// Hidden helper/dispatcher windows (`Zed::PlatformWindow`, COM/IME helpers) must be skipped: sending `WM_CLOSE` to
 /// `Zed::PlatformWindow` on older builds lets `DefWindowProcW` destroy GPUI's foreground task dispatcher, preventing
-/// `cx.quit()` and single-instance acks from ever running. Real `Zed::Window` HWNDs are always included so a main
+/// `cx.quit()` and single-instance acks from ever running. The app's own windows are always included so a main
 /// window hidden to the system tray still receives `gravecord.QuitForSetup` + `WM_CLOSE`.
 fn should_close_window(class_name: &str, visible: bool) -> bool {
     if class_name.eq_ignore_ascii_case(GPUI_PLATFORM_WINDOW_CLASS) {
         return false;
     }
-    if class_name.eq_ignore_ascii_case(GPUI_APP_WINDOW_CLASS) {
+    if is_app_window(class_name) {
         return true;
     }
     visible
@@ -633,7 +638,7 @@ pub fn ask_to_close(exe: &Path, wait: Duration) -> bool {
         if alive.is_empty() {
             return true;
         }
-        // Retry promptly when a just-launched copy had not created its `Zed::Window` on the first scan, and once per
+        // Retry promptly when a just-launched copy had not created its window on the first scan, and once per
         // second thereafter in case another window opened during handover.
         if posted == 0 || last_post.elapsed() >= Duration::from_secs(1) {
             posted += post_close_to_known(&alive);
@@ -946,8 +951,7 @@ fn has_app_window(pid: u32) -> bool {
         if pid == scan.pid && unsafe { IsWindowVisible(window).as_bool() } {
             let mut name = [0u16; 64];
             let length = unsafe { GetClassNameW(window, &mut name) } as usize;
-            scan.found |= String::from_utf16_lossy(&name[..length.min(name.len())])
-                .eq_ignore_ascii_case(GPUI_APP_WINDOW_CLASS);
+            scan.found |= is_app_window(&String::from_utf16_lossy(&name[..length.min(name.len())]));
         }
         TRUE
     }
@@ -1249,6 +1253,8 @@ mod tests {
     fn should_close_window_skips_platform_dispatcher_and_keeps_tray_windows() {
         assert!(!should_close_window("Zed::PlatformWindow", false));
         assert!(!should_close_window("Zed::PlatformWindow", true));
+        assert!(should_close_window("ChromelessWindow", true));
+        assert!(should_close_window("ChromelessWindow", false));
         assert!(should_close_window("Zed::Window", true));
         assert!(should_close_window("Zed::Window", false));
         assert!(!should_close_window("OleMainThreadWndClass", false));

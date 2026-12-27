@@ -68,6 +68,19 @@ pub(super) fn open_paths(
     filters: &'static [FileFilter],
     cx: &gpui::App,
 ) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+    let filters = filters
+        .iter()
+        .map(|filter| (filter.name.to_owned(), filter.spec.to_owned()))
+        .collect();
+    open_paths_with(options, filters, cx)
+}
+
+/// [`open_paths`] with filters built at run time, as `(name, spec)` pairs.
+pub(super) fn open_paths_with(
+    options: PathPromptOptions,
+    filters: Vec<(String, String)>,
+    cx: &gpui::App,
+) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
     #[cfg(windows)]
     {
         let _ = cx;
@@ -75,7 +88,7 @@ pub(super) fn open_paths(
         let spawn = std::thread::Builder::new()
             .name("gravecord-open-dialog".into())
             .spawn(move || {
-                let result = win::open_paths(options, filters);
+                let result = win::open_paths(options, &filters);
                 let _ = tx.send(result);
             });
         if let Err(error) = spawn {
@@ -163,7 +176,7 @@ pub(super) fn save_path_with(
 
 #[cfg(windows)]
 mod win {
-    use super::{FileFilter, default_extension, strip_unc_prefix};
+    use super::{default_extension, strip_unc_prefix};
     use anyhow::Result;
     use gpui::PathPromptOptions;
     use std::path::{Path, PathBuf};
@@ -233,7 +246,7 @@ mod win {
 
     pub(super) fn open_paths(
         options: PathPromptOptions,
-        filters: &[FileFilter],
+        filters: &[(String, String)],
     ) -> Result<Option<Vec<PathBuf>>> {
         let _sta = StaGuard::enter()?;
         // SAFETY: Allow the ownerless shell dialog to take foreground focus cleanly.
@@ -254,8 +267,11 @@ mod win {
         unsafe {
             dialog.SetOptions(flags)?;
             if !options.directories && !filters.is_empty() {
-                let (_storage, specs) =
-                    build_filters(filters.iter().map(|filter| (filter.name, filter.spec)));
+                let (_storage, specs) = build_filters(
+                    filters
+                        .iter()
+                        .map(|(name, spec)| (name.as_str(), spec.as_str())),
+                );
                 let _ = dialog.SetFileTypes(&specs);
             }
             if let Some(prompt) = options.prompt {

@@ -63,6 +63,10 @@ pub(super) enum Then {
     DmsOff {
         guild: Id,
     },
+    /// Disable of module 643065: the server's hub is turned off.
+    DisableServerHub {
+        guild: Id,
+    },
     /// Upload Logs of module 72514 after a survey: the RTC logs go up as Voice & Video's button sends them.
     UploadLogs,
     /// Save of the Soundboard Keybind modal (module 29681 `f`).
@@ -974,6 +978,7 @@ impl Root {
                 guilds,
                 activity,
             } => self.sync_activity(restricting, &guilds, activity, cx),
+            Then::DisableServerHub { guild } => self.disable_server_hub(guild),
             Then::UploadLogs => self.voice_upload_logs(cx),
             Then::SaveSoundboardKeybind => self.soundboard_keybind_save(),
             Then::AcceptMessageRequest { channel } => self.mr_accept_now(channel, cx),

@@ -293,22 +293,40 @@ fn is_window_strictly_opaque(
     true
 }
 
-/// Desktop shell window classes that must never count as occluders.
+/// Desktop shell window classes that must never count as occluders. Start and Search are windows over the whole
+/// screen with little drawn in them.
 #[cfg(any(windows, test))]
 fn is_ignored_shell_class(class_name: &str) -> bool {
-    matches!(class_name, "Progman" | "WorkerW" | "Shell_TrayWnd")
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "ForegroundStaging"
+            | "Windows.UI.Core.CoreWindow"
+    )
 }
 
-#[cfg(windows)]
-fn is_ignored_shell_class_utf16(wide: &[u16]) -> bool {
-    if wide.len() > 16 || wide.iter().any(|&code| code > 0x7f) {
-        return false;
-    }
-    let mut ascii = [0u8; 16];
-    for (dst, &src) in ascii.iter_mut().zip(wide) {
-        *dst = src as u8;
-    }
-    std::str::from_utf8(&ascii[..wide.len()]).is_ok_and(is_ignored_shell_class)
+/// The windows of Alt+Tab, Task View and the taskbar's previews (Windows 11, 10 and the classic switcher). They lie
+/// over the whole screen with the windows below still in sight, and draw live pictures of the covered ones.
+#[cfg(any(windows, test))]
+fn shows_covered_windows(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "TaskSwitcherWnd"
+            | "TaskSwitcherOverlayWnd"
+            | "TaskListThumbnailWnd"
+    )
+}
+
+/// A helper window composed by its app without a surface of its own, as overlays are: nothing says it is opaque.
+#[cfg(any(windows, test))]
+fn is_composed_helper(ex_style: u32, no_redirection_bitmap: u32, tool_window: u32) -> bool {
+    let both = no_redirection_bitmap | tool_window;
+    ex_style & both == both
 }
 
 fn effective_shown_for(shown: bool, occluded: bool) -> bool {
@@ -392,7 +410,8 @@ fn is_hwnd_occluded(mine: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindow,
         GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     if mine.0.is_null() {
@@ -440,7 +459,18 @@ fn is_hwnd_occluded(mine: windows::Win32::Foundation::HWND) -> bool {
             {
                 continue;
             }
+            let class_len = GetClassNameW(cur, &mut class_buf).max(0) as usize;
+            let class = String::from_utf16_lossy(&class_buf[..class_len.min(class_buf.len())]);
+            if shows_covered_windows(&class) {
+                return false;
+            }
+            if is_ignored_shell_class(&class) {
+                continue;
+            }
             let ex_style = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+            if is_composed_helper(ex_style, WS_EX_NOREDIRECTIONBITMAP.0, WS_EX_TOOLWINDOW.0) {
+                continue;
+            }
             let layered_attrs = if (ex_style & WS_EX_LAYERED.0) != 0 {
                 let mut alpha = 0u8;
                 let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
@@ -457,11 +487,6 @@ fn is_hwnd_occluded(mine: windows::Win32::Foundation::HWND) -> bool {
                 layered_attrs,
                 LWA_ALPHA.0,
             ) {
-                continue;
-            }
-            let class_len = GetClassNameW(cur, &mut class_buf) as usize;
-            if class_len > 0 && is_ignored_shell_class_utf16(&class_buf[..class_len.min(class_buf.len())])
-            {
                 continue;
             }
             let Some(cover_rect) = window_bounds(cur) else {
@@ -1429,6 +1454,16 @@ mod tests {
         assert!(is_ignored_shell_class("Shell_TrayWnd"));
         assert!(!is_ignored_shell_class("CoDWindowClass"));
         assert!(!is_ignored_shell_class(""));
+
+        // The Alt+Tab window of Windows 11 (extended style 0x00200088) covers a maximised window to the pixel.
+        assert!(shows_covered_windows("XamlExplorerHostIslandWindow"));
+        assert!(!shows_covered_windows("Chrome_WidgetWin_1"));
+        const NO_BITMAP: u32 = 0x0020_0000;
+        const TOOL: u32 = 0x0000_0080;
+        assert!(is_composed_helper(0x0020_0088, NO_BITMAP, TOOL));
+        // An ordinary app window drawn the same way (Chromium's and this app's) still covers.
+        assert!(!is_composed_helper(0x0020_0100, NO_BITMAP, TOOL));
+        assert!(!is_composed_helper(TOOL, NO_BITMAP, TOOL));
 
         // Effective shown combines `SHOWN && !OCCLUDED`.
         assert!(effective_shown_for(true, false));

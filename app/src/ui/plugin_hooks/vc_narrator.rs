@@ -221,7 +221,7 @@ impl Root {
             .gap(px(8.))
             .p(px(12.))
             .rounded(px(8.))
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .border_1()
             .border_color(color("--border-subtle"))
             .child(

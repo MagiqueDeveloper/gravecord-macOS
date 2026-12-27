@@ -1,11 +1,14 @@
 //! The composer's autocomplete rules. Ports of the query helpers in module 997625 (`AutocompleteUtils`), the type
 //! table in module 496533, the current-word rule in module 84046 and match-sorter in module 896170. No UI here.
 
-use crate::confusables::SKELETON;
 use crate::members::Member;
+use crate::names::{self, InOrder, Within};
 use crate::permissions::{self, ADMINISTRATOR, VIEW_CHANNEL};
 use crate::{Channel, ChannelKind, Guild, Id, Thread, User};
-use unicode_normalization::UnicodeNormalization;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use unicode_normalization::char::decompose_canonical;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick};
 
 /// How many member results one query keeps (`limit: 10`).
 pub const LIMIT: usize = 10;
@@ -14,22 +17,45 @@ pub const MENTION_EVERYONE: u64 = 1 << 17;
 
 /// `sS`: the text without combining marks.
 pub fn strip_marks(text: &str) -> String {
-    text.nfd()
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
-        .nfc()
-        .collect()
+    let mut plain = String::with_capacity(text.len());
+    if text.is_ascii() {
+        plain.push_str(text);
+        return plain;
+    }
+    for c in text.chars() {
+        if c.is_ascii() {
+            plain.push(c);
+        } else {
+            decompose_canonical(c, |part| {
+                if !('\u{300}'..='\u{36f}').contains(&part) {
+                    plain.push(part);
+                }
+            });
+        }
+    }
+    // Other marks still have to be put in order, and what belongs together put together.
+    if is_nfc_quick(plain.chars()) != IsNormalized::Yes {
+        plain = plain.nfc().collect();
+    }
+    plain
 }
 
 /// `S8`: the confusables skeleton of the text, in lower case.
 pub fn skeleton(text: &str) -> String {
     let mut mapped = String::with_capacity(text.len());
-    for c in text.nfd() {
-        match SKELETON.binary_search_by(|(key, _)| key.cmp(&c)) {
-            Ok(index) => mapped.push_str(SKELETON[index].1),
-            Err(_) => mapped.push(c),
-        }
+    let mut map = |c: char| match names::skeleton_of(c) {
+        Some(other) => mapped.push_str(other),
+        None => mapped.push(c),
+    };
+    if is_nfd_quick(text.chars()) == IsNormalized::Yes {
+        text.chars().for_each(&mut map);
+    } else {
+        text.nfd().for_each(&mut map);
     }
-    mapped.nfd().collect::<String>().to_lowercase()
+    if is_nfd_quick(mapped.chars()) != IsNormalized::Yes {
+        mapped = mapped.nfd().collect();
+    }
+    mapped.to_lowercase()
 }
 
 /// Module 91871: every character of `query` appears in `text` in order.
@@ -41,96 +67,161 @@ pub fn fuzzy(query: &str, text: &str) -> bool {
         .all(|wanted| rest.by_ref().any(|found| found == wanted))
 }
 
-/// `eT`: how well `text` matches an already lower-cased query: 10 exact, 7 prefix, 5 contained, 3 every word
-/// contained, 1 fuzzy, 0 none.
-pub fn text_score(text: &str, query_lower: &str, allow_fuzzy: bool) -> u32 {
-    let lower = text.to_lowercase();
-    if lower.starts_with(query_lower) {
-        return if lower == query_lower { 10 } else { 7 };
-    }
-    if lower.contains(query_lower) {
-        return 5;
-    }
-    if query_lower
-        .split([',', ' '])
-        .all(|part| part.is_empty() || lower.contains(part))
-    {
-        return 3;
-    }
-    if allow_fuzzy && fuzzy(query_lower, text) {
-        return 1;
-    }
-    0
+/// A query as the names of channels are scored with it (`eT`).
+struct TextQuery {
+    lower: String,
+    /// The query in a name in order. Unlike everything else it takes the name's letters as they are written.
+    order: Option<InOrder>,
 }
 
-/// match-sorter's rank of `value` for `query` (`u` in module 896170), 0 when it does not match.
-fn match_rank(value: &str, query: &str) -> f64 {
-    let (value, query) = (strip_marks(value), strip_marks(query));
-    if query.chars().count() > value.chars().count() {
-        return 0.;
-    }
-    if value == query {
-        return 7.;
-    }
-    let (value, query) = (value.to_lowercase(), query.to_lowercase());
-    if value == query {
-        return 6.;
-    }
-    if value.starts_with(&query) {
-        return 5.;
-    }
-    if value.contains(&format!(" {query}")) {
-        return 4.;
-    }
-    if value.contains(&query) {
-        return 3.;
-    }
-    if query.chars().count() == 1 {
-        return 0.;
-    }
-    let acronym: String = value
-        .split(' ')
-        .flat_map(|word| word.split('-'))
-        .filter_map(|part| part.chars().next())
-        .collect();
-    if acronym.contains(&query) {
-        return 2.;
-    }
-    let (value, query): (Vec<char>, Vec<char>) = (value.chars().collect(), query.chars().collect());
-    let (mut hits, mut at, mut first) = (0, 0, None);
-    for wanted in &query {
-        match value[at..].iter().position(|c| c == wanted) {
-            Some(offset) => {
-                hits += 1;
-                first.get_or_insert(at + offset);
-                at += offset + 1;
-            }
-            None => return 0.,
+impl TextQuery {
+    fn new(query: &str) -> Self {
+        let lower = query.to_lowercase();
+        Self {
+            order: InOrder::exact(&lower).filter(|_| lower.is_ascii()),
+            lower,
         }
     }
-    let spread = at - first.unwrap_or(0);
-    1. + (1. / spread as f64) * (hits as f64 / query.len() as f64)
+
+    /// How well `text` matches: 10 exact, 7 prefix, 5 contained, 3 every word contained, 1 fuzzy, 0 none.
+    fn score(&self, text: &str) -> u32 {
+        let lower = if text.is_ascii() {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(text.to_lowercase())
+        };
+        let (name, wanted) = (lower.as_bytes(), self.lower.as_bytes());
+        if names::starts(name, wanted) {
+            return if name.len() == wanted.len() { 10 } else { 7 };
+        }
+        if names::contains(name, wanted) {
+            return 5;
+        }
+        if self
+            .lower
+            .split([',', ' '])
+            .all(|part| names::contains(name, part.as_bytes()))
+        {
+            return 3;
+        }
+        u32::from(match &self.order {
+            Some(order) => order.within(text.as_bytes()),
+            None => fuzzy(&self.lower, text),
+        })
+    }
+}
+
+/// A query as match-sorter (module 896170) compares names with it.
+struct RankQuery {
+    plain: String,
+    lower: String,
+    length: usize,
+    /// The query in a name in order, without which no rank is given.
+    order: Option<InOrder>,
+}
+
+impl RankQuery {
+    fn new(query: &str) -> Self {
+        let plain = strip_marks(query);
+        let lower = plain.to_lowercase();
+        Self {
+            order: InOrder::new(&lower).filter(|_| lower.is_ascii()),
+            length: plain.chars().count(),
+            plain,
+            lower,
+        }
+    }
+
+    /// match-sorter's rank of `value` (`u` in module 896170), 0 when it does not match.
+    fn rank(&self, value: &str) -> f64 {
+        if value.is_ascii() {
+            return self.rank_plain(value, value);
+        }
+        let plain = strip_marks(value);
+        let lower = plain.to_lowercase();
+        self.rank_plain(&plain, &lower)
+    }
+
+    /// `rank` for a value without marks and the same in lower case, which one in ASCII need not be.
+    fn rank_plain(&self, value: &str, lower: &str) -> f64 {
+        if let Some(order) = &self.order
+            && !order.within(lower.as_bytes())
+        {
+            return 0.;
+        }
+        if self.length > value.chars().count() {
+            return 0.;
+        }
+        if value == self.plain {
+            return 7.;
+        }
+        let (bytes, wanted) = (lower.as_bytes(), self.lower.as_bytes());
+        if names::starts(bytes, wanted) {
+            return if bytes.len() == wanted.len() { 6. } else { 5. };
+        }
+        let mut contained = false;
+        for at in 1..=bytes.len().saturating_sub(wanted.len()) {
+            if names::starts(&bytes[at..], wanted) {
+                contained = true;
+                if bytes[at - 1] == b' ' {
+                    return 4.;
+                }
+            }
+        }
+        if contained {
+            return 3.;
+        }
+        let mut query = self.lower.chars();
+        if query.clone().count() == 1 {
+            return 0.;
+        }
+        let acronym: String = lower
+            .split([' ', '-'])
+            .filter_map(|part| part.chars().next())
+            .collect();
+        if names::contains(acronym.as_bytes(), wanted) {
+            return 2.;
+        }
+        // How far the first places that have the query in order lie apart.
+        let (mut first, mut last) = (None, 0);
+        let mut next = query.next();
+        for (at, c) in lower.chars().enumerate() {
+            if Some(c.to_ascii_lowercase()) == next {
+                first.get_or_insert(at);
+                last = at + 1;
+                next = query.next();
+            }
+        }
+        if next.is_some() {
+            return 0.;
+        }
+        1. + 1. / (last - first.unwrap_or(0)) as f64
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn rank(value: &str, query: &str) -> f64 {
+    RankQuery::new(query).rank(value)
 }
 
 /// match-sorter over names: the indexes of those that match, best first, ties by name.
 pub fn match_sort(names: &[&str], query: &str) -> Vec<usize> {
-    let mut ranked: Vec<(f64, usize)> = names
+    let query = RankQuery::new(query);
+    let mut ranked: Vec<(f64, u64, usize)> = names
         .iter()
         .enumerate()
-        .map(|(index, name)| (match_rank(name, query), index))
+        .map(|(index, name)| (query.rank(name), index))
         .filter(|(rank, _)| *rank >= 1.)
+        .map(|(rank, index)| (rank, names::first_bytes_lower(names[index]), index))
         .collect();
-    ranked.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                names[a.1]
-                    .to_lowercase()
-                    .cmp(&names[b.1].to_lowercase())
-                    .then_with(|| names[a.1].cmp(names[b.1]))
-            })
+    ranked.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| names::compare_lower(names[a.2], names[b.2]))
+            .then_with(|| names[a.2].cmp(names[b.2]))
+            .then_with(|| a.2.cmp(&b.2))
     });
-    ranked.into_iter().map(|(_, index)| index).collect()
+    ranked.into_iter().map(|(_, _, index)| index).collect()
 }
 
 /// What the word before the caret asks the list for.
@@ -214,100 +305,92 @@ pub struct Ranked {
 /// `eN`: members whose username, nickname or global name starts with the query come first (10), then those whose
 /// skeleton does or that match loosely (1), each group in the order given; at most `limit`.
 pub fn rank_members(query: &str, members: &[(&User, Option<&str>)], limit: usize) -> Vec<Ranked> {
-    let wanted = query.to_lowercase();
-    let wanted_skeleton = skeleton(&wanted);
-    let starts =
-        |text: &str, wanted: &str| text.chars().take(wanted.chars().count()).eq(wanted.chars());
-    let (mut exact, mut loose, mut loose_count) = (Vec::new(), Vec::new(), 0);
+    let query_id = query
+        .parse::<Id>()
+        .ok()
+        .filter(|id| id.to_string() == query);
+    let query = MemberQuery::new(query);
+    let (mut starts, mut alike, mut loose) = (Vec::new(), Vec::new(), Vec::new());
     for (index, (user, nick)) in members.iter().enumerate() {
-        let nick = nick.map(str::to_lowercase);
-        let global = user.global_name.as_ref().map(|name| name.to_lowercase());
-        let name = user.username.to_lowercase();
-        let name_plain = strip_marks(&name);
-        let name_skeleton = skeleton(&name_plain);
-        let nick_forms = nick.as_deref().map(|text| {
-            let plain = strip_marks(text);
-            let skel = skeleton(&plain);
-            (plain, skel)
-        });
-        let global_forms = global.as_deref().map(|text| {
-            let plain = strip_marks(text);
-            let skel = skeleton(&plain);
-            (plain, skel)
-        });
-        let hit = |plain_or_skeleton: bool| {
-            let pick = |forms: &Option<(String, String)>| {
-                forms.as_ref().map(|(plain, skel)| {
-                    if plain_or_skeleton {
-                        plain.clone()
-                    } else {
-                        skel.clone()
-                    }
-                })
-            };
-            let target = if plain_or_skeleton {
-                &wanted
-            } else {
-                &wanted_skeleton
-            };
-            let own = if plain_or_skeleton {
-                [Some(name.clone()), Some(name_plain.clone())]
-            } else {
-                [Some(name_skeleton.clone()), None]
-            };
-            own.into_iter()
-                .flatten()
-                .chain(pick(&nick_forms))
-                .chain(pick(&global_forms))
-                .chain(if plain_or_skeleton {
-                    nick.clone().into_iter().chain(global.clone()).collect()
-                } else {
-                    Vec::new()
-                })
-                .any(|text| starts(&text, target))
-        };
-        let score = if query == user.id.to_string() || hit(true) {
-            Some(true)
-        } else if hit(false) {
-            Some(false)
-        } else if loose_count < 50
-            && (fuzzy(&wanted, &name_plain)
-                || fuzzy(&wanted_skeleton, &name_skeleton)
-                || nick_forms.as_ref().is_some_and(|(plain, skel)| {
-                    fuzzy(&wanted, plain) || fuzzy(&wanted_skeleton, skel)
-                })
-                || global_forms.as_ref().is_some_and(|(plain, skel)| {
-                    fuzzy(&wanted, plain) || fuzzy(&wanted_skeleton, skel)
-                }))
-        {
-            loose_count += 1;
-            None
-        } else {
-            continue;
-        };
-        match score {
-            Some(true) => exact.push(Ranked {
-                index,
-                score: 10_000,
-            }),
-            Some(false) => exact.push(Ranked {
-                index,
-                score: 1_000,
-            }),
-            None => loose.push(Ranked {
-                index,
-                score: 1_000,
-            }),
+        if starts.len() >= limit {
+            break;
+        }
+        let names = [Some(user.username.as_str()), *nick, user.global_name.as_deref()];
+        let best = names
+            .into_iter()
+            .flatten()
+            .filter_map(|name| query.hit(name))
+            .max();
+        if query_id == Some(user.id) || best == Some(MemberHit::Starts) {
+            starts.push(index);
+        } else if best == Some(MemberHit::Alike) {
+            alike.push(index);
+        } else if best.is_some() && loose.len() < 50 {
+            loose.push(index);
         }
     }
     // Equal scores keep their order: the official comparator never separates them.
-    exact.sort_by_key(|a| std::cmp::Reverse(a.score));
-    if exact.len() < limit {
-        loose.sort_by_key(|a| std::cmp::Reverse(a.score));
-        exact.extend(loose.into_iter().take(limit - exact.len()));
+    let ranked = |score: u32| move |index| Ranked { index, score };
+    starts
+        .into_iter()
+        .map(ranked(10_000))
+        .chain(alike.into_iter().chain(loose).map(ranked(1_000)))
+        .take(limit)
+        .collect()
+}
+
+/// How a member's name matches, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MemberHit {
+    /// The query, or its skeleton, in order.
+    Loose,
+    /// The skeleton starts with the query's.
+    Alike,
+    /// The name starts with the query, with its marks or without.
+    Starts,
+}
+
+/// A query as `eN` compares names of members with it.
+struct MemberQuery {
+    lower: String,
+    skeleton: String,
+    skeleton_order: Option<InOrder>,
+}
+
+impl MemberQuery {
+    fn new(query: &str) -> Self {
+        let lower = query.to_lowercase();
+        let skeleton = skeleton(&lower);
+        Self {
+            skeleton_order: InOrder::skeleton(&skeleton),
+            skeleton,
+            lower,
+        }
     }
-    exact.truncate(limit);
-    exact
+
+    fn hit(&self, name: &str) -> Option<MemberHit> {
+        // An ASCII name that has the query in order has its skeleton in order too.
+        if name.is_ascii()
+            && let Some(order) = &self.skeleton_order
+        {
+            if !order.within(name.as_bytes()) {
+                return None;
+            }
+            if names::starts(name.as_bytes(), self.lower.as_bytes()) {
+                return Some(MemberHit::Starts);
+            }
+        }
+        let lower = name.to_lowercase();
+        let plain = strip_marks(&lower);
+        if lower.starts_with(&self.lower) || plain.starts_with(&self.lower) {
+            return Some(MemberHit::Starts);
+        }
+        let skeleton = skeleton(&plain);
+        if skeleton.starts_with(&self.skeleton) {
+            return Some(MemberHit::Alike);
+        }
+        (fuzzy(&self.lower, &plain) || fuzzy(&self.skeleton, &skeleton)).then_some(MemberHit::Loose)
+    }
 }
 
 /// The `User` row of module 927659: the server nickname, else outside a server the friend nickname
@@ -526,32 +609,30 @@ pub fn channel_results(
     me: Option<Id>,
     visible: impl Fn(&Channel) -> bool,
 ) -> Vec<ChannelHit> {
-    let lower = query.to_lowercase();
-    let parts: Vec<&str> = query.split(' ').collect();
-    let single = parts.len() == 1;
+    let whole = TextQuery::new(query);
+    let parts: Vec<TextQuery> = query
+        .split(' ')
+        .filter(|part| !part.is_empty())
+        .map(TextQuery::new)
+        .collect();
+    // `a b` also matches `a-b`.
+    let joined_words = whole.lower.replace(' ', "-");
     let mut hits = Vec::new();
+    let mut positions = HashMap::new();
+    for channel in &guild.channels {
+        positions.entry(channel.id).or_insert(channel.position);
+    }
     let mut ordered: Vec<&Channel> = guild.channels.iter().collect();
-    ordered.sort_by_key(|channel| channel_order(guild, channel));
+    ordered.sort_by_cached_key(|channel| channel_order(&positions, channel));
     let score_of = |name: &str| -> f64 {
-        let name_lower = name.to_lowercase();
-        if single || parts.iter().filter(|part| !part.is_empty()).count() <= 1 {
-            return f64::from(text_score(name, &lower, true));
+        if parts.len() <= 1 {
+            return f64::from(whole.score(name));
         }
-        // Several words: each must match; `a b` also matches `a-b`.
-        let joined_words = lower.replace(' ', "-");
-        if name_lower.contains(&joined_words) {
+        // Several words: each must match.
+        if name.to_lowercase().contains(&joined_words) {
             return 7.;
         }
-        let each: Vec<u32> = parts
-            .iter()
-            .filter(|part| !part.is_empty())
-            .map(|part| text_score(name, &part.to_lowercase(), true))
-            .collect();
-        if each.iter().all(|score| *score > 0) {
-            f64::from(*each.iter().min().unwrap_or(&0))
-        } else {
-            0.
-        }
+        f64::from(parts.iter().map(|part| part.score(name)).min().unwrap_or(0))
     };
     for channel in ordered {
         let kind = match channel.kind {
@@ -619,18 +700,14 @@ pub fn channel_results(
 }
 
 /// The sidebar order of channels: by parent category's position, then voice after text, then position.
-fn channel_order(guild: &Guild, channel: &Channel) -> (i64, i64, i64, Id) {
+fn channel_order(positions: &HashMap<Id, i64>, channel: &Channel) -> (i64, i64, i64, Id) {
     match channel.parent_id {
         None if channel.kind == ChannelKind::Category => {
             ((channel.position + 1) * 1000, 0, 0, channel.id)
         }
         None => (channel.position, 0, 0, channel.id),
         Some(parent) => {
-            let parent_position = guild
-                .channels
-                .iter()
-                .find(|candidate| candidate.id == parent)
-                .map_or(0, |parent| parent.position);
+            let parent_position = positions.get(&parent).copied().unwrap_or(0);
             let voice = i64::from(matches!(
                 channel.kind,
                 ChannelKind::Voice | ChannelKind::Other(13)
@@ -645,55 +722,80 @@ fn channel_order(guild: &Guild, channel: &Channel) -> (i64, i64, i64, Id) {
     }
 }
 
-/// `getSearchResultsOrder`'s score of an emoji name for a query: 1, +4 for an exact name, +2 for a whole word, +1
-/// for a prefix, times the usage score when it is above 100.
-pub fn emoji_score(name: &str, query: &str, frecency: Option<f64>) -> f64 {
-    let wanted = query.to_lowercase();
-    let lower = name.to_lowercase();
-    let mut score = 1.;
-    if lower == wanted {
-        score += 4.;
-    }
-    if word_match(&lower, &wanted) || word_match(name, &wanted) {
-        score += 2.;
-    }
-    if lower.starts_with(&wanted) {
-        score += 1.;
-    }
-    if let Some(used) = frecency {
-        score *= (used / 100.).max(1.);
-    }
-    score
+/// A query as the emoji list compares names with it.
+pub struct EmojiQuery {
+    lower: String,
+    /// `lower` without spaces and underscores.
+    joined: String,
+    /// `joined` in a name without its underscores.
+    piece: Option<Within>,
 }
 
-/// `(^|_|[A-Z])query s?([A-Z]|_|$)` tested on the name.
-fn word_match(name: &str, query: &str) -> bool {
+impl EmojiQuery {
+    pub fn new(query: &str) -> Self {
+        let lower = query.to_lowercase();
+        let joined: String = lower.chars().filter(|c| !matches!(c, ' ' | '_')).collect();
+        Self {
+            piece: Within::new(&joined, [b'_'; 3]),
+            joined,
+            lower,
+        }
+    }
+
+    /// Whether an emoji name matches the way the list filters: spaces and underscores dropped, then contained.
+    pub fn matches(&self, name: &str) -> bool {
+        match &self.piece {
+            Some(piece) if name.is_ascii() => piece.find(name.as_bytes()).is_some(),
+            _ => name.to_lowercase().replace('_', "").contains(&self.joined),
+        }
+    }
+
+    /// `getSearchResultsOrder`'s score of an emoji name: 1, +4 for an exact name, +2 for a whole word, +1 for a
+    /// prefix, times the usage score when it is above 100.
+    pub fn score(&self, name: &str, frecency: Option<f64>) -> f64 {
+        let lower = if name.is_ascii() {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(name.to_lowercase())
+        };
+        let mut score = 1.;
+        if names::starts(lower.as_bytes(), self.lower.as_bytes()) {
+            score += 1.;
+            if lower.len() == self.lower.len() {
+                score += 4.;
+            }
+        }
+        if word_match(&lower, &self.lower, true) || word_match(name, &self.lower, false) {
+            score += 2.;
+        }
+        if let Some(used) = frecency {
+            score *= (used / 100.).max(1.);
+        }
+        score
+    }
+}
+
+/// `(^|_|[A-Z])query s?([A-Z]|_|$)` tested on the name, or with `in_lower` on the name in lower case, which one in
+/// ASCII need not be.
+fn word_match(name: &str, query: &str, in_lower: bool) -> bool {
+    let (name, query) = (name.as_bytes(), query.as_bytes());
     if query.is_empty() {
         return false;
     }
-    let chars: Vec<char> = name.chars().collect();
-    let wanted: Vec<char> = query.chars().collect();
-    (0..chars.len()).any(|at| {
-        if chars[at..].len() < wanted.len() || chars[at..at + wanted.len()] != wanted[..] {
-            return false;
-        }
-        let opens = at == 0 || chars[at - 1] == '_' || chars[at - 1].is_ascii_uppercase();
-        let after = at + wanted.len();
-        let closes = |index: usize| {
-            index == chars.len() || chars[index] == '_' || chars[index].is_ascii_uppercase()
+    let edge = |byte: u8| byte == b'_' || (!in_lower && byte.is_ascii_uppercase());
+    let closes = |at: usize| name.get(at).is_none_or(|byte| edge(*byte));
+    let is_s = |byte: &u8| *byte == b's' || (in_lower && *byte == b'S');
+    (0..=name.len().saturating_sub(query.len())).any(|at| {
+        let after = at + query.len();
+        let found = if in_lower {
+            names::starts(&name[at..], query)
+        } else {
+            name[at..].starts_with(query)
         };
-        opens && (closes(after) || (chars.get(after) == Some(&'s') && closes(after + 1)))
+        found
+            && (at == 0 || edge(name[at - 1]))
+            && (closes(after) || (name.get(after).is_some_and(is_s) && closes(after + 1)))
     })
-}
-
-/// Whether an emoji name matches the query the way the list filters: spaces and underscores dropped, then contained.
-pub fn emoji_matches(name: &str, query: &str) -> bool {
-    let wanted: String = query
-        .to_lowercase()
-        .chars()
-        .filter(|c| *c != ' ' && *c != '_')
-        .collect();
-    name.to_lowercase().replace('_', "").contains(&wanted)
 }
 
 /// The markup of a user mention.
@@ -817,12 +919,11 @@ mod tests {
 
     #[test]
     fn text_scores_are_ten_seven_five_three_one() {
-        assert_eq!(text_score("General", "general", true), 10);
-        assert_eq!(text_score("General Chat", "gen", true), 7);
-        assert_eq!(text_score("the general", "gen", true), 5);
-        assert_eq!(text_score("gen eral", "eral gen", true), 3);
-        assert_eq!(text_score("gxexn", "gen", true), 1);
-        assert_eq!(text_score("gxexn", "gen", false), 0);
+        assert_eq!(TextQuery::new("general").score("General"), 10);
+        assert_eq!(TextQuery::new("gen").score("General Chat"), 7);
+        assert_eq!(TextQuery::new("gen").score("the general"), 5);
+        assert_eq!(TextQuery::new("eral gen").score("gen eral"), 3);
+        assert_eq!(TextQuery::new("gen").score("gxexn"), 1);
     }
 
     #[test]
@@ -948,14 +1049,14 @@ mod tests {
 
     #[test]
     fn emoji_scores_follow_exact_word_and_prefix() {
-        assert_eq!(emoji_score("smile", "smi", None), 2.);
-        assert_eq!(emoji_score("smile", "smile", None), 1. + 4. + 2. + 1.);
-        assert_eq!(emoji_score("big_smile", "smile", None), 1. + 2.);
-        assert_eq!(emoji_score("kissing_smiling_eyes", "smi", None), 1.);
-        assert_eq!(emoji_score("smile", "smi", Some(300.)), 6.);
-        assert!(emoji_matches("kissing_smiling_eyes", "smi"));
-        assert!(emoji_matches("smile_cat", "smile cat"));
-        assert!(!emoji_matches("grin", "smi"));
+        assert_eq!(EmojiQuery::new("smi").score("smile", None), 2.);
+        assert_eq!(EmojiQuery::new("smile").score("smile", None), 1. + 4. + 2. + 1.);
+        assert_eq!(EmojiQuery::new("smile").score("big_smile", None), 1. + 2.);
+        assert_eq!(EmojiQuery::new("smi").score("kissing_smiling_eyes", None), 1.);
+        assert_eq!(EmojiQuery::new("smi").score("smile", Some(300.)), 6.);
+        assert!(EmojiQuery::new("smi").matches("kissing_smiling_eyes"));
+        assert!(EmojiQuery::new("smile cat").matches("smile_cat"));
+        assert!(!EmojiQuery::new("smi").matches("grin"));
     }
 
     #[test]

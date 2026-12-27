@@ -765,9 +765,10 @@ impl Root {
             ClickAction::Reply => {
                 if can_reply && self.can_send_here() {
                     // `shouldMention`: Shift turns the mention off, unless Shift was the key the click wanted.
-                    let mention = !(context.shift && context.key != Key::Shift);
-                    self.begin_reply(found, window, cx);
-                    self.reply_ping = mention;
+                    // NoReplyMention decides while it is on.
+                    let shift = context.shift && context.key != Key::Shift;
+                    let mention = self.no_reply_mention(&found, shift).unwrap_or(!shift);
+                    self.begin_reply_with(found, mention, window, cx);
                 }
             }
             ClickAction::Quote => {
@@ -790,8 +791,7 @@ impl Root {
                 self.composer
                     .update(cx, |composer, cx| composer.insert(&quote, cx));
                 if settings.quote_with_reply {
-                    self.begin_reply(found, window, cx);
-                    self.reply_ping = false;
+                    self.begin_reply_with(found, false, window, cx);
                 }
             }
             ClickAction::Pin => {

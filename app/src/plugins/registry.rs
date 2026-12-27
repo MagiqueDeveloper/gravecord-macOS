@@ -4399,6 +4399,30 @@ pub(crate) const DEFS: &[Def] = &[
                 kind: Kind::Switch { default: true },
             },
             Setting {
+                key: "removeGifButton",
+                label: "Remove GIF Button",
+                description: "Remove GIF button from the message box.",
+                kind: Kind::Switch { default: false },
+            },
+            Setting {
+                key: "removeStickerButton",
+                label: "Remove Sticker Button",
+                description: "Remove sticker button from the message box.",
+                kind: Kind::Switch { default: false },
+            },
+            Setting {
+                key: "removeEmojiButton",
+                label: "Remove Emoji Button",
+                description: "Remove emoji button from the message box.",
+                kind: Kind::Switch { default: false },
+            },
+            Setting {
+                key: "removeAppsButton",
+                label: "Remove Apps Button",
+                description: "Remove apps button from the message box.",
+                kind: Kind::Switch { default: false },
+            },
+            Setting {
                 key: "removeUnavailableEmojiPicker",
                 label: "Remove Unavailable Emojis",
                 description: "Remove unavailable categories from the emoji picker.",
@@ -6988,6 +7012,42 @@ pub(crate) const DEFS: &[Def] = &[
         settings: &[],
     },
     Def {
+        id: "LastOnline",
+        name: "LastOnline",
+        description: "Shows when someone who is offline was last seen online, under their name in the member list and the DM list. It only knows the people you saw going offline since you started the app. Nothing is saved or sent.",
+        origin: Origin::Vencord,
+        source: "src/userplugins/lastOnlineTracker/index.tsx",
+        authors: &["k1ng0p"],
+        default_on: false,
+        settings: &[
+            Setting {
+                key: "label",
+                label: "Label",
+                description: "The word before the time",
+                kind: Kind::Select {
+                    options: &[
+                        ("Active", Lit::Str("Active")),
+                        ("Last seen", Lit::Str("Last seen")),
+                        ("Online", Lit::Str("Online")),
+                    ],
+                    default: 0,
+                },
+            },
+            Setting {
+                key: "timeFormat",
+                label: "Time",
+                description: "How long ago it was, or the time of day in the app's time format",
+                kind: Kind::Select {
+                    options: &[
+                        ("Relative (5m ago)", Lit::Str("relative")),
+                        ("Exact (2:34 PM)", Lit::Str("exact")),
+                    ],
+                    default: 0,
+                },
+            },
+        ],
+    },
+    Def {
         id: "LimitlessScreenshare",
         name: "LimitlessScreenshare",
         description: "Adds a slider for screenshare resolution and fps.",
@@ -9038,6 +9098,26 @@ pub(crate) const DEFS: &[Def] = &[
                 kind: Kind::Switch { default: true },
             },
         ],
+    },
+    Def {
+        id: "OrbolayBridge",
+        name: "OrbolayBridge",
+        description: "Connects to Orbolay, an overlay app you install and start yourself, so it can show your call over games.",
+        origin: Origin::Equicord,
+        source: "src/equicordplugins/orbolayBridge/index.tsx",
+        authors: &["SpikeHD"],
+        default_on: false,
+        settings: &[Setting {
+            key: "port",
+            label: "Port",
+            description: "The port Orbolay listens on, on this computer.",
+            kind: Kind::Number {
+                default: 6888.,
+                min: 1024.,
+                max: 65535.,
+                step: 1.,
+            },
+        }],
     },
     Def {
         id: "OverrideForumDefaults",

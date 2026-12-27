@@ -304,6 +304,7 @@ impl Root {
     /// typed in, and the box shows the new channel's draft.
     pub(super) fn drafts_frame(&mut self, cx: &mut Context<Self>) {
         self.sync_channel_attachments();
+        self.end_command_of_other_channel();
         // The text area follows the open channel's permissions as channel, role and member updates change them.
         let disabled = self.composer_disabled();
         if self.composer.read(cx).is_disabled() != disabled {

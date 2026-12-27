@@ -437,7 +437,7 @@ impl Pending {
         if let Some(name) = &self.global_name {
             body.insert("global_name".into(), json!(name));
         }
-        insert_avatar(&mut body, &self.avatar, true);
+        insert_avatar(&mut body, &self.avatar);
         if let Some(decoration) = &self.avatar_decoration {
             body.insert("avatar_decoration_sku_id".into(), sku(decoration));
         }
@@ -460,7 +460,7 @@ impl Pending {
         if let Some(nick) = &self.nickname {
             body.insert("nick".into(), json!(nick.clone().unwrap_or_default()));
         }
-        insert_avatar(&mut body, &self.avatar, false);
+        insert_avatar(&mut body, &self.avatar);
         if let Some(decoration) = &self.avatar_decoration {
             body.insert("avatar_decoration_sku_id".into(), sku(decoration));
         }
@@ -609,17 +609,15 @@ fn sku(value: &Option<Id>) -> Value {
     }
 }
 
-fn insert_avatar(
-    body: &mut serde_json::Map<String, Value>,
-    avatar: &Option<Option<Picked>>,
-    allow_avatar_id: bool,
-) {
+/// A picture of Recent Avatars goes by its id, on the account and on a server (modules 435911 `p` and 159001); sent as
+/// a picture it would be stored a second time.
+fn insert_avatar(body: &mut serde_json::Map<String, Value>, avatar: &Option<Option<Picked>>) {
     match avatar {
         Some(None) => {
             body.insert("avatar".into(), Value::Null);
         }
         Some(Some(picked)) => {
-            if allow_avatar_id && let Some(id) = picked.avatar_id.as_deref() {
+            if let Some(id) = picked.avatar_id.as_deref() {
                 body.insert("avatar_id".into(), json!(id));
             } else {
                 body.insert("avatar".into(), json!(picked.image_uri));
@@ -846,7 +844,7 @@ mod tests {
         p.avatar = Some(Some(Picked {
             image_uri: "data:image/png;base64,AQID".into(),
             description: Some("my face".into()),
-            avatar_id: Some("ignored-for-guild".into()),
+            avatar_id: None,
         }));
         p.banner = Some(Some(Picked {
             image_uri: "data:image/gif;base64,AQID".into(),
@@ -868,6 +866,16 @@ mod tests {
         assert_eq!(
             writes[1].body,
             json!({"banner": "data:image/gif;base64,AQID", "bio": "about", "pronouns": "he/him"})
+        );
+        // A recent avatar is not uploaded again.
+        p.avatar = Some(Some(Picked {
+            image_uri: "data:image/png;base64,AQID".into(),
+            description: Some("my face".into()),
+            avatar_id: Some("123".into()),
+        }));
+        assert_eq!(
+            p.member_write().unwrap().body,
+            json!({"nick": "Nick", "avatar_id": "123"})
         );
     }
 

@@ -147,7 +147,7 @@ impl Root {
         };
         self.stores.receive_message(msg);
         if self.channel == Some(dm_id) {
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
         }
     }
 }

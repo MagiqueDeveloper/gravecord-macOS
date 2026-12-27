@@ -444,7 +444,6 @@ pub(super) fn profile_field_style(
 pub(super) fn configure_profile_field(editor: &mut Editor) {
     editor.set_scrolling_single_line();
     editor.set_keeps_text(true);
-    editor.set_reports_all_edits(true);
 }
 
 /// The bio field is the multi-line Slate editor of module 786826, not a one-line input: a bio keeps its line breaks
@@ -455,7 +454,6 @@ pub(super) fn configure_bio_editor(editor: &mut Editor) {
     editor.set_single_line(false);
     editor.set_enter_inserts_newline(false);
     editor.set_keeps_text(true);
-    editor.set_reports_all_edits(true);
 }
 
 /// The bio as committed (927071 `tC` `onCommit`: `bio: e.trim()`), with `String.prototype.trim`'s white space:
@@ -932,8 +930,10 @@ impl Root {
             open.picker = None;
         } else if open.color_picker.is_some() {
             open.color_picker = None;
-        } else if open.styles.is_some() {
-            open.styles = None;
+        } else if let Some(styles) = open.styles.as_mut() {
+            if styles.picking.take().is_none() {
+                open.styles = None;
+            }
         } else if open.badge_customize_open {
             open.badge_customize_open = false;
         } else if open.tag_select_open {
@@ -1745,6 +1745,21 @@ impl Root {
         user
     }
 
+    /// The name the profile being edited shows (`nY` of module 927071): a server nickname first.
+    pub(super) fn profile_editor_shown_name(&self, user: &User) -> String {
+        let nick = self.profile_editor.as_ref().and_then(|open| {
+            let guild = open.guild?;
+            open.pending.nickname.clone().unwrap_or_else(|| {
+                self.stores
+                    .members
+                    .get(guild, user.id)
+                    .and_then(|member| member.nick.clone())
+            })
+        });
+        nick.filter(|nick| !nick.is_empty())
+            .unwrap_or_else(|| user.display_name().to_owned())
+    }
+
     pub(super) fn profile_editor_layer(
         &mut self,
         window: &mut Window,
@@ -1863,7 +1878,7 @@ impl Root {
             .h(px(geometry.height))
             .rounded(px(geometry.radius))
             .when(!framed, |root| root.overflow_hidden())
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .flex()
             .font_family(super::ui_font())
             .font_features(kerning())
@@ -3117,6 +3132,9 @@ pub(super) fn profile_save_error_message(is_guild: bool, guild_tag_error: Option
     dc_intl::t("84MExs").to_owned()
 }
 
+/// `customColorPicker_BorJ2C` at 254x314 in the banner-color capture.
+const COLOUR_POPOUT_SIZE: (f32, f32) = (254., 314.);
+
 /// The colour popout's origin in the editor's coordinates (`265872`: `position: "right"`, `align: "top"`,
 /// `autoInvert: true`, `nudgeAlignIntoViewport: true`), clamped inside the editor.
 fn colour_popout_origin(
@@ -3125,8 +3143,7 @@ fn colour_popout_origin(
     (editor_left, editor_top): (f32, f32),
     (editor_width, editor_height): (f32, f32),
 ) -> (f32, f32) {
-    // `customColorPicker_BorJ2C` at 254x314 in the banner-color capture.
-    let (width, height) = (254., 314.);
+    let (width, height) = COLOUR_POPOUT_SIZE;
     let right_x = anchor_right + spacing - editor_left;
     let x = if right_x + width <= editor_width {
         right_x

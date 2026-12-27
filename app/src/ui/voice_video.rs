@@ -3868,6 +3868,82 @@ mod tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod dropped_video_tests {
+    use super::*;
+    use gpui::{AppContext as _, InteractiveElement as _, ParentElement as _, Styled as _, Window, div, px};
+
+    /// Four videos side by side, the second over the first, so sorting the drawn frame moves them.
+    struct Videos(Vec<Arc<gpui::Nv12Frame>>);
+
+    impl gpui::Render for Videos {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            let frames = self.0.clone();
+            div().size_full().child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        for (index, frame) in frames.iter().enumerate() {
+                            let left = if index == 1 { 0. } else { index as f32 * 50. };
+                            let bounds = gpui::Bounds::new(
+                                gpui::point(px(left), px(index as f32)),
+                                gpui::size(px(40.), px(20.)),
+                            );
+                            window.paint_nv12(bounds, frame.clone());
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    /// A layer over the window that holds [`Videos`] as a view of its own.
+    struct Viewer(gpui::Entity<Videos>);
+
+    impl gpui::Render for Viewer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            let videos = gpui::AnyView::from(self.0.clone())
+                .cached(gpui::StyleRefinement::default().size_full());
+            div().size_full().child(gpui::deferred(
+                div().id("viewer").absolute().inset_0().child(videos),
+            ))
+        }
+    }
+
+    /// Closing the media viewer, or a stream that ends, drops the video from the last drawn frame. The layer that has
+    /// just closed and a view that did not change are still read from that frame.
+    #[gpui::test]
+    fn a_dropped_video_leaves_the_last_frame_readable(cx: &mut gpui::TestAppContext) {
+        let surfaces: Vec<u64> = (0..4).map(|_| gpui::Nv12Frame::new_surface()).collect();
+        let frames = surfaces.iter().map(|&id| super::probe_tests::dummy_nv12(id, 1)).collect();
+        let (viewer, cx) = cx.add_window_view(|_, cx| Viewer(cx.new(|_| Videos(frames))));
+        cx.run_until_parked();
+        let layer = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| {
+                let (key, _) = window.closed_layers().pop().expect("the layer was drawn");
+                window.snapshot_layer(key).unwrap().describe()
+            })
+        };
+        let drawn = layer(cx);
+        assert_eq!(drawn.matches("surface(").count(), 4, "{drawn}");
+
+        cx.update(|window, _| window.drop_nv12_surface(surfaces[2]));
+        assert_eq!(layer(cx), drawn);
+        cx.update(|window, _| {
+            for &surface in &surfaces {
+                window.drop_nv12_surface(surface);
+            }
+        });
+        assert_eq!(layer(cx), drawn);
+
+        // The videos' own view did not change: its part is taken over from the last frame.
+        viewer.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(layer(cx), drawn);
+    }
+}
+
 #[cfg(test)]
 mod probe_tests {
     use super::*;
@@ -3886,7 +3962,7 @@ mod probe_tests {
         assert!(!probe_due(&mut probed, &stream, start + PROBE_EVERY));
     }
 
-    fn dummy_nv12(surface: u64, generation: u64) -> Arc<gpui::Nv12Frame> {
+    pub(super) fn dummy_nv12(surface: u64, generation: u64) -> Arc<gpui::Nv12Frame> {
         Arc::new(gpui::Nv12Frame {
             surface,
             generation,

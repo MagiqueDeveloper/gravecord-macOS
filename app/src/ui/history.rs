@@ -17,6 +17,8 @@ pub(crate) struct Route {
     /// The Nitro page on Home (`/store`).
     pub nitro: bool,
     pub guild_guide: bool,
+    /// A server's Server Hub (`/channels/<guild>/guild-space`).
+    pub guild_space: bool,
     pub channel_browser: bool,
     /// The Discover page and the part of it shown.
     pub discover: Option<super::discover::Place>,
@@ -59,7 +61,7 @@ impl History {
 
 impl Route {
     /// The web app's address of the route (module 375389's `Routes`): `/channels/<guild or @me or
-    /// @favorites>/<channel>`, a guild's `@home` and `channel-browser`, and the Home pages' own paths.
+    /// @favorites>/<channel>`, a guild's `@home`, `guild-space` and `channel-browser`, and the Home pages' own paths.
     pub(crate) fn path(&self) -> String {
         use super::discover::Place;
         if let Some(place) = self.discover {
@@ -94,6 +96,7 @@ impl Route {
         };
         match (self.guild, self.channel) {
             (Some(_), _) if self.guild_guide => format!("/channels/{guild}/@home"),
+            (Some(_), _) if self.guild_space => format!("/channels/{guild}/guild-space"),
             (Some(_), _) if self.channel_browser => format!("/channels/{guild}/channel-browser"),
             (_, Some(channel)) => format!("/channels/{guild}/{channel}"),
             (_, None) => format!("/channels/{guild}"),
@@ -119,6 +122,7 @@ impl Root {
             favorites: self.in_favorites(),
             nitro: self.nitro_open,
             guild_guide: self.guild_guide_open,
+            guild_space: self.guild_space_open,
             channel_browser: self.channel_browser_open,
             discover: self.discover_place(),
             quests: self.quests_active(),
@@ -144,6 +148,10 @@ impl Root {
                 self.favorites_view = route.favorites && self.favorites_guild_enabled();
                 self.guild_guide_open = route.guild_guide && self.has_guild_guide();
                 self.channel_browser_open = route.channel_browser && self.has_channel_browser();
+                self.guild_space_open = route.guild_space && self.stores.has_guild_space(guild);
+                if self.guild_space_open {
+                    self.channel = None;
+                }
             }
             Some(_) => {}
             None if route.discover.is_some() => {
@@ -322,6 +330,12 @@ mod tests {
             ..Route::default()
         };
         assert_eq!(channel.path(), "/channels/1/2");
+        let hub = Route {
+            guild: Some(1),
+            guild_space: true,
+            ..Route::default()
+        };
+        assert_eq!(hub.path(), "/channels/1/guild-space");
         let shop = Route {
             shop: true,
             ..Route::default()
@@ -344,6 +358,7 @@ mod tests {
             favorites: false,
             nitro: false,
             guild_guide: false,
+            guild_space: false,
             channel_browser: false,
             discover: None,
             quests: false,

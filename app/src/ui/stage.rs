@@ -1216,7 +1216,7 @@ impl Root {
                         .right(px(14.))
                         .size(px(24.))
                         .rounded_full()
-                        .bg(color("--background-base-lowest"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2154,7 +2154,6 @@ impl Root {
         let field = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_reports_all_edits(true);
             // `ZwWruY`.
             editor.set_placeholder("The debate is over: diet is better than regular".to_owned());
             editor.set_text(&topic);
@@ -2708,7 +2707,7 @@ impl Root {
                         .flex_none()
                         .size(px(40.))
                         .rounded_full()
-                        .bg(color("--background-base-lowest"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                         .flex()
                         .items_center()
                         .justify_center()

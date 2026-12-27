@@ -1,6 +1,8 @@
 //! Code block highlighting with syntect, mapped onto the official `--text-code-*` tokens.
 //! Token-level parity with the bundle's highlighter is a known gap.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use syntect::parsing::{ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxSet};
 
@@ -57,6 +59,48 @@ fn classify(stack: &[Scope]) -> Token {
         return token;
     }
     Token::Plain
+}
+
+/// The lines of a highlighted code block, as [`highlight`] gives them.
+pub type Lines = Rc<Vec<Vec<(usize, Token)>>>;
+
+/// How many code blocks [`highlight_kept`] remembers: more than a window shows at once.
+const KEPT: usize = 32;
+
+struct Known {
+    language: Option<String>,
+    code: String,
+    lines: Lines,
+}
+
+thread_local! {
+    /// The code blocks drawn last, the latest at the end.
+    static HIGHLIGHTED: RefCell<Vec<Known>> = const { RefCell::new(Vec::new()) };
+}
+
+/// [`highlight`] for a code block that is drawn again with every frame: the last ones are worked out once.
+pub fn highlight_kept(language: Option<&str>, code: &str) -> Lines {
+    HIGHLIGHTED.with_borrow_mut(|known| {
+        let found = known
+            .iter()
+            .position(|old| old.code == code && old.language.as_deref() == language);
+        let block = match found {
+            Some(index) => known.remove(index),
+            None => {
+                if known.len() == KEPT {
+                    known.remove(0);
+                }
+                Known {
+                    language: language.map(str::to_owned),
+                    code: code.to_owned(),
+                    lines: Rc::new(highlight(language, code)),
+                }
+            }
+        };
+        let lines = block.lines.clone();
+        known.push(block);
+        lines
+    })
 }
 
 /// One line of source as `(byte length, token)` pairs. Unknown languages come back plain.
@@ -149,6 +193,24 @@ mod tests {
                 .any(|(text, token)| text.contains("hello") && *token == Token::String),
             "{second:?}"
         );
+    }
+
+    #[test]
+    fn a_block_drawn_again_is_not_worked_out_again() {
+        let first = highlight_kept(Some("rust"), "let x = 1;");
+        assert_eq!(*first, highlight(Some("rust"), "let x = 1;"));
+        assert!(Rc::ptr_eq(&first, &highlight_kept(Some("rust"), "let x = 1;")));
+        assert!(!Rc::ptr_eq(&first, &highlight_kept(None, "let x = 1;")));
+        // A block that stays in sight stays known while others come and go.
+        for n in 0..KEPT * 2 {
+            highlight_kept(None, &format!("{n}"));
+            assert!(Rc::ptr_eq(&first, &highlight_kept(Some("rust"), "let x = 1;")));
+        }
+        for n in 0..KEPT {
+            highlight_kept(None, &format!("{n}"));
+        }
+        assert!(!Rc::ptr_eq(&first, &highlight_kept(Some("rust"), "let x = 1;")));
+        HIGHLIGHTED.with_borrow(|known| assert_eq!(known.len(), KEPT));
     }
 
     #[test]

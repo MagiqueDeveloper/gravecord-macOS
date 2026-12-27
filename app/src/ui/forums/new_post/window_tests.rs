@@ -235,6 +235,30 @@ fn a_member_who_may_not_attach_files_has_no_tile_and_no_paste_or_drop() {
 }
 
 #[test]
+fn enter_in_the_title_posts_or_says_what_is_missing() {
+    on_forum(15, MEMBER, 0, |root, queue, cx| {
+        let enter = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        };
+        open_form(root, cx);
+        assert!(cx.debug_bounds("forum-post-no-title").is_none());
+        enter(cx);
+        assert!(creates(queue).is_empty());
+        assert!(cx.debug_bounds("forum-post-no-title").is_some());
+        assert!(cx.debug_bounds("forum-post-no-message").is_some());
+        // Each line goes with what it asked for.
+        write(root, "A title", "", cx);
+        assert!(cx.debug_bounds("forum-post-no-title").is_none());
+        assert!(cx.debug_bounds("forum-post-no-message").is_some());
+        write(root, "A title", "A message", cx);
+        assert!(cx.debug_bounds("forum-post-no-message").is_none());
+        enter(cx);
+        assert_eq!(creates(queue).len(), 1);
+    });
+}
+
+#[test]
 fn a_post_with_a_picture_and_no_text_goes_out_with_its_file_and_survives_a_failure() {
     on_forum(15, MEMBER, 0, |root, queue, cx| {
         let cat = picture("post-cat.png");

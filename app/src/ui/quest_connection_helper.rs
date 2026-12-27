@@ -244,7 +244,7 @@ impl Root {
                                             .rounded(px(8.))
                                             .border_1()
                                             .border_color(color("--border-subtle"))
-                                            .bg(color("--background-base-lower"))
+                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                             .px(px(12.))
                                             .py(px(10.))
                                             .flex()
@@ -276,7 +276,7 @@ impl Root {
                                             } else {
                                                 color("--border-subtle")
                                             })
-                                            .bg(color("--background-base-lower"))
+                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                             .overflow_hidden()
                                             .flex()
                                             .flex_col()

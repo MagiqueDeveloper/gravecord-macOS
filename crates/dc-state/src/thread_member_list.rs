@@ -6,6 +6,9 @@
 //! each member's `presence`, and the top-level `presences` through `PRESENCE_UPDATES`, are stored for the server) and
 //! `ThreadMemberListStore` (module 219065: the thread's member list is rebuilt from the `user_id`s, only for a thread
 //! whose parent channel is known). A thread that is deleted or archived loses its list.
+//!
+//! `THREAD_MEMBERS_UPDATE` names the people who joined a thread in `added_members`, each with the same `member` and
+//! `presence`: the same three stores keep them.
 
 use crate::{Id, Stores, id};
 use serde_json::{Value, json};
@@ -29,6 +32,11 @@ impl Stores {
     pub(crate) fn thread_member_list_dispatch(&mut self, name: &str, data: &Value) {
         match name {
             "THREAD_MEMBER_LIST_UPDATE" => self.thread_member_list_update(data),
+            "THREAD_MEMBERS_UPDATE" => {
+                if let Some(guild) = id(&data["guild_id"]) {
+                    self.store_thread_members(guild, &data["added_members"], &Value::Null);
+                }
+            }
             "THREAD_DELETE" => {
                 if let Some(thread) = id(&data["id"])
                     && self.thread_member_lists.lists.remove(&thread).is_some()
@@ -52,14 +60,26 @@ impl Stores {
         let (Some(guild), Some(thread)) = (id(&data["guild_id"]), id(&data["thread_id"])) else {
             return;
         };
-        let members = data["members"].as_array().cloned().unwrap_or_default();
+        self.store_thread_members(guild, &data["members"], &data["presences"]);
+        let parent_known = self.guild(guild).is_some_and(|known| {
+            known
+                .threads
+                .iter()
+                .any(|thread_known| thread_known.id == thread)
+        });
+        if parent_known {
+            let members = data["members"].as_array().into_iter().flatten();
+            let listed = members.filter_map(|entry| id(&entry["user_id"])).collect();
+            self.thread_member_lists.lists.insert(thread, listed);
+            self.thread_member_lists.version += 1;
+        }
+    }
+
+    /// Keeps the server member, the user and the presence each thread member of `members` carries, and `presences`.
+    fn store_thread_members(&mut self, guild: Id, members: &Value, others: &Value) {
         let mut objects = Vec::new();
         let mut presences = Vec::new();
-        let mut listed = Vec::new();
-        for entry in &members {
-            if let Some(user) = id(&entry["user_id"]) {
-                listed.push(user);
-            }
+        for entry in members.as_array().into_iter().flatten() {
             if entry["member"].is_object() {
                 objects.push(entry["member"].clone());
             }
@@ -73,7 +93,7 @@ impl Stores {
                 presences.push(presence);
             }
         }
-        for presence in data["presences"].as_array().into_iter().flatten() {
+        for presence in others.as_array().into_iter().flatten() {
             presences.push(presence.clone());
         }
         // The member objects, their users and the presences travel the way a members chunk does.
@@ -82,16 +102,6 @@ impl Stores {
                 "GUILD_MEMBERS_CHUNK",
                 &json!({"guild_id": guild.to_string(), "members": objects, "presences": presences}),
             );
-        }
-        let parent_known = self.guild(guild).is_some_and(|known| {
-            known
-                .threads
-                .iter()
-                .any(|thread_known| thread_known.id == thread)
-        });
-        if parent_known {
-            self.thread_member_lists.lists.insert(thread, listed);
-            self.thread_member_lists.version += 1;
         }
     }
 }
@@ -142,6 +152,28 @@ mod tests {
         assert!(ann.is_some_and(|member| member.nick.as_deref() == Some("A")));
         assert_eq!(stores.presence.get(11, Some(5)).unwrap().status, "online");
         assert_eq!(stores.presence.get(12, Some(5)).unwrap().status, "idle");
+    }
+
+    #[test]
+    fn someone_who_joins_a_thread_is_a_known_member_with_their_roles() {
+        let mut stores = Stores::default();
+        with_thread(&mut stores);
+        stores.dispatch(
+            "THREAD_MEMBERS_UPDATE",
+            &json!({"id": "70", "guild_id": "5", "member_count": 2, "added_members": [
+                {"user_id": "11", "id": "70", "flags": 0,
+                 "member": {"user": {"id": "11", "username": "ann"}, "roles": ["9"], "nick": "A"},
+                 "presence": {"status": "idle", "activities": [], "client_status": {"web": "idle"}}},
+                {"user_id": "12", "id": "70", "flags": 0, "member": null, "presence": null},
+            ]}),
+        );
+        let ann = stores.members.get(5, 11).expect("the member who joined");
+        assert_eq!((ann.nick.as_deref(), &ann.roles[..]), (Some("A"), &[9][..]));
+        assert_eq!(stores.users[&11].username, "ann");
+        assert_eq!(stores.presence.get(11, Some(5)).unwrap().status, "idle");
+        assert!(stores.members.get(5, 12).is_none());
+        // Joining builds no member list.
+        assert!(stores.thread_member_lists.members_of(70).is_none());
     }
 
     #[test]

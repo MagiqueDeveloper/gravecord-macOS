@@ -3,7 +3,8 @@
 //! Serein (`vendor/serein/crates/platform/src/processes.rs`) runs `tasklist` and keeps only image names; this
 //! reads the same table through Toolhelp and asks each process for its full image path (`QueryFullProcessImageNameW`
 //! with limited-information access), so `obs/obs.exe` style entries and the registered games page's path hover can
-//! work. Processes that refuse the query keep their image name. Yapfast has no process scanner.
+//! work. The scan that comes back every few seconds reads the table with `NtQuerySystemInformation`, which also says
+//! when each process started, and asks only the processes it does not know yet ([`ProcessList`]). Processes that refuse the query keep their image name. Yapfast has no process scanner.
 
 use std::collections::{HashMap, HashSet};
 
@@ -89,7 +90,7 @@ pub fn is_system_helper_class(class: &str) -> bool {
     )
 }
 
-/// Whether `candidate` counts as a real top-level application window in `visible_window_pids`.
+/// Whether `candidate` counts as a real top-level application window in `windowed_programs`.
 /// Keeps minimized (`IsIconic`) and DWM-cloaked titled windows so Alt-Tabbed exclusive-fullscreen games
 /// do not vanish from running game detection.
 pub fn is_windowed_process_candidate(candidate: &WindowCandidate) -> bool {
@@ -155,15 +156,86 @@ pub fn running_processes() -> std::io::Result<Vec<Process>> {
     native::running_processes()
 }
 
-/// Process ids that own a visible, titled, unowned top-level window: what the registered games page offers for
-/// "Add it!" (the official candidate games are processes with a window).
-pub fn visible_window_pids() -> HashSet<u32> {
-    native::visible_window_pids()
+/// The process list of a scan that comes back every few seconds. Opening every process and asking for its path is most
+/// of what a list costs, and a process keeps its answers: they are kept with it. A process asked in its first ten
+/// seconds is asked again by the next scan, and every other one is asked again each sixth scan.
+#[derive(Default)]
+pub struct ProcessList {
+    list: Vec<Process>,
+    /// When each process of `list` started, and whether it was older than [`SETTLED`] when it was asked.
+    #[cfg(windows)]
+    known: Vec<(u64, bool)>,
+    #[cfg(windows)]
+    round: u32,
+}
+
+/// Ten seconds in the units of `native::Row::created`.
+#[cfg(windows)]
+const SETTLED: u64 = 10 * 10_000_000;
+#[cfg(windows)]
+const ROUNDS: u32 = 6;
+
+impl ProcessList {
+    /// The processes running now, in the order [`running_processes`] gives them.
+    pub fn refresh(&mut self) -> std::io::Result<&[Process]> {
+        #[cfg(windows)]
+        if let Some(rows) = native::table() {
+            self.take(rows, native::table_now());
+            return Ok(&self.list);
+        }
+        #[cfg(windows)]
+        self.known.clear();
+        self.list = running_processes()?;
+        Ok(&self.list)
+    }
+
+    #[cfg(windows)]
+    fn take(&mut self, rows: Vec<native::Row>, now: u64) {
+        self.round = (self.round + 1) % ROUNDS;
+        let mut before: HashMap<u32, (Process, u64)> = std::mem::take(&mut self.list)
+            .into_iter()
+            .zip(self.known.drain(..))
+            .filter(|(_, (_, settled))| *settled)
+            .map(|(process, (created, _))| (process.pid, (process, created)))
+            .collect();
+        let mut drives = native::Drives::default();
+        for row in rows
+            .into_iter()
+            .filter(|row| row.pid != 0 && !row.name.is_empty())
+            .take(MAX_PROCESSES)
+        {
+            // Process ids are multiples of four.
+            let due = row.pid / 4 % ROUNDS == self.round;
+            let kept = before.remove(&row.pid).filter(|(process, created)| {
+                !due && *created == row.created && process.name == row.name
+            });
+            let (process, settled) = match kept {
+                Some((process, _)) => (process, true),
+                None => (
+                    native::read(row.pid, row.parent_pid, row.name, &mut drives),
+                    now.saturating_sub(row.created) > SETTLED,
+                ),
+            };
+            self.list.push(process);
+            self.known.push((row.created, settled));
+        }
+    }
+}
+
+/// The process ids that own a visible, titled, unowned top-level window (what the registered games page offers for
+/// "Add it!": the official candidate games are processes with a window), and the first such window's title of each.
+pub fn windowed_programs() -> (HashSet<u32>, HashMap<u32, String>) {
+    native::windowed_programs()
 }
 
 /// The process that owns the foreground window, when there is one: the game being played.
 pub fn foreground_pid() -> Option<u32> {
     native::foreground_pid()
+}
+
+/// Whether the foreground window covers its whole screen and has no title bar: a game in fullscreen or borderless.
+pub fn foreground_fills_screen() -> bool {
+    native::foreground_fills_screen()
 }
 
 /// The window a process draws its picture in: its largest visible, titled, unowned top-level window (`windowHandle` of
@@ -195,11 +267,6 @@ pub fn is_current_process_elevated() -> bool {
 /// Steam App IDs currently running on Windows according to Valve's registry state.
 pub fn steam_running_app_ids() -> Vec<u32> {
     native::steam_running_app_ids()
-}
-
-/// Non-empty visible top-level window titles keyed by owning PID.
-pub fn window_titles_by_pid() -> HashMap<u32, String> {
-    native::window_titles_by_pid()
 }
 
 #[cfg(windows)]
@@ -270,36 +337,169 @@ mod native {
             if handle.is_null() {
                 return GetLastError() == ERROR_ACCESS_DENIED && !is_current_process_elevated();
             }
-            let result = match query_token_elevated(handle) {
-                Some(elevated) => elevated,
-                None => GetLastError() == ERROR_ACCESS_DENIED && !is_current_process_elevated(),
-            };
+            let result = opened_elevated(handle);
             CloseHandle(handle);
             result
         }
     }
 
-    fn nt_device_to_drive_path(nt_path: &str) -> String {
-        use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-        for letter in b'A'..=b'Z' {
-            let drive = [u16::from(letter), u16::from(b':'), 0];
-            let mut target = [0u16; 260];
-            // SAFETY: null-terminated 3-char drive device string and writable 260-u16 buffer.
-            let len = unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
-            if len > 0 {
-                let prefix = wide(&target[..len as usize]);
-                if !prefix.is_empty()
-                    && let Some(rest) = nt_path.strip_prefix(&prefix)
-                {
-                    return format!("{}:{rest}", letter as char);
-                }
-            }
-        }
-        nt_path.to_owned()
+    /// Whether the process behind an open handle is elevated; one that refuses to say counts as elevated.
+    fn opened_elevated(handle: HANDLE) -> bool {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+        query_token_elevated(handle).unwrap_or_else(|| {
+            // SAFETY: reads the calling thread's last error.
+            unsafe { GetLastError() == ERROR_ACCESS_DENIED && !is_current_process_elevated() }
+        })
     }
 
-    fn nt_process_image_path(pid: u32) -> Option<String> {
+    /// The drive letters and the device each stands for, asked for once for a whole process list.
+    #[derive(Default)]
+    pub struct Drives(Option<Vec<(char, String)>>);
+
+    impl Drives {
+        fn path(&mut self, nt_path: &str) -> String {
+            let drives = self.0.get_or_insert_with(|| {
+                use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+                (b'A'..=b'Z')
+                    .filter_map(|letter| {
+                        let drive = [u16::from(letter), u16::from(b':'), 0];
+                        let mut target = [0u16; 260];
+                        // SAFETY: null-terminated 3-char drive device string and writable 260-u16 buffer.
+                        let len = unsafe {
+                            QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32)
+                        };
+                        let device = wide(&target[..(len as usize).min(target.len())]);
+                        (!device.is_empty()).then_some((letter as char, device))
+                    })
+                    .collect()
+            });
+            drives
+                .iter()
+                .find_map(|(letter, device)| {
+                    let rest = nt_path.strip_prefix(device.as_str())?;
+                    // `HarddiskVolume1` is also how `HarddiskVolume12` begins.
+                    rest.starts_with('\\').then(|| format!("{letter}:{rest}"))
+                })
+                .unwrap_or_else(|| nt_path.to_owned())
+        }
+    }
+
+    type NtQuerySystemInformationFn =
+        unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+
+    fn system_query() -> Option<NtQuerySystemInformationFn> {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        static FN: std::sync::OnceLock<Option<NtQuerySystemInformationFn>> =
+            std::sync::OnceLock::new();
+        *FN.get_or_init(|| {
+            // SAFETY: querying ntdll export address by null-terminated ANSI name.
+            unsafe {
+                let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+                let module = GetModuleHandleW(name.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, c"NtQuerySystemInformation".as_ptr().cast());
+                proc.map(|p| std::mem::transmute::<_, NtQuerySystemInformationFn>(p))
+            }
+        })
+    }
+
+    /// One line of the system's process table.
+    pub struct Row {
+        pub pid: u32,
+        pub parent_pid: u32,
+        /// When it started, in 100 ns since 1601: with the pid, what tells it from every other process.
+        pub created: u64,
+        pub name: String,
+    }
+
+    /// The whole process table in one call, without opening a process.
+    pub fn table() -> Option<Vec<Row>> {
+        const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+        // `rows` reads the entries of a 64-bit system.
+        let query = system_query().filter(|_| cfg!(target_pointer_width = "64"))?;
+        let mut storage = vec![0_u64; 128 << 10];
+        for _ in 0..4 {
+            let size = std::mem::size_of_val(storage.as_slice());
+            let mut needed = 0;
+            // SAFETY: the buffer is writable, 8-byte aligned and `size` bytes long.
+            let status = unsafe {
+                query(
+                    SYSTEM_PROCESS_INFORMATION,
+                    storage.as_mut_ptr().cast(),
+                    u32::try_from(size).ok()?,
+                    &mut needed,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                // Room for the threads that start until the next try.
+                storage = vec![0; (size.max(needed as usize) + (256 << 10)) / 8];
+                continue;
+            }
+            return (status >= 0).then(|| rows(&storage)).flatten();
+        }
+        None
+    }
+
+    /// The entries of a `SYSTEM_PROCESS_INFORMATION` chain; `None` when it does not hold together.
+    pub fn rows(storage: &[u64]) -> Option<Vec<Row>> {
+        let word = |at: usize| storage.get(at / 8).copied().filter(|_| at.is_multiple_of(8));
+        let end = std::mem::size_of_val(storage);
+        let start = storage.as_ptr() as usize;
+        let mut found = Vec::new();
+        let mut at = 0_usize;
+        loop {
+            // `NextEntryOffset`, `CreateTime`, `ImageName` (length, buffer), `UniqueProcessId`, `InheritedFrom...`.
+            let next = word(at)? as u32 as usize;
+            let created = word(at + 32)?;
+            let length = usize::from(word(at + 56)? as u16) / 2;
+            let buffer = word(at + 64)? as usize;
+            let pid = word(at + 80)? as u32;
+            let parent_pid = word(at + 88)? as u32;
+            if length > 0 {
+                let from = buffer.checked_sub(start).filter(|from| from.is_multiple_of(2))? / 2;
+                let units: Vec<u16> = (from..from + length)
+                    .map(|unit| Some((storage.get(unit / 4)? >> (unit % 4 * 16)) as u16))
+                    .collect::<Option<_>>()?;
+                found.push(Row {
+                    pid,
+                    parent_pid,
+                    created,
+                    name: wide(&units),
+                });
+            }
+            if next == 0 {
+                return Some(found);
+            }
+            at = at.checked_add(next).filter(|at| *at < end)?;
+        }
+    }
+
+    /// The time on the clock `Row::created` is read from.
+    pub fn table_now() -> u64 {
+        const TO_1601: u64 = 11_644_473_600 * 10_000_000;
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        TO_1601 + (since.as_nanos() / 100) as u64
+    }
+
+    /// Asks a process for everything the table does not say.
+    pub fn read(pid: u32, parent_pid: u32, name: String, drives: &mut Drives) -> Process {
+        let (path, cmdline, elevated) = inspect(pid, drives);
+        Process {
+            pid,
+            parent_pid,
+            path: path.unwrap_or_else(|| name.clone()),
+            name,
+            cmdline,
+            elevated,
+        }
+    }
+
+    fn nt_process_image_path(pid: u32, drives: &mut Drives) -> Option<String> {
         #[repr(C)]
         struct UnicodeString {
             length: u16,
@@ -311,26 +511,7 @@ mod native {
             process_id: usize,
             image_name: UnicodeString,
         }
-        type NtQuerySystemInformationFn = unsafe extern "system" fn(
-            u32,
-            *mut core::ffi::c_void,
-            u32,
-            *mut u32,
-        ) -> i32;
-        static FN: std::sync::OnceLock<Option<NtQuerySystemInformationFn>> =
-            std::sync::OnceLock::new();
-        let query = (*FN.get_or_init(|| {
-            // SAFETY: querying ntdll export address by null-terminated ANSI name.
-            unsafe {
-                let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-                let module = GetModuleHandleW(name.as_ptr());
-                if module.is_null() {
-                    return None;
-                }
-                let proc = GetProcAddress(module, c"NtQuerySystemInformation".as_ptr().cast());
-                proc.map(|p| std::mem::transmute::<_, NtQuerySystemInformationFn>(p))
-            }
-        }))?;
+        let query = system_query()?;
         let mut buffer = [0u16; 1024];
         let mut info = SystemProcessIdInformation {
             process_id: pid as usize,
@@ -355,7 +536,7 @@ mod native {
         }
         let units = (usize::from(info.image_name.length) / 2).min(buffer.len());
         let raw = String::from_utf16_lossy(&buffer[..units]);
-        Some(nt_device_to_drive_path(&raw))
+        Some(drives.path(&raw))
     }
 
     fn process_command_line(handle: HANDLE) -> Option<String> {
@@ -425,23 +606,28 @@ mod native {
         Some(String::from_utf16_lossy(slice))
     }
 
-    fn image_path_and_cmdline(pid: u32) -> (Option<String>, Option<String>) {
+    /// The image path, the command line and whether the process is elevated, all from one handle.
+    fn inspect(pid: u32, drives: &mut Drives) -> (Option<String>, Option<String>, bool) {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
         // SAFETY: the handle is checked, used for queries and closed immediately.
-        let (direct, cmdline) = unsafe {
+        let (direct, cmdline, elevated) = unsafe {
             let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                (None, None)
+                let refused = GetLastError() == ERROR_ACCESS_DENIED;
+                (None, None, refused && !is_current_process_elevated())
             } else {
                 let mut buffer = [0u16; 1024];
                 let mut length = buffer.len() as u32;
                 let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
                 let path = (ok != 0 && length > 0).then(|| wide(&buffer[..length as usize]));
                 let cmdline = process_command_line(handle);
+                let elevated = opened_elevated(handle);
                 CloseHandle(handle);
-                (path, cmdline)
+                (path, cmdline, elevated)
             }
         };
-        (direct.or_else(|| nt_process_image_path(pid)), cmdline)
+        let path = direct.or_else(|| nt_process_image_path(pid, drives));
+        (path, cmdline, elevated)
     }
 
     pub fn running_processes() -> std::io::Result<Vec<Process>> {
@@ -454,22 +640,13 @@ mod native {
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
             let mut out = Vec::new();
+            let mut drives = Drives::default();
             let mut more = Process32FirstW(snapshot, &mut entry) != 0;
             while more && out.len() < MAX_PROCESSES {
                 let name = wide(&entry.szExeFile);
                 let pid = entry.th32ProcessID;
                 if pid != 0 && !name.is_empty() {
-                    let (path, cmdline) = image_path_and_cmdline(pid);
-                    let path = path.unwrap_or_else(|| name.clone());
-                    let elevated = is_process_elevated(pid);
-                    out.push(Process {
-                        pid,
-                        parent_pid: entry.th32ParentProcessID,
-                        name,
-                        path,
-                        cmdline,
-                        elevated,
-                    });
+                    out.push(read(pid, entry.th32ParentProcessID, name, &mut drives));
                 }
                 more = Process32NextW(snapshot, &mut entry) != 0;
             }
@@ -544,19 +721,6 @@ mod native {
         }
     }
 
-    unsafe extern "system" fn each_window(window: *mut core::ffi::c_void, param: isize) -> i32 {
-        // SAFETY: `param` is the address of the set `visible_window_pids` passes to `EnumWindows` below.
-        unsafe {
-            let pids = &mut *(param as *mut HashSet<u32>);
-            if let Some(candidate) = inspect_window(window)
-                && super::is_windowed_process_candidate(&candidate)
-            {
-                pids.insert(candidate.pid);
-            }
-        }
-        1
-    }
-
     struct Search {
         pid: u32,
         candidates: Vec<super::WindowCandidate>,
@@ -613,13 +777,30 @@ mod native {
         }
     }
 
-    pub fn visible_window_pids() -> HashSet<u32> {
-        let mut pids = HashSet::new();
-        // SAFETY: the callback only touches the set behind the pointer, which outlives the call.
+    pub fn foreground_fills_screen() -> bool {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_CAPTION};
+        // SAFETY: plain queries into zeroed structs of the sizes given.
         unsafe {
-            EnumWindows(Some(each_window), &mut pids as *mut HashSet<u32> as isize);
+            let window = GetForegroundWindow();
+            let mut rect: RECT = std::mem::zeroed();
+            if window.is_null() || GetWindowRect(window, &mut rect) == 0 {
+                return false;
+            }
+            let mut monitor: MONITORINFO = std::mem::zeroed();
+            monitor.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut monitor) == 0 {
+                return false;
+            }
+            let screen = monitor.rcMonitor;
+            GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION
+                && rect.left <= screen.left
+                && rect.top <= screen.top
+                && rect.right >= screen.right
+                && rect.bottom >= screen.bottom
         }
-        pids
     }
 
     /// How long the process has been running, from `GetProcessTimes` (`None` if access is denied).
@@ -707,24 +888,25 @@ mod native {
         ids
     }
 
-    unsafe extern "system" fn each_window_title(
-        window: *mut core::ffi::c_void,
-        param: isize,
-    ) -> i32 {
+    type Windowed = (HashSet<u32>, HashMap<u32, String>);
+
+    unsafe extern "system" fn each_window(window: *mut core::ffi::c_void, param: isize) -> i32 {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
-        // SAFETY: `param` points to `&mut HashMap<u32, String>` passed to `EnumWindows`.
+        // SAFETY: `param` is the address of the pair `windowed_programs` passes to `EnumWindows` below.
         unsafe {
-            let titles = &mut *(param as *mut HashMap<u32, String>);
+            let (pids, titles) = &mut *(param as *mut Windowed);
             if let Some(candidate) = inspect_window(window)
                 && super::is_windowed_process_candidate(&candidate)
-                && candidate.title_non_empty
             {
-                let mut buf = [0u16; 256];
-                let len = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
-                if len > 0 {
-                    let title = wide(&buf[..len as usize]);
-                    if !title.trim().is_empty() {
-                        titles.entry(candidate.pid).or_insert(title);
+                pids.insert(candidate.pid);
+                if candidate.title_non_empty {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 {
+                        let title = wide(&buf[..len as usize]);
+                        if !title.trim().is_empty() {
+                            titles.entry(candidate.pid).or_insert(title);
+                        }
                     }
                 }
             }
@@ -732,13 +914,13 @@ mod native {
         1
     }
 
-    pub fn window_titles_by_pid() -> HashMap<u32, String> {
-        let mut titles = HashMap::new();
-        // SAFETY: callback reads visible windows into `titles` for the duration of `EnumWindows`.
+    pub fn windowed_programs() -> Windowed {
+        let mut found = Windowed::default();
+        // SAFETY: the callback only touches the pair behind the pointer, which outlives the call.
         unsafe {
-            EnumWindows(Some(each_window_title), (&mut titles as *mut HashMap<u32, String>) as isize);
+            EnumWindows(Some(each_window), (&mut found as *mut Windowed) as isize);
         }
-        titles
+        found
     }
 }
 
@@ -748,73 +930,136 @@ mod native {
 #[cfg(target_os = "linux")]
 mod native {
     use super::{MAX_PROCESSES, Process};
+    use crate::linux;
     use std::collections::{HashMap, HashSet};
-    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Every process, at most [`MAX_PROCESSES`].
+    fn pids() -> std::io::Result<Vec<u32>> {
+        Ok(std::fs::read_dir("/proc")?
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .take(MAX_PROCESSES)
+            .collect())
+    }
+
+    /// The last part of a path of either system.
+    fn file_name(path: &str) -> &str {
+        path.rsplit(['/', '\\']).next().unwrap_or(path)
+    }
+
+    fn arguments_of(pid: u32) -> Vec<String> {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|bytes| linux::arguments(&bytes))
+            .unwrap_or_default()
+    }
+
+    fn parent_and_start(pid: u32) -> Option<(u32, u64)> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        linux::parent_and_start(&String::from_utf8_lossy(&stat))
+    }
+
+    /// The path of the program `pid` runs, the one of Windows where Wine runs it. Only its name when the path is not
+    /// told, as for a process of another user.
+    fn program_of(pid: u32, arguments: &[String]) -> Option<String> {
+        let path = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(exe) => exe
+                .to_string_lossy()
+                .trim_end_matches(" (deleted)")
+                .to_owned(),
+            Err(_) => std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()?
+                .trim_end()
+                .to_owned(),
+        };
+        linux::windows_program(file_name(&path), arguments).or((!path.is_empty()).then_some(path))
+    }
 
     pub fn running_processes() -> std::io::Result<Vec<Process>> {
         let mut found = Vec::new();
-        for entry in std::fs::read_dir("/proc")?.flatten() {
-            if found.len() >= MAX_PROCESSES {
-                break;
-            }
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
+        for pid in pids()? {
+            let arguments = arguments_of(pid);
+            let Some(path) = program_of(pid, &arguments) else {
                 continue;
             };
-            let dir = entry.path();
-            let (name, path) = match std::fs::read_link(dir.join("exe")) {
-                Ok(exe) => {
-                    let path = exe
-                        .to_string_lossy()
-                        .trim_end_matches(" (deleted)")
-                        .to_owned();
-                    let name = Path::new(&path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.clone());
-                    (name, path)
-                }
-                Err(_) => {
-                    let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
-                        continue;
-                    };
-                    let name = comm.trim_end().to_owned();
-                    (name.clone(), name)
-                }
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let parent_pid = std::fs::read_to_string(dir.join("status"))
-                .ok()
-                .and_then(|status| {
-                    status
-                        .lines()
-                        .find_map(|line| line.strip_prefix("PPid:"))
-                        .and_then(|value| value.trim().parse::<u32>().ok())
-                })
-                .unwrap_or(0);
             found.push(Process {
                 pid,
-                parent_pid,
-                name,
+                parent_pid: parent_and_start(pid).map_or(0, |(parent, _)| parent),
+                name: file_name(&path).to_owned(),
                 path,
-                cmdline: None,
+                cmdline: (!arguments.is_empty()).then(|| arguments.join(" ")),
                 elevated: false,
             });
         }
         Ok(found)
     }
 
-    pub fn visible_window_pids() -> HashSet<u32> {
-        HashSet::new()
+    /// What is known of a process: when it started, whether it draws, and when one that does not is asked again.
+    struct Seen {
+        start: u64,
+        draws: bool,
+        first: Instant,
+        next: Instant,
+    }
+
+    /// The list of a process's mapped files is long. One that draws is asked once, one that does not after a while
+    /// that grows with the time it has been known, up to two minutes.
+    static SEEN: Mutex<Option<HashMap<u32, Seen>>> = Mutex::new(None);
+
+    /// The programs of this user that draw ([`drawing_pids`]). No program is told the windows of another: the one title
+    /// the lists need is Minecraft's ([`linux::java_title`]).
+    pub fn windowed_programs() -> (HashSet<u32>, HashMap<u32, String>) {
+        (drawing_pids(), java_titles())
+    }
+
+    /// The programs of this user that draw ([`linux::draws`]), without the desktop's own.
+    fn drawing_pids() -> HashSet<u32> {
+        let pids: HashSet<u32> = pids().unwrap_or_default().into_iter().collect();
+        let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seen = seen.get_or_insert_default();
+        seen.retain(|pid, _| pids.contains(pid));
+        let now = Instant::now();
+        for pid in pids {
+            if pid == std::process::id() {
+                continue;
+            }
+            let Some((_, start)) = parent_and_start(pid) else {
+                seen.remove(&pid);
+                continue;
+            };
+            let known = seen.get(&pid).filter(|known| known.start == start);
+            if known.is_some_and(|known| known.draws || now < known.next) {
+                continue;
+            }
+            let first = known.map_or(now, |known| known.first);
+            // The files of another user's process are not told.
+            let draws = std::fs::read(format!("/proc/{pid}/maps"))
+                .is_ok_and(|maps| linux::draws(&String::from_utf8_lossy(&maps)))
+                && program_of(pid, &arguments_of(pid))
+                    .is_some_and(|path| !linux::is_desktop_part(&path));
+            seen.insert(
+                pid,
+                Seen {
+                    start,
+                    draws,
+                    first,
+                    next: now + (now - first).min(Duration::from_secs(120)),
+                },
+            );
+        }
+        seen.iter()
+            .filter(|(_, known)| known.draws)
+            .map(|(pid, _)| *pid)
+            .collect()
     }
 
     pub fn foreground_pid() -> Option<u32> {
         None
+    }
+
+    pub fn foreground_fills_screen() -> bool {
+        false
     }
 
     pub fn main_window(_pid: u32) -> Option<u64> {
@@ -846,8 +1091,16 @@ mod native {
         Vec::new()
     }
 
-    pub fn window_titles_by_pid() -> HashMap<u32, String> {
-        HashMap::new()
+    fn java_titles() -> HashMap<u32, String> {
+        pids()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|name| name.trim_end() == "java")
+            })
+            .filter_map(|pid| Some((pid, linux::java_title("java", &arguments_of(pid))?.to_owned())))
+            .collect()
     }
 }
 
@@ -864,12 +1117,16 @@ mod native {
         Ok(Vec::new())
     }
 
-    pub fn visible_window_pids() -> HashSet<u32> {
-        HashSet::new()
+    pub fn windowed_programs() -> (HashSet<u32>, HashMap<u32, String>) {
+        Default::default()
     }
 
     pub fn foreground_pid() -> Option<u32> {
         None
+    }
+
+    pub fn foreground_fills_screen() -> bool {
+        false
     }
 
     pub fn main_window(_pid: u32) -> Option<u64> {
@@ -895,10 +1152,6 @@ mod native {
     pub fn steam_running_app_ids() -> Vec<u32> {
         Vec::new()
     }
-
-    pub fn window_titles_by_pid() -> HashMap<u32, String> {
-        HashMap::new()
-    }
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -921,6 +1174,124 @@ mod tests {
                 .ends_with(&exe.file_name().unwrap().to_string_lossy().to_lowercase())
         );
         assert!(list.len() <= MAX_PROCESSES);
+    }
+
+    /// The list asks for everything over one handle and gives what a handle for each question gives.
+    #[cfg(windows)]
+    #[test]
+    fn the_list_knows_who_is_elevated() {
+        let list = running_processes().unwrap();
+        let different = list
+            .iter()
+            .filter(|process| process.elevated != is_process_elevated(process.pid))
+            .count();
+        // A process may end between the two.
+        assert!(different <= list.len() / 20, "{different} of {}", list.len());
+    }
+
+    /// A list that keeps what it knows says what a list asked anew says, scan after scan.
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_list_is_the_list_asked_anew() {
+        let mut kept = ProcessList::default();
+        let mut best = usize::MAX;
+        for _ in 0..8 {
+            let kept = kept.refresh().unwrap().to_vec();
+            let anew = running_processes().unwrap();
+            let me = |list: &[Process]| {
+                let me = std::process::id();
+                list.iter().find(|process| process.pid == me).cloned()
+            };
+            assert_eq!(me(&kept), me(&anew));
+            // Processes start and end between the two: the quietest round is the one that counts.
+            let missing = |from: &[Process], of: &[Process]| {
+                from.iter().filter(|process| !of.contains(process)).count()
+            };
+            best = best.min(missing(&kept, &anew) + missing(&anew, &kept));
+            let order: Vec<u32> = anew.iter().map(|process| process.pid).collect();
+            let common: Vec<u32> = kept
+                .iter()
+                .map(|process| process.pid)
+                .filter(|pid| order.contains(pid))
+                .collect();
+            let mut at = 0;
+            for pid in &common {
+                at += order[at..].iter().position(|known| known == pid).expect("the same order");
+            }
+        }
+        assert!(best <= 2, "{best}");
+    }
+
+    /// Another process under a pid that was seen before is asked for itself, and so is a young one.
+    #[cfg(windows)]
+    #[test]
+    fn a_pid_that_comes_back_is_another_process() {
+        let me = std::process::id();
+        let row = |created: u64, name: &str| native::Row {
+            pid: me,
+            parent_pid: 1,
+            created,
+            name: name.to_owned(),
+        };
+        let mut list = ProcessList::default();
+        let now = 100 * SETTLED;
+        list.take(vec![row(5, "a.exe")], now);
+        assert_eq!(list.known, [(5, true)]);
+        list.list[0].path = "kept".to_owned();
+        let due = me / 4 % ROUNDS;
+        for _ in 0..ROUNDS {
+            list.take(vec![row(5, "a.exe")], now);
+            assert_eq!(list.list[0].path == "kept", list.round != due);
+            list.list[0].path = "kept".to_owned();
+        }
+        list.take(vec![row(6, "a.exe")], now);
+        assert_ne!(list.list[0].path, "kept");
+        list.list[0].path = "kept".to_owned();
+        list.take(vec![row(6, "b.exe")], now);
+        assert_ne!(list.list[0].path, "kept");
+        assert_eq!(list.list[0].name, "b.exe");
+        list.take(vec![row(now - 5, "b.exe")], now);
+        assert_eq!(list.known, [(now - 5, false)]);
+        list.take(Vec::new(), now);
+        assert!(list.list.is_empty() && list.known.is_empty());
+    }
+
+    /// A table that points outside itself, or ends early, is no table.
+    #[cfg(windows)]
+    #[test]
+    fn a_damaged_process_table_is_refused() {
+        let mut storage = vec![0_u64; 64];
+        let start = storage.as_ptr() as u64;
+        storage[0] = 128;
+        storage[4] = 77;
+        storage[7] = 10;
+        storage[8] = start + 96;
+        storage[10] = 4;
+        storage[12] = u64::from_le_bytes([b'a', 0, b'.', 0, b'e', 0, b'x', 0]);
+        storage[13] = u64::from(b'e');
+        let read = |storage: &[u64]| {
+            native::rows(storage).map(|rows| {
+                rows.into_iter()
+                    .map(|row| (row.pid, row.created, row.name))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(read(&storage), Some(vec![(4, 77, "a.exe".to_owned())]));
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&storage[..11]), None);
+        for (at, bad) in [(0, 1 << 30), (0, 505), (8, start - 2), (8, start + 97), (8, start + 508)] {
+            let good = std::mem::replace(&mut storage[at], bad);
+            assert_eq!(read(&storage), None, "{at} {bad}");
+            storage[at] = good;
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_titled_program_has_a_window() {
+        let (pids, titles) = windowed_programs();
+        assert!(titles.keys().all(|pid| pids.contains(pid)));
+        assert!(titles.values().all(|title| !title.trim().is_empty()));
     }
 
     #[test]

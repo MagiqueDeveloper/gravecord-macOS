@@ -295,21 +295,68 @@ pub(super) fn invite_error(report: &Value) -> Option<InviteError> {
     ))
 }
 
+/// The channel a server invite leads to (module 137811): the open one, or the one an open thread or forum post is in.
+/// Where no invite can be made there, the server's first channel that allows it (`getDefaultChannel`, a voice channel
+/// last). With no such channel the open one stays, for the server's custom link.
+fn invite_channel(
+    guild: &dc_state::Guild,
+    open: Option<Id>,
+    can: impl Fn(&dc_state::Channel, u64) -> bool,
+) -> Option<Id> {
+    use dc_state::permissions::{CREATE_INSTANT_INVITE, VIEW_CHANNEL};
+    let open = open.map(|open| {
+        guild
+            .threads
+            .iter()
+            .find(|thread| thread.id == open)
+            .map_or(open, |thread| thread.parent_id)
+    });
+    let open = guild
+        .channels
+        .iter()
+        .find(|channel| Some(channel.id) == open)
+        .filter(|channel| can(channel, VIEW_CHANNEL));
+    if let Some(open) = open.filter(|channel| can(channel, CREATE_INSTANT_INVITE)) {
+        return Some(open.id);
+    }
+    let first = |kind: fn(&dc_state::ChannelKind) -> bool, bit: u64| {
+        super::server_welcome_new::first_channel(
+            guild
+                .channels
+                .iter()
+                .map(|channel| (channel.id, channel.position, kind(&channel.kind) && can(channel, bit))),
+        )
+    };
+    let text = super::server_welcome_new::selectable;
+    let voice = |kind: &dc_state::ChannelKind| {
+        matches!(
+            kind,
+            dc_state::ChannelKind::Voice | dc_state::ChannelKind::Other(13)
+        )
+    };
+    first(text, CREATE_INSTANT_INVITE)
+        .or_else(|| first(voice, CREATE_INSTANT_INVITE))
+        .or(open.map(|channel| channel.id))
+        .or_else(|| first(text, VIEW_CHANNEL))
+}
+
 impl Root {
     pub(super) fn open_invite(&mut self, cx: &mut Context<Self>) {
-        let Some(channel) = self.channel.or_else(|| {
-            self.current_guild()
-                .and_then(|guild| {
-                    guild
-                        .channels
-                        .iter()
-                        .find(|channel| channel.kind == dc_state::ChannelKind::Text)
-                })
-                .map(|channel| channel.id)
-        }) else {
-            return;
-        };
-        self.open_invite_for(channel, InviteTarget::Server, cx);
+        if let Some(guild) = self.guild {
+            self.open_invite_in(guild, self.channel, cx);
+        }
+    }
+
+    /// The invite window of `guild`, for `channel` when an invite can be made there. The view behind it stays.
+    pub(super) fn open_invite_in(&mut self, guild: Id, channel: Option<Id>, cx: &mut Context<Self>) {
+        let channel = self.stores.guild(guild).and_then(|guild| {
+            invite_channel(guild, channel, |channel, bit| {
+                self.my_permission(guild.id, Some(channel), bit)
+            })
+        });
+        if let Some(channel) = channel {
+            self.open_invite_for(channel, InviteTarget::Server, cx);
+        }
     }
 
     /// Opens the instant invite modal for a specific channel & target (module 520006 / 137811).
@@ -695,7 +742,7 @@ impl Root {
                     ..Default::default()
                 };
                 let root = cx.entity().downgrade();
-                let guild = self.guild;
+                let guild = self.invite_guild().map(|guild| guild.id).or(self.guild);
                 line.child(
                     gpui::InteractiveText::new(
                         "invite-error",
@@ -1439,7 +1486,7 @@ impl Root {
         let body = if !has_suggestions {
             // No-suggestions variant of module 137811 (`HFbByJ`/`ueBhA9`, `QKJru/` never-expire checkbox, `Yx4IiC` gear).
             let is_owner = self
-                .current_guild()
+                .invite_guild()
                 .zip(self.stores.current_user.as_ref())
                 .is_some_and(|(g, me)| g.owner_id == Some(me.id));
             let intro = if is_owner {
@@ -1592,7 +1639,7 @@ impl Root {
                         .child(copy_bar)
                         .children({
                             // Module 312556 (`isApplicationBypassToggleEnabled`): Bypass Join Applications switch.
-                            let bypass_enabled = self.current_guild().is_some_and(|g| {
+                            let bypass_enabled = self.invite_guild().is_some_and(|g| {
                                 g.features
                                     .iter()
                                     .any(|f| f == "MEMBER_VERIFICATION_GATE_ENABLED")
@@ -1671,6 +1718,9 @@ impl Root {
                                 .text_color(color("--text-muted"))
                                 .child(dc_intl::t("0M2U95"))
                                 .into_any_element()
+                        } else if !self.invite_can_create() {
+                            // `noInvitesAvailable`: no link, so nothing about when it expires.
+                            div().into_any_element()
                         } else {
                             div()
                                 .mt(px(16.))
@@ -2072,6 +2122,40 @@ mod tests {
         ] {
             assert!(dc_intl::has_key(key), "missing key {key} in 520006/137811");
         }
+    }
+
+    #[test]
+    fn a_server_invite_leads_to_a_channel_that_allows_it() {
+        use dc_state::{Channel, Guild, Thread, permissions};
+        let mut guild = Guild::from_value(&json!({
+            "id": "1",
+            "properties": {"name": "g"},
+            "channels": [
+                {"id": "10", "type": 0, "position": 3},
+                {"id": "11", "type": 0, "position": 1},
+                {"id": "12", "type": 2, "position": 0},
+                {"id": "13", "type": 15, "position": 2},
+            ],
+        }))
+        .unwrap();
+        guild.threads.push(Thread {
+            id: 20,
+            parent_id: 13,
+            ..Default::default()
+        });
+        let all = |_: &Channel, _: u64| true;
+        assert_eq!(invite_channel(&guild, Some(10), all), Some(10));
+        assert_eq!(invite_channel(&guild, Some(20), all), Some(13), "a post's forum");
+        assert_eq!(invite_channel(&guild, Some(99), all), Some(11), "the first text channel");
+        assert_eq!(invite_channel(&guild, None, all), Some(11));
+        let only = |allowed: Id| {
+            move |channel: &Channel, bit: u64| {
+                bit == permissions::VIEW_CHANNEL || channel.id == allowed
+            }
+        };
+        assert_eq!(invite_channel(&guild, Some(20), only(10)), Some(10));
+        assert_eq!(invite_channel(&guild, Some(20), only(12)), Some(12), "voice when no text channel does");
+        assert_eq!(invite_channel(&guild, Some(20), only(0)), Some(13), "none does");
     }
 
     #[test]

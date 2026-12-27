@@ -34,13 +34,17 @@ fn outline(unit: f32) -> Vec<(f32, f32)> {
                 points.push(to);
                 from = to;
             }
-            Segment::Curve(control, to) => {
+            Segment::Curve(first, last, to) => {
                 for step in 1..=CURVE_STEPS {
                     let t = step as f32 / CURVE_STEPS as f32;
-                    let at = |a: f32, b: f32, c: f32| {
-                        a * (1. - t) * (1. - t) + b * 2. * t * (1. - t) + c * t * t
+                    let s = 1. - t;
+                    let at = |a: f32, b: f32, c: f32, d: f32| {
+                        a * s * s * s + b * 3. * s * s * t + c * 3. * s * t * t + d * t * t * t
                     };
-                    points.push((at(from.0, control.0, to.0), at(from.1, control.1, to.1)));
+                    points.push((
+                        at(from.0, first.0, last.0, to.0),
+                        at(from.1, first.1, last.1, to.1),
+                    ));
                 }
                 from = to;
             }

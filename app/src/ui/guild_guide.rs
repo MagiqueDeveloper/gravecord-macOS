@@ -284,12 +284,14 @@ impl Root {
         to.favorites = false;
         to.channel = None;
         to.guild_guide = true;
+        to.guild_space = false;
         to.channel_browser = false;
         self.history.visit(from, to);
         self.favorites_view = false;
         self.channel = None;
         self.member_view = None;
         self.guild_guide_open = true;
+        self.guild_space_open = false;
         self.channel_browser_open = false;
         cx.notify();
     }
@@ -344,7 +346,7 @@ impl Root {
             .id("guide-channel-action-bar")
             .w_full()
             .p(px(12.))
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .rounded_t(px(8.))
             .when(is_forum, |d| d.rounded_b(px(8.)))
             .border_1()
@@ -635,7 +637,7 @@ impl Root {
             .h(px(art_height))
             .rounded(px(16.))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .children(self.images.get(&art_url).cloned().map(|picture| {
                 let source = BannerSource {
                     image: picture,
@@ -660,7 +662,7 @@ impl Root {
             .border(px(4.))
             .border_color(color("--background-base-low"))
             .rounded(px(30.))
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .children(
                 self.images
                     .get(&format!("guide-icon:{id}"))
@@ -773,7 +775,7 @@ impl Root {
                                     .top(px(-20.))
                                     .size(px(48.))
                                     .rounded_full()
-                                    .bg(color("--background-base-low"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                                     .children(
                                         self.images
                                             .get(&avatar_source(author).0)
@@ -828,7 +830,7 @@ impl Root {
                                     .size(px(40.))
                                     .flex_none()
                                     .rounded(px(20.))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -900,7 +902,7 @@ impl Root {
                                 div()
                                     .size(px(40.))
                                     .rounded(px(20.))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1009,7 +1011,7 @@ impl Root {
                                     .size(px(40.))
                                     .flex_none()
                                     .rounded(px(8.))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .flex()
                                     .items_center()
                                     .justify_center()

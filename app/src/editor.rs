@@ -17,6 +17,8 @@ use std::rc::Rc;
 
 #[path = "editor_drag.rs"]
 mod drag;
+#[path = "editor_format.rs"]
+mod format;
 #[path = "editor_rich.rs"]
 mod rich;
 use rich::Line;
@@ -214,7 +216,7 @@ struct Spell {
 pub enum EditorEvent {
     Submit(String),
     Cancel,
-    /// The text changed through typing or the input method.
+    /// The text changed by hand: typing, the input method, pasting, cutting, deleting or undoing.
     Edited,
 }
 
@@ -570,6 +572,19 @@ impl Laid {
         None
     }
 
+    /// The x of `offset` on the row at `y`, one of the two rows that meet at `offset`.
+    fn x_on_row(&self, offset: usize, y: Pixels) -> Pixels {
+        let tops = self.paragraph_tops();
+        let index = tops.iter().rposition(|top| y >= *top).unwrap_or(0);
+        match self.lines.get(index) {
+            Some((Line::Rich(rich), start)) if offset >= *start => {
+                let row = ((y - tops[index]) / self.line_height()).round() as usize;
+                rich.caret_x(row, offset - start)
+            }
+            _ => px(0.),
+        }
+    }
+
     fn index_at(&self, position: Point<Pixels>) -> usize {
         let tops = self.paragraph_tops();
         let index = tops.iter().rposition(|top| position.y >= *top).unwrap_or(0);
@@ -651,8 +666,6 @@ pub struct Editor {
     drag: drag::Drag,
     /// A text area: Enter starts a new line instead of submitting.
     enter_inserts_newline: bool,
-    /// `Edited` also follows deleting, pasting, cutting and undoing, not only typing.
-    reports_all_edits: bool,
     /// A password field: bullets on screen, no copy or cut.
     masked: bool,
     /// A form field: Enter reports `Submit` with no text and leaves the field as it is.
@@ -663,6 +676,8 @@ pub struct Editor {
     spell: Option<Spell>,
     /// Styles the typed markdown while the preview setting is on (the composer).
     markdown: bool,
+    /// The formatting bar over a selection.
+    bar: format::Bar,
     /// Filter and answer boxes a single-line field draws (the search box).
     tokens: Option<TokenSource>,
     /// A one-line field whose text ends at the right edge (`text-align: end`).
@@ -688,17 +703,28 @@ impl EventEmitter<EditorEvent> for Editor {}
 thread_local! {
     /// The focus handles of the text fields that exist now, so the keyboard layer can tell whether typing is going to
     /// a field (the official global handler skips keys while an input has focus).
-    static FIELDS: RefCell<Vec<gpui::WeakFocusHandle>> = RefCell::default();
+    static FIELDS: RefCell<Vec<(gpui::WeakFocusHandle, gpui::WeakEntity<Editor>)>> = RefCell::default();
 }
 
 /// Whether `handle` is the focus handle of a live text field.
 pub fn is_field(handle: &FocusHandle) -> bool {
-    FIELDS.with(|fields| fields.borrow().iter().any(|field| handle == field))
+    FIELDS.with(|fields| fields.borrow().iter().any(|(field, _)| handle == field))
+}
+
+/// Whether the text field with the focus handle `handle` formats its text with `stroke`. Its own listener comes before
+/// the window's shortcuts, as the source's stops the event there (module 84046).
+pub fn formats_with(handle: &FocusHandle, stroke: &gpui::Keystroke, cx: &App) -> bool {
+    let field = FIELDS.with(|fields| {
+        let fields = fields.borrow();
+        let found = fields.iter().find(|(field, _)| handle == field);
+        found.and_then(|(_, editor)| editor.upgrade())
+    });
+    field.is_some_and(|editor| editor.read(cx).formats(stroke).is_some())
 }
 
 impl Drop for Editor {
     fn drop(&mut self) {
-        FIELDS.with(|fields| fields.borrow_mut().retain(|field| self.focus != *field));
+        FIELDS.with(|fields| fields.borrow_mut().retain(|(field, _)| self.focus != *field));
     }
 }
 
@@ -715,7 +741,6 @@ impl Editor {
     pub fn search(style: EditorStyle, cx: &mut Context<Self>) -> Self {
         let mut input = Self::new(style, cx);
         input.set_scrolling_single_line();
-        input.set_reports_all_edits(true);
         input
     }
 
@@ -738,7 +763,8 @@ impl Editor {
 
     pub fn new(style: EditorStyle, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        FIELDS.with(|fields| fields.borrow_mut().push(focus.downgrade()));
+        let field = (focus.downgrade(), cx.weak_entity());
+        FIELDS.with(|fields| fields.borrow_mut().push(field));
         Self {
             focus,
             buffer: TextBuffer::default(),
@@ -749,7 +775,6 @@ impl Editor {
             laid: Rc::default(),
             drag: drag::Drag::default(),
             enter_inserts_newline: false,
-            reports_all_edits: false,
             masked: false,
             keeps_text: false,
             undoable_send: false,
@@ -759,6 +784,7 @@ impl Editor {
             scroll_box: None,
             spell: None,
             markdown: false,
+            bar: format::Bar::default(),
             tokens: None,
             vertical: None,
             tab_stop: false,
@@ -1121,10 +1147,6 @@ impl Editor {
         self.enter_inserts_newline = on;
     }
 
-    pub fn set_reports_all_edits(&mut self, on: bool) {
-        self.reports_all_edits = on;
-    }
-
     pub fn set_max_utf16(&mut self, limit: usize) {
         self.buffer.set_max_utf16(limit);
     }
@@ -1406,7 +1428,7 @@ impl Editor {
         };
         if !outside && target.y != y {
             // A soft-wrap boundary belongs to both rows; index lookup prefers the preceding row.
-            target = point(px(0.), y);
+            target = point(laid.x_on_row(at, y), y);
         }
         self.vertical = Some(VerticalMove {
             x: if outside { target.x } else { x },
@@ -1421,10 +1443,26 @@ impl Editor {
         }
     }
 
+    /// Whether the caret's paragraph runs right to left.
+    fn caret_runs_right_to_left(&self, voids: &[Atom]) -> bool {
+        let text = self.buffer.text();
+        let caret = self.buffer.caret();
+        let start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
+        let end = text[caret..].find('\n').map_or(text.len(), |at| caret + at);
+        let voids: Vec<Range<usize>> = voids
+            .iter()
+            .filter(|atom| start <= atom.range.start && atom.range.end <= end)
+            .map(|atom| atom.range.start - start..atom.range.end - start)
+            .collect();
+        !self.masked
+            && crate::bidi::starts_rtl(&rich::direction_text(&text[start..end], voids.iter()))
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.disabled {
             return;
         }
+        self.hide_bar(cx);
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         let mac = cx.platform_info().is_mac();
@@ -1440,6 +1478,10 @@ impl Editor {
         let shift = modifiers.shift;
         // While the input method composes, it owns these keys.
         if self.is_composing() {
+            return;
+        }
+        if self.format_key(stroke, cx) {
+            cx.stop_propagation();
             return;
         }
         let vertical = (matches!(stroke.key.as_str(), "up" | "down")
@@ -1465,9 +1507,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        let before = self
-            .reports_all_edits
-            .then(|| self.buffer.text().to_owned());
+        let before = self.buffer.text().to_owned();
         let enter_inserts_newline = self.enter_inserts_newline;
         let masked = self.masked;
         let voids = self.atoms();
@@ -1481,6 +1521,12 @@ impl Editor {
                 _ => None,
             })
             .flatten();
+        // The arrows move the way they point: in a paragraph that runs right to left, left is forward.
+        let key = match stroke.key.as_str() {
+            "left" if self.caret_runs_right_to_left(&voids) => "right",
+            "right" if self.caret_runs_right_to_left(&voids) => "left",
+            key => key,
+        };
         let buffer = &mut self.buffer;
         let move_to = |buffer: &mut TextBuffer, at: usize| {
             if shift {
@@ -1489,7 +1535,7 @@ impl Editor {
                 buffer.set_caret(at);
             }
         };
-        match stroke.key.as_str() {
+        match key {
             "enter" if !buffer.is_single_line() && (shift || enter_inserts_newline) => {
                 buffer.insert("\n");
             }
@@ -1602,10 +1648,9 @@ impl Editor {
                         .as_deref()
                         .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
                 {
-                    let prev = before.unwrap_or_else(|| buffer.text().to_owned());
                     buffer.insert(text);
                     self.settle();
-                    if prev != self.buffer.text() {
+                    if before != self.buffer.text() {
                         cx.emit(EditorEvent::Edited);
                     }
                     window.refresh();
@@ -1618,7 +1663,7 @@ impl Editor {
             }
         }
         self.settle();
-        if before.is_some_and(|before| before != self.buffer.text()) {
+        if before != self.buffer.text() {
             cx.emit(EditorEvent::Edited);
         }
         cx.stop_propagation();
@@ -1835,8 +1880,9 @@ impl EntityInputHandler for Editor {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_spell(cx);
+        let bar = self.format_bar(window, cx);
         div()
             .id("editor")
             .when(!self.fit_content, |this| this.w_full())
@@ -1866,6 +1912,7 @@ impl Render for Editor {
                     caret_follow(cx.entity(), handle.clone(), seen.clone())
                 }),
             )
+            .children(bar)
     }
 }
 
@@ -2204,7 +2251,8 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
                 Some((atom.range.start - offset..atom.range.end - offset, look))
             })
             .collect();
-        if !here.is_empty() || !codes.is_empty() || !boxes.is_empty() {
+        let boxed = !here.is_empty() || !codes.is_empty() || !boxes.is_empty();
+        if boxed || crate::bidi::has_rtl(&shown) {
             let code = (!codes.is_empty()).then(|| {
                 let (ascent, descent) = metrics(window, &style.font, px(style.size));
                 let (code_ascent, code_descent) = metrics(window, &code_font, code_size);
@@ -2222,7 +2270,14 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
                 }
             });
             let code = code.map(|look| (codes.as_slice(), look));
-            let rich = rich::rich_line(paragraph, &here, code, &boxes, &runs, style, width, window);
+            let text = if boxed {
+                (px(style.size), px(0.))
+            } else {
+                (size, shift)
+            };
+            let rich = rich::rich_line(
+                paragraph, &here, code, &boxes, &runs, text, style, width, window,
+            );
             lines.push((Line::Rich(rich), offset));
             offset += paragraph.len() + 1;
             continue;
@@ -2901,7 +2956,7 @@ mod blink_tests {
 mod navigation_tests {
     use super::*;
 
-    fn style() -> EditorStyle {
+    pub(super) fn style() -> EditorStyle {
         EditorStyle {
             font: gpui::font("Arial"),
             size: 16.,
@@ -3358,6 +3413,113 @@ mod navigation_tests {
             .unwrap();
     }
 
+    fn press(
+        editor: &mut Editor,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) {
+        editor.on_key(
+            &KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    #[gpui::test]
+    fn right_to_left_text_starts_at_the_right_edge(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(size(px(360.), px(300.)), |_, cx| Editor::new(style(), cx));
+        let height = px(22.);
+        window
+            .update(cx, |editor, window, _| {
+                let text = "שלום Discord (טוב) 2026!";
+                editor.set_text(text);
+                let lines = shape(editor, Some(px(1000.)), window);
+                let [(line, 0)] = lines.as_slice() else {
+                    panic!("one paragraph");
+                };
+                let x = |at: usize| line.position(at, height).unwrap().x;
+                // The caret before the first letter is at the right edge, inside the field, and the one after the
+                // last character is left of everything.
+                assert_eq!(x(0), px(999.));
+                let left = px(1000.) - line.width(height);
+                assert_eq!(x(text.len()), left);
+                assert!(x("שלום".len()) < x("של".len()));
+                // The Latin word inside reads left to right.
+                assert!(x("שלום Di".len()) < x("שלום Disc".len()));
+                // A press beside the text lands on the nearer end.
+                assert_eq!(line.closest(point(px(1200.), px(5.)), height), 0);
+                assert_eq!(line.closest(point(px(3.), px(5.)), height), text.len());
+                // Selecting everything covers the text once.
+                let covered = line
+                    .rects(0, text.len(), height)
+                    .iter()
+                    .fold(px(0.), |sum, rect| sum + rect.size.width);
+                assert!((covered - line.width(height)).abs() < px(0.1));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn wrapped_right_to_left_text_reads_from_the_first_row_down(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(size(px(360.), px(300.)), |_, cx| Editor::new(style(), cx));
+        let height = px(22.);
+        window
+            .update(cx, |editor, window, _| {
+                let text = "שלום עולם ".repeat(12);
+                let text = text.trim_end();
+                editor.set_text(text);
+                let lines = shape(editor, Some(px(200.)), window);
+                let [(line, 0)] = lines.as_slice() else {
+                    panic!("one paragraph");
+                };
+                let rows = (line.height(height) / height).round() as usize;
+                assert!(rows > 2, "{rows} rows");
+                assert_eq!(
+                    line.position(0, height),
+                    Some(point(px(199.), px(0.)))
+                );
+                let end = line.position(text.len(), height).unwrap();
+                assert_eq!(end.y, height * (rows - 1) as f32);
+                let mut last = px(0.);
+                for (at, _) in text.char_indices() {
+                    let y = line.position(at, height).unwrap().y;
+                    assert!(y >= last, "offset {at} is above the one before it");
+                    last = y;
+                }
+                // Only a space may hang past the left edge.
+                for (at, character) in text.char_indices().filter(|(_, c)| *c != ' ') {
+                    for rect in line.rects(at, at + character.len_utf8(), height) {
+                        assert!(rect.left() > px(-0.1) && rect.right() < px(200.1));
+                    }
+                }
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_left_arrow_moves_forward_in_right_to_left_text(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(size(px(360.), px(300.)), |_, cx| Editor::new(style(), cx));
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_text("שלום\nabc");
+                editor.buffer.set_caret(0);
+                press(editor, "left", window, cx);
+                assert_eq!(editor.buffer.caret(), "ש".len());
+                press(editor, "right", window, cx);
+                assert_eq!(editor.buffer.caret(), 0);
+                let latin = "שלום\n".len();
+                editor.buffer.set_caret(latin);
+                press(editor, "right", window, cx);
+                assert_eq!(editor.buffer.caret(), latin + 1);
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn long_inline_code_wraps_in_the_field_and_grows_it(cx: &mut gpui::TestAppContext) {
         crate::markup_preview::set_enabled(true);
@@ -3420,22 +3582,6 @@ mod navigation_tests {
                     assert_eq!(laid.position(row_start).unwrap().y, end.y, "{text}");
                     drop(laid);
                     // Up from the end goes to the row above; down comes back to the end.
-                    fn press(
-                        editor: &mut Editor,
-                        key: &'static str,
-                        window: &mut Window,
-                        cx: &mut Context<Editor>,
-                    ) {
-                        editor.on_key(
-                            &KeyDownEvent {
-                                keystroke: gpui::Keystroke::parse(key).unwrap(),
-                                is_held: false,
-                                prefer_character_input: false,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
                     editor.buffer.set_caret(text.len());
                     press(editor, "up", window, cx);
                     let caret = editor.buffer.caret();
@@ -3455,22 +3601,6 @@ mod navigation_tests {
         cx.run_until_parked();
         window
             .update(cx, |editor, window, cx| {
-                fn press(
-                    editor: &mut Editor,
-                    key: &'static str,
-                    window: &mut Window,
-                    cx: &mut Context<Editor>,
-                ) {
-                    editor.on_key(
-                        &KeyDownEvent {
-                            keystroke: gpui::Keystroke::parse(key).unwrap(),
-                            is_held: false,
-                            prefer_character_input: false,
-                        },
-                        window,
-                        cx,
-                    );
-                }
                 editor.set_text("abcdefghij\nx\nabcdefghij");
                 editor.buffer.set_caret(20);
                 press(editor, "up", window, cx);
@@ -3537,7 +3667,6 @@ mod navigation_tests {
             .unwrap();
         window
             .update(cx, |editor, window, cx| {
-                editor.set_reports_all_edits(true);
                 editor.set_text("hello");
                 editor.on_key(
                     &KeyDownEvent {
@@ -3816,11 +3945,10 @@ mod navigation_tests {
     }
 
     #[gpui::test]
-    fn paste_and_backspace_emit_edited_when_reports_all_edits_is_on(cx: &mut gpui::TestAppContext) {
+    fn pasting_and_deleting_emit_edited(cx: &mut gpui::TestAppContext) {
         let window = cx.add_window(|_, cx| {
             let mut editor = Editor::new(style(), cx);
             editor.set_single_line(true);
-            editor.set_reports_all_edits(true);
             editor
         });
         let editor = window.root(cx).unwrap();
@@ -3987,7 +4115,6 @@ mod navigation_tests {
                                             let ed = cx.new(|cx| {
                                                 let mut e = Editor::new(style(), cx);
                                                 e.set_single_line(true);
-                                                e.set_reports_all_edits(true);
                                                 e
                                             });
                                             let seen = outer.seen.clone();

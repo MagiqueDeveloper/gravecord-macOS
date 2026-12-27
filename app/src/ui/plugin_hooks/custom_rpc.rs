@@ -378,7 +378,6 @@ impl Root {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::super::editor_style(), cx);
                 editor.set_single_line(true);
-                editor.set_reports_all_edits(true);
                 editor.set_placeholder("Enter a value".to_owned());
                 editor.set_text(&text);
                 editor
@@ -409,7 +408,6 @@ impl Root {
             let name = cx.new(|cx| {
                 let mut editor = Editor::new(super::super::editor_style(), cx);
                 editor.set_single_line(true);
-                editor.set_reports_all_edits(true);
                 editor.set_placeholder("Preset name".to_owned());
                 editor
             });

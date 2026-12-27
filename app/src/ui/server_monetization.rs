@@ -374,7 +374,7 @@ impl Root {
                                 this.open_settings_section("Account", cx);
                             } else {
                                 let _ = this.requests.send(Request::Rest {
-                                    key: None,
+                                    key: Some(super::saved::TELL_REFUSAL.to_owned()),
                                     method: reqwest::Method::POST,
                                     route: format!("/guilds/{guild_id}/mfa"),
                                     body: Some(json!({ "level": 1 })),

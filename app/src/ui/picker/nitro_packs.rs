@@ -612,6 +612,10 @@ impl Root {
         animated: bool,
         custom_locked: impl FnOnce() -> bool,
     ) -> bool {
+        // `bypassPremiumEmojiEntitlement`: the typing indicator takes any emoji, its settings are what needs Nitro.
+        if matches!(target, super::Target::TypingEmoji(_)) {
+            return false;
+        }
         if packs.is_some_and(|ids| ids.contains(&id)) {
             return tier != PremiumType::Nitro;
         }
@@ -1197,6 +1201,20 @@ mod tests {
             ),
             "a status emoji ignores the composer bypass"
         );
+        for emoji in [pack, guild] {
+            assert!(
+                !Root::picker_lock(
+                    Target::TypingEmoji(0),
+                    false,
+                    Some(&pack_emoji_ids(&store)),
+                    PremiumType::None,
+                    emoji,
+                    true,
+                    || true,
+                ),
+                "the typing indicator takes any emoji"
+            );
+        }
     }
 
     /// NoNitroUpsell's override reads a free account as Nitro for the upsells only: the lock takes the account's own

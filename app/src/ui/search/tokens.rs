@@ -5,6 +5,7 @@
 //! an answer (`searchAnswer_tknKcK`). A rule is tried at every offset, in table order; an answer rule only where the
 //! filter it follows ended; an answer whose validator fails stays plain text.
 use crate::editor::TokenSpan;
+use std::borrow::Cow;
 
 /// What a typed answer is checked against (`validator` of the answer rules).
 pub(crate) trait Names {
@@ -29,22 +30,6 @@ enum Filter {
     Pinned,
     AuthorType,
 }
-
-/// The rules in the order of `ea`'s object: each filter with the keys its regex accepts (`(on|during):`).
-const FILTERS: [(Filter, &[&str]); 12] = [
-    (Filter::From, &["from"]),
-    (Filter::Mentions, &["mentions"]),
-    (Filter::Has, &["has"]),
-    (Filter::LinkFrom, &["linkFrom"]),
-    (Filter::FileType, &["fileType"]),
-    (Filter::FileName, &["fileName"]),
-    (Filter::Before, &["before"]),
-    (Filter::On, &["on", "during"]),
-    (Filter::After, &["after"]),
-    (Filter::In, &["in"]),
-    (Filter::Pinned, &["pinned"]),
-    (Filter::AuthorType, &["authorType"]),
-];
 
 /// `Y()` of module 224467: what `has:` accepts.
 pub(crate) const HAS: [&str; 9] = [
@@ -78,14 +63,29 @@ const WEEKDAYS: [&str; 7] = [
     "saturday",
 ];
 
-/// A filter key typed at the start of `rest` (`key:`, any case), with its length.
-fn filter_at(rest: &str) -> Option<(Filter, usize)> {
-    FILTERS.iter().find_map(|(filter, keys)| {
-        keys.iter().find_map(|key| {
-            let head = rest.get(..key.len())?;
-            (head.eq_ignore_ascii_case(key) && rest[key.len()..].starts_with(':'))
-                .then_some((*filter, key.len() + 1))
-        })
+/// The filter whose key is at the end of `text`, what stands before a colon, and the key's length. The keys are those
+/// the filters' regexes accept (`(on|during):`), in any case; of two that end alike the longer one comes first.
+fn filter_at_end(text: &[u8]) -> Option<(Filter, usize)> {
+    let keys: &[(Filter, &str)] = match text.last()?.to_ascii_lowercase() {
+        b'm' => &[(Filter::LinkFrom, "linkFrom"), (Filter::From, "from")],
+        b's' => &[(Filter::Mentions, "mentions"), (Filter::Has, "has")],
+        b'e' => &[
+            (Filter::FileType, "fileType"),
+            (Filter::FileName, "fileName"),
+            (Filter::Before, "before"),
+            (Filter::AuthorType, "authorType"),
+        ],
+        b'n' => &[(Filter::On, "on"), (Filter::In, "in")],
+        b'g' => &[(Filter::On, "during")],
+        b'r' => &[(Filter::After, "after")],
+        b'd' => &[(Filter::Pinned, "pinned")],
+        _ => return None,
+    };
+    keys.iter().find_map(|(filter, key)| {
+        let start = text.len().checked_sub(key.len())?;
+        text[start..]
+            .eq_ignore_ascii_case(key.as_bytes())
+            .then_some((*filter, key.len()))
     })
 }
 
@@ -114,12 +114,11 @@ fn user_answer(text: &str) -> Option<usize> {
     {
         return Some(3);
     }
-    let name: usize = text
-        .chars()
-        .take_while(|c| !matches!(c, '@' | '#' | ':'))
-        .map(char::len_utf8)
-        .sum();
-    if name > 0 && text[name..].starts_with('#') && digits(&text[name + 1..]) >= 4 {
+    let name = text.bytes().position(|b| matches!(b, b'@' | b'#' | b':'));
+    if let Some(name) = name.filter(|name| *name > 0)
+        && text[name..].starts_with('#')
+        && digits(&text[name + 1..]) >= 4
+    {
         return Some(name + 5);
     }
     let word = text
@@ -175,9 +174,9 @@ fn channel_valid(value: &str, names: &dyn Names) -> bool {
         return true;
     }
     let name = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        unescape(&value[1..value.len() - 1])
+        Cow::Owned(unescape(&value[1..value.len() - 1]))
     } else {
-        value.to_owned()
+        Cow::Borrowed(value)
     };
     names.channel(&name)
 }
@@ -198,30 +197,12 @@ fn unescape(text: &str) -> String {
     out
 }
 
-/// `L`: one of `list` (any case, longest first) after an optional `-`. The exact-case word is what validates.
-fn word_answer<'a>(text: &'a str, list: &[&str]) -> Option<(usize, &'a str)> {
-    let minus = usize::from(text.starts_with('-'));
-    let mut sorted: Vec<&&str> = list.iter().collect();
-    sorted.sort_by_key(|word| std::cmp::Reverse(word.len()));
-    let rest = &text[minus..];
-    sorted.into_iter().find_map(|word| {
-        let head = rest.get(..word.len())?;
-        head.eq_ignore_ascii_case(word)
-            .then_some((minus + word.len(), head))
-    })
-}
-
-fn word_valid(head: &str, list: &[&str]) -> bool {
-    list.contains(&head)
-}
-
-/// `F`: `true` or `false`.
-fn pinned_answer(text: &str) -> Option<(usize, &str)> {
-    ["true", "false"].iter().find_map(|word| {
-        let head = text.get(..word.len())?;
-        head.eq_ignore_ascii_case(word)
-            .then_some((word.len(), head))
-    })
+/// `L`: one of `list` after an optional `-`. Its regex takes any case and its validator only the exact one; no word
+/// starts with another, so the exact one is all there is to look for.
+fn word_answer(text: &str, list: &[&str]) -> Option<usize> {
+    let word = text.strip_prefix('-').unwrap_or(text);
+    let found = list.iter().find(|known| word.starts_with(**known))?;
+    Some(text.len() - word.len() + found.len())
 }
 
 /// `k`: `YYYY-M-D`, `YYYY-M`, `YYYY` or a word without digits.
@@ -253,14 +234,15 @@ fn date_answer(text: &str) -> Option<usize> {
 
 /// `j`: a relative word, a month, a weekday, a year or a date moment reads.
 fn date_valid(answer: &str) -> bool {
-    let lower = answer.trim().to_lowercase();
-    if RELATIVE.contains(&lower.as_str())
-        || MONTHS.contains(&lower.as_str())
-        || WEEKDAYS.contains(&lower.as_str())
-    {
-        return true;
+    if !answer.starts_with(|c: char| c.is_ascii_digit()) {
+        let known = |list: &[&str]| list.iter().any(|word| answer.eq_ignore_ascii_case(word));
+        // The Kelvin sign is the one other character whose lower case is in these words.
+        return known(&RELATIVE)
+            || known(&MONTHS)
+            || known(&WEEKDAYS)
+            || answer.contains('\u{212a}') && RELATIVE.contains(&answer.to_lowercase().as_str());
     }
-    let mut parts = lower.split('-');
+    let mut parts = answer.split('-');
     let (Some(year), month, day) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
@@ -304,18 +286,10 @@ fn answer_len(filter: Filter, rest: &str, names: &dyn Names) -> Option<usize> {
             let (len, value) = channel_answer(text)?;
             channel_valid(value, names).then_some(len)?
         }
-        Filter::Has => {
-            let (len, head) = word_answer(text, &HAS)?;
-            word_valid(head.trim_start_matches('-'), &HAS).then_some(len)?
-        }
-        Filter::AuthorType => {
-            let (len, head) = word_answer(text, &AUTHOR_TYPES)?;
-            word_valid(head.trim_start_matches('-'), &AUTHOR_TYPES).then_some(len)?
-        }
-        Filter::Pinned => {
-            let (len, head) = pinned_answer(text)?;
-            matches!(head, "true" | "false").then_some(len)?
-        }
+        Filter::Has => word_answer(text, &HAS)?,
+        Filter::AuthorType => word_answer(text, &AUTHOR_TYPES)?,
+        // `F`
+        Filter::Pinned => ["true", "false"].into_iter().find(|word| text.starts_with(word))?.len(),
         Filter::Before | Filter::On | Filter::After => {
             let len = date_answer(text)?;
             date_valid(&text[..len]).then_some(len)?
@@ -330,35 +304,30 @@ fn answer_mutable(filter: Filter) -> bool {
     !matches!(filter, Filter::Has | Filter::Pinned | Filter::AuthorType)
 }
 
-/// The filter and answer stretches of `text`, in order.
+/// The filter and answer stretches of `text`, in order. Every filter ends with a colon, so only the colons are looked at.
 pub(crate) fn tokenize(text: &str, names: &dyn Names) -> Vec<TokenSpan> {
     let mut out = Vec::new();
     let mut at = 0;
-    // The last token: the filter it was (answers follow only a filter that ends exactly here) and where it ended.
-    let mut last: Option<(Option<Filter>, usize)> = None;
-    while at < text.len() {
-        let rest = &text[at..];
-        let answer = last
-            .and_then(|(filter, end)| filter.filter(|_| end == at))
-            .and_then(|filter| answer_len(filter, rest, names).map(|len| (filter, len)));
-        if let Some((filter, len)) = answer {
+    while let Some(colon) = text[at..].find(':') {
+        let end = at + colon + 1;
+        let Some((filter, key)) = filter_at_end(&text.as_bytes()[at..end - 1]) else {
+            at = end;
+            continue;
+        };
+        out.push(TokenSpan {
+            range: end - 1 - key..end,
+            filter: true,
+            mutable: false,
+        });
+        at = end;
+        // An answer follows only straight behind its filter.
+        if let Some(len) = answer_len(filter, &text[end..], names) {
+            at += len;
             out.push(TokenSpan {
-                range: at..at + len,
+                range: end..at,
                 filter: false,
                 mutable: answer_mutable(filter),
             });
-            at += len;
-            last = Some((None, at));
-        } else if let Some((filter, len)) = filter_at(rest) {
-            out.push(TokenSpan {
-                range: at..at + len,
-                filter: true,
-                mutable: false,
-            });
-            at += len;
-            last = Some((Some(filter), at));
-        } else {
-            at += rest.chars().next().map_or(1, char::len_utf8);
         }
     }
     out
@@ -521,6 +490,22 @@ mod tests {
     }
 
     #[test]
+    fn a_colon_belongs_to_the_longest_key_before_it() {
+        assert_eq!(
+            spans("linkFrom:x from:lorean"),
+            vec![("linkFrom:", true), ("x", false), ("from:", true), ("lorean", false)]
+        );
+        // The answer took the start of the longer key.
+        assert_eq!(
+            spans("has:linkfrom:lorean"),
+            vec![("has:", true), ("link", false), ("from:", true), ("lorean", false)]
+        );
+        assert_eq!(spans("see http://a.b: 10:30 :"), vec![]);
+        assert_eq!(spans("\u{1f389}in:\u{e7}:"), vec![("in:", true)]);
+        assert_eq!(spans(""), vec![]);
+    }
+
+    #[test]
     fn has_pinned_and_author_type_validate_with_exact_words() {
         assert_eq!(spans("has:image"), vec![("has:", true), ("image", false)]);
         assert_eq!(spans("has:-link"), vec![("has:", true), ("-link", false)]);
@@ -546,6 +531,10 @@ mod tests {
         assert_eq!(
             spans("after:2024-01"),
             vec![("after:", true), ("2024-01", false)]
+        );
+        assert_eq!(
+            spans("on:WEE\u{212a} on:Friday-13"),
+            vec![("on:", true), ("WEE\u{212a}", false), ("on:", true)]
         );
         assert_eq!(
             spans("before:friday"),

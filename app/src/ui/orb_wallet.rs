@@ -835,7 +835,7 @@ impl Root {
                     div()
                         .h(px(44.))
                         .rounded(px(8.))
-                        .bg(color("--background-base-lowest"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                 }))
                 .into_any_element()
         } else if wallet.challenges.is_empty()
@@ -910,7 +910,7 @@ impl Root {
                                 .px(px(8.))
                                 .py(px(8.))
                                 .rounded(px(8.))
-                                .bg(color("--background-base-lower"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                 .when(status == ChallengeStatus::InProgress, |row| {
                                     row.cursor_pointer()
                                         .hover(|s| s.bg(color("--background-mod-subtle")))
@@ -943,7 +943,7 @@ impl Root {
                                                         color("--status-positive")
                                                     },
                                                 )
-                                                .bg(color("--background-base-lowest"))
+                                                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()

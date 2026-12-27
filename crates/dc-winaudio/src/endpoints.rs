@@ -55,7 +55,18 @@ impl IMMNotificationClient_Impl for Client_Impl {
 }
 
 /// COM initialised for the thread that holds it, until it is dropped.
-struct Com;
+pub(crate) struct Com;
+
+impl Com {
+    pub(crate) fn start() -> Result<Self, String> {
+        // S_OK, S_FALSE (already initialised) and the like are all non-negative.
+        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if result.is_err() {
+            return Err(format!("COM did not start: {result:?}"));
+        }
+        Ok(Self)
+    }
+}
 
 impl Drop for Com {
     fn drop(&mut self) {
@@ -75,12 +86,7 @@ pub struct EndpointWatch {
 impl EndpointWatch {
     /// Calls `changed` on every endpoint change from now on.
     pub fn new(changed: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
-        // S_OK, S_FALSE (already initialised) and the like are all non-negative.
-        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if result.is_err() {
-            return Err(format!("COM did not start: {result:?}"));
-        }
-        let com = Com;
+        let com = Com::start()?;
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .map_err(|error| format!("no device enumerator: {error}"))?;

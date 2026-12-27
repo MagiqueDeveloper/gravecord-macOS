@@ -669,14 +669,14 @@ impl Root {
                 (false, None) => div().rounded_full().bg(tint),
                 (true, Some(colors)) => div()
                     .rounded_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(img(super::role_gradient::circle(&colors, 10, 1.)).size(px(10.))),
                 (true, None) => div()
                     .rounded_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -689,7 +689,7 @@ impl Root {
                 .h(px(24.))
                 .p(px(4.))
                 .rounded(px(8.))
-                .bg(color("--background-base-lowest"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                 .flex()
                 .items_center()
                 .on_mouse_up(
@@ -863,9 +863,9 @@ impl Root {
         let base = self
             .images
             .get(&format!("guild:{guild}"))
-            .and_then(|picture| image::load_from_memory(picture.bytes()).ok())
+            .and_then(|picture| crate::pictures::load(picture.bytes()))
             .and_then(|decoded| {
-                crate::palette::avatar_palette(decoded.to_rgba8().as_raw())
+                crate::palette::avatar_palette(decoded.into_rgba8().as_raw())
                     .first()
                     .copied()
             });
@@ -1448,7 +1448,7 @@ impl Root {
                             .size(px(64.))
                             .rounded(px(18.))
                             .overflow_hidden()
-                            .bg(color("--background-base-lowest"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1709,7 +1709,7 @@ impl Root {
                     .size(px(64.))
                     .rounded(px(18.))
                     .overflow_hidden()
-                    .bg(color("--background-base-lowest"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_center()

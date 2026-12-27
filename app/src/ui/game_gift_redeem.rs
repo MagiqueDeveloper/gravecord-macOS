@@ -230,7 +230,7 @@ impl Root {
                         div()
                             .p(px(16.))
                             .rounded(px(10.))
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .flex()

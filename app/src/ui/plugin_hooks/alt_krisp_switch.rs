@@ -1,7 +1,7 @@
 //! AltKrispSwitch (Equicord `src/equicordplugins/altKrispSwitch`, GPL-3.0-or-later): the voice panel's Noise
 //! Suppression popout switch moves between None and the noise suppressor instead of the noise suppressor and Standard
 //! (`shouldCancelSuppression` drops the popout's `AUDIO_SET_NOISE_SUPPRESSION` dispatch when it turns Krisp off). This
-//! client's noise suppressor is DeepFilterNet in Krisp's place, so the switch goes between None and DeepFilterNet.
+//! client's noise suppressor is DPDFNet in Krisp's place, so the switch goes between None and DPDFNet.
 //! Only the popout's switch (`section: "Noise Cancellation Popout"`) changes; the settings page's select stays as it
 //! is. Not part of the pinned client.
 
@@ -9,7 +9,7 @@ use crate::plugins::State;
 
 const ID: &str = "AltKrispSwitch";
 
-/// The voice settings' suppression index for "None" (`NOISE_STORED`: DeepFilterNet, Standard, None).
+/// The voice settings' suppression index for "None" (`NOISE_STORED`: DPDFNet, Standard, None).
 const NONE: usize = 2;
 
 fn on(state: &State) -> bool {

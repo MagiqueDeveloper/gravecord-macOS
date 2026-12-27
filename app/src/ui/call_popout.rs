@@ -69,6 +69,8 @@ pub(crate) struct Popout {
     /// The document of the window: it has focus when nothing in it does, so its keys reach the handlers below
     /// (a window with no focused element dispatches keys to no element of its view).
     focus: gpui::FocusHandle,
+    /// The window's title as last set.
+    title: String,
 }
 
 #[cfg(all(test, feature = "capture"))]
@@ -77,6 +79,7 @@ impl Popout {
         Self {
             root,
             focus: cx.focus_handle(),
+            title: String::new(),
         }
     }
 }
@@ -101,6 +104,14 @@ pub(super) fn should_confirm_popout_close(
 
 impl Render for Popout {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `title` of module 140539: the call's channel. Programs that record a window tell this one from the main one
+        // by it.
+        if let Some(title) = self.root.upgrade().map(|root| root.read(cx).call_popout_title())
+            && title != self.title
+        {
+            window.set_window_title(&title);
+            self.title = title;
+        }
         if super::plugin_hooks::passcode_lock::locked() {
             return super::plugin_hooks::passcode_lock::cover();
         }
@@ -191,6 +202,7 @@ impl Render for Popout {
                 .absolute()
                 .size_0(),
             )
+            .child(super::menu_slider::drag_listener(self.root.clone()))
             .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && window.is_fullscreen() && !event.is_held {
                     // Full Screen here is the element fullscreen of this window's document (module 540462,
@@ -490,7 +502,11 @@ impl Root {
                         }
                         let focus = cx.focus_handle();
                         window.focus(&focus, cx);
-                        Popout { root: view, focus }
+                        Popout {
+                            root: view,
+                            focus,
+                            title: String::new(),
+                        }
                     })
                 },
             );
@@ -830,16 +846,62 @@ mod root_tests {
     }
 
     #[gpui::test]
+    fn a_menu_slider_in_the_popout_follows_the_drag_and_the_window_is_named_after_the_channel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::ui::menu_slider::ActiveSliderDrag;
+        use gpui::{Bounds, Modifiers, MouseButton, point, px, size};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, _| root.fake_guild_call(CALL_GUILD, VOICE));
+        let weak = root.downgrade();
+        let popout = cx.update(|_, cx| {
+            cx.open_window(Default::default(), move |_, cx| {
+                cx.new(|cx| Popout::new_for_test(weak, cx))
+            })
+            .unwrap()
+        });
+        let window = gpui::AnyWindowHandle::from(popout);
+        let shown = Rc::new(Cell::new(0));
+        let value = shown.clone();
+        root.update(cx, |root, _| {
+            root.vv.popout = Some(popout);
+            let track = Bounds::new(point(px(100.), px(100.)), size(px(200.), px(24.)));
+            root.active_menu_slider_drag = Some(ActiveSliderDrag {
+                id: "slider".into(),
+                tip_key: "slider-tip".into(),
+                window: window.window_id(),
+                track,
+                hit_bounds: track,
+                min: 0,
+                max: 200,
+                format: Rc::new(|value| value.to_string()),
+                on_change: Rc::new(move |_, to, _| value.set(to)),
+            });
+        });
+        let mut inside = VisualTestContext::from_window(window, cx);
+        inside.run_until_parked();
+        // Away from the row too: the window follows the pointer, not the row.
+        inside.simulate_mouse_move(point(px(200.), px(110.)), MouseButton::Left, Modifiers::none());
+        let half = shown.get();
+        assert!((90..=110).contains(&half), "{half}");
+        inside.simulate_mouse_move(point(px(290.), px(400.)), MouseButton::Left, Modifiers::none());
+        assert!(shown.get() > half);
+        inside.simulate_mouse_up(point(px(290.), px(400.)), MouseButton::Left, Modifiers::none());
+        assert!(root.read_with(&inside, |root, _| root.active_menu_slider_drag.is_none()));
+        assert_eq!(inside.window_title().as_deref(), Some("chat"));
+    }
+
+    #[gpui::test]
     fn the_popout_chat_sends_replies_and_reads_in_its_own_server(cx: &mut gpui::TestAppContext) {
         let (root, mut queue, cx) = root(cx);
         // The popped-out window, the active one.
         let weak = root.downgrade();
         let popout = cx.update(|_, cx| {
             cx.open_window(Default::default(), move |_, cx| {
-                cx.new(|cx| Popout {
-                    root: weak,
-                    focus: cx.focus_handle(),
-                })
+                cx.new(|cx| Popout::new_for_test(weak, cx))
             })
             .unwrap()
         });

@@ -1249,6 +1249,9 @@ pub async fn run(
             ["games", "demo"] => {
                 root.update(cx, |root, cx| root.script_games_demo(cx));
             }
+            ["games", "unknown"] => {
+                root.update(cx, |root, cx| root.script_games_unknown(cx));
+            }
             // Capture only: the game overlay (`ui::overlay`). `overlay shot <png>` renders the overlay window, which
             // the main capture does not show; the others drive a made-up game in the foreground.
             ["overlay", "shot", path] => {
@@ -1491,6 +1494,10 @@ pub async fn run(
             ["mfa", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_mfa(rest, cx));
                 let _ = writeln!(output, "mfa: {line}");
+            }
+            ["mfa-step", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_mfa_step(rest, cx));
+                let _ = writeln!(output, "mfa-step: {line}");
             }
             // Fixture inspection, channel and message creation, and injected dispatches (`ui::ch_fixture`).
             ["ch", rest @ ..] => {
@@ -2132,10 +2139,10 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_premium_announcement(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
-            // `guild-space [open|edit|close]`: Guild Space Server Hub page & widget editor (930417).
-            ["guild-space", rest @ ..] => {
+            // `server-hub <case>`: the open server's Server Hub (930417) in one of its states.
+            ["server-hub", rest @ ..] => {
                 let arg = rest.join(" ");
-                let line = root.update(cx, |root, cx| root.script_guild_space(&arg, cx));
+                let line = root.update(cx, |root, cx| root.script_server_hub(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
             // `checkpoint-2026 [home|summary|squad|close]`: Checkpoint 2026 full-screen layer (925433).
@@ -2529,12 +2536,6 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_evolving_tenure(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
-            // `guild-space-nux [published|draft|close]`: Welcome to your Server Hub NUX modal (725041).
-            ["guild-space-nux", rest @ ..] => {
-                let arg = rest.join(" ");
-                let line = root.update(cx, |root, cx| root.script_guild_space_nux(&arg, cx));
-                let _ = writeln!(output, "{line}");
-            }
             // `tenure-level-up [tier_idx|close]`: Tiered Nitro Tenure Badge Level-Up Popout (748579).
             ["tenure-level-up", rest @ ..] => {
                 let arg = rest.join(" ");
@@ -2774,7 +2775,6 @@ pub async fn run(
             // product is read with a GET): `profile-effect <sku> [at <ms>]`, `profile-effect off`, `profile-effect state`.
             // Capture only: `sticker clock <ms>|off` freezes every playing sticker at that time, `sticker state` prints
             // what the sticker player holds.
-            // Capture only: `messages demo <set>` puts message kinds the fixture server lacks into the open channel (memory only).
             // Capture only: animated attachments, DM messages and typing notices in memory (`Root::script_media`).
             ["media", rest @ ..] => {
                 let line = root.update(cx, |root, cx| {
@@ -2784,6 +2784,21 @@ pub async fn run(
                 });
                 let _ = writeln!(output, "media: {line}");
             }
+            // Capture only: custom typing indicators in the chat row and in the settings (`Root::script_typing_style`,
+            // `Root::script_typing_settings`).
+            ["typing-style", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_typing_style(rest, cx));
+                let _ = writeln!(output, "typing-style: {line}");
+            }
+            ["typing-settings", rest @ ..] => {
+                let result = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_typing_settings(rest, window, cx))
+                    })
+                });
+                let _ = writeln!(output, "typing-settings: {result:?}");
+            }
+            // Capture only: `messages demo <set>` puts message kinds the fixture server lacks into the open channel (memory only).
             ["messages", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_messages(rest, cx));
                 let _ = writeln!(output, "{line}");
@@ -3013,6 +3028,73 @@ pub async fn run(
             // Capture only: `spotify-card <verb> <kind>/<id>` drives a Spotify card (see `ui/spotify_card/demo.rs`).
             ["spotify-card", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_spotify_card(rest, cx));
+                let _ = writeln!(output, "{line}");
+            }
+            // Capture only: `youtube <verb>` drives the YouTube cards (see `ui/youtube_card/demo.rs`).
+            // `youtube until <what> <seconds>`: waits until the card came to it (`Root::youtube_came_to`).
+            ["youtube", "until", what, seconds] => {
+                let start = std::time::Instant::now();
+                let most = seconds.parse().unwrap_or(60);
+                let came = loop {
+                    if root.read_with(cx, |root, _| root.youtube_came_to(what)) {
+                        break true;
+                    }
+                    if start.elapsed().as_secs() >= most {
+                        break false;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                };
+                let after = start.elapsed().as_secs();
+                let _ = writeln!(output, "youtube: {what} {came} after {after} s");
+            }
+            // `youtube click|hover <part> [at]`, `youtube drag <part> <from> <to>`: the mouse on a part of the card that
+            // was drawn last (see `ui/youtube_card/demo.rs`). `hold` is a drag that is not let go of, until `drop`.
+            [
+                "youtube",
+                verb @ ("click" | "hover" | "drag" | "hold" | "drop"),
+                part,
+                at @ ..,
+            ] => {
+                let row = part.strip_prefix('@').map(|words| {
+                    root.read_with(cx, |root, _| root.youtube_menu_spot(words))
+                });
+                let spot = |share: Option<&&str>| {
+                    let share = share.and_then(|share| share.parse().ok());
+                    row.unwrap_or_else(|| crate::ui::youtube_spot(part, share))
+                };
+                let (Some(from), Some(to)) = (spot(at.first()), spot(at.last())) else {
+                    let _ = writeln!(output, "youtube: no {part} is drawn");
+                    continue;
+                };
+                let step = Duration::from_millis(60);
+                if *verb != "drop" {
+                    cx.update(|cx| dispatch(cx, window, moved(from, None)));
+                }
+                if *verb == "drop" {
+                    cx.update(|cx| dispatch(cx, window, up(to)));
+                } else if *verb != "hover" {
+                    cx.background_executor().timer(step).await;
+                    cx.update(|cx| dispatch(cx, window, down(from)));
+                    for share in 1..=5_u8 {
+                        if matches!(*verb, "drag" | "hold") {
+                            cx.background_executor().timer(step).await;
+                            let on = from + (to - from) * (f32::from(share) / 5.);
+                            cx.update(|cx| {
+                                dispatch(cx, window, moved(on, Some(MouseButton::Left)));
+                            });
+                        }
+                    }
+                    if *verb != "hold" {
+                        cx.background_executor().timer(step).await;
+                        cx.update(|cx| dispatch(cx, window, up(to)));
+                    }
+                }
+                let _ = writeln!(output, "youtube: {verb} {part} {}", at.join(" "));
+            }
+            ["youtube", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_youtube(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
             ["vm", rest @ ..] => {
@@ -3273,6 +3355,9 @@ pub async fn run(
                 let line = ticks::run(ms.parse().unwrap_or(5000), &label.join(" "), cx).await;
                 let _ = writeln!(output, "{line}");
             }
+            ["perf", "totals", label @ ..] => {
+                let _ = writeln!(output, "{}", ticks::totals(&label.join(" ")));
+            }
             ["perf", "start"] => {
                 let _ = writeln!(
                     output,
@@ -3531,6 +3616,31 @@ pub async fn run(
                     label.join(" "),
                     crate::perf::summary(&mut samples, 16.7)
                 );
+            }
+            // `frames view <name> <count> <label>`: one view (`regions::NAMES`, or `root` for the main view alone) is redrawn
+            // `count` times back to back, as an animation in it redraws it, and the time each frame took.
+            ["frames", "view", name, count, label @ ..] => {
+                let count = count.parse::<usize>().unwrap_or(100);
+                if let Some(view) = crate::ui::regions::view_named(name) {
+                    let mut samples = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        cx.update(|cx| {
+                            crate::ui::regions::wake_views(cx, &[view]);
+                            let started = std::time::Instant::now();
+                            let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                            samples.push(started.elapsed().as_secs_f64() * 1000.);
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1))
+                            .await;
+                    }
+                    let _ = writeln!(
+                        output,
+                        "frames view_{name} {}: {}",
+                        label.join(" "),
+                        crate::perf::summary(&mut samples, 16.7)
+                    );
+                }
             }
             // `frames sweep <x> <y1> <y2> <steps> <label>`: the pointer moves from `y1` to `y2` down the column at `x` in
             // `steps` moves, one every 16 ms, and the time each took to reach a finished frame (what a pointer sweeping
@@ -4203,6 +4313,15 @@ fn window_step(
                     .unwrap_or_default()
             });
             let _ = writeln!(output, "window size: {} x {}", now.0, now.1);
+        }
+        // `window fullscreen`: the whole monitor, or back; a capture run's own full screens leave the window as it is.
+        ["window", "fullscreen"] => {
+            let was = window.update(cx, |_, window, _| {
+                let was = window.is_fullscreen();
+                window.toggle_fullscreen();
+                was
+            });
+            let _ = writeln!(output, "window: fullscreen, was {was:?}");
         }
         ["window", "minimized-size"] => {
             let result = window.update(cx, |_, window, _| native::post_minimized_size(window));

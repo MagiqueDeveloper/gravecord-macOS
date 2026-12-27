@@ -6,7 +6,9 @@
 //! The thread is suspended, its registers copied and its stack unwound with the x64 unwind tables
 //! (`RtlLookupFunctionEntry` / `RtlVirtualUnwind`) into a fixed array, then resumed: nothing allocates while it is
 //! suspended, so a heap lock it holds cannot stall the sampler. Symbols come from the executable's PDB through dbghelp
-//! once sampling ended.
+//! once sampling ended. With `GRAVECORD_PROF_FILE` set, every stack of every profile also goes to the end of that file,
+//! one a line: the profile's number, how often the stack was seen, then its functions from the outermost in, all
+//! separated by tabs.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -24,7 +26,8 @@ const RIP: usize = 0xF8;
 /// `CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER`.
 const CONTEXT_CONTROL_INTEGER: u32 = 0x0010_0001 | 0x0010_0002;
 const THREAD_ACCESS: u32 = 0x0002 /* SUSPEND_RESUME */ | 0x0008 /* GET_CONTEXT */ | 0x0040 /* QUERY_INFORMATION */;
-const DEPTH: usize = 32;
+/// Deep enough for the views inside views that a frame is built from.
+const DEPTH: usize = 192;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -232,6 +235,7 @@ pub fn end(top: usize) -> Vec<String> {
             .collect();
         *paths.entry(path.join(" < ")).or_default() += count;
     }
+    write_stacks(&stacks, &mut name);
     unsafe { SymCleanup(process) };
     let mut out = vec![format!("prof: samples={total}")];
     for (label, table) in [("leaf", &leaf), ("incl", &inclusive), ("path", &paths)] {
@@ -245,6 +249,32 @@ pub fn end(top: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// Adds the stacks to `GRAVECORD_PROF_FILE`, if that names a file.
+fn write_stacks(stacks: &HashMap<Vec<u64>, u32>, name: &mut impl FnMut(u64) -> String) {
+    use std::io::Write;
+    static PROFILE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(file) = std::env::var_os("GRAVECORD_PROF_FILE") else {
+        return;
+    };
+    let number = PROFILE.fetch_add(1, Ordering::Relaxed);
+    let mut text = String::new();
+    for (stack, count) in stacks {
+        text.push_str(&format!("{number}\t{count}"));
+        for address in stack.iter().rev() {
+            text.push('\t');
+            text.push_str(&name(*address));
+        }
+        text.push('\n');
+    }
+    if let Ok(mut file) = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        let _ = file.write_all(text.as_bytes());
+    }
 }
 
 /// Frames that say nothing about who asked for the work: the runtime, the allocator, the message loop.

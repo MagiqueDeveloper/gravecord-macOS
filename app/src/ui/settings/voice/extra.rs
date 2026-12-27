@@ -479,6 +479,7 @@ impl Root {
             BYPASS_INPUT => {
                 extra.bypass_input = on;
                 storage::set(BYPASS_INPUT_STORED, json!(on));
+                self.voice.push_bypass();
             }
             OPENH264 => {
                 extra.openh264 = on;

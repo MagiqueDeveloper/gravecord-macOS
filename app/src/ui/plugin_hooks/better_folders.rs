@@ -5,13 +5,15 @@
 //! - Sidebar: while a folder is open its servers leave the rail (the rail draws the open folder's header alone) and
 //!   are drawn in the column, under the folder's icon as Show Folder Icon says. Keep Icons draws the folder in the
 //!   rail as if it were closed (its four small icons). Sidebar Animation slides the column open and shut over 200ms
-//!   (`Animations.Transition` from width 0). The column is not drawn while no folder is open.
+//!   (`Animations.Transition` from width 0). The column is not drawn while no folder is open. Its servers are dragged
+//!   like the rail's, within the column and between the two.
 //! - `CHANNEL_SELECT`: going to another server opens its folder (Force Open) or closes it (Close Server Folder), and
 //!   a server outside folders, or Home, closes every folder (Close All Folders).
 //! - `TOGGLE_GUILD_FOLDER_EXPAND`: Close Others leaves only the folder just toggled open.
 //! - Home closes every folder first (Close All Home Button); `LOGOUT` closes every folder.
 
 use super::super::motion::{self, Ease, css};
+use super::super::rail_folders::{self, AVATAR, ColumnPart, FOLDER, GAP, Lane, Over};
 use super::super::tooltip::{Body, Tip};
 use super::super::{Root, color, icon};
 use dc_state::Id;
@@ -21,10 +23,6 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 
 const ID: &str = "BetterFolders";
-/// The column is the rail's width (`guilds.getBoundingClientRect().width`).
-const WIDTH: f32 = 72.;
-const FOLDER: f32 = 48.;
-const AVATAR: f32 = 40.;
 /// `config={{ duration: 200 }}`.
 const SLIDE_MS: f64 = 200.;
 /// `FolderIconDisplay`.
@@ -38,6 +36,11 @@ thread_local! {
     static SHOWN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// The column's width as drawn this frame, for what sits right of it.
     static DRAWN: Cell<f32> = const { Cell::new(0.) };
+}
+
+/// The column is the rail's width (`guilds.getBoundingClientRect().width`).
+fn column_width() -> f32 {
+    crate::ui::themed_rail_width()
 }
 
 fn on() -> bool {
@@ -189,6 +192,7 @@ impl Root {
     pub(in crate::ui) fn measure_better_folders(&self) {
         if !sidebar() {
             DRAWN.with(|drawn| drawn.set(0.));
+            rail_folders::clear_column();
             return;
         }
         let mut open = self.better_folders_open().peekable();
@@ -203,17 +207,18 @@ impl Root {
         let width = if flag("sidebarAnim") {
             motion::value(
                 motion::key(&"better-folders-column"),
-                if visible { WIDTH } else { 0. },
+                if visible { column_width() } else { 0. },
                 css(SLIDE_MS, Ease::EaseInOut),
             )
         } else if visible {
-            WIDTH
+            column_width()
         } else {
             0.
         };
         DRAWN.with(|drawn| drawn.set(width));
         if width <= 0. {
             SHOWN.with(|shown| shown.borrow_mut().clear());
+            rail_folders::clear_column();
         }
     }
 
@@ -228,6 +233,7 @@ impl Root {
             return rail;
         }
         crate::plugins::note(ID);
+        rail_folders::clear_column();
         // While it slides shut the column keeps the folders it showed.
         let folders: Vec<&Folder> = SHOWN.with(|shown| {
             shown
@@ -244,24 +250,31 @@ impl Root {
             .overflow_y_scroll()
             .flex_1()
             .min_h(px(0.))
-            .w(px(WIDTH))
+            .w(px(column_width()))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(8.));
+            .gap(px(GAP));
         for folder in folders {
             list = list.child(self.better_folders_group(folder, with_icon, cx));
         }
         // The user panel floats over the bottom of the column as it does over the rail's.
         let reserved = (self.user_panel_height.unwrap_or(px(58.)) - px(8.)).max(px(0.));
         let column = div()
+            .id("better-folders-drops")
+            .relative()
             .flex_none()
             .w(px(width))
             .h_full()
             .overflow_hidden()
+            // The moves of a drag reach the rail's own listener wherever the pointer is.
+            .on_drop(cx.listener(|this, drag: &rail_folders::RailDrag, _, cx| {
+                this.rail_dropped(drag, cx)
+            }))
+            .child(rail_folders::column_probe(ColumnPart::Column))
             .child(
                 div()
-                    .w(px(WIDTH))
+                    .w(px(column_width()))
                     .h_full()
                     .flex()
                     .flex_col()
@@ -285,34 +298,47 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = folder.id;
-        let tint = super::super::rail_folders::folder_color(folder.color);
+        let tint = rail_folders::folder_color(folder.color);
+        let width = column_width();
+        let over = self.rail_folders.over;
+        let joins = over == Some(Over::Center(id)) || over == Some(Over::FolderEnd(id));
         let guilds: Vec<_> = folder
             .guilds
             .iter()
+            .filter(|guild| !self.is_rail_guild_hidden(**guild))
             .filter_map(|guild| self.stores.guild(*guild))
             .collect();
         let mut group = div()
             .relative()
             .flex_none()
-            .w(px(WIDTH))
+            .w(px(width))
             .flex()
             .flex_col()
-            .gap(px(8.));
+            .gap(px(GAP))
+            .child(rail_folders::column_probe(ColumnPart::Group(id)));
         if with_icon {
             // `folderGroupBackground`: behind the open folder's icon and its servers.
             group = group.child(
                 div()
                     .absolute()
-                    .left(px(12.))
+                    .left(px((width - FOLDER) / 2.))
                     .top(px(0.))
                     .w(px(FOLDER))
                     .h(px(FOLDER + guilds.len() as f32 * FOLDER))
                     .rounded(px(16.))
                     .border_1()
-                    .border_color(color("--border-muted"))
-                    .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
-                        super::super::rail_folders::with_alpha(tint, 0.15)
-                    })),
+                    .border_color(if joins {
+                        color("--status-positive")
+                    } else {
+                        color("--border-muted")
+                    })
+                    .bg(if joins {
+                        color("--opacity-green-28")
+                    } else {
+                        tint.map_or(color("--background-mod-subtle"), |tint| {
+                            rail_folders::with_alpha(tint, 0.15)
+                        })
+                    }),
             );
             let label = self.folder_label(folder);
             let button = div()
@@ -346,8 +372,10 @@ impl Root {
                 );
             group = group.child(
                 div()
-                    .w(px(WIDTH))
+                    .relative()
+                    .w(px(width))
                     .h(px(FOLDER))
+                    .child(rail_folders::column_probe(ColumnPart::Header(id)))
                     .flex()
                     .justify_center()
                     .child(self.with_tip(
@@ -359,7 +387,15 @@ impl Root {
             );
         }
         for (index, guild) in guilds.into_iter().enumerate() {
-            let row = self.rail_item(guild, cx).into_any_element();
+            let row = self.rail_draggable(
+                Lane::Column,
+                guild.id,
+                false,
+                Some(id),
+                AVATAR,
+                cx,
+                |this, cx| this.rail_item(guild, cx).into_any_element(),
+            );
             // Under the folder's icon the first server sits 4px from it, as in the rail's open folder
             // (`.folderGuildsList>:first-child`).
             group = group.child(if with_icon && index == 0 {
@@ -367,6 +403,15 @@ impl Root {
             } else {
                 row
             });
+        }
+        if over == Some(Over::FolderEnd(id)) {
+            group = group.child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .bottom(px(-6.))
+                    .child(rail_folders::drop_line(4., width - 8.)),
+            );
         }
         group.into_any_element()
     }

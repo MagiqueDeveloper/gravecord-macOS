@@ -63,7 +63,7 @@ impl Root {
                 tip.window == Some(window) && mine(tip.key()) && !tip.anchor.contains(&at)
             }) {
                 self.tip = None;
-                cx.notify();
+                self.wake_tips(cx);
             }
             return;
         };
@@ -85,7 +85,7 @@ impl Root {
         if tip.delay == 0 {
             self.tip_pending = None;
             self.tip = Some(Active::new(key, tip, anchor).in_window(window));
-            cx.notify();
+            self.wake_tips(cx);
         } else {
             self.delay_tip(key, tip, window, Some(anchor), cx);
         }

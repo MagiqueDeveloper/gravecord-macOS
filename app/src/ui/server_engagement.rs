@@ -43,6 +43,8 @@ pub(crate) struct Values {
     features: Vec<String>,
     widget: bool,
     widget_channel: Option<String>,
+    /// `settings.enabled` of the Server Hub.
+    hub: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +83,7 @@ impl Values {
                 .unwrap_or(false),
             widget_channel: widget
                 .and_then(|widget| widget["channel_id"].as_str().map(str::to_owned)),
+            hub: false,
         }
     }
 
@@ -108,6 +111,7 @@ impl Values {
         Values {
             widget: saved.widget,
             widget_channel: saved.widget_channel.clone(),
+            hub: saved.hub,
             ..self.clone()
         } != *saved
     }
@@ -160,12 +164,22 @@ impl Root {
         ) else {
             return;
         };
-        let values = Values::read(&server, Some(&widget));
+        let mut values = Values::read(&server, Some(&widget));
+        values.hub = self.hub_switched_on(guild);
         if let Some(open) = self.server_settings.as_mut() {
             open.engagement.saved = Some(values.clone());
             open.engagement.now = values;
         }
         cx.notify();
+    }
+
+    /// `settings.enabled ?? false` of the server's hub.
+    fn hub_switched_on(&self, guild: Id) -> bool {
+        self.stores
+            .guild(guild)
+            .and_then(|guild| guild.guild_space_settings)
+            .and_then(|settings| settings.enabled)
+            .unwrap_or(false)
     }
 
     pub(super) fn engagement_dirty(&self) -> bool {
@@ -176,6 +190,21 @@ impl Root {
             .saved
             .as_ref()
             .is_some_and(|saved| *saved != state.now)
+    }
+
+    /// The hub's switch was answered: the page shows what the server has now.
+    pub(super) fn engagement_hub_answered(&mut self, guild: Id) {
+        let hub = self.hub_switched_on(guild);
+        if let Some(open) = self.server_settings.as_mut()
+            && open.guild == guild
+            && let Some(saved) = open.engagement.saved.as_mut()
+        {
+            // A switch moved again since stays as it is.
+            if open.engagement.now.hub == saved.hub {
+                open.engagement.now.hub = hub;
+            }
+            saved.hub = hub;
+        }
     }
 
     pub(super) fn reset_engagement(&mut self, cx: &mut Context<Self>) {
@@ -218,6 +247,9 @@ impl Root {
                     serde_json::json!({"enabled": now.widget, "channel_id": now.widget_channel}),
                 ),
             });
+        }
+        if now.hub != saved.hub {
+            self.send_server_hub_switch(guild, now.hub);
         }
         if let Some(state) = self
             .server_settings
@@ -616,41 +648,19 @@ otherwise only online members and voice channels will be provided."),
                         .child("By enabling the widget, your server profile will be visible to others outside of your server members. You can control Profile privacy in Server Settings > Profile."),
                 )
             })
-            .when(
-                now.features
-                    .iter()
-                    .any(|f| f == "GUILD_SPACE" || f == "GUILD_HOME_DEPRECATION_OVERRIDE"),
-                |this| {
-                    let published = now.features.iter().any(|f| f == "GUILD_SPACE_PUBLISHED");
-                    this.child(divider())
-                        .child(heading("Server Hub"))
-                        .child(note(
-                            "Introduce your server with customizable widgets and highlights.",
-                        ))
-                        .child(
-                            div()
-                                .id("engagement-open-server-hub-nux")
-                                .mt(px(12.))
-                                .h(px(36.))
-                                .px(px(14.))
-                                .rounded(px(8.))
-                                .bg(color("--control-secondary-background-default"))
-                                .hover(|s| s.bg(color("--control-secondary-background-hover")))
-                                .cursor_pointer()
-                                .self_start()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--control-secondary-text-default"))
-                                .child("Preview Server Hub")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_guild_space_nux(guild, published, cx);
-                                })),
-                        )
-                },
-            )
+            // The Server Hub's switch (module 989433), only with the experiment that has the hub.
+            .when(self.stores.guild_space_eligible(guild), |this| {
+                this.child(divider())
+                    .child(heading(dc_intl::t("04IVMq")))
+                    .child(note(dc_intl::t("K1URjQ")))
+                    .child(div().mt(px(16.)).child(Self::engagement_switch(
+                        dc_intl::t("lgDNyX"),
+                        now.hub,
+                        "engagement-server-hub",
+                        cx,
+                        |values| values.hub = !values.hub,
+                    )))
+            })
             .into_any_element()
     }
 

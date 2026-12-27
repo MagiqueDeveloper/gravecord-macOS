@@ -58,13 +58,24 @@ impl Root {
         if crate::plugins::bypassed() {
             return None;
         }
-        let settings = crate::plugins::with(Settings::read)?;
+        let Some(settings) = crate::plugins::with(Settings::read) else {
+            tracing::debug!(shift, "reply: NoReplyMention is off");
+            return None;
+        };
         let roles = self
             .guild_of_channel(message.channel_id)
             .and_then(|guild| self.stores.members.get(guild, message.author.id))
             .map(|member| member.roles.clone())
             .unwrap_or_default();
-        Some(settings.should_mention(message.author.id, &roles, shift))
+        let ping = settings.should_mention(message.author.id, &roles, shift);
+        tracing::debug!(
+            ping,
+            shift,
+            inverse = settings.inverse_shift,
+            only_listed = settings.ping_listed,
+            "reply: NoReplyMention decides"
+        );
+        Some(ping)
     }
 }
 

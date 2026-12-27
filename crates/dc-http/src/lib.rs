@@ -15,6 +15,7 @@ use tracing::{debug, info, warn};
 
 pub mod chromium;
 pub mod download;
+mod mfa;
 pub mod plain;
 pub mod redact;
 pub mod spotify;
@@ -22,6 +23,7 @@ mod upload;
 mod webhook;
 
 pub use bytes::Bytes;
+pub use mfa::{MfaAnswer, MfaAsk, MfaKind, MfaMethod, MfaReply};
 pub use upload::{Progress, UploadPosition, upload_failure_is_retried, upload_failure_status};
 /// The connection a WebSocket of [`chromium::websocket`] runs on.
 pub use wreq::Upgraded;
@@ -39,6 +41,16 @@ impl std::fmt::Debug for CaptchaHeaders {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CaptchaHeaders(<redacted>)")
     }
+}
+
+/// The headers one request carries besides those of every request.
+#[derive(Clone, Copy, Default)]
+struct Extras<'a> {
+    /// `X-Context-Properties`.
+    context: Option<&'a str>,
+    captcha: Option<&'a CaptchaHeaders>,
+    /// The token of an answered password / 2FA step ([`mfa`]).
+    mfa: Option<&'a str>,
 }
 
 /// The answer of [`Client::fetch_public_timed`].
@@ -150,6 +162,12 @@ fn single_shot(method: &Method, route: &str) -> bool {
     }
     let path = route.split('?').next().unwrap_or(route);
     path.starts_with("/quests/") && (path.ends_with("/claim-reward") || path.ends_with("/enroll"))
+}
+
+/// `POST /science`, the tracking events (module 613412). An event is worth neither a wait nor a second copy, and its
+/// answer says nothing about the login.
+fn tracks(method: &Method, route: &str) -> bool {
+    *method == Method::POST && route == "/science"
 }
 
 /// A friend request or an accept (`sendRequest` / `addRelationship` of module 49229): the pinned client answers a 429
@@ -267,6 +285,8 @@ pub struct Client {
     unauthorized: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called for a 4xx answer whose code says the account has limited access (module 30076: 340000 to 349999).
     limited_access: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called for an answer that wants the password / 2FA step ([`mfa`]).
+    mfa: Option<Arc<dyn Fn(MfaAsk) + Send + Sync>>,
     /// Where routes are sent; a test points it at a local server.
     api_base: String,
     /// Fallback API base (`https://discord.com/api/v9`) tried automatically when the primary origin (`discordapp.com`)
@@ -936,6 +956,7 @@ impl Client {
             identity,
             unauthorized: None,
             limited_access: None,
+            mfa: None,
             api_base: pin::API_BASE.to_owned(),
             alt_api_base: Some(ALT_API_BASE.to_owned()),
             alt_api_origin: AtomicBool::new(false),
@@ -1355,6 +1376,12 @@ impl Client {
     /// winning pool is adopted for later requests. If the primary origin (`discordapp.com`) still fails to connect,
     /// transparently fails over to the alternate Discord origin (`discord.com`) and/or opposite TLS profile.
     pub async fn get_hedged(&self, route: &str, after: Duration) -> Result<Value, Error> {
+        let first = self.get_hedged_once(route, after).await;
+        self.step_up(first, Method::GET, route, None, Extras::default())
+            .await
+    }
+
+    async fn get_hedged_once(&self, route: &str, after: Duration) -> Result<Value, Error> {
         let primary_alt = self.use_alt_origin();
         let url = format!("{}{route}", self.api_base_for(primary_alt));
         let is_https = dc_proto::replay::rewrite(&url).starts_with("https://");
@@ -1369,7 +1396,7 @@ impl Client {
                 after,
                 &label,
                 |http| async move {
-                    self.request_on_origin(&http, Method::GET, route, primary_alt, None, None, None)
+                    self.request_on_origin(&http, Method::GET, route, primary_alt, None, Extras::default())
                         .await
                 },
                 is_retryable_transport,
@@ -1464,7 +1491,7 @@ impl Client {
                 self.api_base_for(alt)
             );
             match self
-                .request_on_origin(&fresh, Method::GET, route, alt, None, None, None)
+                .request_on_origin(&fresh, Method::GET, route, alt, None, Extras::default())
                 .await
             {
                 Ok(value) => {
@@ -1671,8 +1698,7 @@ impl Client {
         route: &str,
         alt_origin: bool,
         body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        extras: Extras<'_>,
         super_properties: Option<&str>,
     ) -> Result<wreq::Response, Error> {
         let (route, reason) = split_audit_reason(route);
@@ -1687,7 +1713,7 @@ impl Client {
                 None,
                 super_properties,
             )
-        } else if single_shot(method, &route) || captcha.is_some() {
+        } else if single_shot(method, &route) || extras.captcha.is_some() {
             // A pool of its own with wreq's protocol-NACK retries turned off: the request goes out once.
             let once = pool_with(&self.identity, wreq::retry::Policy::never())?;
             self.api_request_on_origin(
@@ -1701,7 +1727,7 @@ impl Client {
         } else {
             self.api_request(method.clone(), &url, None, super_properties)
         };
-        if let Some(captcha) = captcha {
+        if let Some(captcha) = extras.captcha {
             request = request.header("x-captcha-key", &captcha.key);
             if let Some(rqtoken) = &captcha.rqtoken {
                 request = request.header("x-captcha-rqtoken", rqtoken);
@@ -1710,8 +1736,11 @@ impl Client {
                 request = request.header("x-captcha-session-id", session_id);
             }
         }
-        if let Some(context) = context {
+        if let Some(context) = extras.context {
             request = request.header("x-context-properties", context);
+        }
+        if let Some(token) = extras.mfa {
+            request = request.header(mfa::AUTHORIZATION, token);
         }
         if let Some(reason) = reason {
             // `reason` of the bundle's request options (module 620632) travels as this header, percent-encoded.
@@ -1731,10 +1760,9 @@ impl Client {
         method: &Method,
         route: &str,
         body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        extras: Extras<'_>,
     ) -> Result<wreq::Response, Error> {
-        self.send_with_connect_recovery(method, route, body, context, captcha, None)
+        self.send_with_connect_recovery(method, route, body, extras, None)
             .await
     }
 
@@ -1747,8 +1775,7 @@ impl Client {
         primary_compact: bool,
         is_https: bool,
         body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        extras: Extras<'_>,
         super_properties: Option<&str>,
     ) -> Option<Result<wreq::Response, Error>> {
         for (alt, compact, use_doh) in
@@ -1769,8 +1796,7 @@ impl Client {
                     route,
                     alt,
                     body,
-                    context,
-                    captcha,
+                    extras,
                     super_properties,
                 )
                 .await
@@ -1800,12 +1826,11 @@ impl Client {
         method: &Method,
         route: &str,
         body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        extras: Extras<'_>,
         super_properties: Option<&str>,
     ) -> Result<wreq::Response, Error> {
         let primary_alt = self.use_alt_origin();
-        if single_shot(method, route) || captcha.is_some() {
+        if single_shot(method, route) || extras.captcha.is_some() {
             return self
                 .send_on_origin(
                     None,
@@ -1813,8 +1838,7 @@ impl Client {
                     route,
                     primary_alt,
                     body,
-                    context,
-                    captcha,
+                    extras,
                     super_properties,
                 )
                 .await;
@@ -1844,8 +1868,7 @@ impl Client {
                             route,
                             primary_alt,
                             body,
-                            context,
-                            captcha,
+                            extras,
                             super_properties,
                         )
                         .await
@@ -1865,8 +1888,7 @@ impl Client {
                             primary_compact,
                             is_https,
                             body,
-                            context,
-                            captcha,
+                            extras,
                             super_properties,
                         )
                         .await
@@ -1885,8 +1907,7 @@ impl Client {
                 route,
                 primary_alt,
                 body,
-                context,
-                captcha,
+                extras,
                 super_properties,
             )
             .await
@@ -1916,8 +1937,7 @@ impl Client {
                                 route,
                                 primary_alt,
                                 body,
-                                context,
-                                captcha,
+                                extras,
                                 super_properties,
                             )
                             .await
@@ -1954,8 +1974,7 @@ impl Client {
                             primary_compact,
                             is_https,
                             body,
-                            context,
-                            captcha,
+                            extras,
                             super_properties,
                         )
                         .await
@@ -1975,7 +1994,8 @@ impl Client {
         route: &str,
         body: Option<&Value>,
     ) -> Result<Value, Error> {
-        self.request_in(method, route, body, None, None).await
+        self.request_in(method, route, body, Extras::default())
+            .await
     }
 
     pub async fn request_with_captcha(
@@ -1985,8 +2005,11 @@ impl Client {
         body: Option<&Value>,
         captcha: &CaptchaHeaders,
     ) -> Result<Value, Error> {
-        self.request_in(method, route, body, None, Some(captcha))
-            .await
+        let extras = Extras {
+            captcha: Some(captcha),
+            ..Extras::default()
+        };
+        self.request_in(method, route, body, extras).await
     }
 
     /// [`Client::request`] with `X-Context-Properties`: the base64 JSON of the request's `context` (module 620632
@@ -2000,8 +2023,11 @@ impl Client {
         context: &Value,
     ) -> Result<Value, Error> {
         let encoded = context_properties(context);
-        self.request_in(method, route, body, Some(&encoded), None)
-            .await
+        let extras = Extras {
+            context: Some(&encoded),
+            ..Extras::default()
+        };
+        self.request_in(method, route, body, extras).await
     }
 
     /// [`Client::request`] with both `X-Context-Properties` and hCaptcha challenge headers.
@@ -2014,8 +2040,12 @@ impl Client {
         captcha: &CaptchaHeaders,
     ) -> Result<Value, Error> {
         let encoded = context_properties(context);
-        self.request_in(method, route, body, Some(&encoded), Some(captcha))
-            .await
+        let extras = Extras {
+            context: Some(&encoded),
+            captcha: Some(captcha),
+            mfa: None,
+        };
+        self.request_in(method, route, body, extras).await
     }
 
     async fn request_in(
@@ -2023,20 +2053,61 @@ impl Client {
         method: Method,
         route: &str,
         body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        extras: Extras<'_>,
     ) -> Result<Value, Error> {
-        self.request_with_client(
-            None,
-            method,
-            route,
-            self.use_alt_origin(),
-            body,
-            context,
-            captcha,
-            MAX_RATE_LIMIT_RETRIES,
-        )
-        .await
+        let first = self
+            .request_with_client(
+                None,
+                method.clone(),
+                route,
+                self.use_alt_origin(),
+                body,
+                extras,
+                MAX_RATE_LIMIT_RETRIES,
+            )
+            .await;
+        self.step_up(first, method, route, body, extras).await
+    }
+
+    /// The answer of a request, after the password / 2FA step if `first` wants it ([`mfa`]): the request is sent again
+    /// for each accepted answer until it is not refused for the step any more. Cancelled, it ends as `first` did.
+    async fn step_up(
+        &self,
+        first: Result<Value, Error>,
+        method: Method,
+        route: &str,
+        body: Option<&Value>,
+        extras: Extras<'_>,
+    ) -> Result<Value, Error> {
+        let mut refused = match first {
+            Err(refused) => refused,
+            answer => return answer,
+        };
+        let Some(mut step) = mfa::Step::open(self, &mut refused) else {
+            return Err(refused);
+        };
+        loop {
+            let Some(token) = step.token(self).await else {
+                return Err(refused);
+            };
+            let answer = self
+                .request_with_client(
+                    None,
+                    method.clone(),
+                    route,
+                    self.use_alt_origin(),
+                    body,
+                    Extras {
+                        mfa: Some(&token),
+                        ..extras
+                    },
+                    MAX_RATE_LIMIT_RETRIES,
+                )
+                .await;
+            if !step.refused_again(&answer) {
+                return answer;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2047,8 +2118,7 @@ impl Client {
         route: &str,
         alt_origin: bool,
         body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        extras: Extras<'_>,
     ) -> Result<Value, Error> {
         self.request_with_client(
             Some(client),
@@ -2056,8 +2126,7 @@ impl Client {
             route,
             alt_origin,
             body,
-            context,
-            captcha,
+            extras,
             MAX_RATE_LIMIT_RETRIES,
         )
         .await
@@ -2071,15 +2140,15 @@ impl Client {
         route: &str,
         alt_origin: bool,
         body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        extras: Extras<'_>,
         rate_limit_retries: u32,
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
-        let super_props = self.resolve_super_properties(route, captcha);
+        let super_props = self.resolve_super_properties(route, extras.captcha);
         let mut last_retry_after = None;
         for attempt in 0..=rate_limit_retries {
             let asked = std::time::Instant::now();
+            let asked_utc = spotify::wall_utc_ms();
             let response = match client {
                 Some(client) => {
                     self.send_on_origin(
@@ -2088,8 +2157,7 @@ impl Client {
                         route,
                         alt_origin,
                         body,
-                        context,
-                        captcha,
+                        extras,
                         Some(&super_props),
                     )
                     .await?
@@ -2099,14 +2167,16 @@ impl Client {
                         &method,
                         route,
                         body,
-                        context,
-                        captcha,
+                        extras,
                         Some(&super_props),
                     )
                     .await?
                 }
             };
             let status = response.status();
+            if self.has_alt_api_origin() {
+                spotify::note_discord_answer(response.headers(), asked_utc, asked);
+            }
             self.note_clock_skew(response.headers());
             let has_set_cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
             let content_type = content_type(response.headers());
@@ -2116,9 +2186,13 @@ impl Client {
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let body: Value = response.json().await.unwrap_or(Value::Null);
-                if single_shot(&method, route) || captcha.is_some() || relationship_write(&method, route) {
-                    // A purchase, quest claim/enroll, solved CAPTCHA token or friend request is never sent a second
-                    // time.
+                if single_shot(&method, route)
+                    || extras.captcha.is_some()
+                    || relationship_write(&method, route)
+                    || tracks(&method, route)
+                {
+                    // A purchase, quest claim/enroll, solved CAPTCHA token, friend request or tracking event is never
+                    // sent a second time.
                     return Err(Error::RateLimited {
                         route: diagnostic.to_owned(),
                         retry_after: body["retry_after"].as_f64(),
@@ -2150,14 +2224,16 @@ impl Client {
                 .text()
                 .await
                 .map_err(|error| transport_error(error, route))?;
-            dc_proto::replay::record_http(
-                method.as_str(),
-                &format!("{}{}", self.api_base, split_audit_reason(route).0),
-                status.as_u16(),
-                content_type.as_deref(),
-                asked.elapsed(),
-                text.as_bytes(),
-            );
+            if !mfa::is_secret_answer(route, status, &text) {
+                dc_proto::replay::record_http(
+                    method.as_str(),
+                    &format!("{}{}", self.api_base, split_audit_reason(route).0),
+                    status.as_u16(),
+                    content_type.as_deref(),
+                    asked.elapsed(),
+                    text.as_bytes(),
+                );
+            }
             let value = if text.is_empty() {
                 Value::Null
             } else {
@@ -2178,7 +2254,9 @@ impl Client {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(diagnostic.to_owned(), super_props);
             }
-            self.note_status(status, &value);
+            if !tracks(&method, route) {
+                self.note_status(status, &value);
+            }
             return Err(Error::Status {
                 route: diagnostic.to_owned(),
                 status,
@@ -2218,6 +2296,30 @@ impl Client {
     /// `POST` with a form: its text fields, then one file. A rate limited attempt is sent again, so the form is rebuilt
     /// each time.
     pub async fn post_form(&self, route: &str, form: &Form) -> Result<Value, Error> {
+        let mut refused = match self.post_form_once(route, form, None).await {
+            Err(refused) => refused,
+            answer => return answer,
+        };
+        let Some(mut step) = mfa::Step::open(self, &mut refused) else {
+            return Err(refused);
+        };
+        loop {
+            let Some(token) = step.token(self).await else {
+                return Err(refused);
+            };
+            let answer = self.post_form_once(route, form, Some(&token)).await;
+            if !step.refused_again(&answer) {
+                return answer;
+            }
+        }
+    }
+
+    async fn post_form_once(
+        &self,
+        route: &str,
+        form: &Form,
+        mfa: Option<&str>,
+    ) -> Result<Value, Error> {
         let url = format!("{}{route}", self.current_api_base());
         let url = dc_proto::replay::rewrite(&url).into_owned();
         let mut last_retry_after = None;
@@ -2234,6 +2336,9 @@ impl Client {
                 .multipart(body.part(form.file_field.clone(), file));
             for (name, value) in &form.headers {
                 request = request.header(name.as_str(), value.as_str());
+            }
+            if let Some(token) = mfa {
+                request = request.header(mfa::AUTHORIZATION, token);
             }
             let response = request.send().await?;
             let status = response.status();
@@ -2680,17 +2785,19 @@ impl Client {
     /// For callers that already schedule their own retries and need the first
     /// 429's retry_after before they schedule the next batch of reads.
     pub async fn get_without_rate_limit_retry(&self, route: &str) -> Result<Value, Error> {
-        self.request_with_client(
-            None,
-            Method::GET,
-            route,
-            self.use_alt_origin(),
-            None,
-            None,
-            None,
-            0,
-        )
-        .await
+        let first = self
+            .request_with_client(
+                None,
+                Method::GET,
+                route,
+                self.use_alt_origin(),
+                None,
+                Extras::default(),
+                0,
+            )
+            .await;
+        self.step_up(first, Method::GET, route, None, Extras::default())
+            .await
     }
 
     pub async fn get(&self, route: &str) -> Result<Value, Error> {
@@ -3704,6 +3811,72 @@ mod tests {
             server.abort();
         })
         .await
+    }
+
+    /// A tracking event that is refused is dropped: it is sent once, waits out no limit and ends no login.
+    #[tokio::test]
+    async fn a_refused_tracking_event_is_dropped() {
+        crate::test_bound(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = answered.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut seen = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        seen.extend_from_slice(&buffer[..read]);
+                    }
+                    let (status, body) = [
+                        (
+                            "429 Too Many Requests",
+                            r#"{"message":"You are being rate limited.","retry_after":30.0,"global":false}"#,
+                        ),
+                        (
+                            "401 Unauthorized",
+                            r#"{"message":"401: Unauthorized","code":0}"#,
+                        ),
+                    ][count.load(std::sync::atomic::Ordering::SeqCst).min(1)];
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook = ended.clone();
+            let client = Client::new(Token::new("fixture"), Identity::new())
+                .unwrap()
+                .with_api_base(format!("http://{address}"))
+                .on_unauthorized(move || {
+                    hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            let body = json!({"events": []});
+            let limited = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.request(Method::POST, "/science", Some(&body)),
+            )
+            .await
+            .expect("no wait for the limit");
+            assert!(
+                matches!(limited, Err(Error::RateLimited { .. })),
+                "{limited:?}"
+            );
+            let refused = client.request(Method::POST, "/science", Some(&body)).await;
+            assert!(matches!(refused, Err(Error::Status { .. })), "{refused:?}");
+            assert_eq!(answered.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(!ended.load(std::sync::atomic::Ordering::SeqCst));
+            server.abort();
+        })
+        .await;
     }
 
     #[tokio::test]

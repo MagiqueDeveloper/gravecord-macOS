@@ -311,7 +311,7 @@ impl Root {
             state.set_value(ID, "usersToBlock", &Value::String(joined));
         });
         crate::plugins::note(ID);
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
         self.show_success_toast(
             if added {
                 "Blocked user locally".to_owned()

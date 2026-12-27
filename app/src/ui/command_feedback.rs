@@ -70,13 +70,16 @@ fn is_command_kind(kind: u64) -> bool {
 }
 
 impl Root {
-    /// Sends a command's interaction and shows the message that waits for its answer.
+    /// Sends a command's interaction and shows the message that waits for its answer. `files` are those of its
+    /// `ATTACHMENT` options: the message waits while they go up, and a file over the limit or a failed upload fails the
+    /// interaction (module 545152).
     pub(super) fn start_command_interaction(
         &mut self,
         name: &str,
         app_id: &str,
         app_name: &str,
         body: Value,
+        files: Vec<crate::net::Upload>,
         cx: &mut Context<Self>,
     ) {
         let (Some(channel), Some(nonce)) =
@@ -134,8 +137,18 @@ impl Root {
             );
             self.rebuild_rows();
         }
-        if self.interaction_ui.hold_posts {
+        if let Some(refused) = self.command_files_refused(&files) {
+            self.stores.interactions.fail(&nonce, None, None, None);
+            self.command_interaction_ended(&nonce, Some(refused));
+        } else if self.interaction_ui.hold_posts {
             self.interaction_ui.held.insert(nonce);
+        } else if !files.is_empty() {
+            let _ = self.requests.send(Request::CommandWithFiles {
+                key: format!("interaction:{nonce}"),
+                channel,
+                body,
+                files,
+            });
         } else {
             let _ = self.requests.send(Request::Rest {
                 key: Some(format!("interaction:{nonce}")),
@@ -147,6 +160,15 @@ impl Root {
         // `handleCommand` (module 870801) does not arm a 3s client timeout like `Gv` (components): HTTP failures
         // report through `interaction_answered`, and bot ACK timeouts arrive via gateway `INTERACTION_FAILURE`.
         cx.notify();
+    }
+
+    /// `s` in module 545152: why the files of a command are not uploaded.
+    fn command_files_refused(&self, files: &[crate::net::Upload]) -> Option<String> {
+        let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+        super::upload_error::command_refusal(
+            &super::uploads::file_sizes(&paths),
+            self.current_upload_limit(),
+        )
     }
 
     /// An interaction failed on this side (a refused post or HTTP error response).
@@ -200,17 +222,19 @@ impl Root {
         {
             known.flags |= FLAG_EPHEMERAL;
         }
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
     }
 
     fn command_done(&mut self, nonce: &str) {
         let Some(local) = self.interaction_ui.locals.remove(nonce) else {
             return;
         };
+        let anchor = self.scroll_anchor();
         if let Some(list) = self.stores.messages.get_mut(&local.channel) {
             list.retain(|known| known.id != local.message);
         }
         self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
     }
 
     /// Whether the status line takes the place of the message text (module 88484).
@@ -496,7 +520,7 @@ impl Root {
         if status != 0 {
             self.stores.automod_edit_ended(response);
         }
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
         cx.notify();
     }
 
@@ -506,16 +530,18 @@ impl Root {
         let blocked_edit = self.automod_blocked_edit(id);
         self.stores.automod_notice_removed(&id.to_string());
         if blocked_edit {
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
             cx.notify();
             return;
         }
+        let anchor = self.scroll_anchor();
         self.delete_failed(id, cx);
         // A blocked message that is not a failed send of this run is only local.
         if let Some(list) = self.stores.messages.get_mut(&channel) {
             list.retain(|known| known.id != id);
         }
         self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
         cx.notify();
     }
 
@@ -524,12 +550,14 @@ impl Root {
         self.interaction_ui
             .locals
             .retain(|_, local| local.message != id);
+        let anchor = self.scroll_anchor();
         if let Some(list) = self.stores.messages.get_mut(&channel) {
             list.retain(|known| known.id != id);
         }
         self.stores.interactions.message_changed(id);
         self.send_ui.forget_notice(id);
         self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
         cx.notify();
     }
 }

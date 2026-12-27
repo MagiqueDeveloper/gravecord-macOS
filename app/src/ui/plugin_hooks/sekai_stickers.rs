@@ -599,7 +599,7 @@ impl Root {
                                 .w(px(CANVAS_W as f32))
                                 .h(px(CANVAS_H as f32))
                                 .rounded(px(8.))
-                                .bg(color("--background-base-lowest"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                 .border_1()
                                 .border_color(color("--border-subtle"))
                                 .flex()

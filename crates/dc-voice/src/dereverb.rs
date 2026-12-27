@@ -20,6 +20,7 @@
 //! Only bins up to 8 kHz are processed (`PROCESSED_BINS`).
 use std::sync::Arc;
 
+use dc_denoise::recursive;
 use realfft::num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
@@ -59,7 +60,7 @@ const START: f32 = 1.0;
 struct Bin {
     /// The prediction filter `g`.
     filter: [Complex32; TAPS],
-    /// `R⁻¹`, row by row.
+    /// `R⁻¹`, column by column.
     inverse: Box<[[Complex32; TAPS]; TAPS]>,
     /// The smoothed power behind `λ`, and the long-run power that floors it.
     level: f32,
@@ -69,8 +70,8 @@ struct Bin {
 impl Bin {
     fn new() -> Self {
         let mut inverse = Box::new([[Complex32::new(0.0, 0.0); TAPS]; TAPS]);
-        for (index, row) in inverse.iter_mut().enumerate() {
-            row[index] = Complex32::new(START, 0.0);
+        for (index, column) in inverse.iter_mut().enumerate() {
+            column[index] = Complex32::new(START, 0.0);
         }
         Self {
             filter: [Complex32::new(0.0, 0.0); TAPS],
@@ -101,10 +102,7 @@ impl Bin {
             .sum();
         let desired = observed - predicted;
         // k = R⁻¹ x̃ / (α λ + x̃ᴴ R⁻¹ x̃)
-        let mut projected = [Complex32::new(0.0, 0.0); TAPS];
-        for (row, out) in self.inverse.iter().zip(projected.iter_mut()) {
-            *out = row.iter().zip(past).map(|(r, x)| r * x).sum();
-        }
+        let projected = recursive::project(&self.inverse, past);
         let quadratic: Complex32 = past.iter().zip(&projected).map(|(x, p)| x.conj() * p).sum();
         let denominator = FORGET * power + quadratic.re;
         if !denominator.is_finite() || denominator <= 0.0 {
@@ -113,11 +111,7 @@ impl Bin {
         }
         let gain: [Complex32; TAPS] = std::array::from_fn(|index| projected[index] / denominator);
         // R⁻¹ ← (R⁻¹ − k x̃ᴴ R⁻¹) / α; x̃ᴴ R⁻¹ is the conjugate of R⁻¹ x̃, R⁻¹ being Hermitian.
-        for (row_index, row) in self.inverse.iter_mut().enumerate() {
-            for (column, cell) in row.iter_mut().enumerate() {
-                *cell = (*cell - gain[row_index] * projected[column].conj()) / FORGET;
-            }
-        }
+        recursive::update(&mut self.inverse, &gain, &projected, FORGET);
         // g ← g + k d*
         for (g, k) in self.filter.iter_mut().zip(&gain) {
             *g += k * desired.conj();
@@ -271,6 +265,75 @@ mod tests {
             out.extend_from_slice(&block);
         }
         out
+    }
+
+    /// The filter's step as it was before the matrix was kept by column: `inverse` row by row.
+    fn step_by_row(bin: &mut Bin, observed: Complex32, past: &[Complex32; TAPS]) -> Complex32 {
+        let power = bin.weight(observed.norm_sqr());
+        let predicted: Complex32 = bin
+            .filter
+            .iter()
+            .zip(past)
+            .map(|(g, x)| g.conj() * x)
+            .sum();
+        let desired = observed - predicted;
+        let mut projected = [Complex32::new(0.0, 0.0); TAPS];
+        for (row, out) in bin.inverse.iter().zip(projected.iter_mut()) {
+            *out = row.iter().zip(past).map(|(r, x)| r * x).sum();
+        }
+        let quadratic: Complex32 = past.iter().zip(&projected).map(|(x, p)| x.conj() * p).sum();
+        let denominator = FORGET * power + quadratic.re;
+        if !denominator.is_finite() || denominator <= 0.0 {
+            bin.restart();
+            return observed;
+        }
+        let gain: [Complex32; TAPS] = std::array::from_fn(|index| projected[index] / denominator);
+        for (row_index, row) in bin.inverse.iter_mut().enumerate() {
+            for (column, cell) in row.iter_mut().enumerate() {
+                *cell = (*cell - gain[row_index] * projected[column].conj()) / FORGET;
+            }
+        }
+        for (g, k) in bin.filter.iter_mut().zip(&gain) {
+            *g += k * desired.conj();
+        }
+        if bin
+            .filter
+            .iter()
+            .any(|g| !g.re.is_finite() || !g.im.is_finite())
+        {
+            bin.restart();
+            return observed;
+        }
+        desired
+    }
+
+    #[test]
+    fn a_matrix_by_column_makes_the_same_bits() {
+        let mut noise = Noise(29);
+        for scale in [1e-6, 0.02, 1.0, 1e12, 1e19] {
+            let (mut by_column, mut by_row) = (Bin::new(), Bin::new());
+            for frame in 0..400 {
+                // Silences, and now and then a frame no sound card makes.
+                let loud = if frame % 50 < 35 { scale } else { 0.0 };
+                let mut random = || Complex32::new(noise.next(), noise.next()) * loud;
+                let mut past: [Complex32; TAPS] = std::array::from_fn(|_| random());
+                let observed = random();
+                if frame % 97 == 96 {
+                    past[frame % TAPS].im = f32::NAN;
+                }
+                let new = by_column.step(observed, &past);
+                let old = step_by_row(&mut by_row, observed, &past);
+                let bits = |x: Complex32| (x.re.to_bits(), x.im.to_bits());
+                assert_eq!(bits(new), bits(old), "frame {frame} at {scale}");
+                assert!(
+                    by_column
+                        .filter
+                        .iter()
+                        .zip(&by_row.filter)
+                        .all(|(new, old)| bits(*new) == bits(*old))
+                );
+            }
+        }
     }
 
     #[test]

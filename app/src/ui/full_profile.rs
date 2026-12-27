@@ -3933,7 +3933,7 @@ impl Root {
                             })
                             .when_some(
                                 open_guild.and_then(|guild| {
-                                    self.profile_role_chips_for(guild, id, default)
+                                    self.profile_role_chips_for(guild, id, default, cx)
                                 }),
                                 |d, roles| {
                                     d.child(
@@ -5071,6 +5071,28 @@ mod select_tests {
                 assert!(matches!(open.target, Target::Link));
                 assert_eq!(root.context.link_target.as_deref(), Some("https://example.com"));
             });
+        });
+    }
+
+    #[test]
+    fn a_bio_of_blank_lines_leaves_nothing_to_scroll_to() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "short", None);
+            let plain = root.read_with(cx, |root, _| {
+                root.full_profile.as_ref().unwrap().body_scroll.max_offset().y
+            });
+            let bio = format!("short{}", "\n\u{3164}".repeat(90));
+            root.update(cx, |root, cx| {
+                root.fetched.get_mut(&format!("profile:{USER}")).unwrap()["user_profile"]["bio"] =
+                    json!(bio);
+                super::super::regions::wake(cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let padded = root.read_with(cx, |root, _| {
+                root.full_profile.as_ref().unwrap().body_scroll.max_offset().y
+            });
+            assert_eq!(plain, padded);
         });
     }
 

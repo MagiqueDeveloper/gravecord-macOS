@@ -349,7 +349,9 @@ fn outline(at: impl Fn((f32, f32)) -> gpui::Point<Pixels>) -> Option<gpui::Path<
     for segment in OUTLINE {
         match segment {
             Segment::Line(to) => path.line_to(at(to)),
-            Segment::Curve(control, to) => path.curve_to(at(to), at(control)),
+            Segment::Curve(first, last, to) => {
+                path.cubic_bezier_to(at(to), at(first), at(last));
+            }
         }
     }
     path.close();

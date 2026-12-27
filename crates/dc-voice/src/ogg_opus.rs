@@ -290,6 +290,9 @@ pub fn demux(bytes: &[u8]) -> Result<Stream, &'static str> {
 #[derive(Debug)]
 pub struct Pcm {
     pub samples: Vec<f32>,
+    /// Half of what the left channel of a stereo file has over the right one, beside `samples`, their mix; empty for a
+    /// one-channel file.
+    pub side: Vec<f32>,
 }
 
 impl Pcm {
@@ -298,7 +301,7 @@ impl Pcm {
     }
 }
 
-/// Decodes a whole file. A stereo file is mixed down to mono, as a voice message is heard on one channel pair.
+/// Decodes a whole file.
 pub fn decode(bytes: &[u8]) -> Result<Pcm, &'static str> {
     let stream = demux(bytes)?;
     let layout = if stream.channels == 1 {
@@ -311,36 +314,39 @@ pub fn decode(bytes: &[u8]) -> Result<Pcm, &'static str> {
         Decoder::new(SAMPLE_RATE, layout).map_err(|_| "The Opus decoder is unavailable")?;
     // The longest packet is 120 ms.
     let mut frame = vec![0f32; 5760 * channels];
-    let mut samples: Vec<f32> = Vec::new();
+    let (mut samples, mut side): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     for packet in &stream.packets {
         match decoder.decode_float(packet, &mut frame, false) {
             Ok(count) => {
                 if channels == 1 {
                     samples.extend_from_slice(&frame[..count]);
                 } else {
-                    samples.extend(
-                        frame[..count * 2]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|pair| (pair[0] + pair[1]) * 0.5),
-                    );
+                    let pairs = frame[..count * 2].as_chunks::<2>().0;
+                    samples.extend(pairs.iter().map(|pair| (pair[0] + pair[1]) * 0.5));
+                    side.extend(pairs.iter().map(|pair| (pair[0] - pair[1]) * 0.5));
                 }
             }
             // A damaged packet is a gap, not the end of the message.
-            Err(_) => samples.extend(std::iter::repeat_n(0f32, FRAME_SAMPLES)),
+            Err(_) => {
+                samples.extend(std::iter::repeat_n(0f32, FRAME_SAMPLES));
+                if channels == 2 {
+                    side.extend(std::iter::repeat_n(0f32, FRAME_SAMPLES));
+                }
+            }
         }
     }
-    let skip = usize::from(stream.pre_skip).min(samples.len());
-    samples.drain(..skip);
+    let skip = usize::from(stream.pre_skip);
+    samples.drain(..skip.min(samples.len()));
+    side.drain(..skip.min(side.len()));
     if stream.end > 0 {
         let wanted = (stream.end - i64::from(stream.pre_skip)).max(0) as usize;
         samples.truncate(wanted);
+        side.truncate(wanted);
     }
     if samples.is_empty() {
         return Err("The voice message holds no audio");
     }
-    Ok(Pcm { samples })
+    Ok(Pcm { samples, side })
 }
 
 #[cfg(test)]

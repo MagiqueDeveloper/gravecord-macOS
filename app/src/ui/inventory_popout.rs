@@ -226,14 +226,14 @@ fn game_steam_url(game: &Value) -> Option<String> {
 }
 
 fn artwork_style(image: Option<&gpui::Image>) -> ([gpui::Hsla; 2], f32) {
-    let decoded = image.and_then(|image| image::load_from_memory(image.bytes()).ok());
+    let decoded = image.and_then(|image| crate::pictures::load(image.bytes()));
     let height = decoded
         .as_ref()
         .filter(|image| image.width() > 0)
         .map_or(72., |image| {
             72. * image.height() as f32 / image.width() as f32
         });
-    let colors = decoded.map(|image| crate::palette::avatar_palette(image.to_rgba8().as_raw()));
+    let colors = decoded.map(|image| crate::palette::avatar_palette(image.into_rgba8().as_raw()));
     let fallback: gpui::Hsla = color("--background-surface-high").into();
     let palette = std::array::from_fn(|index| {
         colors

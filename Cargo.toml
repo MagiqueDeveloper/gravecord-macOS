@@ -56,19 +56,11 @@ rav1d = { version = "=1.1.1", default-features = false, features = ["bitdepth_8"
 # The official UI sounds are mp3 (module 696354): crates/dc-voice/src/sound.rs decodes them with Symphonia (MPL-2.0).
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm", "flac", "isomp4", "mkv", "aac"] }
 # Microphone processing (crates/dc-voice/src/process.rs): Sonora, a pure Rust port of WebRTC audio processing
-# (BSD-3-Clause); DeepFilterNet 3 through libDF on tract (MIT OR Apache-2.0), with its bundled model; the FFT and
-# arrays libDF uses.
+# (BSD-3-Clause), and the FFT.
 sonora = { version = "=0.2.0", default-features = false }
 # WebRTC's RNN voice detector and its SIMD backend, from the same port: the automatic input sensitivity.
 sonora-agc2 = "=0.2.0"
 sonora-simd = "=0.2.0"
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract", "default-model"] }
-ndarray = "0.15"
-# libDF builds against tract 0.21.4 (its own lockfile); 0.21.10 dropped `symbol_table` and moved to another ndarray.
-tract-core = "=0.21.4"
-tract-hir = "=0.21.4"
-tract-onnx = "=0.21.4"
-tract-pulse = "=0.21.4"
 realfft = "3"
 url = "2"
 unicode-normalization = "0.1"
@@ -88,6 +80,8 @@ dc-http = { path = "crates/dc-http" }
 dc-media = { path = "crates/dc-media" }
 dc-proto = { path = "crates/dc-proto" }
 dc-rpc = { path = "crates/dc-rpc" }
+dc-denoise = { path = "crates/dc-denoise" }
+dc-keyword = { path = "crates/dc-keyword" }
 dc-voice = { path = "crates/dc-voice" }
 dc-webhost = { path = "crates/dc-webhost" }
 dc-webauthn = { path = "crates/dc-webauthn" }
@@ -112,36 +106,18 @@ opt-level = 3
 opt-level = 3
 
 # The voice processors run in real time even in debug builds.
-[profile.dev.package.deep_filter]
-opt-level = 3
-[profile.dev.package.tract-core]
-opt-level = 3
-# tract-core's debug assertions reject DeepFilterNet 3's graph ("duplicate name /convt3/Conv.bias").
-debug-assertions = false
-[profile.dev.package.tract-linalg]
-opt-level = 3
-[profile.dev.package.tract-data]
-opt-level = 3
-[profile.dev.package.tract-nnef]
-opt-level = 3
-[profile.dev.package.tract-onnx]
-opt-level = 3
-[profile.dev.package.tract-onnx-opl]
-opt-level = 3
-[profile.dev.package.tract-hir]
-opt-level = 3
-[profile.dev.package.tract-pulse]
-opt-level = 3
-[profile.dev.package.tract-pulse-opl]
-opt-level = 3
 [profile.dev.package.sonora]
 opt-level = 3
 [profile.dev.package.rustfft]
 opt-level = 3
 [profile.dev.package.realfft]
 opt-level = 3
-[profile.dev.package.ndarray]
+[profile.dev.package.dc-denoise]
 opt-level = 3
+debug-assertions = false
+[profile.dev.package.dc-keyword]
+opt-level = 3
+debug-assertions = false
 [profile.dev.package.dc-voice]
 opt-level = 3
 # The clip editor converts and scales decoded pictures in real time, even in debug builds.
@@ -181,26 +157,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package."tiny-skia-path@0.12.0"]
 opt-level = 3
-[profile.release.package.deep_filter]
-opt-level = 3
-[profile.release.package.tract-core]
-opt-level = 3
-[profile.release.package.tract-linalg]
-opt-level = 3
-[profile.release.package.tract-data]
-opt-level = 3
-[profile.release.package.tract-nnef]
-opt-level = 3
-[profile.release.package.tract-onnx]
-opt-level = 3
-[profile.release.package.tract-onnx-opl]
-opt-level = 3
-[profile.release.package.tract-hir]
-opt-level = 3
-[profile.release.package.tract-pulse]
-opt-level = 3
-[profile.release.package.tract-pulse-opl]
-opt-level = 3
 [profile.release.package.sonora]
 opt-level = 3
 [profile.release.package.sonora-agc2]
@@ -211,7 +167,9 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.realfft]
 opt-level = 3
-[profile.release.package.ndarray]
+[profile.release.package.dc-denoise]
+opt-level = 3
+[profile.release.package.dc-keyword]
 opt-level = 3
 [profile.release.package.dc-voice]
 opt-level = 3
@@ -224,6 +182,25 @@ opt-level = 3
 [profile.release.package.opus2]
 opt-level = 3
 [profile.release.package.openh264]
+opt-level = 3
+# Every picture in sight goes through these.
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package."png@0.18.1"]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package."miniz_oxide@0.8.9"]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.gif]
+opt-level = 3
+[profile.release.package.weezl]
 opt-level = 3
 
 # Same revisions as vendor/zed/Cargo.toml: gpui is built and tested against these forks.

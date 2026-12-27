@@ -553,12 +553,19 @@ impl Drop for Watcher {
     }
 }
 
-/// The extended styles of the overlay window for a lock state.
-pub fn overlay_styles(current: isize, locked: bool) -> isize {
+/// The extended styles of the overlay window for a lock state. With `limited` (Limited Interaction) the unlocked window
+/// takes clicks without being activated.
+pub fn overlay_styles(current: isize, locked: bool, limited: bool) -> isize {
     let always = (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED) as isize;
     let locked_only = (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
     let base = (current | always) & !locked_only;
-    if locked { base | locked_only } else { base }
+    if locked {
+        base | locked_only
+    } else if limited {
+        base | WS_EX_NOACTIVATE as isize
+    } else {
+        base
+    }
 }
 
 /// The window style of the overlay: a pop-up with no caption, border or resize frame (`frame: false`).
@@ -617,13 +624,13 @@ fn frameless(window: HWND) {
 
 /// Gives the window the overlay's styles for the lock state (no frame, see [`frameless_style`]). Capture is left to
 /// [`exclude_from_capture`].
-pub fn style(window: isize, locked: bool) {
+pub fn style(window: isize, locked: bool, limited: bool) {
     let window = hwnd(window);
     frameless(window);
     // SAFETY: style changes on a window this process created.
     unsafe {
         let current = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        SetWindowLongPtrW(window, GWL_EXSTYLE, overlay_styles(current, locked));
+        SetWindowLongPtrW(window, GWL_EXSTYLE, overlay_styles(current, locked, limited));
         // A layered window needs its attributes once: fully opaque, the picture's own alpha does the rest.
         SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
     }
@@ -826,7 +833,7 @@ mod tests {
 
     #[test]
     fn locked_is_click_through_and_never_activates() {
-        let locked = overlay_styles(0, true);
+        let locked = overlay_styles(0, true, false);
         for flag in [
             WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST,
@@ -836,17 +843,20 @@ mod tests {
         ] {
             assert_ne!(locked & flag as isize, 0);
         }
-        let unlocked = overlay_styles(locked, false);
+        let limited = overlay_styles(locked, false, true);
+        assert_eq!(limited & WS_EX_TRANSPARENT as isize, 0);
+        assert_ne!(limited & WS_EX_NOACTIVATE as isize, 0);
+        let unlocked = overlay_styles(locked, false, false);
         assert_eq!(unlocked & WS_EX_TRANSPARENT as isize, 0);
         assert_eq!(unlocked & WS_EX_NOACTIVATE as isize, 0);
         assert_ne!(unlocked & WS_EX_TOOLWINDOW as isize, 0);
         // Other styles of the window stay.
-        assert_ne!(overlay_styles(0x0200_0000, true) & 0x0200_0000, 0);
+        assert_ne!(overlay_styles(0x0200_0000, true, false) & 0x0200_0000, 0);
     }
 
     #[test]
     fn a_zone_under_the_cursor_takes_the_click_without_activating() {
-        let locked = overlay_styles(0, true);
+        let locked = overlay_styles(0, true, false);
         let taking = click_through_styles(locked, false);
         assert_eq!(taking & WS_EX_TRANSPARENT as isize, 0);
         assert_ne!(taking & WS_EX_NOACTIVATE as isize, 0);

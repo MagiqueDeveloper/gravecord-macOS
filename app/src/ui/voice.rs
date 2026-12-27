@@ -715,8 +715,8 @@ impl Root {
         self.after_voice_toggle(before, cx);
     }
 
-    /// `before`/after: (effectively muted, deafened). Deafen and undeafen always sound; mute and unmute only inside a
-    /// call (`inVoiceChannel` in `Sa`).
+    /// `before`/after: (effectively muted, deafened). Each change sounds, in a call or not: `Sa` asks for a call only as
+    /// long as the microphone's permission is not known (`audioPermissionReady`), which it is here from the start.
     fn after_voice_toggle(&mut self, before: (bool, bool), cx: &mut Context<Self>) {
         super::local_audio::save_self_voice(self.self_mute, self.self_deaf);
         self.clips_sync_mic_muted();
@@ -727,8 +727,7 @@ impl Root {
         if let Some(sound) = super::voice_sounds::toggle_sound(
             before,
             (self.self_mute || self.self_deaf, self.self_deaf),
-        ) && (self.call.is_some() || sound.ends_with("deafen"))
-        {
+        ) {
             crate::sounds::play_event(sound);
         }
         if let Some(call) = &self.call {
@@ -886,6 +885,7 @@ impl Root {
                 } else {
                     self.speaking.remove(&user_id);
                 }
+                self.orbolay_speaking(user_id, speaking);
             }
             dc_voice::Event::Ping { ms } => {
                 if let Some(call) = self.call.as_mut() {
@@ -1091,6 +1091,11 @@ impl Root {
     /// now when the event resets the backoff.
     pub(super) fn system_event(&mut self, event: dc_gateway::SystemEvent, cx: &mut Context<Self>) {
         let _ = self.requests.send(Request::System(event));
+        match event {
+            dc_gateway::SystemEvent::NetworkOffline => self.vv.notices.no_network = true,
+            dc_gateway::SystemEvent::NetworkOnline => self.vv.notices.no_network = false,
+            _ => {}
+        }
         if matches!(
             event,
             dc_gateway::SystemEvent::NetworkOnline | dc_gateway::SystemEvent::PowerResumed
@@ -1454,7 +1459,7 @@ impl Root {
         } else {
             self.with_tip(
                 "voice-krisp-tip",
-                Tip::text("Noise Suppression powered by DeepFilterNet", Side::Top),
+                Tip::text("Noise Suppression powered by DPDFNet", Side::Top),
                 noise,
                 cx,
             )
@@ -2025,7 +2030,7 @@ impl Root {
                             .flex_none()
                             .size(px(24.))
                             .rounded_full()
-                            .bg(color("--background-base-lowest"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()

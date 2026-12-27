@@ -1138,7 +1138,7 @@ impl Root {
             .h_full()
             .min_w(px(0.))
             .rounded_r(px(inner_r))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .child(right_body)
             .child(
                 div()

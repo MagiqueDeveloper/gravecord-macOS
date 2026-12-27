@@ -1741,7 +1741,7 @@ impl Root {
             Action::PluginExportMessage => self.export_message(&found, cx),
             Action::PluginHideMessage => {
                 super::plugin_hooks::hide_messages::hide_message(message);
-                self.rebuild_rows();
+                self.rebuild_rows_in_place();
                 cx.notify();
             }
             Action::PluginRepeatMessage => {

@@ -123,7 +123,7 @@ impl Root {
             .channel
             .is_some_and(|open| reads.iter().any(|(channel, _)| *channel == open))
         {
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
         }
         self.data_revision += 1;
         let mut requests = bulk_ack_requests(reads).into_iter();

@@ -440,7 +440,6 @@ impl Root {
             // `allowNewLines: false`; `.textArea_hg1IXG` caps height at 80px (minus 22px vertical padding).
             editor.set_single_line(true);
             editor.set_max_height(px(58.));
-            editor.set_reports_all_edits(true);
             editor.set_placeholder(dc_intl::format("DUXxBh", &[("channelName", name.into())]));
             editor.set_text(&initial);
             editor

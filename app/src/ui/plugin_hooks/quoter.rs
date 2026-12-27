@@ -481,7 +481,7 @@ impl Root {
             .mb(px(20.))
             .rounded(px(20.))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             // The picture's own 2:1; before the first one is drawn, the empty `<img>` takes no room.
             .when_some(preview, |this, preview| {
                 this.aspect_ratio(2.)

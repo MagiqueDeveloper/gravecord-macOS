@@ -312,9 +312,6 @@ pub fn init(command_line: Option<File>) {
     }
     let filter = filter_fn(|meta| {
         *meta.level() <= Level::DEBUG
-            // libDF warns of clipping on every 10 ms hop over full scale, and DeepFilterNet's input is raised to the
-            // level it works at, past full scale on loud syllables, then taken back down.
-            && !meta.target().starts_with("df::")
             && (COMMAND_LINE.load(Ordering::Acquire)
                 || ((DEBUG.load(Ordering::Acquire) || TESTER.load(Ordering::Acquire))
                     && ours(meta.target())))

@@ -1,8 +1,13 @@
 //! The lazy member list. Port of `ChannelMemberStore`, module 963307: one list per guild and member list id (the
 //! `id` of `GUILD_MEMBER_LIST_UPDATE`), its operations, and the list id a channel reads (`D`).
 
-use crate::{Channel, Guild, Id, User, permissions};
+use crate::collectibles::{AvatarDecoration, Nameplate};
+use crate::display_name_styles::DisplayNameStyles;
+use crate::fields::fields;
+use crate::members::set_ids;
+use crate::{Channel, Guild, Id, User, permissions, set_boxed, set_shared, set_str, set_text};
 use serde_json::Value;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Index;
 
@@ -39,62 +44,107 @@ fn id_of(value: &Value) -> Option<Id> {
 
 impl Row {
     fn from_value(item: &Value, groups: &[(String, u64)]) -> Self {
+        let mut row = Self::Unknown;
+        row.read(item, groups);
+        row
+    }
+
+    /// Whether `from_value` makes a row of the item.
+    fn is_one(item: &Value) -> bool {
+        item.get("group").is_some() || id_of(&item["member"]["user"]["id"]).is_some()
+    }
+
+    /// Makes this the row of `item`. The row of the same member takes only what is different.
+    fn read(&mut self, item: &Value, groups: &[(String, u64)]) {
         if let Some(group) = item.get("group") {
             let id = group["id"].as_str().unwrap_or_default().to_owned();
             let count = groups
                 .iter()
                 .find(|(known, _)| *known == id)
                 .map_or(0, |(_, count)| *count);
-            return Self::Group { id, count };
+            *self = Self::Group { id, count };
+            return;
         }
-        let member = &item["member"];
-        let user = &member["user"];
-        let Some(id) = id_of(&user["id"]) else {
-            return Self::Unknown;
+        fields!(&item["member"] =>
+            account: b"user",
+            nickname: b"nick",
+            role_ids: b"roles",
+            presence: b"presence",
+            boosts_since: b"premium_since",
+            own_styles: b"display_name_styles",
+        );
+        fields!(account =>
+            user_id: b"id",
+            username: b"username",
+            global_name: b"global_name",
+            avatar: b"avatar",
+            discriminator: b"discriminator",
+            primary_guild: b"primary_guild",
+            bot: b"bot",
+            system: b"system",
+            collectibles: b"collectibles",
+            decoration: b"avatar_decoration_data",
+            flags: b"flags",
+            public_flags: b"public_flags",
+            styles: b"display_name_styles",
+        );
+        let Some(user_id) = id_of(user_id) else {
+            *self = Self::Unknown;
+            return;
         };
-        Self::Member {
-            user: Box::new(User {
-                id,
-                username: user["username"].as_str().unwrap_or_default().to_owned(),
-                global_name: user["global_name"].as_str().map(str::to_owned),
-                avatar: user["avatar"].as_str().map(str::to_owned),
-                discriminator: user["discriminator"].as_str().unwrap_or("0").to_owned(),
-                tag: crate::ServerTag::from_value(&user["primary_guild"]).map(std::sync::Arc::new),
-                bot: user["bot"].as_bool().unwrap_or(false),
-                system: user["system"].as_bool().unwrap_or(false),
-                nameplate: crate::collectibles::Nameplate::from_value(
-                    &user["collectibles"]["nameplate"],
-                )
-                .map(std::sync::Arc::new),
-                avatar_decoration: crate::collectibles::AvatarDecoration::from_value(
-                    &user["avatar_decoration_data"],
-                )
-                .map(Box::new),
-                flags: user["flags"].as_u64().unwrap_or(0),
-                public_flags: user["public_flags"].as_u64().unwrap_or(0),
-                // 609425: the member's own style wins over the user's.
-                display_name_styles: crate::display_name_styles::DisplayNameStyles::from_value(
-                    &member["display_name_styles"],
-                )
-                .or_else(|| {
-                    crate::display_name_styles::DisplayNameStyles::from_value(
-                        &user["display_name_styles"],
-                    )
-                })
-                .map(Box::new),
-            }),
-            nick: member["nick"].as_str().map(str::to_owned),
-            roles: member["roles"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(id_of)
-                .collect(),
-            status: member["presence"]["status"]
-                .as_str()
-                .unwrap_or("offline")
-                .to_owned(),
-            premium_since: member["premium_since"].as_str().map(Box::from),
+        if !matches!(self, Self::Member { user, .. } if user.id == user_id) {
+            *self = Self::Member {
+                user: Box::new(User {
+                    id: user_id,
+                    ..User::default()
+                }),
+                nick: None,
+                roles: Vec::new(),
+                status: String::new(),
+                premium_since: None,
+            };
+        }
+        let Self::Member {
+            user,
+            nick,
+            roles,
+            status,
+            premium_since,
+        } = self
+        else {
+            return;
+        };
+        set_str(&mut user.username, username.as_str().unwrap_or_default());
+        set_text(&mut user.global_name, global_name);
+        set_text(&mut user.avatar, avatar);
+        set_str(
+            &mut user.discriminator,
+            discriminator.as_str().unwrap_or("0"),
+        );
+        set_shared(&mut user.tag, crate::ServerTag::from_value(primary_guild));
+        user.bot = bot.as_bool().unwrap_or(false);
+        user.system = system.as_bool().unwrap_or(false);
+        set_shared(
+            &mut user.nameplate,
+            Nameplate::from_value(&collectibles["nameplate"]),
+        );
+        set_boxed(
+            &mut user.avatar_decoration,
+            AvatarDecoration::from_value(decoration),
+        );
+        user.flags = flags.as_u64().unwrap_or(0);
+        user.public_flags = public_flags.as_u64().unwrap_or(0);
+        // 609425: the member's own style wins over the user's.
+        set_boxed(
+            &mut user.display_name_styles,
+            DisplayNameStyles::from_value(own_styles)
+                .or_else(|| DisplayNameStyles::from_value(styles)),
+        );
+        set_text(nick, nickname);
+        set_ids(roles, role_ids);
+        set_str(status, presence["status"].as_str().unwrap_or("offline"));
+        if premium_since.as_deref() != boosts_since.as_str() {
+            *premium_since = boosts_since.as_str().map(Box::from);
         }
     }
 }
@@ -169,6 +219,24 @@ impl SparseRows {
             self.entries.remove(&index);
         } else {
             self.entries.insert(index, row);
+        }
+    }
+
+    /// Makes the row at `index`, below `len`, the row of `item`.
+    fn read(&mut self, index: usize, item: &Value, groups: &[(String, u64)]) {
+        match self.entries.entry(index) {
+            Entry::Occupied(mut held) => {
+                held.get_mut().read(item, groups);
+                if *held.get() == Row::Unknown {
+                    held.remove();
+                }
+            }
+            Entry::Vacant(place) => {
+                let row = Row::from_value(item, groups);
+                if row != Row::Unknown {
+                    place.insert(row);
+                }
+            }
         }
     }
 
@@ -294,16 +362,17 @@ impl MemberList {
                     }
                 }
                 Some("UPDATE") => {
-                    let row = Row::from_value(&op["item"], &self.groups);
+                    // `update` leaves the list alone for a member without a user.
+                    let item = &op["item"];
                     if let Some(index) = op["index"].as_u64().map(|index| index as usize)
-                        && row != Row::Unknown
+                        && Row::is_one(item)
                         && index < MAX_LIST_ROWS
                     {
                         // `this.rows[e] = ...` past the end grows the array; `setGroups` sizes it after.
                         if self.rows.len() <= index {
                             self.rows.resize_unknown(index + 1);
                         }
-                        self.rows.set(index, row);
+                        self.rows.read(index, item, &self.groups);
                     }
                 }
                 Some("DELETE") => {
@@ -409,8 +478,7 @@ impl MemberList {
             self.rows.resize_unknown(end);
         }
         for (offset, item) in items.iter().enumerate().take(end - start) {
-            self.rows
-                .set(start + offset, Row::from_value(item, &self.groups));
+            self.rows.read(start + offset, item, &self.groups);
         }
     }
 

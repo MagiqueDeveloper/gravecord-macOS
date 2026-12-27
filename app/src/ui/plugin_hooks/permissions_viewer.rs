@@ -125,7 +125,7 @@ fn shown(item: &Item, bit: u32) -> Shown {
 }
 
 /// `GuildRoleStore.getSortedRoles`: the highest first, the older first at the same position.
-fn sorted_roles(guild: &dc_state::Guild) -> Vec<Id> {
+pub(in crate::ui) fn sorted_roles(guild: &dc_state::Guild) -> Vec<Id> {
     let position = |role: &Id| guild.role_info.get(role).map_or(0, |info| info.position);
     let mut roles: Vec<Id> = guild.roles.keys().copied().collect();
     roles.sort_by(|a, b| position(b).cmp(&position(a)).then(a.cmp(b)));

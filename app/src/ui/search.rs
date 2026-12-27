@@ -14,9 +14,12 @@ use gpui::{
     Subscription, TextRun, Window, deferred, div, img, prelude::*, px,
 };
 
+mod history;
 mod inline;
 mod prefill;
 pub(crate) mod tokens;
+
+pub(crate) use history::forget as forget_history;
 
 pub(super) const RESULTS_KEY: &str = "search-results";
 /// `rgba(253, 184, 51, 0.3)` behind matched words in the capture.
@@ -225,6 +228,10 @@ pub(crate) fn operators(query: &str) -> (Vec<(&'static str, String)>, String) {
     (found, content.join(" "))
 }
 
+/// What a result's message leaves for its text and pictures: the 378px card without its borders, 72px before the text
+/// and 16px after it.
+const RESULT_CONTENT_WIDTH: f32 = 288.;
+
 /// "By default, searching in DMs..." (`isCrossDmSearchEnabled`, settings proto `text_and_images.is_cross_dm_search_enabled`,
 /// off by default): its second option searches across all DMs.
 const CROSS_DM_SEARCH: &str = "message_search_default_dm_search_behavior";
@@ -362,7 +369,7 @@ impl Root {
     /// (no messages), in the shape of the route it went to; `search state` reads the field, the query of the last
     /// search, the number of searches sent and whether the filters popout is open.
     #[cfg(feature = "capture")]
-    pub(crate) fn script_search(&mut self, words: &[&str], cx: &App) -> String {
+    pub(crate) fn script_search(&mut self, words: &[&str], cx: &mut Context<Self>) -> String {
         match words {
             ["state"] => self.search.as_ref().map_or_else(
                 || "no search".to_owned(),
@@ -399,7 +406,16 @@ impl Root {
                 self.fetched.insert(RESULTS_KEY.to_owned(), answer);
                 format!("answered with {total}")
             }
-            _ => "usage: search last | search answer <total> | search state".to_owned(),
+            // `search run <query>`: the query typed and sent, as Enter does.
+            ["run", query @ ..] => {
+                let query = query.join(" ");
+                if let Some(search) = &self.search {
+                    search.field.update(cx, |field, _| field.set_text(&query));
+                }
+                self.run_search(query, cx);
+                "sent".to_owned()
+            }
+            _ => "usage: search last | answer <total> | state | run <query>".to_owned(),
         }
     }
 
@@ -670,6 +686,7 @@ impl Root {
             .as_ref()
             .map_or(SortMode::Newest, |search| search.sort);
         params.extend(sort_query_params(sort_mode, offset));
+        self.remember_search(&query);
         self.fetched.remove(RESULTS_KEY);
         let all_dms = self.search_all_dms()
             && !(channels.len() == 1 && self.channel == channels.first().copied());
@@ -733,6 +750,7 @@ impl Root {
         }
         let anchor = self.tip_anchors.borrow().get("header-search").copied()?;
         let inline = self.inline_search_rows(cx);
+        let past = self.search_history_rows(cx);
         let row = |name: &'static str,
                    title: &'static str,
                    operator: &'static str,
@@ -915,6 +933,7 @@ impl Root {
                                         },
                                     ),
                                 )
+                                .children(past)
                             }),
                     ),
             )
@@ -1011,7 +1030,7 @@ impl Root {
                 .child(self.guild_display_name(&message.author)),
             cx,
         );
-        let prev_media_width = self.media_width_override.replace(Some(295.));
+        let prev_media_width = self.media_width_override.replace(Some(RESULT_CONTENT_WIDTH));
         let prev_block_offset =
             self.block_offset_override
                 .replace(crate::inline::scoped_block_offset(
@@ -1042,6 +1061,8 @@ impl Root {
                     .left(px(16.))
                     .top(px(10.))
                     .size(px(40.))
+                    .id("search-result-avatar")
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(avatar_trigger),
             )
             .child(
@@ -1049,10 +1070,15 @@ impl Root {
                     .h(px(22.))
                     .flex()
                     .items_center()
-                    .child(author_trigger)
                     .child(
                         div()
-                            .ml(px(4.))
+                            .id("search-result-author")
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(author_trigger),
+                    )
+                    .child(
+                        div()
+                            .ml(px(8.))
                             .text_size(px(12.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-muted"))
@@ -1063,9 +1089,24 @@ impl Root {
                     ),
             )
             .children(body)
-            .children(forwarded)
-            .children(accessories)
+            // Pictures, players, buttons and reactions take a click themselves.
+            .child(
+                div()
+                    .id("search-result-accessories")
+                    .debug_selector(|| "search-result-accessories".into())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .children(forwarded)
+                    .children(accessories),
+            )
             .into_any_element()
+    }
+
+    /// `jumpTo` of module 36544: `k.A(e, n) && n()`, the check of module 81437 before the route changes.
+    fn jump_to_result(&mut self, message: &Message, cx: &mut Context<Self>) {
+        if self.jump_allowed(message) {
+            self.jump_to_message_in(self.guild, message.channel_id, message.id, true, None);
+        }
+        cx.notify();
     }
 
     fn search_result(
@@ -1077,12 +1118,26 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let target = message.clone();
+        let click_target = message.clone();
         let menu_target = message.clone();
         let group = SharedString::from(format!("search-card-{}", message.id));
         div()
             .id(SharedString::from(format!("search-result-{}", message.id)))
+            .debug_selector(|| "search-result".into())
             .group(group.clone())
             .relative()
+            .cursor_pointer()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {
+                crate::inline::forget_piece_click();
+            })
+            // Module 36544 `handleMessageClick`: the whole card jumps, but not over selected text or from a link, a
+            // button or a picture in it.
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if crate::inline::piece_took_click() || this.selection.borrow().range().is_some() {
+                    return;
+                }
+                this.jump_to_result(&click_target, cx);
+            }))
             // Module 36544 `handleContextMenu`: the result's own menu (module 847342).
             .on_mouse_up(
                 gpui::MouseButton::Right,
@@ -1110,15 +1165,10 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .overflow_hidden()
-            .map(|this| match card {
-                // Set with `!important`, so a hover keeps it.
-                Some(card) => this.bg(card),
-                None => this
-                    .bg(color("--background-surface-high"))
-                    .hover(|style| style.bg(color("--background-surface-higher"))),
-            })
+            // `searchResult_N3Anbl`: the same under the pointer.
+            .bg(card.unwrap_or_else(|| color("--background-base-lower")))
             .child(self.search_result_body(message, card_index, words, cx))
-            // `button_36544`: Jump button, top right while hovered, matching Pinned Messages.
+            // `buttonsContainer_N3Anbl` with `button_N3Anbl` (module 36544): shown while the card is hovered.
             .child(
                 div()
                     .absolute()
@@ -1129,34 +1179,25 @@ impl Root {
                     .child(
                         div()
                             .id(SharedString::from(format!("search-jump-{}", message.id)))
-                            .h(px(32.))
-                            .px(px(11.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(color("--control-secondary-border-default"))
-                            .bg(color("--control-secondary-background-default"))
+                            .debug_selector(|| "search-result-jump".into())
+                            .h(px(24.))
+                            .p(px(4.))
+                            .rounded(px(3.))
+                            .bg(color("--background-base-lowest"))
                             .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--control-secondary-text-default"))
+                            .text_color(color("--text-default"))
+                            .hover(|style| style.text_color(color("--interactive-text-hover")))
+                            .active(|style| {
+                                style
+                                    .top(px(1.))
+                                    .text_color(color("--interactive-text-active"))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                // Module 36544: `k.A(e, n) && n()`, the check of module 81437 before the route changes.
-                                if !this.jump_allowed(&target) {
-                                    cx.notify();
-                                    return;
-                                }
-                                this.jump_to_message_in(
-                                    this.guild,
-                                    target.channel_id,
-                                    target.id,
-                                    true,
-                                    None,
-                                );
-                                cx.notify();
+                                this.jump_to_result(&target, cx);
                             }))
                             .child(dc_intl::tr("Jump")),
                     ),
@@ -1861,6 +1902,69 @@ mod focus_tests {
 
     fn field(root: &Entity<Root>, cx: &mut VisualTestContext) -> Entity<crate::editor::Editor> {
         root.read_with(cx, |root, _| root.search.as_ref().unwrap().field.clone())
+    }
+
+    /// The results alone, in the 378px their list has.
+    struct Results(Entity<Root>, dc_state::Message);
+
+    impl gpui::Render for Results {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement, Styled, px};
+            let message = self.1.clone();
+            gpui::div().size_full().child(
+                gpui::div().w(px(378.)).child(
+                    self.0
+                        .update(cx, |root, cx| root.search_result(&message, 0, &[], None, cx)),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_result_jumps_wherever_it_is_pressed_but_on_a_link(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, Point, point, px};
+        use serde_json::json;
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let message = dc_state::Message::from_value(&json!({
+            "id": "1581311190500000000", "channel_id": "52", "type": 0,
+            "author": {"id": "40", "username": "someone"},
+            "content": "https://example.com/a", "timestamp": "2026-12-05T12:14:00Z"
+        }))
+        .unwrap();
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let root = cx.new(|cx| Root::new(requests, updates, cx));
+            made = Some(root.clone());
+            Results(root, message)
+        });
+        let root = made.unwrap();
+        cx.run_until_parked();
+        let card = cx.debug_bounds("search-result").expect("the card");
+        // The button is there while the pointer is over the card.
+        cx.simulate_mouse_move(card.center(), None, Modifiers::default());
+        let jump = cx.debug_bounds("search-result-jump").expect("its button");
+        assert_eq!(card.size.width, px(378.));
+        assert_eq!(jump.size.height, px(24.));
+        // Avatar 40 at 16, text at 72: the first line of the text is at 1 + 8 + 22.
+        let text = card.origin + point(px(1. + 72.), px(1. + 8. + 22.));
+        assert!(jump.bottom() <= text.y + px(2.), "the button ends where the text starts");
+        let mut pressed = |at: Point<gpui::Pixels>| {
+            root.update(cx, |root, _| root.channel = None);
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            root.read_with(cx, |root, _| root.channel == Some(52))
+        };
+        assert!(pressed(jump.center()), "the button");
+        assert!(pressed(card.origin + point(px(40.), px(58.))), "under the avatar");
+        assert!(pressed(text + point(px(270.), px(11.))), "beside the text");
+        assert!(!pressed(text + point(px(20.), px(11.))), "the link");
+        assert!(!pressed(card.origin + point(px(37.), px(31.))), "the avatar");
     }
 
     fn type_and_enter(root: &Entity<Root>, text: &str, cx: &mut VisualTestContext) {

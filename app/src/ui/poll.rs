@@ -1374,7 +1374,7 @@ impl Root {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .when(picked, |this| this.bg(color("--background-base-lowest")))
+                        .when(picked, |this| this.bg(crate::ui::settings::client_theme::solid("--background-base-lowest")))
                         .when(!picked, |this| {
                             this.cursor_pointer()
                                 .hover(|style| style.bg(color("--interactive-background-hover")))

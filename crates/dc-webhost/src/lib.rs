@@ -19,6 +19,8 @@ mod macos;
 pub mod sdk;
 pub mod surface;
 pub mod youtube;
+mod youtube_frame;
+pub mod youtube_player;
 
 pub use browser::BrowserCaptcha;
 pub use surface::{Area, Layout, Placement, Px, layout};
@@ -75,6 +77,19 @@ const PLAYER_FRAME_ATTRIBUTES: &str = r#"sandbox="allow-forms allow-modals allow
 /// iframe, so the player's request names `https://discord.com/` as its referrer and its parent is `discord.com`. No
 /// script of its own; `src` is escaped for the attribute.
 pub fn player_page(src: &str) -> String {
+    framed_page(src, "", "")
+}
+
+/// [`player_page`] with the id [`RELAY_SCRIPT`] looks for, so messages pass both ways between the player and Rust.
+/// `corners` rounds the player's upper corners, in CSS pixels, while it is no taller than a card in the chat.
+pub fn relayed_player_page(src: &str, corners: f32) -> String {
+    let corners = format!(
+        "@media(max-height:480px){{iframe{{border-radius:{corners}px {corners}px 0 0}}}}"
+    );
+    framed_page(src, "id=\"frame\" ", &corners)
+}
+
+fn framed_page(src: &str, id: &str, style: &str) -> String {
     let mut escaped = String::with_capacity(src.len());
     for c in src.chars() {
         match c {
@@ -89,8 +104,8 @@ pub fn player_page(src: &str) -> String {
         "<!doctype html>
 <meta charset=\"utf-8\">
 <link rel=\"icon\" href=\"data:,\">
-<style>html,body,iframe{{margin:0;border:0;width:100%;height:100%;background:transparent;overflow:hidden}}</style>
-<iframe src=\"{escaped}\" {PLAYER_FRAME_ATTRIBUTES}></iframe>"
+<style>html,body,iframe{{margin:0;border:0;width:100%;height:100%;background:transparent;overflow:hidden}}{style}</style>
+<iframe {id}src=\"{escaped}\" {PLAYER_FRAME_ATTRIBUTES}></iframe>"
     )
 }
 
@@ -289,10 +304,17 @@ enum Page {
     },
     /// A page loaded from its address as it is, nothing injected but the IPC bridge every view has.
     Site(String),
-    /// A provider's player inside a `discord.com` frame page ([`player_page`], served at [`PLAYER_URL`]).
+    /// A provider's player inside a `discord.com` frame page ([`player_page`], served at [`PLAYER_URL`], or at
+    /// [`UNBLOCKED_PLAYER_URL`] with `youtube.fix_blocked_embeds`).
     Framed {
         html: String,
         youtube: YoutubeEmbedPolicy,
+        /// Nothing the page plays is heard, whatever volume it sets.
+        silent: bool,
+        /// The page goes on drawing while a layer of the app is over it: Chromium pauses a muted video in a hidden page.
+        draws_covered: bool,
+        /// Runs in every frame before anything of the page does ([`youtube_frame`]).
+        script: Option<String>,
     },
     Url {
         url: String,
@@ -331,6 +353,30 @@ pub const CAPTCHA_URL: &str = "https://discord.com/__gravecord/captcha";
 
 /// Where a provider player's frame page is served: a path of discord.com answered by the view itself ([`player_page`]).
 pub const PLAYER_URL: &str = "https://discord.com/__gravecord/player";
+
+/// The same page where YouTube also plays the videos their owners keep from Discord: it refuses those to a page of
+/// `discord.com`, on either of its sites, and not to one of `media.discordapp.com`.
+pub const UNBLOCKED_PLAYER_URL: &str = "https://media.discordapp.com/__gravecord/player";
+
+/// Where the player's frame page is served under `policy`.
+#[cfg(any(windows, target_os = "macos", test))]
+fn player_url(policy: YoutubeEmbedPolicy) -> &'static str {
+    if policy.fix_blocked_embeds {
+        UNBLOCKED_PLAYER_URL
+    } else {
+        PLAYER_URL
+    }
+}
+
+/// The origin of the player's frame page under `policy`. YouTube's player posts its messages to the one its address
+/// names, and to no other.
+pub fn player_origin(policy: YoutubeEmbedPolicy) -> &'static str {
+    if policy.fix_blocked_embeds {
+        "https://media.discordapp.com"
+    } else {
+        "https://discord.com"
+    }
+}
 
 /// Answers `target_url` with `html` in `view` and opens it. Only that exact address (`GET`) is answered locally;
 /// every other request to `discord.com` goes to the network as usual.
@@ -812,6 +858,8 @@ pub enum HostEvent {
     Loaded,
     /// A message the framed page posted, with the origin the browser vouched for.
     Message { origin: String, data: Value },
+    /// Escape was pressed in a provider's player, which has the keyboard after a click in it.
+    Escape,
     /// The surface could not be made.
     Failed(String),
 }
@@ -1141,6 +1189,49 @@ fn raise_from_idle(browser: u32) {
     };
     raise(browser);
     child_processes(browser).into_iter().for_each(raise);
+}
+
+/// Mutes everything the view plays, whatever volume its pages set.
+#[cfg(windows)]
+fn silence(view: &WebView) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+    // SAFETY: COM calls on the thread that made the view.
+    unsafe { view.webview().cast::<ICoreWebView2_8>()?.SetIsMuted(true) }
+}
+
+/// Reports Escape presses in the page ([`HostEvent::Escape`]). The page gets the key as well.
+#[cfg(windows)]
+fn report_escape(view: &WebView, sender: Sender<HostEvent>) -> windows::core::Result<()> {
+    use webview2_com::AcceleratorKeyPressedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use wry::WebViewExtWindows;
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        let mut key = 0;
+        // SAFETY: reads of the event's own arguments, into values that outlive the calls.
+        unsafe {
+            args.KeyEventKind(&mut kind)?;
+            args.VirtualKey(&mut key)?;
+        }
+        if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && key == u32::from(VK_ESCAPE.0) {
+            let _ = sender.send(HostEvent::Escape);
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: a COM call on the thread that made the view.
+    unsafe {
+        view.controller()
+            .add_AcceleratorKeyPressed(&handler, &mut token)
+    }
 }
 
 /// Asks the view for a PNG of what it shows; the picture replaces the one in `slot` when WebView2 has made it (on this
@@ -1510,6 +1601,13 @@ impl Drop for Popup {
     }
 }
 
+/// Whether the page of a surface draws: while it is on screen, and one that goes on under the app's own layers also
+/// while it is only `covered`, as long as it would be `in_view` without them.
+#[cfg(windows)]
+fn draws(visible: bool, covered: bool, in_view: impl FnOnce() -> bool) -> bool {
+    visible || covered && in_view()
+}
+
 /// What one surface thread keeps between turns.
 #[cfg(windows)]
 struct Surface {
@@ -1519,6 +1617,8 @@ struct Surface {
     /// The web view's rectangle and visibility as last set.
     view: Option<Px>,
     view_visible: bool,
+    /// See [`Page::Framed`].
+    draws_covered: bool,
     /// Where the surface was last logged on screen.
     shown_once: Option<Px>,
     shown: Arc<Mutex<Shown>>,
@@ -1537,7 +1637,7 @@ impl Surface {
         }
         let on_screen = popup.apply(target);
         let visible = on_screen.is_some();
-        if visible != self.view_visible || self.shown_once != on_screen {
+        if self.shown_once != on_screen {
             tracing::debug!(
                 "webhost: surface {} at {:?} (view {:?})",
                 if visible { "shown" } else { "hidden" },
@@ -1546,10 +1646,13 @@ impl Surface {
             );
             self.shown_once = on_screen;
         }
-        if visible != self.view_visible {
+        let drawing = draws(visible, self.draws_covered && !self.wanted, || {
+            popup.target(self.placement, true).is_some()
+        });
+        if drawing != self.view_visible {
             // A hidden view stops drawing (WebView2 suspends its rendering), so a player out of view costs nothing.
-            let _ = view.set_visible(visible);
-            self.view_visible = visible;
+            let _ = view.set_visible(drawing);
+            self.view_visible = drawing;
         }
         if let Ok(mut shown) = self.shown.lock() {
             *shown = Shown {
@@ -1597,6 +1700,7 @@ fn run(
         wanted: true,
         view: None,
         view_visible: true,
+        draws_covered: matches!(page, Page::Framed { draws_covered: true, .. }),
         shown_once: None,
         shown,
     };
@@ -1630,7 +1734,9 @@ fn run(
     let discord_html = match &page {
         Page::ActivityRelay { html, .. } => Some((ACTIVITY_RELAY_URL, html.clone(), "activity relay")),
         Page::Captcha { html, .. } => Some((CAPTCHA_URL, html.clone(), "captcha")),
-        Page::Framed { html, .. } => Some((PLAYER_URL, html.clone(), "player frame")),
+        Page::Framed { html, youtube, .. } => {
+            Some((player_url(*youtube), html.clone(), "player frame"))
+        }
         _ => None,
     };
     let youtube_policy = match &page {
@@ -1647,14 +1753,24 @@ fn run(
         } if youtube.any_enabled() => Some((url.clone(), referer.clone())),
         // The frame page is answered locally; it opens once the interception is on, so the player's own request is
         // never missed.
-        Page::Framed { youtube, .. } if youtube.any_enabled() => Some((PLAYER_URL.to_owned(), None)),
+        Page::Framed { youtube, .. } if youtube.any_enabled() => {
+            Some((player_url(*youtube).to_owned(), None))
+        }
         _ => None,
     };
     let attach_frames = matches!(page, Page::ActivityRelay { .. } | Page::Framed { .. });
+    let silent = matches!(page, Page::Framed { silent: true, .. });
+    let escape = matches!(page, Page::Framed { .. }).then(|| sender.clone());
     let navigate_now = deferred_url.is_none();
     let builder = match page {
         Page::ActivityRelay { .. } => builder,
-        Page::Framed { .. } => builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT),
+        Page::Framed { script, .. } => {
+            let builder = builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT);
+            match script {
+                Some(script) => builder.with_initialization_script(script),
+                None => builder,
+            }
+        }
         Page::Captcha { user_agent, .. } => match user_agent {
             Some(user_agent) => builder.with_user_agent(user_agent),
             None => builder,
@@ -1728,6 +1844,17 @@ fn run(
                 "webhost: web view up after {}ms",
                 building.elapsed().as_millis()
             );
+            // Before the page opens: one that could be heard is not opened at all.
+            if silent && let Err(error) = silence(&view) {
+                tracing::warn!("webhost: the page could not be silenced: {error}");
+                let _ = sender.send(HostEvent::Failed(error.to_string()));
+                return;
+            }
+            if let Some(escape) = escape
+                && let Err(error) = report_escape(&view, escape)
+            {
+                tracing::warn!("webhost: the page's keys are not heard: {error}");
+            }
             if let Some((target_url, html, label)) = discord_html
                 && let Err(error) = serve_discord_html(&view, target_url, html, label, navigate_now)
             {
@@ -1942,6 +2069,35 @@ impl WebHost {
             Page::Framed {
                 html: player_page(url),
                 youtube,
+                silent: false,
+                draws_covered: false,
+                script: None,
+            },
+        )
+    }
+
+    /// YouTube's player, framed as [`WebHost::player_with_youtube`] does, with its messages passed both ways
+    /// ([`youtube_player`]), its upper corners rounded ([`relayed_player_page`]) and nothing of YouTube's drawn over
+    /// the picture ([`youtube_frame`]). A `silent` one is never heard.
+    pub fn youtube_player(
+        window: &impl HasWindowHandle,
+        data_dir: PathBuf,
+        placement: Placement,
+        url: &str,
+        youtube: YoutubeEmbedPolicy,
+        corners: f32,
+        silent: bool,
+    ) -> Result<Self, Error> {
+        Self::with_page_kind(
+            window,
+            data_dir,
+            placement,
+            Page::Framed {
+                html: relayed_player_page(url, corners),
+                youtube,
+                silent,
+                draws_covered: true,
+                script: Some(youtube_frame::script(player_origin(youtube))),
             },
         )
     }
@@ -2063,7 +2219,7 @@ impl WebHost {
         self.send(Command::Visible(visible));
     }
 
-    /// Runs `script` in the page, for tests that drive it.
+    /// Runs `script` in the page.
     pub fn evaluate(&self, script: &str) {
         self.send(Command::Evaluate(script.to_owned()));
     }
@@ -2278,6 +2434,16 @@ mod tests {
     fn player_page_frames_the_player_with_a_referrer_and_the_official_attributes() {
         let page = player_page("https://www.youtube.com/embed/abc?autoplay=1&auto_play=1&pageType=2");
         assert_eq!(PLAYER_URL, "https://discord.com/__gravecord/player");
+        let policy = |fix_blocked_embeds| YoutubeEmbedPolicy {
+            fix_blocked_embeds,
+            block_ads: true,
+        };
+        assert_eq!(player_url(policy(false)), PLAYER_URL);
+        assert_eq!(player_url(policy(true)), UNBLOCKED_PLAYER_URL);
+        for policy in [policy(false), policy(true)] {
+            let path = player_url(policy).strip_prefix(player_origin(policy));
+            assert_eq!(path, Some("/__gravecord/player"));
+        }
         assert!(page.contains(
             "<iframe src=\"https://www.youtube.com/embed/abc?autoplay=1&amp;auto_play=1&amp;pageType=2\""
         ));
@@ -2286,6 +2452,28 @@ mod tests {
         assert!(page.contains("allow-same-origin allow-scripts allow-fullscreen"));
         assert!(!page.contains("no-referrer"));
         assert!(!page.contains("<script"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_covered_page_goes_on_drawing_only_where_it_would_be_seen() {
+        assert!(draws(true, false, || false));
+        assert!(!draws(false, false, || true));
+        assert!(draws(false, true, || true));
+        // Scrolled out of view, or in a minimised window.
+        assert!(!draws(false, true, || false));
+    }
+
+    #[test]
+    fn only_a_relayed_frame_has_the_id_the_relay_looks_for() {
+        let address = "https://www.youtube.com/embed/abc";
+        assert!(RELAY_SCRIPT.contains("getElementById('frame')"));
+        let page = relayed_player_page(address, 8.);
+        assert!(page.contains("<iframe id=\"frame\" src="));
+        assert!(page.contains("border-radius:8px 8px 0 0"));
+        assert!(!page.contains("<script"));
+        assert!(!player_page(address).contains("id="));
+        assert!(!player_page(address).contains("border-radius"));
     }
 
     #[test]

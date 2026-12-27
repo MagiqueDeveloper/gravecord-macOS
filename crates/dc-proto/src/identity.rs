@@ -30,8 +30,29 @@ impl System {
             os_build_revision,
             arch: "x64",
             locale: sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned()),
-            timezone: iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_owned()),
+            timezone: timezone(),
         }
+    }
+}
+
+/// The IANA name of the system's time zone.
+pub fn timezone() -> String {
+    keep_com();
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_owned())
+}
+
+/// Keeps COM running until the process ends. The time zone comes from a Windows Runtime class whose factory
+/// `windows-core` keeps in a static. When the last thread that initialized COM leaves it, Windows unloads the DLL behind
+/// that factory, and the next thread that asks for the time zone jumps into memory that is gone.
+pub fn keep_com() {
+    #[cfg(windows)]
+    {
+        static KEPT: std::sync::Once = std::sync::Once::new();
+        KEPT.call_once(|| {
+            let mut cookie = std::ptr::null_mut();
+            // SAFETY: only takes a reference on the multithreaded apartment, which is never given back.
+            unsafe { windows_sys::Win32::System::Com::CoIncrementMTAUsage(&mut cookie) };
+        });
     }
 }
 
@@ -255,6 +276,28 @@ impl Default for IdentifyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first thread to ask has COM and then leaves it, which takes the class's DLL with it. A first question from
+    /// a thread without COM would hide this: `windows-core` then keeps COM running by itself.
+    #[cfg(windows)]
+    #[test]
+    fn the_time_zone_is_read_after_a_thread_left_com() {
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        };
+        for kind in [COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED] {
+            let other = std::thread::spawn(move || {
+                // SAFETY: balanced below on this thread, which holds no COM object of its own.
+                assert!(unsafe { CoInitializeEx(std::ptr::null(), kind as u32) } >= 0);
+                let zone = timezone();
+                unsafe { CoUninitialize() };
+                zone
+            });
+            let zone = other.join().unwrap();
+            assert!(zone == "UTC" || zone.contains('/'));
+            assert_eq!(timezone(), zone);
+        }
+    }
 
     fn identity() -> Identity {
         Identity {

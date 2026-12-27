@@ -915,6 +915,28 @@ fn page_around(root: &mut Root, channel: Id, at: Id, cx: &mut gpui::Context<Root
 }
 
 /// The answer to `spec`: 30 messages ending at `newest`.
+/// The answer of an edit, a hidden message and a changed relationship build the rows again: the reader stays in place.
+#[test]
+fn a_change_of_the_rows_keeps_a_scrolled_up_view_where_it_is() {
+    with_window(|cx| {
+        let (root, _queue, cx) = root(cx);
+        read_dm(&root, cx);
+        scroll_up_to_message(&root, cx, LAST - 40);
+        root.update(cx, |root, cx| {
+            let place = root.scroll_anchor();
+            assert_eq!(place.map(|(message, _)| message), Some(LAST - 40));
+            let saved = json!({"ok": true, "status": 200, "body": message(LAST - 38, DM, ME)});
+            root.edit_answered(&format!("{DM}:{}", LAST - 38), &saved, cx);
+            assert_eq!(root.scroll_anchor(), place, "an edit saved");
+            let refused = json!({"ok": false, "status": 400, "body": {"code": 200000}});
+            root.edit_answered(&format!("{DM}:{}", LAST - 38), &refused, cx);
+            assert_eq!(root.scroll_anchor(), place, "an edit refused");
+            root.set_relationship(OTHER + 50, true, cx);
+            assert_eq!(root.scroll_anchor(), place, "somebody blocked");
+        });
+    });
+}
+
 fn page_lands(
     root: &mut Root,
     spec: dc_state::message_window::FetchSpec,
@@ -1067,6 +1089,52 @@ fn the_first_ready_of_the_run_lands_the_open_channel_on_its_line() {
             newest_page(root, DM, LAST, cx);
             assert!(root.jump_pending());
             assert_eq!(root.divider_after(), Some(LAST - 40));
+        });
+    });
+}
+
+/// The start draws what the last run kept, with the acks of that run's READY; the page asked for at the start can come
+/// before this run's READY. The channel opens on the messages unread now, not on those unread at the last start.
+#[test]
+fn a_start_from_the_cache_lands_on_the_ack_of_the_new_session() {
+    with_window(|cx| {
+        let (root, mut queue, cx) = root(cx);
+        cx.update(|window, _| window.activate_window());
+        root.update(cx, |root, cx| {
+            root.notification_focused = true;
+            root.stores.read_states.ack_local(DM, LAST - 48, false);
+            root.hydrated_from_cache = true;
+            root.select_home(Some(DM));
+            newest_page(root, DM, LAST, cx);
+            assert_eq!(root.divider_after(), None);
+            assert!(!root.jump_pending());
+            cx.notify();
+        });
+        run_frames(cx);
+        root.update(cx, |root, cx| {
+            let mut ready = ready();
+            ready["read_state"] = json!({"entries": [
+                {"id": DM.to_string(), "last_message_id": (LAST - 36).to_string(), "mention_count": 36},
+            ]});
+            dispatch(root, "READY", ready, cx);
+            newest_page(root, DM, LAST, cx);
+            assert_eq!(root.divider_after(), Some(LAST - 36));
+            cx.notify();
+        });
+        run_frames(cx);
+        root.update(cx, |root, _| {
+            assert_eq!(root.divider_after(), Some(LAST - 36));
+            assert_eq!(root.stores.read_states.acked(DM, 0), LAST - 36);
+            assert_eq!(acks(&mut queue, DM), Vec::<Id>::new());
+            // The row under the line starts the view, with the line's 32px above it.
+            let line = root
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::NewDivider { .. }))
+                .unwrap();
+            let line = root.list.bounds_for_item(line).unwrap().top();
+            let top = f32::from(line - root.list.viewport_bounds().top());
+            assert!((top - 32.).abs() < 1.5, "the line is {top}px under the top");
         });
     });
 }

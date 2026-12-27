@@ -4,14 +4,16 @@
 
 /// The box the mark is drawn in: left, top, width and height.
 pub const VIEW: [f32; 4] = [2., 2.5, 12., 11.];
-/// Where the outline starts; [`OUTLINE`] goes on from there and ends in this point.
+/// Where the outline starts; [`OUTLINE`] goes on from there and ends in this point. The head is flat on top and its
+/// curves run on into the sides: the 16px icon's outline meets in a corner there, which shows as a tip at this size.
 pub const START: (f32, f32) = (3., 13.);
 /// The outline after [`START`].
-pub const OUTLINE: [Segment; 5] = [
-    Segment::Line((4., 7.)),
-    Segment::Curve((5., 3.), (9., 3.)),
-    Segment::Curve((13., 4.), (12., 8.)),
-    Segment::Line((11., 13.)),
+pub const OUTLINE: [Segment; 6] = [
+    Segment::Line((3.85, 7.)),
+    Segment::Curve((4.2, 4.4), (5.6, 3.), (7.9, 3.)),
+    Segment::Line((8.9, 3.)),
+    Segment::Curve((11.6, 3.), (13.04, 4.8), (12.65, 7.6)),
+    Segment::Line((11.9, 13.)),
     Segment::Line(START),
 ];
 const HEAD: f32 = 3.;
@@ -33,8 +35,8 @@ const EASE: f32 = 9.;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Segment {
     Line((f32, f32)),
-    /// A quadratic curve: its control point and its end.
-    Curve((f32, f32), (f32, f32)),
+    /// A cubic curve: its two control points and its end.
+    Curve((f32, f32), (f32, f32), (f32, f32)),
 }
 
 /// What the window is doing.
@@ -147,6 +149,26 @@ mod tests {
         assert_eq!(full.fill_top(), HEAD);
         let empty = motion.settled(Mood::Searching, 0.);
         assert_eq!(empty.fill_top(), FOOT);
+    }
+
+    /// A corner where the head's curves meet reads as a pointed tip.
+    #[test]
+    fn the_head_has_no_corner() {
+        let mut from = START;
+        let mut heading: Option<f32> = None;
+        // The two corners at the foot are meant.
+        for segment in &OUTLINE[..5] {
+            let (first, last, to) = match *segment {
+                Segment::Line(to) => (to, from, to),
+                Segment::Curve(first, last, to) => (first, last, to),
+            };
+            let out = (first.1 - from.1).atan2(first.0 - from.0);
+            if let Some(heading) = heading {
+                assert!((out - heading).abs() < 0.03, "a corner at {from:?}");
+            }
+            heading = Some((to.1 - last.1).atan2(to.0 - last.0));
+            from = to;
+        }
     }
 
     #[test]

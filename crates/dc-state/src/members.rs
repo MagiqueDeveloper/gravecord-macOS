@@ -2,7 +2,8 @@
 //! `GUILD_MEMBERS_CHUNK` (op 8 answers), `GUILD_CREATE`, the member list, `GUILD_MEMBER_ADD`/`UPDATE`/`REMOVE` and the
 //! `member` of a `MESSAGE_CREATE`.
 
-use crate::{Id, User, id, text};
+use crate::fields::{fields, sent};
+use crate::{Id, User, id, set, set_text};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -28,6 +29,16 @@ pub struct Member {
     pub premium_since: Option<String>,
 }
 
+/// The ids of a list, in the place of those there; tells whether they are others.
+pub(crate) fn set_ids(slot: &mut Vec<Id>, value: &Value) -> bool {
+    let ids = || value.as_array().into_iter().flatten().filter_map(id);
+    let changed = !ids().eq(slot.iter().copied());
+    if changed {
+        *slot = ids().collect();
+    }
+    changed
+}
+
 impl Member {
     /// A gateway member object (`{user, nick, roles, pending, ...}`); `user` may be given apart, as a message does.
     pub fn from_value(member: &Value, user: Option<&Value>) -> Option<Self> {
@@ -36,29 +47,74 @@ impl Member {
     }
 
     pub(crate) fn from_value_with_user(member: &Value, user: User) -> Self {
-        Self {
+        let mut read = Self {
             user,
-            nick: text(&member["nick"]),
-            avatar: text(&member["avatar"]),
-            avatar_decoration: crate::collectibles::AvatarDecoration::from_value(
-                &member["avatar_decoration_data"],
-            ),
-            roles: member["roles"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(id)
-                .collect(),
-            joined_at: text(&member["joined_at"]),
-            pending: member["pending"].as_bool().unwrap_or(false),
-            display_name_styles: crate::display_name_styles::DisplayNameStyles::from_value(
-                &member["display_name_styles"],
-            ),
-            timeout_until: text(&member["communication_disabled_until"]),
-            unusual_dm_activity_until: text(&member["unusual_dm_activity_until"]),
-            flags: member["flags"].as_u64().unwrap_or(0),
-            premium_since: text(&member["premium_since"]),
+            nick: None,
+            avatar: None,
+            avatar_decoration: None,
+            roles: Vec::new(),
+            joined_at: None,
+            pending: false,
+            display_name_styles: None,
+            timeout_until: None,
+            unusual_dm_activity_until: None,
+            flags: 0,
+            premium_since: None,
+        };
+        read.update(member);
+        read
+    }
+
+    /// Reads a member object into the member it is about, all but the user, and tells whether that changed it. What the
+    /// object does not mention stays known (no `roles` says nothing about the roles, it is not "no roles"); only an
+    /// explicit null removes it. `pending` and the unusual DM activity are not kept that way.
+    fn update(&mut self, member: &Value) -> bool {
+        fields!(member =>
+            nick: b"nick",
+            avatar: b"avatar",
+            decoration: b"avatar_decoration_data",
+            roles: b"roles",
+            joined_at: b"joined_at",
+            pending: b"pending",
+            styles: b"display_name_styles",
+            timeout_until: b"communication_disabled_until",
+            unusual_dm_activity_until: b"unusual_dm_activity_until",
+            flags: b"flags",
+            premium_since: b"premium_since",
+        );
+        let mut changed = set(&mut self.pending, pending.as_bool().unwrap_or(false))
+            | set_text(
+                &mut self.unusual_dm_activity_until,
+                unusual_dm_activity_until,
+            );
+        for (slot, field) in [
+            (&mut self.nick, nick),
+            (&mut self.avatar, avatar),
+            (&mut self.joined_at, joined_at),
+            (&mut self.timeout_until, timeout_until),
+            (&mut self.premium_since, premium_since),
+        ] {
+            changed |= sent(field) && set_text(slot, field);
         }
+        if sent(decoration) {
+            changed |= set(
+                &mut self.avatar_decoration,
+                crate::collectibles::AvatarDecoration::from_value(decoration),
+            );
+        }
+        if sent(roles) {
+            changed |= set_ids(&mut self.roles, roles);
+        }
+        if sent(styles) {
+            changed |= set(
+                &mut self.display_name_styles,
+                crate::display_name_styles::DisplayNameStyles::from_value(styles),
+            );
+        }
+        if sent(flags) {
+            changed |= set(&mut self.flags, flags.as_u64().unwrap_or(0));
+        }
+        changed
     }
 
     /// The member as a gateway member object that `from_value` reads back: what the start cache keeps of the open
@@ -158,101 +214,55 @@ impl GuildMembers {
         self.guilds.get(&guild)?.get(at)
     }
 
+    fn find_mut(&mut self, guild: Id, user: Id) -> Option<&mut Member> {
+        let at = *self.index.get(&guild)?.get(&user)?;
+        self.guilds.get_mut(&guild)?.get_mut(at)
+    }
+
     /// Message member objects may omit the avatar; only an explicit null removes it.
     pub fn apply_member(&mut self, guild: Id, value: &Value, user: Option<&Value>) {
-        if let Some(member) = Member::from_value(value, user) {
-            let user_value = user.unwrap_or(&value["user"]);
-            self.merge_and_upsert(guild, value, member, Some(user_value));
+        let user = user.unwrap_or(&value["user"]);
+        let Some(user_id) = id(&user["id"]).filter(|_| user["username"].is_string()) else {
+            return;
+        };
+        match self.find_mut(guild, user_id) {
+            Some(known) => {
+                let changed = known.user.update(user) | known.update(value);
+                self.count(changed, guild, user_id);
+            }
+            None => {
+                if let Some(member) = Member::from_value(value, Some(user)) {
+                    self.upsert(guild, member);
+                }
+            }
         }
     }
 
     /// Applies a guild member whose `user` was hydrated out-of-band (such as `READY` or `READY_SUPPLEMENTAL`
     /// `merged_members`, which carry `user_id` referencing `READY.users`).
-    pub fn apply_member_with_user(&mut self, guild: Id, value: &Value, user: User) {
-        let member = Member::from_value_with_user(value, user);
-        self.merge_and_upsert(guild, value, member, None);
+    pub fn apply_member_with_user(&mut self, guild: Id, value: &Value, mut user: User) {
+        let user_id = user.id;
+        match self.find_mut(guild, user_id) {
+            Some(known) => {
+                if user.display_name_styles.is_none() {
+                    user.display_name_styles = known.user.display_name_styles.clone();
+                }
+                if user.nameplate.is_none() {
+                    user.nameplate = known.user.nameplate.clone();
+                }
+                if user.tag.is_none() {
+                    user.tag = known.user.tag.clone();
+                }
+                let changed = set(&mut known.user, user) | known.update(value);
+                self.count(changed, guild, user_id);
+            }
+            None => self.upsert(guild, Member::from_value_with_user(value, user)),
+        }
     }
 
-    fn merge_and_upsert(
-        &mut self,
-        guild: Id,
-        value: &Value,
-        mut member: Member,
-        user_value: Option<&Value>,
-    ) {
-        if value.get("joined_at").is_none() {
-            member.joined_at = self
-                .find(guild, member.user.id)
-                .and_then(|known| known.joined_at.clone());
-        }
-        // An object without a `roles` key says nothing about roles (it is not "no roles"): keep the known ones.
-        if value.get("roles").is_none()
-            && let Some(known) = self.find(guild, member.user.id)
-        {
-            member.roles = known.roles.clone();
-        }
-        if value.get("avatar").is_none() {
-            member.avatar = self
-                .find(guild, member.user.id)
-                .and_then(|known| known.avatar.clone());
-        }
-        if value.get("avatar_decoration_data").is_none() {
-            member.avatar_decoration = self
-                .find(guild, member.user.id)
-                .and_then(|known| known.avatar_decoration.clone());
-        }
-        if value.get("premium_since").is_none() {
-            member.premium_since = self
-                .find(guild, member.user.id)
-                .and_then(|known| known.premium_since.clone());
-        }
-        if value.get("nick").is_none() {
-            member.nick = self
-                .find(guild, member.user.id)
-                .and_then(|known| known.nick.clone());
-        }
-        if value.get("display_name_styles").is_none() {
-            member.display_name_styles = self
-                .find(guild, member.user.id)
-                .and_then(|known| known.display_name_styles.clone());
-        }
-        if value.get("flags").is_none()
-            && let Some(known) = self.find(guild, member.user.id)
-        {
-            member.flags = known.flags;
-        }
-        if value.get("communication_disabled_until").is_none() {
-            member.timeout_until = self
-                .find(guild, member.user.id)
-                .and_then(|known| known.timeout_until.clone());
-        }
-        if let Some(known) = self.find(guild, member.user.id) {
-            if let Some(user_value) = user_value {
-                if user_value.get("display_name_styles").is_none() {
-                    member.user.display_name_styles = known.user.display_name_styles.clone();
-                }
-                if user_value.get("collectibles").is_none() {
-                    member.user.nameplate = known.user.nameplate.clone();
-                }
-                if user_value.get("avatar_decoration_data").is_none() {
-                    member.user.avatar_decoration = known.user.avatar_decoration.clone();
-                }
-                if user_value.get("primary_guild").is_none() && user_value.get("clan").is_none() {
-                    member.user.tag = known.user.tag.clone();
-                }
-            } else {
-                if member.user.display_name_styles.is_none() {
-                    member.user.display_name_styles = known.user.display_name_styles.clone();
-                }
-                if member.user.nameplate.is_none() {
-                    member.user.nameplate = known.user.nameplate.clone();
-                }
-                if member.user.tag.is_none() {
-                    member.user.tag = known.user.tag.clone();
-                }
-            }
-        }
-        self.upsert(guild, member);
+    /// A member changed: counted when something asked for them.
+    fn count(&mut self, changed: bool, guild: Id, user: Id) {
+        self.revision += u64::from(changed && self.asked.has(guild, user));
     }
 
     /// Adds the member, or replaces the one already known (keeping its place).

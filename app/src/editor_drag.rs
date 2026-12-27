@@ -440,6 +440,12 @@ pub(super) fn paint_listeners(editor: &Entity<Editor>, window: &mut Window, cx: 
             }
         });
     }
+    if editor.read(cx).bar_shows()
+        && (!window.is_window_active() || !editor.read(cx).focus.is_focused(window))
+    {
+        let editor = editor.clone();
+        cx.defer(move |cx| editor.update(cx, |editor, cx| editor.hide_bar(cx)));
+    }
     window.on_mouse_event({
         let editor = editor.clone();
         move |event: &MouseMoveEvent, phase, window, cx| {
@@ -466,7 +472,10 @@ pub(super) fn paint_listeners(editor: &Entity<Editor>, window: &mut Window, cx: 
             {
                 return;
             }
-            editor.update(cx, |editor, _| editor.drag.end());
+            editor.update(cx, |editor, cx| {
+                editor.drag.end();
+                editor.show_bar_soon(cx);
+            });
         }
     });
 }

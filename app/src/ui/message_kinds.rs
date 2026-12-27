@@ -598,7 +598,7 @@ fn command_slash_badge() -> AnyElement {
         .size(px(16.))
         .flex_none()
         .rounded_full()
-        .bg(color("--background-base-lowest"))
+        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
         .flex()
         .items_center()
         .justify_center()

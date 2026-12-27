@@ -555,7 +555,7 @@ impl Root {
             .h(px(width / ratio as f32))
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .children(picture.map(|picture| {
                 img(picture)
                     .size_full()
@@ -629,7 +629,7 @@ impl Root {
                                 .py(px(8.))
                                 .px(px(12.))
                                 .rounded(px(8.))
-                                .bg(color("--background-base-lowest"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                 .child(
                                     div()
                                         .overflow_hidden()

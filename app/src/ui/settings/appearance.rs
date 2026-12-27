@@ -205,6 +205,29 @@ fn palette_of(name: &str) -> Option<Theme> {
     }
 }
 
+/// The `sm` Nitro button (modules 465794 and 938973): white, black text, the Nitro mark before it and the glow.
+pub(in crate::ui) fn get_nitro_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(32.))
+        .px(px(11.))
+        .rounded(px(crate::ui::theme_radii().sm_or(8.)))
+        .bg(gpui::white())
+        .shadow(Root::nitro_glow())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(500.))
+        .text_color(gpui::black())
+        .cursor_pointer()
+        .child(mask_icon("nitro_wheel", 16., "--black"))
+        .child(dc_intl::t("hIVbiP"))
+}
+
 impl Root {
     pub(super) fn desktop_tabs_switch(&self, cx: &mut Context<Self>) -> AnyElement {
         let toggle = super::render::plain_switch_with(

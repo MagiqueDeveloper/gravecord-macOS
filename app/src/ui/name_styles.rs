@@ -1641,6 +1641,15 @@ impl NameText {
 }
 
 impl super::Root {
+    /// `displayNameStylesFont`: the family and weight of the font a user's name takes in this server, for a name inside
+    /// a line of other text.
+    pub(in crate::ui) fn name_font(&self, user: &dc_state::User) -> Option<(SharedString, f32)> {
+        if super::plugin_hooks::declutter::hides_display_name_styles() {
+            return None;
+        }
+        run_font(&self.name_styles(user, self.guild)?)
+    }
+
     /// 609425: the style a user's name draws with in a server (`None` outside one): the member's own first, then
     /// the user's. The accessibility setting off hides both.
     pub(in crate::ui) fn name_styles(

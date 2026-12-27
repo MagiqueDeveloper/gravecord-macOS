@@ -195,7 +195,6 @@ impl Root {
             }
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder(placeholder.to_owned());
-            editor.set_reports_all_edits(true);
             if text_area {
                 editor.set_enter_inserts_newline(true);
                 editor.set_max_height(px(10. * 21.));

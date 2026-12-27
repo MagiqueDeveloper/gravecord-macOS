@@ -571,7 +571,7 @@ impl Root {
                     .h(px(48.))
                     .px(px(16.))
                     .rounded(px(24.))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .text_color(color("--text-default"))
                     .flex()
                     .items_center()

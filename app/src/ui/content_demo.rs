@@ -25,7 +25,7 @@ const APP_EMOJI: Id = 1_578_730_367_077_326_978;
 impl Root {
     pub(crate) fn script_content(&mut self, words: &[&str], cx: &mut Context<Self>) -> String {
         let [verb, set] = words else {
-            return "content: usage `content demo <roles|code|header|files|embeds|spotify|reply>`"
+            return "content: usage `content demo <roles|code|header|threads|files|embeds|spotify|reply>`"
                 .to_owned();
         };
         if *verb != "demo" {
@@ -232,6 +232,40 @@ impl Root {
                     self.demo_role_icon(guild);
                     push(person(905, "Booster"), "a role with an icon", json!({}));
                 }
+            }
+            // The three ways a thread shows under the message that started it, by someone who joined yesterday.
+            "threads" => {
+                if let Some(guild) = guild {
+                    let joined = (now - chrono::Duration::days(1))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+                    self.stores.dispatch(
+                        "GUILD_MEMBER_ADD",
+                        &json!({"guild_id": guild.to_string(), "user": person(909, "newcomer"),
+                            "roles": [], "joined_at": joined, "flags": 0}),
+                    );
+                }
+                let thread = |id: u64, name: &str, count: u64, archived: bool| {
+                    json!({"id": id.to_string(), "parent_id": channel.to_string(), "type": 11, "name": name,
+                        "message_count": count, "last_message_id": id.to_string(),
+                        "thread_metadata": {"archived": archived}})
+                };
+                push(
+                    person(909, "newcomer"),
+                    "a message with a thread of its own",
+                    json!({"flags": 32, "thread": thread(base + 1, "its thread", 3, false)}),
+                );
+                push(
+                    person(909, "newcomer"),
+                    "an older topic",
+                    json!({"type": 18, "flags": 32, "message_reference": {"channel_id": (base + 2).to_string()},
+                        "thread": thread(base + 2, "an older topic", 5, true)}),
+                );
+                push(
+                    person(909, "newcomer"),
+                    "a new topic",
+                    json!({"type": 18, "flags": 32, "message_reference": {"channel_id": (base + 3).to_string()},
+                        "thread": thread(base + 3, "a new topic", 0, false)}),
+                );
             }
             // The enhanced role styles: a two-colour role, a holographic one, and the signed-in account on the
             // first so the member list shows it too.

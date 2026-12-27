@@ -674,6 +674,8 @@ impl Root {
     /// unread until the view reaches the bottom (module 218461 `eP`, "Not at bottom"). Returns whether it does.
     pub(super) fn open_on_new_line(&mut self, channel: Id) -> bool {
         if self.channel != Some(channel)
+            // The acks of a start drawn from the cache are the last run's; READY opens the channel again.
+            || self.hydrated_from_cache
             || self.jump.pending.is_some()
             || self.window_detached()
             || !self.stores.is_unread(channel)
@@ -1101,6 +1103,14 @@ impl Root {
                 Row::Message { index, .. } => Some((messages.get(*index)?.id, 0.)),
                 _ => None,
             })
+    }
+
+    /// Builds the rows again and stays where the reader is. For a change that leaves the channel's messages as they
+    /// are, or only adds newer ones.
+    pub(super) fn rebuild_rows_in_place(&mut self) {
+        let anchor = self.scroll_anchor();
+        self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
     }
 
     /// Scrolls the rows back to `anchor` after a rebuild.

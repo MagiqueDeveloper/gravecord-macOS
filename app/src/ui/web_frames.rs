@@ -138,6 +138,9 @@ pub(super) struct Stills {
     aside: HashSet<String>,
     /// Pictures no box draws any more, whose textures go at the next [`Stills::release`].
     retired: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// Capture only: the boxes that draw their views' pictures while the views show.
+    #[cfg(feature = "capture")]
+    pinned: HashSet<String>,
 }
 
 impl Stills {
@@ -145,6 +148,8 @@ impl Stills {
     /// it showed (the view takes none while hidden, so the picture holds still). Returns whether the box's drawing
     /// changed.
     pub(super) fn keep(&mut self, anchor: &str, web: &WebHost, visible: bool) -> bool {
+        #[cfg(feature = "capture")]
+        let visible = visible && !self.pinned.contains(anchor);
         if visible {
             return self.aside.remove(anchor);
         }
@@ -165,6 +170,16 @@ impl Stills {
             .contains(anchor)
             .then(|| self.pictures.get(anchor).cloned())
             .flatten()
+    }
+
+    /// Capture only: the box `anchor` draws its view's pictures while the view shows, or no more.
+    #[cfg(feature = "capture")]
+    pub(super) fn pin(&mut self, anchor: &str, pinned: bool) {
+        if pinned {
+            self.pinned.insert(anchor.to_owned());
+        } else {
+            self.pinned.remove(anchor);
+        }
     }
 
     /// The view over `anchor` closed: its picture goes.

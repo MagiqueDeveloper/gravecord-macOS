@@ -671,12 +671,21 @@ thread_local! {
 
 /// The palette of a decoded avatar image (`crate::palette::avatar_palette`), cached.
 pub(super) fn cached_palette(key: &str, image: &gpui::Image) -> Vec<[u8; 3]> {
+    cached_palette_of(key, image, image::DynamicImage::into_rgba8)
+}
+
+/// [`cached_palette`] of what `pixels` makes of the picture, which `key` has to say.
+pub(super) fn cached_palette_of(
+    key: &str,
+    image: &gpui::Image,
+    pixels: impl FnOnce(image::DynamicImage) -> image::RgbaImage,
+) -> Vec<[u8; 3]> {
     let id = (key.to_owned(), image.bytes().len());
     if let Some(found) = PALETTES.with(|cache| cache.borrow().get(&id).cloned()) {
         return found;
     }
-    let palette = image::load_from_memory(image.bytes())
-        .map(|decoded| crate::palette::avatar_palette(decoded.to_rgba8().as_raw()))
+    let palette = crate::pictures::load(image.bytes())
+        .map(|decoded| crate::palette::avatar_palette(pixels(decoded).as_raw()))
         .unwrap_or_default();
     PALETTES.with(|cache| cache.borrow_mut().insert(id, palette.clone()));
     palette

@@ -10,8 +10,8 @@ use super::tooltip::{Active, Body, Side, Tip};
 use super::{Root, color};
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, SharedString, Window, WindowId, div, hsla, point,
-    prelude::*, px, relative, rgba, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, SharedString, Window, WindowId, canvas, div, hsla,
+    point, prelude::*, px, relative, rgba, size,
 };
 use std::rc::Rc;
 
@@ -259,6 +259,33 @@ pub(super) fn track_layers(
         .into_any_element();
 
     (bar, grabber)
+}
+
+/// Follows a menu slider's drag with the window's own pointer events, wherever the pointer goes. For a window other
+/// than the main one, whose root listens to them itself.
+pub(super) fn drag_listener(root: gpui::WeakEntity<Root>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let moved = root.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    let _ = moved.update(cx, |root, cx| {
+                        root.menu_slider_mouse_move(event, window, cx);
+                    });
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    let _ = root.update(cx, |root, cx| {
+                        root.menu_slider_mouse_up(event, window, cx);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 impl Root {

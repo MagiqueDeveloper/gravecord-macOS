@@ -27,6 +27,7 @@ zune-jpeg = "0.5"
 rav1d = { workspace = true, features = ["asm"] }
 
 [target.'cfg(windows)'.dependencies]
+dc-winaudio.workspace = true
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Foundation",
@@ -88,8 +89,8 @@ libc = "0.2"
 png = "0.17"
 
 [dev-dependencies]
-# PNG crops of the quality measurement (`src/quality.rs`).
-image = { version = "0.25", default-features = false, features = ["png"] }
+# PNG crops of the quality measurement (`src/quality.rs`), and the WebP decoder that `src/webp` has to agree with.
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 
 [lints.rust]
 unsafe_code = "deny"

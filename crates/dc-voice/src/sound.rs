@@ -25,7 +25,8 @@ use tracing::{debug, warn};
 
 /// A sound file this long or longer is not a UI sound; decoding stops there.
 const MAX_SECONDS: usize = 30;
-/// An audio attachment is decoded up to this long (module 153440 plays any length; the clip is held in memory).
+/// An audio file decoded whole stops here; a longer one is decoded while it plays (`crate::stream`), as module 153440
+/// plays any length.
 pub const ATTACHMENT_MAX_SECONDS: usize = 600;
 /// The read-ahead buffer of a streamed decode. An MP4 demuxer skipping a box (the media data, on its way to the index)
 /// seeks most of the way and reads the box's last bytes, up to twice this many, instead of seeking past it all; a
@@ -77,18 +78,12 @@ pub fn decode_attachment(bytes: Vec<u8>) -> Result<Decoded, &'static str> {
     decode_with(bytes, &Hint::new(), ATTACHMENT_MAX_SECONDS)
 }
 
-/// Zero-copy wrapper around `Arc<Vec<u8>>` so `Cursor<SharedBytes>` satisfies `symphonia`'s `MediaSource`.
-struct SharedBytes(Arc<Vec<u8>>);
-
-impl AsRef<[u8]> for SharedBytes {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-/// Like [`decode_attachment`], without cloning an already-shared file buffer (e.g. a downloaded video attachment).
-pub fn decode_attachment_shared(bytes: Arc<Vec<u8>>) -> Result<Decoded, &'static str> {
-    decode_with(SharedBytes(bytes), &Hint::new(), ATTACHMENT_MAX_SECONDS)
+/// Like [`decode_attachment`], without cloning a file that is held elsewhere (e.g. a downloaded video attachment).
+pub fn decode_attachment_shared<B>(bytes: B) -> Result<Decoded, &'static str>
+where
+    B: AsRef<[u8]> + Send + Sync + 'static,
+{
+    decode_with(bytes, &Hint::new(), ATTACHMENT_MAX_SECONDS)
 }
 
 /// Ogg Opus: symphonia reads the container but has no Opus decoder, so the packets go to libopus at 48 kHz.
@@ -226,36 +221,40 @@ impl<R: std::io::Read + std::io::Seek + Send + Sync> symphonia::core::io::MediaS
     }
 }
 
-/// Mixes interleaved frames down to mono and resamples them linearly to 48 kHz as they come, as [`render`] does to a
-/// whole sound.
-struct MonoResampler {
+/// Resamples interleaved frames linearly to 48 kHz as they come, as [`render`] does to a whole sound, and hands them out
+/// as their mono mix and their side ([`split_frame`]).
+struct Resampler {
     rate: u32,
     /// Where the next output sample falls, in source frames after `carry`.
     position: f64,
     /// The last frame of the previous block, which the next block's first output may lean on.
-    carry: Option<f32>,
-    block: Vec<f32>,
+    carry: Option<[f32; 2]>,
+    block: Vec<[f32; 2]>,
+    /// The samples of the last push: the mono mix, and the side of a sound with more than one channel.
+    mix: Vec<f32>,
+    side: Vec<f32>,
 }
 
-impl MonoResampler {
+impl Resampler {
     fn new(rate: u32) -> Self {
         Self {
             rate,
             position: 0.,
             carry: None,
             block: Vec::new(),
+            mix: Vec::new(),
+            side: Vec::new(),
         }
     }
 
-    fn push(&mut self, interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+    fn push(&mut self, interleaved: &[f32], channels: usize) {
         let channels = channels.max(1);
+        self.mix.clear();
+        self.side.clear();
         self.block.clear();
         self.block.extend(self.carry);
-        self.block.extend(
-            interleaved
-                .chunks_exact(channels)
-                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
-        );
+        self.block
+            .extend(interleaved.chunks_exact(channels).map(split_frame));
         if self.block.len() < 2 {
             self.carry = self.block.last().copied();
             return;
@@ -266,7 +265,11 @@ impl MonoResampler {
             let first = self.position.floor() as usize;
             let fraction = (self.position - first as f64) as f32;
             let (a, b) = (self.block[first], self.block[first + 1]);
-            out.push((a + (b - a) * fraction).clamp(-1.0, 1.0));
+            let at = |part: usize| (a[part] + (b[part] - a[part]) * fraction).clamp(-1.0, 1.0);
+            self.mix.push(at(0));
+            if channels > 1 {
+                self.side.push(at(1));
+            }
             self.position += step;
         }
         self.position -= last as f64;
@@ -274,15 +277,50 @@ impl MonoResampler {
     }
 }
 
-/// Decodes the sound of a file that may still be arriving (`reader`'s reads wait for its bytes) to mono 48 kHz samples,
-/// handing them to `sink` packet by packet as they are decoded, up to the attachment limit. `sink` returning `false`
-/// stops the decoding. `len` is the length the demuxer scans for top-level boxes: the whole file, or just through an
+/// One frame as the mono mix of its channels and its side, half of what the left channel has over the right: the left
+/// channel is their sum and the right one their difference. A one-channel frame has no side.
+pub(crate) fn split_frame(frame: &[f32]) -> [f32; 2] {
+    let count = frame.len().max(1) as f32;
+    let side = match frame {
+        [left, right, ..] => (left - right) / count,
+        _ => 0.,
+    };
+    [frame.iter().sum::<f32>() / count, side]
+}
+
+/// The side of a whole sound at `rate`, sample for sample beside its one-channel [`render`]ing; nothing for a sound of
+/// one channel.
+pub(crate) fn render_side(sound: &Decoded, rate: u32) -> impl Iterator<Item = f32> + '_ {
+    let channels = usize::from(sound.channels.max(1));
+    let source_frames = sound.frames();
+    let step = f64::from(sound.rate) / f64::from(rate.max(1));
+    let frames = if channels < 2 || source_frames == 0 || step <= 0. {
+        0
+    } else {
+        (source_frames as f64 / step).floor() as usize
+    };
+    let side = move |frame: usize| {
+        let at = frame.min(source_frames - 1) * channels;
+        split_frame(&sound.samples[at..at + channels])[1]
+    };
+    (0..frames).map(move |index| {
+        let position = index as f64 * step;
+        let first = position.floor() as usize;
+        let (a, b) = (side(first), side(first + 1));
+        a + (b - a) * (position - first as f64) as f32
+    })
+}
+
+/// Decodes the sound of a file that may still be arriving (`reader`'s reads wait for its bytes) to 48 kHz samples,
+/// handing them to `sink` packet by packet as they are decoded, up to the attachment limit: the mono mix of the
+/// channels, and beside it the side of a sound with more than one ([`split_frame`]; empty for a one-channel sound).
+/// `sink` returning `false` stops the decoding. `len` is the length the demuxer scans for top-level boxes: the whole file, or just through an
 /// MP4's index when that comes before the media data, so opening it never reads the media data's end. Once samples
 /// came out, a demuxer error ends the sound where it is (reading past a shortened `len` ends that way).
 pub fn decode_stream<R>(
     reader: R,
     len: Option<u64>,
-    sink: impl FnMut(&[f32]) -> bool,
+    sink: impl FnMut(&[f32], &[f32]) -> bool,
 ) -> Result<(), &'static str>
 where
     R: std::io::Read + std::io::Seek + Send + Sync + 'static,
@@ -295,7 +333,7 @@ pub fn decode_stream_track<R>(
     reader: R,
     len: Option<u64>,
     track_id: Option<u32>,
-    sink: impl FnMut(&[f32]) -> bool,
+    sink: impl FnMut(&[f32], &[f32]) -> bool,
 ) -> Result<(), &'static str>
 where
     R: std::io::Read + std::io::Seek + Send + Sync + 'static,
@@ -308,7 +346,7 @@ where
 /// until the last byte arrived. The VOD player seeks in the decoded clip.
 pub fn decode_sequential<R: std::io::Read + Send + Sync + 'static>(
     reader: R,
-    sink: impl FnMut(&[f32]) -> bool,
+    sink: impl FnMut(&[f32], &[f32]) -> bool,
 ) -> Result<(), &'static str> {
     decode_sequential_track(reader, None, sink)
 }
@@ -317,7 +355,7 @@ pub fn decode_sequential<R: std::io::Read + Send + Sync + 'static>(
 pub fn decode_sequential_track<R: std::io::Read + Send + Sync + 'static>(
     reader: R,
     track_id: Option<u32>,
-    sink: impl FnMut(&[f32]) -> bool,
+    sink: impl FnMut(&[f32], &[f32]) -> bool,
 ) -> Result<(), &'static str> {
     decode_source(
         Box::new(symphonia::core::io::ReadOnlySource::new(reader)),
@@ -329,12 +367,12 @@ pub fn decode_sequential_track<R: std::io::Read + Send + Sync + 'static>(
 /// Decodes sound track `track` (its 0-based `trak` index) of an MP4 whose packets the caller reads itself: `header` is
 /// the file's `ftyp` and `moov`, and `next` gives the track's packets in order (`None` at the end). A fragmented MP4
 /// stores each fragment's pictures before its sound, and a demuxer reading forward cannot go back to the pictures it
-/// skipped; the caller reads the sound where it lies instead. Mono 48 kHz samples go to `sink` as they are decoded.
+/// skipped; the caller reads the sound where it lies instead. The samples go to `sink` as [`decode_stream`]'s do.
 pub fn decode_mp4_track_packets(
     header: Vec<u8>,
     track: u32,
     mut next: impl FnMut() -> Option<Vec<u8>>,
-    sink: impl FnMut(&[f32]) -> bool,
+    sink: impl FnMut(&[f32], &[f32]) -> bool,
 ) -> Result<(), &'static str> {
     let mut hint = Hint::new();
     hint.with_extension("mp4");
@@ -373,7 +411,7 @@ pub fn decode_mp4_track_packets(
 fn decode_source(
     source: Box<dyn symphonia::core::io::MediaSource>,
     preferred_track: Option<u32>,
-    sink: impl FnMut(&[f32]) -> bool,
+    sink: impl FnMut(&[f32], &[f32]) -> bool,
 ) -> Result<(), &'static str> {
     let source = MediaSourceStream::new(
         source,
@@ -420,22 +458,21 @@ fn decode_source(
     )
 }
 
-/// Decodes the packets `next` gives (`Ok(None)` at the end, `Err` for a damaged stream) to mono 48 kHz samples for
-/// `sink`, up to the attachment limit. Once samples came out, a damaged packet ends the sound where it is.
+/// Decodes the packets `next` gives (`Ok(None)` at the end, `Err` for a damaged stream) to 48 kHz samples for `sink`
+/// (as [`decode_stream`]'s), up to the attachment limit. Once samples came out, a damaged packet ends the sound where it is.
 fn decode_packets(
     params: &symphonia::core::codecs::CodecParameters,
     mut next: impl FnMut() -> Result<Option<symphonia::core::formats::Packet>, ()>,
-    mut sink: impl FnMut(&[f32]) -> bool,
+    mut sink: impl FnMut(&[f32], &[f32]) -> bool,
 ) -> Result<(), &'static str> {
     let limit = ATTACHMENT_MAX_SECONDS * 48_000;
     let mut written = 0usize;
-    let mut out = Vec::new();
     if params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
         const CHANNELS: usize = 2;
         let mut decoder = opus2::Decoder::new(48_000, opus2::Channels::Stereo)
             .map_err(|_| "The Opus decoder is unavailable")?;
         let mut frame = vec![0f32; 5760 * CHANNELS];
-        let mut mono = MonoResampler::new(48_000);
+        let mut resampler = Resampler::new(48_000);
         loop {
             let packet = match next() {
                 Ok(Some(packet)) => packet,
@@ -444,10 +481,9 @@ fn decode_packets(
                 Err(()) => return Err("The sound file is damaged"),
             };
             if let Ok(count) = decoder.decode_float(&packet.data, &mut frame, false) {
-                out.clear();
-                mono.push(&frame[..count * CHANNELS], CHANNELS, &mut out);
-                written += out.len();
-                if !sink(&out) || written > limit {
+                resampler.push(&frame[..count * CHANNELS], CHANNELS);
+                written += resampler.mix.len();
+                if !sink(&resampler.mix, &resampler.side) || written > limit {
                     break;
                 }
             }
@@ -457,7 +493,7 @@ fn decode_packets(
     let mut decoder = symphonia::default::get_codecs()
         .make(params, &DecoderOptions::default())
         .map_err(|_| "The sound file's codec is unavailable")?;
-    let mut mono: Option<MonoResampler> = None;
+    let mut resampler: Option<Resampler> = None;
     let mut converted: Option<SampleBuffer<f32>> = None;
     loop {
         let packet = match next() {
@@ -483,11 +519,10 @@ fn decode_packets(
             continue;
         };
         interleaved.copy_interleaved_ref(buffer);
-        let resampler = mono.get_or_insert_with(|| MonoResampler::new(spec.rate));
-        out.clear();
-        resampler.push(interleaved.samples(), spec.channels.count(), &mut out);
-        written += out.len();
-        if !sink(&out) || written > limit {
+        let resampler = resampler.get_or_insert_with(|| Resampler::new(spec.rate));
+        resampler.push(interleaved.samples(), spec.channels.count());
+        written += resampler.mix.len();
+        if !sink(&resampler.mix, &resampler.side) || written > limit {
             break;
         }
     }
@@ -872,25 +907,55 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_streaming_resampler_mixes_to_mono_and_keeps_the_rate() {
-        let mut same = super::MonoResampler::new(48_000);
-        let mut out = Vec::new();
-        // Stereo frames (1, 0) mix to 0.5; blocks join without a seam.
+    fn the_streaming_resampler_keeps_both_channels_and_the_rate() {
+        let mut same = super::Resampler::new(48_000);
+        let (mut mix, mut side) = (Vec::new(), Vec::new());
+        // Stereo frames (1, 0) mix to 0.5, and the left channel is 0.5 over it; blocks join without a seam.
         for _ in 0..10 {
-            same.push(&[1.0, 0.0].repeat(480), 2, &mut out);
+            same.push(&[1.0, 0.0].repeat(480), 2);
+            mix.extend_from_slice(&same.mix);
+            side.extend_from_slice(&same.side);
         }
-        assert!((out.len() as i64 - 4800).abs() <= 1, "{}", out.len());
-        assert!(out.iter().all(|sample| (sample - 0.5).abs() < 1e-6));
-        let mut down = super::MonoResampler::new(44_100);
+        assert!((mix.len() as i64 - 4800).abs() <= 1, "{}", mix.len());
+        assert_eq!(mix.len(), side.len());
+        assert!(mix.iter().chain(&side).all(|sample| (sample - 0.5).abs() < 1e-6));
+        let mut down = super::Resampler::new(44_100);
         let mut resampled = Vec::new();
         for _ in 0..100 {
-            down.push(&[0.25; 441], 1, &mut resampled);
+            down.push(&[0.25; 441], 1);
+            resampled.extend_from_slice(&down.mix);
+            assert!(down.side.is_empty());
         }
         // One second of 44.1 kHz is one second of 48 kHz.
         assert!((resampled.len() as i64 - 48_000).abs() <= 2, "{}", resampled.len());
     }
 
     use super::*;
+
+    /// The side of a whole sound lies beside its mono rendering, sample for sample, and gives both channels back.
+    #[test]
+    fn a_whole_sounds_side_gives_its_channels_back() {
+        let sound = Decoded {
+            rate: 44_100,
+            channels: 2,
+            samples: (0..4_410)
+                .flat_map(|n| [(n as f32 * 0.03).sin() * 0.9, (n as f32 * 0.05).cos() * 0.4])
+                .collect(),
+        };
+        let mix = render(&sound, 48_000, 1, 1.0);
+        let both = render(&sound, 48_000, 2, 1.0);
+        let side: Vec<f32> = render_side(&sound, 48_000).collect();
+        assert_eq!(mix.len(), side.len());
+        for ((mix, side), pair) in mix.iter().zip(&side).zip(both.as_chunks::<2>().0) {
+            assert!((mix + side - pair[0]).abs() < 1e-5);
+            assert!((mix - side - pair[1]).abs() < 1e-5);
+        }
+        let mono = Decoded {
+            channels: 1,
+            ..sound
+        };
+        assert_eq!(render_side(&mono, 48_000).count(), 0);
+    }
 
     /// Silent MPEG-1 Layer III frames: 44.1 kHz, 128 kbit/s, no CRC, no padding (417 bytes each). A header, then a
     /// zeroed side info and main data, which a decoder reads as 1152 samples of silence per channel.

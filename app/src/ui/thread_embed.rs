@@ -5,10 +5,38 @@
 use super::reply_content::{self, Trailing};
 use super::{Root, color, icon};
 use dc_state::{Id, Message, Thread};
-use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, img, prelude::*, px,
+};
 
 /// `HAS_THREAD`.
 const HAS_THREAD: u64 = 32;
+
+/// The thread a message started: a message's own thread has its id, and THREAD_CREATED refers to one.
+fn started_thread_id(message: &Message) -> Option<Id> {
+    if message.kind == super::dm::THREAD_CREATED {
+        Some(message.reference_channel_id.unwrap_or(message.id))
+    } else {
+        (message.flags & HAS_THREAD != 0).then_some(message.id)
+    }
+}
+
+/// Where the cozy line starts, by the chat font size (stylesheet 738015): under the avatar, lower under a reply's
+/// preview, and right under the icon of a system message.
+fn spine_top(font_size: f32, reply: bool, system: bool) -> f32 {
+    if system {
+        return 28.;
+    }
+    let (plain, under_reply) = match font_size as u32 {
+        ..=12 => (48., 76.),
+        13..=14 => (48., 72.),
+        15..=17 => (48., 70.),
+        18..=19 => (44., 64.),
+        20..=23 => (38., 60.),
+        _ => (32., 52.),
+    };
+    if reply { under_reply } else { plain }
+}
 
 /// Module 321045 `Mw`: the count as the label writes it; past 50 for threads from before the count was kept
 /// (`992549565104128000`), and past 100 000, a capped figure.
@@ -61,12 +89,59 @@ pub(super) fn bottom(archived: bool, count: u64, latest: bool) -> Bottom {
 }
 
 impl Root {
-    /// The thread a message started: the store's, else the copy the message carries.
-    fn started_thread(&self, message: &Message) -> Option<Thread> {
+    /// The thread a message started: the store's, else the copy the message carries (an archived one is not in the
+    /// store).
+    pub(super) fn started_thread(&self, message: &Message) -> Option<Thread> {
+        let id = started_thread_id(message)?;
         self.current_guild()
-            .and_then(|guild| guild.threads.iter().find(|thread| thread.id == message.id))
+            .and_then(|guild| guild.threads.iter().find(|thread| thread.id == id))
             .cloned()
             .or_else(|| message.extra.thread.clone())
+    }
+
+    /// `openThreadAsSidebar` (module 747926 `JA`): beside the chat with Open threads in split view on, unless shift is
+    /// held; as the channel otherwise.
+    pub(super) fn open_started_thread(
+        &mut self,
+        thread: Id,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !shift && self.threads_split_view() {
+            self.open_thread_side(thread, cx);
+            if let Some(side) = self.thread_side.as_ref() {
+                let focus = gpui::Focusable::focus_handle(side.composer.read(cx), cx);
+                window.focus(&focus, cx);
+            }
+        } else if let Some(guild) = self.guild {
+            self.select(guild, Some(thread));
+        }
+        cx.notify();
+    }
+
+    /// `.cozy_2i8Bfm.hasThread_2i8Bfm:after`: the line from under the avatar into the thread's box, for the message's
+    /// own box. The compact one is `thread_embed`'s.
+    pub(super) fn thread_spine(&self, message: &Message) -> Option<AnyElement> {
+        self.started_thread(message)?;
+        let top = spine_top(
+            self.chat_font_size(),
+            message.kind == dc_state::message_kinds::REPLY,
+            dc_state::message_kinds::is_system(message.kind),
+        );
+        Some(
+            div()
+                .absolute()
+                .left(px(35.))
+                .top(px(top))
+                .bottom(px(29.))
+                .w(px(32.))
+                .border_l_2()
+                .border_b_2()
+                .rounded_bl(px(8.))
+                .border_color(color("--spine-default"))
+                .into_any_element(),
+        )
     }
 
     /// Module 679636 `renderThreadAccessories`: a message flagged `HAS_THREAD` shows its thread.
@@ -76,9 +151,6 @@ impl Root {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if message.flags & HAS_THREAD == 0 {
-            return None;
-        }
         let thread = self.started_thread(message)?;
         let latest = self
             .stores
@@ -120,7 +192,7 @@ impl Root {
                 .child(time())
                 .into_any_element(),
         };
-        let (id, guild) = (thread.id, self.guild);
+        let id = thread.id;
         let group = SharedString::from(format!("thread-embed-{id}"));
         // `systemMessageContainer_g2fiji` and `systemMessageSpine_g2fiji`: under a system message the box sits at
         // the line and the spine is shorter and nearer.
@@ -134,7 +206,7 @@ impl Root {
             div()
                 .relative()
                 .flex()
-                // `spine_g2fiji`: compact only, from the avatar column down into the box.
+                // `spine_g2fiji`: compact only (`thread_spine` draws the cozy one), from the avatar column down into the box.
                 .when(compact, |row| {
                     row.child(
                         div()
@@ -160,26 +232,17 @@ impl Root {
                         .rounded(px(4.))
                         .border_1()
                         .border_color(color("--border-subtle"))
-                        .bg(color("--background-surface-high"))
+                        // `.custom-theme-background .container_g2fiji`.
+                        .bg(color(if super::settings::client_theme::active().is_some() {
+                            "--background-mod-subtle"
+                        } else {
+                            "--background-surface-high"
+                        }))
                         .cursor_pointer()
-                        // `openThreadAsSidebar` (module 747926 `JA`): beside the chat with Open threads in split
-                        // view on, unless shift is held; as the channel otherwise.
                         .on_click(
                             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                if !event.modifiers().shift && this.threads_split_view() {
-                                    this.open_thread_side(id, cx);
-                                    if let Some(side) = this.thread_side.as_ref() {
-                                        let focus = gpui::Focusable::focus_handle(
-                                            side.composer.read(cx),
-                                            cx,
-                                        );
-                                        window.focus(&focus, cx);
-                                    }
-                                } else if let Some(guild) = guild {
-                                    this.select(guild, Some(id));
-                                }
-                                cx.notify();
+                                this.open_started_thread(id, event.modifiers().shift, window, cx);
                             }),
                         )
                         .child(
@@ -309,6 +372,35 @@ mod tests {
         assert_eq!(message_count(60, 900_000_000_000_000_000), "50+");
         assert_eq!(message_count(60, 1_200_000_000_000_000_000), "60");
         assert_eq!(message_count(100_000, 1_200_000_000_000_000_000), "100k+");
+    }
+
+    #[test]
+    fn a_started_thread_message_points_at_its_thread() {
+        let message = |kind: u64, flags: u64| {
+            Message::from_value(&serde_json::json!({
+                "id": "70", "channel_id": "5", "type": kind, "flags": flags, "content": "topic",
+                "timestamp": "2026-01-31T22:39:00.000000+00:00",
+                "author": {"id": "9", "username": "ada"},
+                "message_reference": {"channel_id": "80"},
+                "thread": {"id": "80", "parent_id": "5", "type": 11, "name": "topic", "message_count": 5,
+                    "thread_metadata": {"archived": true}},
+            }))
+            .unwrap()
+        };
+        assert_eq!(started_thread_id(&message(18, 0)), Some(80));
+        assert_eq!(started_thread_id(&message(0, HAS_THREAD)), Some(70));
+        assert_eq!(started_thread_id(&message(0, 0)), None);
+        let thread = message(18, 0).extra.thread.clone().unwrap();
+        assert_eq!((thread.message_count, thread.archived), (5, true));
+    }
+
+    #[test]
+    fn the_line_starts_under_the_avatar_at_every_font_size() {
+        assert_eq!(spine_top(16., false, false), 48.);
+        assert_eq!(spine_top(16., true, false), 70.);
+        assert_eq!(spine_top(12., true, false), 76.);
+        assert_eq!(spine_top(24., false, false), 32.);
+        assert_eq!(spine_top(24., true, true), 28.);
     }
 
     #[test]

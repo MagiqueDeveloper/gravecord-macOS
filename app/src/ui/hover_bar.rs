@@ -7,7 +7,7 @@ use dc_state::permissions::{
     ADD_REACTIONS, MANAGE_MESSAGES, READ_MESSAGE_HISTORY, SEND_MESSAGES, VIEW_CHANNEL,
 };
 use dc_state::{ChannelKind, Id, Message};
-use gpui::{Bounds, BoxShadow, Pixels, Point, hsla, point, px};
+use gpui::{Bounds, BoxShadow, Context, Pixels, Point, hsla, point, px};
 use std::cell::Cell;
 
 /// Module 448761 `USER_MESSAGE`: the types a person writes.
@@ -184,10 +184,7 @@ pub(super) fn pointer_probe(message: Id, root: gpui::WeakEntity<Root>) -> gpui::
                         return;
                     }
                     let next = hover_after(message, true, this.hovered, at);
-                    if next != this.hovered {
-                        this.hovered = next;
-                        cx.notify();
-                    }
+                    this.hover_row(next, cx);
                 });
             });
         },
@@ -681,6 +678,14 @@ impl Root {
                     message: message.id,
                 }
         })
+    }
+
+    /// Makes `message` the one the pointer is on, and redraws the rows when that changed.
+    pub(super) fn hover_row(&mut self, message: Option<Id>, cx: &mut Context<Self>) {
+        if self.hovered != message {
+            self.hovered = message;
+            self.wake_rows(cx);
+        }
     }
 
     /// Keep hover controls out of the way while dragging through the chat.
@@ -1203,5 +1208,262 @@ mod tests {
             77,
             Bounds::new(point(px(210.), px(224.)), gpui::size(px(0.), px(1.))),
         ));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::super::{Root, regions};
+    use crate::net::{Update, request_channel};
+    use gpui::{
+        Entity, Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px, size,
+    };
+    use serde_json::json;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    type Counts = Rc<[Cell<u32>; regions::KINDS + 1]>;
+
+    /// Runs `test` in a window that shows a direct message with sixty messages, with how often each region (and the
+    /// main view, last) was asked to draw again.
+    fn in_a_chat(test: impl FnOnce(&Entity<Root>, &mut VisualTestContext, Counts) + Send + 'static) {
+        let run = move || {
+            let mut app = gpui::TestAppContext::single();
+            let (requests, _queue) = request_channel();
+            let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+            let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+            cx.simulate_resize(size(px(1280.), px(720.)));
+            let me = json!({"id": "1", "username": "me"});
+            let page: Vec<_> = (0..60)
+                .rev()
+                .map(|n| {
+                    json!({
+                        "id": (1000 + n).to_string(), "channel_id": "41", "type": 0,
+                        "content": format!("line {n}"), "author": me, "embeds": [],
+                        "timestamp": "2026-11-08T01:18:00+00:00", "attachments": [],
+                    })
+                })
+                .collect();
+            root.update(cx, |root, cx| {
+                root.stores.dispatch(
+                    "READY",
+                    &json!({
+                        "user": me, "guilds": [],
+                        "private_channels": [{
+                            "id": "41", "type": 1,
+                            "recipients": [{"id": "4", "username": "a"}],
+                        }],
+                    }),
+                );
+                root.ready = true;
+                root.select_home(Some(41));
+                let messages = Update::Messages {
+                    channel: 41,
+                    page: json!(page),
+                    started_ms: 0,
+                };
+                root.update(messages, cx);
+                cx.notify();
+            });
+            settle(cx);
+            let (counts, _watching) = root.update(cx, |root, cx| root.regions.watch_for_tests(cx));
+            test(&root, cx, counts);
+        };
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// One frame, `wait` later on both clocks: styles move with the real one, the driver's timers with the test's.
+    fn frame(cx: &mut VisualTestContext, wait: u64) {
+        let wait = Duration::from_millis(wait);
+        std::thread::sleep(wait);
+        cx.executor().advance_clock(wait);
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        for _ in 0..4 {
+            frame(cx, 300);
+        }
+    }
+
+    fn take(counts: &Counts) -> Vec<u32> {
+        counts.iter().map(Cell::take).collect()
+    }
+
+    /// The main view was redrawn, and of the regions none but those of `kinds`.
+    fn only(kinds: &[regions::Kind], redrawn: Vec<u32>, what: &str) {
+        assert!(redrawn[regions::KINDS] > 0, "{what}: the main view: {redrawn:?}");
+        for (index, name) in regions::NAMES.iter().enumerate() {
+            if !kinds.iter().any(|kind| *kind as usize == index) {
+                assert_eq!(redrawn[index], 0, "{what}: {name}");
+            }
+        }
+    }
+
+    /// The pointer that goes from message to message, and a wheel turn that slides the messages under it, redraw the
+    /// chat and the main view, and none of the lists beside it.
+    #[test]
+    fn a_hovered_message_redraws_the_chat_alone() {
+        in_a_chat(|root, cx, counts| {
+            let hovered = |cx: &mut VisualTestContext| root.read_with(cx, |root, _| root.hovered);
+            let chat = regions::Kind::Messages;
+            cx.simulate_mouse_move(point(px(700.), px(400.)), None, Modifiers::none());
+            settle(cx);
+            let first = hovered(cx).expect("the pointer is on a message");
+            take(&counts);
+            cx.simulate_mouse_move(point(px(700.), px(300.)), None, Modifiers::none());
+            cx.run_until_parked();
+            let second = hovered(cx).expect("the pointer is on another message");
+            assert_ne!(first, second);
+            let redrawn = take(&counts);
+            assert!(redrawn[chat as usize] > 0, "the chat is drawn: {redrawn:?}");
+            only(&[chat], redrawn, "a move");
+
+            settle(cx);
+            take(&counts);
+            cx.simulate_event(ScrollEvent {
+                position: point(px(700.), px(300.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let third = hovered(cx).expect("a message slid under the pointer");
+            assert_ne!(second, third);
+            let redrawn = take(&counts);
+            assert!(redrawn[chat as usize] > 0, "the chat is drawn: {redrawn:?}");
+            only(&[chat], redrawn, "a wheel turn");
+        });
+    }
+
+    /// A tooltip that opens and closes redraws the main view, which draws it, and at most the header its button is
+    /// in.
+    #[test]
+    fn a_tooltip_redraws_no_list() {
+        in_a_chat(|root, cx, counts| {
+            let open = |cx: &mut VisualTestContext| root.read_with(cx, |root, _| root.tip.is_some());
+            let mut x = 1270.;
+            while !open(cx) {
+                x -= 10.;
+                assert!(x > 400., "a button of the header has a tooltip");
+                take(&counts);
+                cx.simulate_mouse_move(point(px(x), px(56.)), None, Modifiers::none());
+                cx.run_until_parked();
+                if !open(cx) {
+                    frame(cx, 60);
+                }
+            }
+            only(&[regions::Kind::Header], take(&counts), "a tooltip opens");
+            settle(cx);
+            take(&counts);
+            cx.simulate_mouse_move(point(px(700.), px(56.)), None, Modifiers::none());
+            cx.run_until_parked();
+            assert!(!open(cx), "the tooltip closes");
+            only(&[regions::Kind::Header], take(&counts), "a tooltip closes");
+        });
+    }
+
+    /// The row that says who is typing fades in over half a second in the form, which the main view draws alone.
+    #[test]
+    fn the_typing_row_fades_without_the_regions() {
+        in_a_chat(|root, cx, counts| {
+            root.update(cx, |root, cx| {
+                // Straight to the stores: a window without focus holds the notices of the gateway back.
+                root.stores.dispatch(
+                    "TYPING_START",
+                    &json!({"channel_id": "41", "user_id": "4"}),
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+            frame(cx, 20);
+            take(&counts);
+            for _ in 0..3 {
+                frame(cx, 30);
+                only(&[], take(&counts), "a frame of the fade");
+            }
+        });
+    }
+
+    const INDICATOR: &str = "2026-12-custom-typing-indicator-desktop";
+
+    /// `user` types in the open chat, with a custom indicator.
+    fn types(root: &Entity<Root>, cx: &mut VisualTestContext, user: &str) {
+        root.update(cx, |root, cx| {
+            let glyph = |glyph: &str| json!({"unicode_emoji": glyph});
+            root.stores.dispatch(
+                "TYPING_START",
+                &json!({
+                    "channel_id": "41", "user_id": user,
+                    "typing_indicator_style": {
+                        "emojis": [glyph("🐱"), glyph("🐶"), glyph("🐭")],
+                        "animation": 0, "typing_suggestion": 7,
+                    },
+                }),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// The emoji are one person's: with a second one typing, and with the experiment's variation 0, there are the dots.
+    #[test]
+    fn the_row_shows_the_indicator_of_one_person_alone() {
+        in_a_chat(|root, cx, _| {
+            let shown = |cx: &mut VisualTestContext| {
+                settle(cx);
+                cx.debug_bounds("typing-emojis").is_some()
+            };
+            types(root, cx, "4");
+            assert!(shown(cx));
+            root.update(cx, |root, cx| {
+                root.stores.experiments.set_override(INDICATOR, Some(0));
+                cx.notify();
+            });
+            assert!(!shown(cx));
+            root.update(cx, |root, cx| {
+                root.stores.experiments.set_override(INDICATOR, Some(2));
+                cx.notify();
+            });
+            assert!(shown(cx));
+            types(root, cx, "5");
+            assert!(!shown(cx));
+        });
+    }
+
+    /// A click on the row opens the popout, for an account that may set an indicator. While it is open the row keeps
+    /// the person, whoever types.
+    #[test]
+    fn the_popout_of_an_indicator_keeps_its_person_in_the_row() {
+        in_a_chat(|root, cx, _| {
+            let click = |cx: &mut VisualTestContext| {
+                settle(cx);
+                let emojis = cx.debug_bounds("typing-emojis").expect("the emoji are drawn");
+                cx.simulate_click(emojis.center(), Modifiers::none());
+                settle(cx);
+            };
+            types(root, cx, "4");
+            click(cx);
+            assert!(cx.debug_bounds("typing-viewer").is_none());
+            root.update(cx, |root, cx| {
+                root.stores.experiments.set_override(INDICATOR, Some(1));
+                cx.notify();
+            });
+            click(cx);
+            assert!(cx.debug_bounds("typing-viewer").is_some());
+            types(root, cx, "5");
+            settle(cx);
+            assert!(cx.debug_bounds("typing-emojis").is_some(), "two people type");
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            assert!(cx.debug_bounds("typing-viewer").is_none());
+            assert!(cx.debug_bounds("typing-emojis").is_none());
+        });
     }
 }

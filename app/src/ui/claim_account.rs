@@ -357,7 +357,7 @@ impl Root {
                                     .h(px(40.))
                                     .px(px(12.))
                                     .rounded(px(8.))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .border_1()
                                     .border_color(if modal.email_error.is_some() {
                                         color("--status-danger")
@@ -405,7 +405,7 @@ impl Root {
                                     .h(px(40.))
                                     .px(px(12.))
                                     .rounded(px(8.))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .border_1()
                                     .border_color(if modal.password_error.is_some() {
                                         color("--status-danger")
@@ -731,7 +731,7 @@ impl Root {
                     .py(px(16.))
                     .border_t_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .rounded_b(px(12.))
                     .flex()
                     .items_center()

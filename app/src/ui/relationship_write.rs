@@ -387,7 +387,7 @@ impl Root {
             .insert(key.clone(), pending.clone());
         self.stores.relationships.insert(user, optimistic(previous));
         self.stores.clear_relationship_request_flags(user);
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
         (key, pending)
     }
 
@@ -465,7 +465,7 @@ impl Root {
                 Some(kind) => self.stores.relationships.insert(user, kind),
                 None => self.stores.relationships.remove(&user),
             };
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
         }
         if let Some(user) = pending
             .user

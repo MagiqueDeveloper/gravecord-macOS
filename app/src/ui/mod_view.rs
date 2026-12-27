@@ -683,7 +683,6 @@ impl Root {
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
             editor.set_placeholder(dc_intl::t("yD9+dN").to_owned());
-            editor.set_reports_all_edits(true);
             editor
         });
         let events = cx.subscribe(&editor, Self::mod_view_permission_search_event);
@@ -1826,7 +1825,7 @@ impl Root {
                             .gap(px(12.))
                             .p(px(12.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .when(elevated, |card| {
                                 card.shadow(vec![super::timeout_banner::elevation_stroke()])
                             })

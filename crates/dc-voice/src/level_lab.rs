@@ -6,11 +6,11 @@
 //! call's playout (`CallPlayout`: NetEq, mixer) and the speaker callback (`Playback`: output volume, resampling) as the
 //! device would. The reference is a plain decode of the same packets, so the codec itself is not counted.
 //!
-//! Send: speech at several microphone levels through the worker's processors (echo cancellation, DeepFilterNet) and
+//! Send: speech at several microphone levels through the worker's processors (echo cancellation, DPDFNet) and
 //! then through gain control, with the gain control's state observed per 100 ms.
 //!
-//! The speech is `tests/fixtures/voice_message.ogg`, a real recorded voice. Nothing opens a device. Numbers are printed
-//! with `cargo test -p dc-voice level_lab -- --include-ignored --nocapture`.
+//! The speech is `tests/fixtures/speech.ogg`: eight sentences by two people of the CSTR VCTK corpus (Yamagishi, Veaux,
+//! MacDonald; University of Edinburgh, CC BY 4.0). Nothing opens a device. Numbers are printed with `cargo test -p dc-voice level_lab -- --include-ignored --nocapture`.
 use crate::audio::TestSpeaker;
 use crate::neteq::OUTPUT_SIZE;
 use crate::playout::CallPlayout;
@@ -18,7 +18,7 @@ use crate::speech_lab::FRAME;
 use opus2::{Application, Bitrate, Channels, Decoder, Encoder};
 use std::sync::{Arc, atomic::AtomicU32};
 
-const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/voice_message.ogg");
+const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/speech.ogg");
 /// 10 ms at 48 kHz.
 const BLOCK: usize = 480;
 /// Gain is measured over 100 ms windows, one every 20 ms.
@@ -327,8 +327,18 @@ fn one_talker_reaches_the_device_at_unity() {
     assert!(gain.mean_db.abs() < 0.5, "{gain:?}");
     assert!(gain.p05_db > -1.0 && gain.p95_db < 1.0, "{gain:?}");
     assert!(gain.max_step_db < 4.0, "{gain:?}");
-    // A microphone is sent as the same samples on both channels, which the codec keeps within -70 dBFS of each other.
-    assert!(skew < 0.0003, "the two channels are {skew} apart");
+    // A microphone is sent as the same samples on both channels: they come out about as far apart as the codec puts them.
+    let mut decoder = Decoder::new(48_000, Channels::Stereo).unwrap();
+    let mut frame = [0.0f32; 2 * FRAME];
+    let codec = packets.iter().fold(0.0f32, |most, packet| {
+        decoder.decode_float(packet, &mut frame, false).unwrap();
+        frame
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(most, |most, pair| most.max((pair[0] - pair[1]).abs()))
+    });
+    assert!(skew < codec * 1.5 + 0.0003, "{skew} apart, {codec} by the codec");
 }
 
 /// A second talker coming and going leaves the first one's samples exactly as they were: no rescaling of the mix.
@@ -518,10 +528,8 @@ fn report() {
 /// The microphone chain.
 mod send {
     use super::*;
-    use crate::process::{DEEP_FALLBACKS, ProcessingPrefs, Suppression, gain_config};
+    use crate::process::{ProcessingPrefs, Suppression, gain_config};
     use sonora::config::{AdaptiveDigital, Config};
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
 
     fn prefs(echo: bool, suppression: Suppression) -> ProcessingPrefs {
         let prefs = ProcessingPrefs::new();
@@ -531,21 +539,15 @@ mod send {
         prefs
     }
 
-    /// `signal` through a processor, paced at the call's 20 ms (DeepFilterNet runs on its own thread).
+    /// `signal` through a processor.
     fn through(signal: &[f32], prefs: &ProcessingPrefs) -> Vec<f32> {
         let mut processor = crate::speech_lab::ready_processor(prefs);
         processor.reset();
         let mut out = Vec::with_capacity(signal.len());
-        let pace = prefs.suppression() == Suppression::DeepFilterNet;
-        let mut next = Instant::now();
         for frame in signal.as_chunks::<FRAME>().0 {
             let mut frame: crate::Frame = *frame;
             processor.capture(&mut frame, prefs);
             out.extend_from_slice(&frame);
-            if pace {
-                next += Duration::from_millis(20);
-                std::thread::sleep(next.saturating_duration_since(Instant::now()));
-            }
         }
         out
     }
@@ -602,7 +604,7 @@ mod send {
 
     pub(super) fn report() {
         println!(
-            "=== send: microphone -> AEC -> DeepFilterNet -> AGC2 (no far end; levels are active speech RMS)"
+            "=== send: microphone -> AEC -> DPDFNet -> AGC2 (no far end; levels are active speech RMS)"
         );
         for level in [-45.0, -35.0, -25.0] {
             let clean = scaled(&speech(24.0), level);
@@ -611,53 +613,50 @@ mod send {
                 .iter()
                 .map(|s| s + (noise.next() - 0.5) * 0.000_6)
                 .collect();
-            let before = DEEP_FALLBACKS.load(Ordering::Relaxed);
             let aec = through(&mic, &prefs(true, Suppression::None));
-            let dfn = through(&mic, &prefs(true, Suppression::DeepFilterNet));
-            let fallbacks = DEEP_FALLBACKS.load(Ordering::Relaxed) - before;
-            let agc_current = agc(&dfn, earlier_config());
-            let agc_official = agc(&dfn, gain_config());
+            let denoised = through(&mic, &prefs(true, Suppression::Dpdfnet));
+            let agc_current = agc(&denoised, earlier_config());
+            let agc_official = agc(&denoised, gain_config());
             let agc_alone = agc(&aec, gain_config());
             println!(
-                "-- microphone at {level} dBFS: in {:+.1}, after AEC {:+.1}, after AEC+DFN {:+.1}, \
-                 + AGC earlier {:+.1}, + AGC official {:+.1}, AEC + AGC official (Krisp off) {:+.1}; \
-                 DeepFilterNet late {fallbacks} times",
+                "-- microphone at {level} dBFS: in {:+.1}, after AEC {:+.1}, after AEC+DPDFNet {:+.1}, \
+                 + AGC earlier {:+.1}, + AGC official {:+.1}, AEC + AGC official (Krisp off) {:+.1}",
                 active_db(&mic),
                 active_db(&aec),
-                active_db(&dfn),
+                active_db(&denoised),
                 active_db(&agc_current),
                 active_db(&agc_official),
                 active_db(&agc_alone),
             );
-            let lag = envelope_lag(&mic, &dfn);
+            let lag = envelope_lag(&mic, &denoised);
             show(
-                "DeepFilterNet against AEC output",
-                summarize(&gain_trace(&aec, &dfn, lag, true)),
+                "DPDFNet against AEC output",
+                summarize(&gain_trace(&aec, &denoised, lag, true)),
             );
             // Only the loudest stretch of each word: a cut here is a jump inside speech, not a quiet tail.
             show(
-                "DeepFilterNet, windows within 10 dB of the loudest",
-                summarize(&gain_trace_above(&aec, &dfn, lag, true, -10.0)),
+                "DPDFNet, windows within 10 dB of the loudest",
+                summarize(&gain_trace_above(&aec, &denoised, lag, true, -10.0)),
             );
             agc_trace(
                 "AGC earlier (filtered: 0 dB start, 24 max, 3 dB/s)",
-                &dfn,
+                &denoised,
                 &agc_current,
             );
             agc_trace(
                 "AGC official eQ (15 dB start, 50 max, 6 dB/s)",
-                &dfn,
+                &denoised,
                 &agc_official,
             );
             agc_trace("AGC official, Krisp off", &aec, &agc_alone);
             // The whole send chain against the echo canceller's output: whether gain control behind the denoiser
             // widens the spread (a boost built while the denoiser held speech down, then a loud syllable).
             show(
-                "DFN + AGC earlier against AEC output",
+                "DPDFNet + AGC earlier against AEC output",
                 summarize(&gain_trace(&aec, &agc_current, lag, true)),
             );
             show(
-                "DFN + AGC eQ against AEC output",
+                "DPDFNet + AGC eQ against AEC output",
                 summarize(&gain_trace(&aec, &agc_official, lag, true)),
             );
         }

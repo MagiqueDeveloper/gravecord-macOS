@@ -5,12 +5,11 @@
 //! All / Pending tabs, DM open, Voice Call, Accept / Ignore pending requests, context menus, and
 //! `SEND_GAME_INVITE_MESSAGE` (`UVBA9g` `"Want to play {gameName}?"` / `DwAcMz` `"Want to play?"`).
 
-use super::{Root, avatar_source, color, icon};
+use super::{Root, color, icon};
 use crate::net::Request;
 use dc_state::Id;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ObjectFit, SharedString, deferred, div, img,
-    prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px, rgba,
 };
 
 /// Active tab inside the Title Bar Friends List Popout (module 824042).
@@ -146,16 +145,22 @@ impl Root {
                 let name = user
                     .map(|u| u.display_name().to_owned())
                     .unwrap_or_else(|| format!("User {uid}"));
-                let avatar = user.and_then(|u| {
-                    let (key, _) = avatar_source(u);
-                    self.images.get(&key).cloned()
-                });
                 let game_name = self.stores.presence.get(uid, None).and_then(|p| {
                     p.visible_activities()
                         .iter()
                         .find(|a| a["type"].as_u64() == Some(0))
                         .and_then(|a| a["name"].as_str())
                         .map(str::to_owned)
+                });
+                // Module 119173 (`FRIEND_ROW`): `SIZE_32` with `status` and `isMobile`.
+                let avatar = user.map(|user| {
+                    self.status_avatar(
+                        user,
+                        status,
+                        super::member_avatars::Size::Member,
+                        "friends-popout",
+                        cx,
+                    )
                 });
                 Some((uid, name, status.to_owned(), game_name, kind, avatar))
             })
@@ -247,12 +252,6 @@ impl Root {
                             4 => "Outgoing Friend Request".to_owned(),
                             _ => status.clone(),
                         });
-                        let status_dot = match status.as_str() {
-                            "online" => color("--status-positive"),
-                            "idle" => color("--status-warning"),
-                            "dnd" => color("--status-danger"),
-                            _ => color("--text-muted"),
-                        };
                         let invite_game = game_name.clone();
                         div()
                             .id(SharedString::from(format!("friends-popout-row-{uid}")))
@@ -292,46 +291,22 @@ impl Root {
                                     .items_center()
                                     .gap(px(10.))
                                     .child(
-                                        div()
-                                            .relative()
-                                            .size(px(32.))
-                                            .flex_none()
-                                            .child(
-                                                div()
-                                                    .size(px(32.))
-                                                    .rounded_full()
-                                                    .overflow_hidden()
-                                                    .bg(color("--background-brand"))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(match avatar {
-                                                        Some(image) => img(image)
-                                                            .size_full()
-                                                            .rounded_full()
-                                                            .object_fit(ObjectFit::Cover)
-                                                            .into_any_element(),
-                                                        None => div()
-                                                            .text_size(px(13.))
-                                                            .font_weight(FontWeight(700.))
-                                                            .text_color(color("--white"))
-                                                            .child(initial)
-                                                            .into_any_element(),
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .right(px(-1.))
-                                                    .bottom(px(-1.))
-                                                    .size(px(10.))
-                                                    .rounded_full()
-                                                    .border_2()
-                                                    .border_color(color(
-                                                        "--background-surface-high",
-                                                    ))
-                                                    .bg(status_dot),
-                                            ),
+                                        match avatar {
+                                            Some(avatar) => avatar.into_any_element(),
+                                            None => div()
+                                                .size(px(32.))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(color("--background-brand"))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight(700.))
+                                                .text_color(color("--white"))
+                                                .child(initial)
+                                                .into_any_element(),
+                                        },
                                     )
                                     .child(
                                         div()
@@ -368,7 +343,7 @@ impl Root {
                                             .id(SharedString::from(format!("fp-accept-{uid}")))
                                             .size(px(28.))
                                             .rounded_full()
-                                            .bg(color("--background-base-lower"))
+                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                             .hover(|s| s.bg(color("--status-positive")))
                                             .flex()
                                             .items_center()
@@ -387,7 +362,7 @@ impl Root {
                                             .id(SharedString::from(format!("fp-ignore-{uid}")))
                                             .size(px(28.))
                                             .rounded_full()
-                                            .bg(color("--background-base-lower"))
+                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                             .hover(|s| s.bg(color("--status-danger")))
                                             .flex()
                                             .items_center()
@@ -416,7 +391,7 @@ impl Root {
                                             .id(SharedString::from(format!("fp-invite-{uid}")))
                                             .size(px(28.))
                                             .rounded_full()
-                                            .bg(color("--background-base-lower"))
+                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                             .hover(|s| s.bg(color("--background-mod-strong")))
                                             .flex()
                                             .items_center()
@@ -437,7 +412,7 @@ impl Root {
                                             .id(SharedString::from(format!("fp-dm-{uid}")))
                                             .size(px(28.))
                                             .rounded_full()
-                                            .bg(color("--background-base-lower"))
+                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                             .hover(|s| s.bg(color("--background-mod-strong")))
                                             .flex()
                                             .items_center()

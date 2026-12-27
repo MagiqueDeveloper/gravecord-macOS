@@ -265,7 +265,7 @@ pub(super) fn accounts_of(list: &[Value]) -> Vec<Account> {
 
 pub(super) fn account_removal(account: &Account) -> Request {
     Request::Rest {
-        key: None,
+        key: Some(crate::ui::saved::TELL_REFUSAL.to_owned()),
         method: reqwest::Method::DELETE,
         route: super::connection_card::connection_route(&account.kind, &account.id),
         body: None,
@@ -351,7 +351,7 @@ pub(super) fn apps_of(list: &[Value]) -> Vec<App> {
 
 pub(super) fn app_removal(app: &App) -> Request {
     Request::Rest {
-        key: None,
+        key: Some(crate::ui::saved::TELL_REFUSAL.to_owned()),
         method: reqwest::Method::DELETE,
         route: format!("/oauth2/tokens/{}", app.token),
         body: None,

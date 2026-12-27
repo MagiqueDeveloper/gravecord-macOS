@@ -182,29 +182,6 @@ pub fn settings_for(
     })
 }
 
-/// Whether `window` is a Direct3D game in exclusive fullscreen: the shell reports one running and it is the
-/// foreground window. The official capturer stops its window capture then ("Stopping graphics capture (window) since
-/// exclusive fullscreen mode detected!" in `discord_media`), so the clip path does not capture such a window.
-#[cfg(windows)]
-pub fn exclusive_fullscreen(window: u64) -> bool {
-    use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    if window == TEST_WINDOW {
-        return false;
-    }
-    // SAFETY: plain queries.
-    unsafe {
-        SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
-            && GetForegroundWindow().0 as usize as u64 == window
-    }
-}
-
-/// macOS has no Direct3D exclusive fullscreen: its window capture keeps running.
-#[cfg(not(windows))]
-pub fn exclusive_fullscreen(_window: u64) -> bool {
-    false
-}
-
 /// Whether `window` is currently minimized (iconic), in which case WGC naturally pauses delivering frames
 /// until the user restores it.
 #[cfg(windows)]
@@ -239,6 +216,11 @@ pub const NEW_GAME_DELAY: std::time::Duration = std::time::Duration::from_secs(3
 /// How long a different visible game must persist while an active capture is still alive before tearing down and
 /// restarting capture (`the game changed`). Absorbs brief HWND or game-detection flaps without thrashing WGC/NVENC.
 pub const GAME_CHANGE_GRACE: Duration = Duration::from_secs(3);
+
+/// How long a new capture may stay without one encoded picture before it is given up and started again.
+pub const FIRST_PICTURE: Duration = Duration::from_secs(20);
+/// After this long without a picture the save key no longer says that the recording has only just started.
+const PICTURE_EXPECTED: Duration = Duration::from_secs(5);
 
 /// Debounces transient `Some(running) -> Some(other)` visible-game switches while the running capture is still alive.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -324,8 +306,6 @@ pub struct Situation<'a> {
     pub running: Option<Running<'a>>,
     /// A start is already underway.
     pub starting: bool,
-    /// The game's window is in exclusive fullscreen ([`exclusive_fullscreen`]).
-    pub exclusive_fullscreen: bool,
 }
 
 /// What to do about the capture.
@@ -338,7 +318,8 @@ pub struct Plan {
 
 /// The decoupled branch of `yd` (module 489496): capture the visible game window while Clipping and no-stream game
 /// recording are on, nothing of ours streams and a game with a window is visible; stop when that no longer holds, the
-/// game or the quality changes, or the capture ended by itself.
+/// game or the quality changes, or the capture ended by itself. Not in the pinned client: a game in exclusive
+/// fullscreen is recorded too, the worker takes its picture from the monitor then (`dc_media`'s `exclusive`).
 pub fn plan(s: &Situation) -> Plan {
     let wanted = s.enabled && s.decoupled && !s.own_stream && s.location_set && s.game.is_some();
     let mut stop = None;
@@ -362,8 +343,6 @@ pub fn plan(s: &Situation) -> Plan {
             stop = Some("the game changed".to_owned());
         } else if *quality != s.quality {
             stop = Some("the quality changed".to_owned());
-        } else if s.exclusive_fullscreen {
-            stop = Some("the game went exclusive fullscreen".to_owned());
         }
         if stop.is_some() {
             running = false;
@@ -374,7 +353,6 @@ pub fn plan(s: &Situation) -> Plan {
         start: wanted
             && !running
             && !s.starting
-            && !s.exclusive_fullscreen
             && s.game_age >= s.delay,
     }
 }
@@ -633,8 +611,23 @@ impl GameCapture {
                 Some("the game capture stalled on a still frame; restarting".to_owned())
             }
             Source::Test(test) if test.finished() => Some("the test source ended".to_owned()),
+            _ if self.pictureless(FIRST_PICTURE) => {
+                Some("no picture of the game arrived; restarting".to_owned())
+            }
             _ => None,
         }
+    }
+
+    /// Whether the capture has run for `wait` and nothing of the game's visible window was encoded.
+    fn pictureless(&self, wait: Duration) -> bool {
+        self.counts().1 == 0
+            && self.origin.elapsed() >= wait
+            && !is_window_minimized(self.game.window)
+    }
+
+    /// The capture should have pictures by now and has none.
+    pub fn sees_nothing(&self) -> bool {
+        self.pictureless(PICTURE_EXPECTED)
     }
 
     /// `(captured, encoded)` pictures so far, for the log.
@@ -804,34 +797,7 @@ mod tests {
             quality: (1080, 60, 75),
             running: None,
             starting: false,
-            exclusive_fullscreen: false,
         }
-    }
-
-    #[test]
-    fn an_exclusive_fullscreen_game_is_not_captured_and_a_running_capture_stops() {
-        let game = game(7);
-        let mut s = base(&game);
-        s.exclusive_fullscreen = true;
-        assert_eq!(
-            plan(&s),
-            Plan {
-                stop: None,
-                start: false
-            }
-        );
-        s.running = Some((&game, s.quality, None));
-        assert_eq!(
-            plan(&s),
-            Plan {
-                stop: Some("the game went exclusive fullscreen".to_owned()),
-                start: false
-            }
-        );
-        // Back to a window or borderless: it starts again.
-        s.running = None;
-        s.exclusive_fullscreen = false;
-        assert!(plan(&s).start);
     }
 
     #[test]
@@ -1071,19 +1037,17 @@ mod tests {
         s.running = Some((&g, s.quality, None));
         assert!(plan(&s).stop.is_some());
 
-        // Mid-grace, `own_stream`, `enabled=false`, `location_set=false`, quality change, and
-        // `exclusive_fullscreen` still stop immediately.
+        // Mid-grace, `own_stream`, `enabled=false`, `location_set=false` and a quality change still stop immediately.
         let eff = debounce.resolve(Some(&g), false, Some(&other), t0 + ms(200));
         assert_eq!(eff, Some(&g));
-        for case in 0..5 {
+        for case in 0..4 {
             let mut s = base(eff.unwrap());
             s.running = Some((&g, s.quality, None));
             match case {
                 0 => s.own_stream = true,
                 1 => s.enabled = false,
                 2 => s.location_set = false,
-                3 => s.quality = (720, 30, 75),
-                _ => s.exclusive_fullscreen = true,
+                _ => s.quality = (720, 30, 75),
             }
             assert!(plan(&s).stop.is_some(), "immediate stop case {case}");
         }

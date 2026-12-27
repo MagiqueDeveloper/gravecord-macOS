@@ -377,6 +377,22 @@ impl Root {
         }
     }
 
+    /// `setShowActivity` of every Spotify account that is not there yet (module 70111).
+    pub(in crate::ui) fn spotify_activity_toggled(&mut self, on: bool, cx: &mut Context<Self>) {
+        let accounts: Vec<String> = self
+            .settings_extra
+            .connections
+            .iter()
+            .flatten()
+            .filter(|item| item["type"] == "spotify" && !flag(&item["revoked"]))
+            .filter(|item| flag(&item["show_activity"]) != on)
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        for id in accounts {
+            self.connection_toggled("spotify", &id, Toggle::Activity, on, cx);
+        }
+    }
+
     /// A switch of a card was flipped.
     pub(super) fn connection_toggled(
         &mut self,

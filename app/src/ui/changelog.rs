@@ -401,7 +401,7 @@ impl Root {
                                 .rounded(px(8.))
                                 .overflow_hidden()
                                 .relative()
-                                .bg(color("--background-base-lowest"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                 .border_1()
                                 .border_color(color("--border-subtle"))
                                 .cursor_pointer()
@@ -437,7 +437,7 @@ impl Root {
                                 .h(px(200.))
                                 .rounded(px(8.))
                                 .overflow_hidden()
-                                .bg(color("--background-base-lowest"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                 .children(
                                     pic.map(|p| {
                                         img(p)

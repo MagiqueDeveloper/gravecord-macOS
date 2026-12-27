@@ -586,7 +586,7 @@ pub(super) fn leave_request(guild: Id) -> Request {
     // Not in the pinned client: RelationshipNotifier keeps quiet about a server you leave.
     super::plugin_hooks::relationship_removed_by_you(None, Some(guild), None);
     Request::Rest {
-        key: None,
+        key: Some(super::saved::TELL_REFUSAL.to_owned()),
         method: reqwest::Method::DELETE,
         route: format!("/users/@me/guilds/{guild}"),
         body: Some(json!({"lurking": false})),

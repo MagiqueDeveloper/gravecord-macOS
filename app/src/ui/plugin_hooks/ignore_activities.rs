@@ -136,6 +136,19 @@ fn kept(rules: &Rules, ignored: &[String], activity: &Value, exe: Option<&str>) 
     }
 }
 
+/// Whether the plugin leaves the activity of `game` on your status.
+pub(in crate::ui) fn shows_game(game: &dc_state::running_games::Game) -> bool {
+    current().is_none_or(|rules| game_kept(&rules, &ignored_ids(), game))
+}
+
+fn game_kept(rules: &Rules, ignored: &[String], game: &dc_state::running_games::Game) -> bool {
+    let mut activity = json!({"type": 0, "name": game.name});
+    if let Some(id) = &game.id {
+        activity["application_id"] = json!(id);
+    }
+    kept(rules, ignored, &activity, Some(&game.exe_path))
+}
+
 impl Root {
     /// Your own activities with the ignored ones left out; as they are while the plugin is off.
     pub(in crate::ui) fn ignore_activities_filter(&self, activities: Vec<Value>) -> Vec<Value> {
@@ -212,6 +225,28 @@ mod tests {
         assert!(!kept(&rules, &[], &spotify, None));
         assert!(kept(&rules, &[], &game, None));
         assert!(kept(&rules, &[], &custom, None));
+    }
+
+    #[test]
+    fn a_running_game_is_kept_as_its_activity_is() {
+        let mut state = on();
+        let listed = dc_state::running_games::Game {
+            id: Some("7".into()),
+            name: Some("Game".into()),
+            exe_path: "c:/game.exe".into(),
+            ..Default::default()
+        };
+        let added = dc_state::running_games::Game {
+            id: None,
+            ..listed.clone()
+        };
+        let all = rules(&state).unwrap();
+        assert!(game_kept(&all, &[], &listed) && game_kept(&all, &[], &added));
+        assert!(!game_kept(&all, &["7".into()], &listed));
+        assert!(!game_kept(&all, &["c:/game.exe".into()], &added));
+        state.set_value(ID, "ignorePlaying", &json!(true));
+        let none = rules(&state).unwrap();
+        assert!(!game_kept(&none, &[], &listed) && !game_kept(&none, &[], &added));
     }
 
     #[test]

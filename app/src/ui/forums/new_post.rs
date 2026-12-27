@@ -130,7 +130,7 @@ fn text_tip(text: &'static str) -> Tip {
 }
 
 /// The design system's small button (`size: "sm"`): 32px tall, 8px corners, a 1px border.
-fn small_button(
+pub(super) fn small_button(
     id: &'static str,
     family: &'static str,
     enabled: bool,
@@ -246,14 +246,14 @@ impl Root {
             cx.notify();
             return false;
         }
-        let (mut built, videos) = self.build_pending_batch(paths);
+        let (mut built, unfinished) = self.build_pending_batch(paths);
         for file in &mut built {
             file.thumbnail = thumbnail;
         }
         if let Some(form) = self.post_form_mut(forum) {
             form.files.extend(built);
         }
-        self.spawn_video_previews(videos, Some(forum), cx);
+        self.spawn_previews(unfinished, Some(forum), cx);
         cx.notify();
         true
     }
@@ -395,6 +395,7 @@ impl Root {
     }
 
     /// A scripted paste: into the message of the form on the page, else into the composer.
+    #[cfg(feature = "capture")]
     pub(crate) fn script_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let body = self
             .forum_id()
@@ -541,6 +542,20 @@ impl Root {
             && self.can_write_post(channel)
             && !self.post_slowed(channel);
         let sending = form.sending;
+        // `nameError` and `messageError` (`l2`, `l3` of module 745431): each goes as soon as its field has something.
+        let missing = |empty: bool, key: &'static str, name: &'static str| {
+            (form.incomplete && empty).then(|| {
+                div()
+                    .debug_selector(move || name.to_owned())
+                    .pb(px(4.))
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .text_color(color("--text-feedback-critical"))
+                    .child(dc_intl::t(key))
+            })
+        };
+        let no_title = missing(title.is_empty(), "71wuR0", "forum-post-no-title");
+        let no_message = missing(!written, "w/BT3G", "forum-post-no-message");
         let attach = self.can_attach_to_post(channel);
         let media = channel.is_media();
         let top = div()
@@ -577,6 +592,7 @@ impl Root {
                             .pr(px(12.))
                             .child(form.title.clone()),
                     )
+                    .children(no_title)
                     .child(
                         div()
                             .relative()
@@ -584,7 +600,8 @@ impl Root {
                             .pr(px(12.))
                             .child(form.body.clone())
                             .child(self.anchor_probe(BODY_ANCHOR)),
-                    ),
+                    )
+                    .children(no_message),
             )
             .when(attach && !media, |row| row.child(self.post_tile(id, cx)))
             .when(attach && media, |row| {
@@ -1304,7 +1321,7 @@ impl Root {
             .w(px(width))
             .h(px(height))
             .rounded(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(super::super::settings::client_theme::solid("--background-base-lower"))
             .child(face)
             .when_some(chosen, |tile, index| {
                 let form = self.post_form(forum);
@@ -1334,7 +1351,7 @@ impl Root {
             .pt(px(24.))
             .px(px(48.))
             .pb(px(16.))
-            .bg(color("--background-base-lower"))
+            .bg(super::super::settings::client_theme::solid("--background-base-lower"))
             .text_color(color("--text-muted"))
             .child(
                 div()
@@ -1543,7 +1560,6 @@ impl Root {
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
-            editor.set_reports_all_edits(true);
             editor.set_placeholder(dc_intl::t("MbhGm7").into());
             editor
         });

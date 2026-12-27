@@ -428,7 +428,7 @@ impl Root {
                             .w(px((self.viewport.0 - 48.).clamp(320., 980.)))
                             .max_h(px((self.viewport.1 - 96.).clamp(280., 650.)))
                             .rounded(px(crate::ui::theme_radius(14.)))
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .overflow_hidden()

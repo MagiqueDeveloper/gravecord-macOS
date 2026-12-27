@@ -10,11 +10,12 @@
 //! Lanes are lock-free single-producer rings, safe to write from a speaker callback. Nothing is written while no share
 //! listens.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::audio::{AudioChunk, CHANNELS, MAX_AUDIO_SAMPLES, sanitize};
+use super::heard::Heard;
 
 /// A lane holds up to 200 ms (both channels), twice what the share keeps waiting.
 const LANE_SAMPLES: usize = 2 * MAX_AUDIO_SAMPLES;
@@ -191,17 +192,22 @@ pub(crate) struct Listening {
     id: usize,
 }
 
-impl Listening {
-    /// Whether this listener takes from the lanes: the first one to ask while none does.
-    fn owns(&self) -> bool {
+impl Bus {
+    /// Whether the listener `id` takes from the lanes: the first one to ask while none does.
+    fn owned_by(&self, id: usize) -> bool {
         match self
-            .bus
             .owner
-            .compare_exchange(0, self.id, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => true,
-            Err(owner) => owner == self.id,
+            Err(owner) => owner == id,
         }
+    }
+}
+
+impl Listening {
+    fn owns(&self) -> bool {
+        self.bus.owned_by(self.id)
     }
 
     /// The samples (both channels) ready in the fullest lane.
@@ -375,8 +381,14 @@ fn embedded_processes() -> Vec<u32> {
 /// which starts none of them. Each is captured on its own like an embedded web view. On Linux a share hears
 /// applications by the sound choice instead.
 #[cfg(windows)]
-#[allow(unsafe_code)]
 fn launched_children() -> Vec<u32> {
+    children_of(std::process::id(), &processes())
+}
+
+/// Every process with its parent's pid (pid, parent pid).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(super) fn processes() -> Vec<(u32, u32)> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -397,12 +409,17 @@ fn launched_children() -> Vec<u32> {
             found = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = windows::Win32::Foundation::CloseHandle(snapshot);
-        children_of(std::process::id(), &entries)
+        entries
     }
 }
 
 #[cfg(not(windows))]
 fn launched_children() -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub(super) fn processes() -> Vec<(u32, u32)> {
     Vec::new()
 }
 
@@ -419,10 +436,43 @@ fn children_of(parent: u32, entries: &[(u32, u32)]) -> Vec<u32> {
 /// Captures of the embedded processes and of the programs this process started, each into a lane of its own, on a
 /// thread of their own (a capture can take seconds to start). A capture that could not start is not tried again while
 /// its process stays listed; one whose process is no longer listed stops.
-fn follow_embedded(stop: &std::sync::atomic::AtomicBool) {
+///
+/// While an application the user silenced plays, the audible ones are captured here too, one by one, and `one_by_one`
+/// says that they are what the share hears and not the capture of everything. When one of them that plays cannot be
+/// captured on its own (some games refuse it), the capture of everything stays: a stream without the game would be worse.
+///
+/// Only for the share that takes from the lanes (`owns`): another one beside it would put every capture in them twice.
+fn follow_embedded(stop: &AtomicBool, one_by_one: &Arc<AtomicBool>, owns: impl Fn() -> bool) {
     let mut running: Vec<(u32, Option<super::audio::AudioCapture>)> = Vec::new();
+    let mut mixer = super::heard::Mixer::new();
+    let mut was_split = false;
+    let refused = |running: &[(u32, Option<super::audio::AudioCapture>)], heard: &[Heard]| {
+        heard.iter().any(|heard| {
+            heard.active
+                && running
+                    .iter()
+                    .any(|(pid, capture)| *pid == heard.pid && capture.is_none())
+        })
+    };
     while !stop.load(Ordering::Acquire) {
-        let wanted = embedded_processes();
+        let (embedded, applications) = if owns() {
+            (embedded_processes(), mixer.one_by_one())
+        } else {
+            (Vec::new(), None)
+        };
+        let split = |running: &[_]| {
+            applications
+                .as_ref()
+                .is_some_and(|applications| !refused(running, applications))
+        };
+        // Before the captures start: a moment of silence rather than of what the user silenced.
+        one_by_one.store(split(&running), Ordering::Release);
+        let mut wanted = embedded.clone();
+        for heard in applications.iter().flatten() {
+            if !wanted.contains(&heard.pid) {
+                wanted.push(heard.pid);
+            }
+        }
         running.retain(|(pid, capture)| {
             wanted.contains(pid) && capture.as_ref().is_none_or(|c| !c.finished())
         });
@@ -434,11 +484,26 @@ fn follow_embedded(stop: &std::sync::atomic::AtomicBool) {
                 continue;
             }
             let mut lane = Lane::new();
+            let always = embedded.contains(&pid);
+            let one_by_one = one_by_one.clone();
             let capture = super::audio::AudioCapture::start_process(pid, move |chunk| {
-                lane.push_stereo(&chunk.samples)
+                if always || one_by_one.load(Ordering::Acquire) {
+                    lane.push_stereo(&chunk.samples)
+                }
             })
+            .inspect_err(|error| tracing::warn!(pid, %error, "an application's own sound cannot be captured"))
             .ok();
             running.push((pid, capture));
+        }
+        let now = split(&running);
+        one_by_one.store(now, Ordering::Release);
+        if now != was_split {
+            was_split = now;
+            tracing::info!(
+                one_by_one = now,
+                applications = applications.as_ref().map_or(0, Vec::len),
+                "stream audio: a silenced application is kept out"
+            );
         }
         let wake = Instant::now() + EMBEDDED_CHECK;
         while !stop.load(Ordering::Acquire) && Instant::now() < wake {
@@ -449,7 +514,7 @@ fn follow_embedded(stop: &std::sync::atomic::AtomicBool) {
 
 /// A running merge: the thread that hands the share its sound. Dropping it stops the thread.
 pub(crate) struct Pump {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -471,9 +536,10 @@ pub(crate) fn merge(
     mut audio: impl FnMut(AudioChunk) + Send + 'static,
 ) -> std::io::Result<(Pump, impl FnMut(AudioChunk) + Send + 'static)> {
     let (send, receive) = std::sync::mpsc::sync_channel::<AudioChunk>(32);
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     let listening = BUS.listen();
+    let id = listening.id;
     let thread = std::thread::Builder::new()
         .name("dc-media-app-audio".into())
         .spawn(move || {
@@ -500,15 +566,58 @@ pub(crate) fn merge(
         threads: vec![thread],
     };
     let embedded_stop = stop;
+    let one_by_one = Arc::new(AtomicBool::new(false));
+    let follow_one_by_one = one_by_one.clone();
     pump.threads.push(
         std::thread::Builder::new()
             .name("dc-media-app-audio-embedded".into())
-            .spawn(move || follow_embedded(&embedded_stop))?,
+            .spawn(move || {
+                follow_embedded(&embedded_stop, &follow_one_by_one, || BUS.owned_by(id))
+            })?,
     );
-    let loopback = move |chunk: AudioChunk| {
+    let loopback = move |mut chunk: AudioChunk| {
+        // Its packets still pace the sound.
+        if one_by_one.load(Ordering::Acquire) {
+            chunk.samples.fill(0.0);
+        }
         let _ = send.try_send(chunk);
     };
     Ok((pump, loopback))
+}
+
+/// How often a window share looks at its application's volume.
+const SILENCED_CHECK: Duration = Duration::from_millis(500);
+
+/// A window share's sound, silent while the user has silenced the application `pid` in the volume mixer.
+pub(crate) fn unless_silenced(
+    pid: u32,
+    mut audio: impl FnMut(AudioChunk) + Send + 'static,
+) -> std::io::Result<(Pump, impl FnMut(AudioChunk) + Send + 'static)> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let silenced = Arc::new(AtomicBool::new(false));
+    let (thread_stop, thread_silenced) = (stop.clone(), silenced.clone());
+    let thread = std::thread::Builder::new()
+        .name("dc-media-silenced".into())
+        .spawn(move || {
+            let mixer = super::heard::Mixer::new();
+            while !thread_stop.load(Ordering::Acquire) {
+                thread_silenced.store(mixer.silenced(pid), Ordering::Release);
+                let wake = Instant::now() + SILENCED_CHECK;
+                while !thread_stop.load(Ordering::Acquire) && Instant::now() < wake {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        })?;
+    let pump = Pump {
+        stop,
+        threads: vec![thread],
+    };
+    Ok((pump, move |mut chunk: AudioChunk| {
+        if silenced.load(Ordering::Acquire) {
+            chunk.samples.fill(0.0);
+        }
+        audio(chunk);
+    }))
 }
 
 #[cfg(test)]

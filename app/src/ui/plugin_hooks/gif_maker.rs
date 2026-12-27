@@ -643,7 +643,7 @@ impl Root {
             .justify_center()
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"));
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"));
         if let Some(preview) = preview {
             let ratio = gif_size.1 / gif_size.0.max(1.);
             let shown_width = gif_size.0.min(360.);

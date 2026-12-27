@@ -4,8 +4,8 @@
 //! pinned client.
 //!
 //! The plugin's other half sends `Referer: https://media.discordapp.com/` with YouTube's embedded player page, so a
-//! blocked video plays in Discord's frame; this client opens no player page (a video embed's play button opens the
-//! video), so there is no request to change.
+//! blocked video plays in Discord's frame. Here the player's frame page is served from that address
+//! (`dc_webhost::UNBLOCKED_PLAYER_URL`), which gives its request the same referrer.
 
 use serde_json::Value;
 use std::cell::RefCell;

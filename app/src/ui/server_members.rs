@@ -2985,7 +2985,7 @@ impl Root {
                                 prune.roles.iter().map(|role| role.to_string()).collect();
                             let days = prune.days;
                             let _ = this.requests.send(Request::Rest {
-                            key: None,
+                            key: Some(super::saved::TELL_REFUSAL.to_owned()),
                             method: reqwest::Method::POST,
                             route: format!("/guilds/{guild}/prune"),
                             body: Some(serde_json::json!({"days": days, "compute_prune_count": false, "include_roles": roles})),

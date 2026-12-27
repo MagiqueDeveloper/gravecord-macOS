@@ -225,6 +225,8 @@ pub(super) struct State {
     pub effect: u32,
     pub colors: Vec<u32>,
     pub picking: Option<colour::State>,
+    /// The press that closed the picker. Its click on the backdrop leaves the dialog open.
+    picker_closed_at: Option<gpui::Point<gpui::Pixels>>,
     pub light: bool,
     pub scroll: ScrollHandle,
     /// The style the editor opened with; Apply stays dim until the choice differs from it.
@@ -242,6 +244,7 @@ impl State {
             effect,
             colors,
             picking: None,
+            picker_closed_at: None,
             light: false,
             scroll: ScrollHandle::new(),
             initial: (0, 0, Vec::new()),
@@ -328,6 +331,33 @@ fn dot() -> Div {
         .size(px(4.))
         .rounded(px(crate::ui::theme_radius(9999.)))
         .bg(color("--brand-500"))
+}
+
+const LAYER_ANCHOR: &str = "profile-editor-styles-area";
+
+/// Where the swatch of colour `index` is, for its picker.
+fn colour_anchor(index: usize) -> SharedString {
+    format!("profile-editor-styles-colour-{index}").into()
+}
+
+/// The picker's corner for a swatch at `(left, top, bottom)`: 8px above it from its left edge, under it when there is
+/// no room, and always inside the window.
+fn picker_origin(
+    (left, top, bottom): (f32, f32, f32),
+    (window_width, window_height): (f32, f32),
+) -> (f32, f32) {
+    let (width, height) = super::COLOUR_POPOUT_SIZE;
+    let above = top - 8. - height;
+    let below = bottom + 8.;
+    let y = if above >= 0. || below + height > window_height {
+        above
+    } else {
+        below
+    };
+    (
+        left.min(window_width - width).max(0.),
+        y.min(window_height - height).max(0.),
+    )
 }
 
 fn heading(title: &'static str) -> Div {
@@ -621,7 +651,7 @@ impl Root {
                         cx.notify();
                     })),
             );
-        let popout = self.profile_editor_colour_popout(60., 590., cx);
+        let popout = self.profile_editor_styles_popout(cx);
         // The legacy modal root (`root__KoJTP` in the capture, `EO` in module 935462).
         let pose = crate::ui::motion::legacy_modal_pose(
             "profile-editor-styles",
@@ -639,12 +669,23 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        let press = match event {
+                            gpui::ClickEvent::Mouse(event) => Some(event.down.position),
+                            _ => None,
+                        };
                         if let Some(open) = this.profile_editor.as_mut() {
-                            open.styles = None;
+                            let closed_picker = open
+                                .styles
+                                .as_mut()
+                                .and_then(|state| state.picker_closed_at.take());
+                            if closed_picker.is_none() || closed_picker != press {
+                                open.styles = None;
+                            }
                         }
                         cx.notify();
                     }))
+                    .child(self.anchor_probe(LAYER_ANCHOR))
                     .child(modal_box.posed(pose))
                     .children(popout),
             )
@@ -698,21 +739,30 @@ impl Root {
                 };
                 custom = custom.child(
                     div()
+                        .id(("styles-stop", index))
                         .absolute()
                         .left(px(left))
                         .top(px(8.))
                         .size(px(24.))
                         .rounded(px(crate::ui::theme_radius(6.)))
                         .border_2()
-                        .border_color(rgba(0xffffffff)),
+                        .border_color(rgba(0xffffffff))
+                        .cursor_pointer()
+                        .child(self.anchor_probe(colour_anchor(index)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.profile_editor_styles_pick_colour(index, cx);
+                        })),
                 );
             }
+        } else {
+            custom = custom
+                .relative()
+                .cursor_pointer()
+                .child(self.anchor_probe(colour_anchor(0)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.profile_editor_styles_pick_colour(0, cx);
+                }));
         }
-        let custom = custom
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.profile_editor_styles_pick_colour(0, cx);
-            }));
         row = row.child(custom);
         if count == 1 {
             row = row.child(
@@ -762,7 +812,7 @@ impl Root {
     ) -> AnyElement {
         let avatar = self.profile_editor_avatar_image(user);
         let banner = nitro.then(|| self.profile_editor_preset_banner()).flatten();
-        let name = user.display_name().to_owned();
+        let name = self.profile_editor_shown_name(user);
         let handle = user.username.clone();
         let theme = self
             .profile_editor
@@ -1043,7 +1093,74 @@ impl Root {
         cx.notify();
     }
 
+    /// The picker over the colour it edits (`position: "top"`, `align: "left"` of modules 974591 and 48736). A press
+    /// outside closes it; a press on another colour then opens that one.
+    fn profile_editor_styles_popout(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.profile_editor.as_ref()?.styles.as_ref()?;
+        let Target::Style(index) = state.picking.as_ref()?.target else {
+            return None;
+        };
+        let key = colour_anchor(index);
+        let (anchor, layer) = {
+            let anchors = self.tip_anchors.borrow();
+            (
+                anchors.get(&key).copied()?,
+                anchors.get(LAYER_ANCHOR).copied()?,
+            )
+        };
+        let (x, y) = picker_origin(
+            (
+                f32::from(anchor.left() - layer.left()),
+                f32::from(anchor.top() - layer.top()),
+                f32::from(anchor.bottom() - layer.top()),
+            ),
+            (f32::from(layer.size.width), f32::from(layer.size.height)),
+        );
+        let popout = self.profile_editor_colour_popout_div(x, y, cx)?;
+        Some(
+            popout
+                .on_mouse_down_out(cx.listener(
+                    move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        let on_trigger = this
+                            .tip_anchors
+                            .borrow()
+                            .get(&key)
+                            .is_some_and(|at| at.contains(&event.position));
+                        if on_trigger {
+                            return;
+                        }
+                        if let Some(state) = this
+                            .profile_editor
+                            .as_mut()
+                            .and_then(|open| open.styles.as_mut())
+                        {
+                            state.picking = None;
+                            state.picker_closed_at = Some(event.position);
+                        }
+                        cx.notify();
+                    },
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// The solid swatch closes its own picker; a gradient's or prism's square keeps it open.
     fn profile_editor_styles_pick_colour(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(state) = self
+            .profile_editor
+            .as_mut()
+            .and_then(|open| open.styles.as_mut())
+            && state
+                .picking
+                .as_ref()
+                .is_some_and(|picking| picking.target == Target::Style(index))
+        {
+            if state.colors.len() == 1 {
+                state.picking = None;
+                cx.notify();
+            }
+            return;
+        }
         let initial = self
             .profile_editor
             .as_ref()
@@ -1142,6 +1259,17 @@ mod tests {
                 assert_eq!(set.len(), color_count(effect), "effect {effect}");
             }
         }
+    }
+
+    #[test]
+    fn the_picker_sits_over_its_swatch_and_stays_in_the_window() {
+        use super::picker_origin;
+        assert_eq!(picker_origin((60., 600., 624.), (1280., 720.)), (60., 278.));
+        // No room above: under the swatch.
+        assert_eq!(picker_origin((60., 100., 124.), (1280., 720.)), (60., 132.));
+        // No room on either side, and a swatch at the right edge.
+        assert_eq!(picker_origin((60., 200., 224.), (1280., 500.)), (60., 0.));
+        assert_eq!(picker_origin((1200., 600., 624.), (1280., 720.)), (1026., 278.));
     }
 
     #[test]

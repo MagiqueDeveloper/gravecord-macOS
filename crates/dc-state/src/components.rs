@@ -297,6 +297,32 @@ impl Component {
         }
     }
 
+    /// Whether it belongs to a link embed ([`parse_embed`]) and not to the message itself.
+    pub fn in_embed(&self) -> bool {
+        self.id()
+            .split(',')
+            .next()
+            .and_then(|first| first.parse::<usize>().ok())
+            .is_some_and(|first| first >= EMBED_BASE)
+    }
+
+    /// A picture or a video is somewhere in the tree.
+    pub fn has_media(&self) -> bool {
+        match self {
+            Self::Thumbnail { .. } => true,
+            Self::MediaGallery { items, .. } => !items.is_empty(),
+            Self::ActionRow { components, .. } | Self::Container { components, .. } => {
+                components.iter().any(Self::has_media)
+            }
+            Self::Section {
+                components,
+                accessory,
+                ..
+            } => accessory.has_media() || components.iter().any(Self::has_media),
+            _ => false,
+        }
+    }
+
     /// Whether the whole tree holds a component of `id` (a message edit may drop the one that was pressed).
     pub fn contains(&self, wanted: &str) -> bool {
         self.find(wanted).is_some()
@@ -517,6 +543,15 @@ pub fn parse(value: &Value) -> Vec<Component> {
     children(value, &[])
 }
 
+/// Where the ids of a link embed's components start: past every place a message can have of its own.
+const EMBED_BASE: usize = 1000;
+
+/// `components` of the message's link embed `embed`. Their ids start with a number of that embed, so they never meet
+/// those of the message or of another embed.
+pub fn parse_embed(value: &Value, embed: usize) -> Vec<Component> {
+    children(value, &[EMBED_BASE + embed])
+}
+
 /// The text of every text display in the tree, joined by line breaks (`kC` in module 257249: what a notification or a
 /// reply preview shows of a layout message).
 pub fn display_text(components: &[Component]) -> String {
@@ -567,6 +602,39 @@ mod tests {
                 {"type": 8, "custom_id": "where", "channel_types": [0, 5]},
             ]},
         ])
+    }
+
+    #[test]
+    fn a_link_embed_keeps_the_components_of_its_page() {
+        let link = json!({
+            "type": "components",
+            "url": "https://example.com/someone",
+            "components": [{"type": 17, "accent_color": 13495356, "components": [
+                {"type": 9, "components": [{"type": 10, "content": "## Someone"}],
+                 "accessory": {"type": 11, "media": {"url": "https://example.com/a.png"}}},
+                {"type": 1, "components": [
+                    {"type": 2, "style": 5, "label": "Home", "url": "https://example.com"},
+                    {"type": 2, "style": 1, "label": "Vote", "custom_id": "vote"},
+                ]},
+            ]}],
+        });
+        let mut other = link.clone();
+        other["url"] = json!("https://example.com/other");
+        let embeds = crate::Embed::list(&json!([link, other]), None);
+        assert_eq!(embeds.len(), 2);
+        let [Component::Container { id, accent_color, components, .. }] =
+            embeds[1].components.as_slice()
+        else {
+            panic!("{:?}", embeds[1].components);
+        };
+        assert_eq!((id.as_str(), *accent_color), ("1001,0", Some(13_495_356)));
+        assert_eq!(components.len(), 2);
+        assert!(embeds[1].components[0].has_media() && components[1].in_embed());
+        assert!(!components[1].has_media());
+        assert_eq!(embeds[0].components[0].id(), "1000,0");
+        // The message's own controls answer, those of a link do not.
+        assert!(!parse(&sample())[0].in_embed());
+        assert!(crate::Embed::from_value(&json!({"type": "link"})).components.is_empty());
     }
 
     #[test]

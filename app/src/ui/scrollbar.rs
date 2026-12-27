@@ -11,8 +11,44 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Styled, TouchRegion,
     Window, canvas, fill, point, px, size,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// How long after its last turn the wheel stays with the box it moved (Chromium's wheel scroll latching).
+const WHEEL_LATCH: Duration = Duration::from_millis(500);
+
+thread_local! {
+    /// The box the wheel moved last, and when it turned over it.
+    static WHEEL_BOX: Cell<Option<(u64, Instant)>> = const { Cell::new(None) };
+}
+
+/// Whether a box `furthest` high beyond its view, at `offset` (0 at the top, negative below), can follow a wheel turn.
+fn follows(offset: f32, furthest: f32, delta: f32) -> bool {
+    (delta < 0. && offset > -furthest + 0.5) || (delta > 0. && offset < -0.5)
+}
+
+/// For `on_scroll` of the element around a scrolling box in the chat: a turn that moves the box does not move the chat
+/// too, and neither does the rest of that turn once the box is at its end. `id` names the box.
+pub(in crate::ui) fn keep_wheel(
+    id: u64,
+    scroll: ScrollHandle,
+) -> impl Fn(&gpui::ScrollEvent, &mut Window, &mut gpui::App) + 'static {
+    move |event, window, cx| {
+        let delta = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        let furthest = f32::from(scroll.max_offset().y);
+        // The box inside has taken the turn already, past its ends too.
+        let before = (f32::from(scroll.offset().y) - delta).clamp(-furthest, 0.);
+        let now = Instant::now();
+        let latched = WHEEL_BOX
+            .get()
+            .is_some_and(|(last, at)| last == id && now.duration_since(at) < WHEEL_LATCH);
+        if follows(before, furthest, delta) || (latched && delta != 0.) {
+            WHEEL_BOX.set(Some((id, now)));
+            cx.stop_propagation();
+        }
+    }
+}
 
 /// Visual geometry of a vertical scrollbar, read from `auto_tqapBM` / `thin_tqapBM`.
 #[derive(Clone, Copy, Debug)]

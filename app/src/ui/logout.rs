@@ -42,6 +42,7 @@ impl Root {
         self.emoji_originals = Default::default();
         self.ring_audio.end();
         self.stores.calls.connection_closed();
+        self.end_game_time();
         self.clips_end_session();
         if self.call.is_some() {
             self.end_voice_for_session_end(cx);

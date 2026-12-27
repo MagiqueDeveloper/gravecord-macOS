@@ -402,7 +402,7 @@ impl Root {
             div()
                 .p(px(8.))
                 .rounded(px(4.))
-                .bg(color("--background-base-lowest"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                 .font_family(super::super::MONO)
                 .text_size(px(14.))
                 .line_height(px(18.))

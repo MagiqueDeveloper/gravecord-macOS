@@ -1480,7 +1480,6 @@ impl Root {
                 let mut editor = Editor::new(style, cx);
                 editor.set_max_height(px(85.));
                 editor.set_max_utf16(GIFT_MESSAGE_LIMIT);
-                editor.set_reports_all_edits(true);
                 editor.set_text(DEFAULT_GIFT_MESSAGE);
                 editor
             });
@@ -2322,7 +2321,7 @@ impl Root {
                 .w_full()
                 .p(px(14.))
                 .rounded(px(12.))
-                .bg(color("--background-base-lower"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                 .border_1()
                 .border_color(color("--border-subtle"))
                 .flex()
@@ -2854,7 +2853,7 @@ impl Root {
             } else {
                 "--border-subtle"
             }))
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -2932,7 +2931,7 @@ impl Root {
                                     .px(px(8.))
                                     .py(px(5.))
                                     .rounded(px(6.))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .child(ed)
                             }))
                             .child(
@@ -3097,7 +3096,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .overflow_hidden()
             .cursor_text()
             .when_some(message, |this, editor| {
@@ -3790,7 +3789,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .flex()
                     .items_start()
                     .gap(px(8.))
@@ -4064,7 +4063,7 @@ impl Root {
                 .rounded(px(4.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-base-lower"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                 .flex()
                 .items_center()
                 .text_size(px(10.))
@@ -4188,7 +4187,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-base-lower"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -5050,7 +5049,7 @@ impl Root {
                     .px(px(16.))
                     .py(px(12.))
                     .rounded(px(6.))
-                    .bg(color("--background-base-low"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -6051,7 +6050,7 @@ impl Root {
                     .mt(px(4.))
                     .p(px(14.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .flex()
@@ -6558,7 +6557,6 @@ impl Root {
             let mut ed = Editor::new(super::editor_style(), cx);
             ed.set_scrolling_single_line();
             ed.set_placeholder("Search friends".to_owned());
-            ed.set_reports_all_edits(true);
             ed
         });
         let sub = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match event {

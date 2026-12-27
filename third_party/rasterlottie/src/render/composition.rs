@@ -120,17 +120,15 @@ fn pixmap_alpha_bounds(pixmap: &Pixmap) -> Option<IntRect> {
     let mut max_y = 0usize;
     let mut found = false;
 
-    for (index, pixel) in pixmap.data().as_chunks::<4>().0.iter().enumerate() {
-        if pixel[3] == 0 {
+    for (y, row) in pixmap.data().as_chunks::<4>().0.chunks_exact(width).enumerate() {
+        let Some(first) = row.iter().position(|pixel| pixel[3] != 0) else {
             continue;
-        }
-
-        let x = index % width;
-        let y = index / width;
-        min_x = min_x.min(x);
+        };
+        let last = row.iter().rposition(|pixel| pixel[3] != 0).unwrap_or(first);
+        min_x = min_x.min(first);
+        max_x = max_x.max(last);
         min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
+        max_y = y;
         found = true;
     }
 

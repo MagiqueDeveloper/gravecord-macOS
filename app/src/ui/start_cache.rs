@@ -226,6 +226,7 @@ pub(super) fn new_stores() -> dc_state::Stores {
         None,
     );
     stores.silenced_author = Some(super::plugin_hooks::silence_users::is_silenced);
+    stores.presence.last_online.wanted = Some(super::plugin_hooks::last_online::wanted);
     stores
 }
 

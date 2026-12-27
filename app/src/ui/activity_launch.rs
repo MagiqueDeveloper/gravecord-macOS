@@ -164,6 +164,11 @@ impl Activities {
         self.dialog.is_some()
     }
 
+    /// `isLaunchingActivity`.
+    pub(super) fn is_launching(&self) -> bool {
+        self.launching.is_some()
+    }
+
     /// The page could not be created: say so.
     pub(super) fn host_failed(&mut self, why: &str) {
         self.dialog = Some(Dialog::Failed {
@@ -445,6 +450,12 @@ fn collection_application(body: &Value, app: &str) -> Option<(ShelfCard, u64, bo
 }
 
 impl Root {
+    /// The server and channel `app` starts in: an open Server Hub's own channel for its whiteboard.
+    fn launch_target(&self, app: &str) -> Option<(Id, Id)> {
+        self.server_hub_activity_target(app)
+            .or_else(|| self.activity_target())
+    }
+
     fn activity_target(&self) -> Option<(Id, Id)> {
         if let Some(call) = &self.call
             && (self.activity_shelf.is_some()
@@ -529,7 +540,7 @@ impl Root {
             launching = self.activities.launching.is_some(),
             "activity card chosen"
         );
-        if self.activity_target().is_none() {
+        if self.launch_target(app).is_none() {
             self.activities.dialog = Some(Dialog::Failed {
                 text: "Select a channel or join a voice channel to start an Activity.".to_owned(),
             });
@@ -653,7 +664,7 @@ impl Root {
 
     /// Join the running instance, or start one.
     fn launch_go(&mut self, app: &str, cx: &mut Context<Self>) {
-        let Some((guild, channel)) = self.activity_target() else {
+        let Some((guild, channel)) = self.launch_target(app) else {
             return;
         };
         let session = self.stores.session_id.clone().unwrap_or_default();

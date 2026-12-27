@@ -7,57 +7,38 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use crate::convert::YuvBand;
-use crate::picture::BgraBand;
+use crate::picture::{BgraBand, ChromaLine};
 
 const MAX_BANDS: usize = 4;
 
 pub(crate) const HORIZ_CACHE_SLOTS: usize = 4;
 
-/// Cached horizontally-resampled RGB row in SoA `u16` form (`0..=255*256`).
+/// A source row scaled across, in 256ths of a level.
 #[derive(Default)]
 pub(crate) struct HorizRow {
     pub(crate) row_offset: usize,
     pub(crate) stamp: u32,
-    pub(crate) r: Vec<u16>,
-    pub(crate) g: Vec<u16>,
-    pub(crate) b: Vec<u16>,
+    pub(crate) pixels: Vec<[u16; 4]>,
 }
 
-/// Reusable separable row-cache and SoA buffers for one `dc-media-band` worker.
+/// Reusable rows for one `dc-media-band` worker.
 #[derive(Default)]
 pub(crate) struct YuvScratch {
     pub(crate) cache: [HorizRow; HORIZ_CACHE_SLOTS],
     pub(crate) clock: u32,
-    pub(crate) top_r: Vec<u16>,
-    pub(crate) top_g: Vec<u16>,
-    pub(crate) top_b: Vec<u16>,
-    pub(crate) bot_r: Vec<u16>,
-    pub(crate) bot_g: Vec<u16>,
-    pub(crate) bot_b: Vec<u16>,
-    pub(crate) acc_r: Vec<u32>,
-    pub(crate) acc_g: Vec<u32>,
-    pub(crate) acc_b: Vec<u32>,
+    /// The two scaled rows that share a row of chroma.
+    pub(crate) pair: [Vec<[u8; 4]>; 2],
+    pub(crate) sums: Vec<[u32; 4]>,
+    /// A row of U and V pairs on its way to two planes.
+    pub(crate) chroma: Vec<u8>,
 }
 
 impl YuvScratch {
-    pub(crate) fn reset_frame(&mut self, width: usize) {
+    pub(crate) fn reset_frame(&mut self) {
         self.clock = 0;
         for slot in &mut self.cache {
             slot.row_offset = usize::MAX;
             slot.stamp = 0;
-            if slot.r.len() != width {
-                slot.r.resize(width, 0);
-                slot.g.resize(width, 0);
-                slot.b.resize(width, 0);
-            }
-        }
-        if self.top_r.len() != width {
-            self.top_r.resize(width, 0);
-            self.top_g.resize(width, 0);
-            self.top_b.resize(width, 0);
-            self.bot_r.resize(width, 0);
-            self.bot_g.resize(width, 0);
-            self.bot_b.resize(width, 0);
         }
     }
 }
@@ -66,7 +47,7 @@ impl YuvScratch {
 #[derive(Default)]
 pub(crate) struct Scratch {
     pub(crate) yuv: YuvScratch,
-    pub(crate) chroma_line: Vec<(i32, i32)>,
+    pub(crate) chroma_line: ChromaLine,
 }
 
 /// Source pixel input passed into [`dispatch`].

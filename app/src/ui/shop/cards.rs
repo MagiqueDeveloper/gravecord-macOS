@@ -1221,7 +1221,7 @@ impl Root {
                 .h(px(np_height))
                 .rounded(px(crate::ui::theme_radius(8.)))
                 .overflow_hidden()
-                .bg(color("--background-base-low"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                 .children(art)
                 .child(
                     div()
@@ -1337,7 +1337,7 @@ impl Root {
             .border(px(2.))
             // `border-muted`, `border-subtle` while hovered (`hovered_UGbKo5`).
             .border_color(border_col)
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .overflow_hidden()
             .on_hover({
                 let sku = sku.to_owned();

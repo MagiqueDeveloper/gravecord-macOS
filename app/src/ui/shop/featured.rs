@@ -996,7 +996,7 @@ impl Root {
                     shelf
                         .rounded(px(crate::ui::theme_radius(16.)))
                         .overflow_hidden()
-                        .bg(color("--background-base-lowest"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                         .p(px(24.))
                         .gap(px(24.))
                 })
@@ -1344,7 +1344,7 @@ impl Root {
             .h(px(141.))
             .rounded(px(crate::ui::theme_radius(16.)))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .children(art)
             .child(
                 div()

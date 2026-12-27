@@ -436,7 +436,6 @@ impl Root {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
-            editor.set_reports_all_edits(true);
             editor.set_placeholder("Find the perfect sticker".to_owned());
             editor
         });
@@ -944,7 +943,7 @@ impl Root {
             .flex_none()
             .rounded(px(radius))
             .overflow_hidden()
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .flex()
             .items_center()
             .justify_center()
@@ -1077,7 +1076,7 @@ impl Root {
                     .id(SharedString::from(format!("sticker-upsell-{section}")))
                     .h(px(UPSELL))
                     .rounded(px(4.))
-                    .bg(color("--background-base-lowest"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                     .py(px(8.))
                     .pl(px(8.))
                     .pr(px(12.))

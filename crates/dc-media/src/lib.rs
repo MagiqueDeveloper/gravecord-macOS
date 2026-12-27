@@ -13,18 +13,23 @@
 
 pub mod av1_obu;
 pub mod background;
+pub mod boxes;
 pub mod camera;
 pub mod clip_opus;
 pub mod decode;
 pub mod gpu;
 pub mod h264;
 pub mod hevc;
+pub mod scale;
 pub mod screen;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod synthetic;
 pub mod throttle;
+pub mod webp;
 
+#[cfg_attr(not(target_arch = "x86_64"), path = "no_avx2.rs")]
+mod avx2;
 mod band_pool;
 #[cfg(all(test, windows))]
 mod bench;
@@ -32,6 +37,7 @@ mod convert;
 mod encode;
 #[cfg(target_os = "linux")]
 mod gst_state;
+mod lanes;
 #[cfg(windows)]
 mod mfrt;
 mod picture;

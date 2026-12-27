@@ -2,9 +2,9 @@
 //! talks to them through the same command and event channels as the Windows host.
 
 use super::{
-    ACTIVITY_RELAY_URL, CAPTCHA_URL, Command, Error, HostEvent, PLAYER_URL, Page, Placement, Px,
-    RELAY_SCRIPT, Rgb, STILL_EVERY, Shown, StillSlot, TRANSPARENT_STYLE_SCRIPT, Waker, WebHost,
-    layout, relay_event, youtube,
+    ACTIVITY_RELAY_URL, CAPTCHA_URL, Command, Error, HostEvent, Page, Placement, Px, RELAY_SCRIPT,
+    Rgb, STILL_EVERY, Shown, StillSlot, TRANSPARENT_STYLE_SCRIPT, Waker, WebHost, layout,
+    player_url, relay_event, youtube,
 };
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -93,6 +93,7 @@ struct Surface {
     still: StillSlot,
     local_page: Option<(String, String)>,
     is_relay: bool,
+    draws_covered: bool,
 }
 
 fn profile_store_identifier(data_dir: &Path) -> [u8; 16] {
@@ -169,6 +170,13 @@ pub(super) fn start(
     }
     let mut local_page = None;
     let is_relay = matches!(&page, Page::ActivityRelay { .. });
+    let draws_covered = matches!(
+        &page,
+        Page::Framed {
+            draws_covered: true,
+            ..
+        }
+    );
     let captures_stills = matches!(&page, Page::Url { .. } | Page::Framed { .. });
     let mut youtube_policy = youtube::YoutubeEmbedPolicy::default();
     builder = match page {
@@ -178,10 +186,33 @@ pub(super) fn start(
             youtube_policy = youtube;
             builder.with_initialization_script(RELAY_SCRIPT)
         }
-        Page::Framed { html, youtube } => {
-            local_page = Some((PLAYER_URL.to_owned(), html));
+        Page::Framed {
+            html,
+            youtube,
+            script,
+            silent,
+            ..
+        } => {
+            local_page = Some((player_url(youtube).to_owned(), html));
             youtube_policy = youtube;
-            builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT)
+            let mut builder = builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT);
+            if let Some(script) = script {
+                builder = builder
+                    .with_initialization_script(RELAY_SCRIPT)
+                    .with_initialization_script_for_main_only(script, false);
+            }
+            if silent {
+                // Capture and test players should stay muted even if the player resets its volume.
+                builder = builder.with_initialization_script_for_main_only(
+                    r#"for (const event of ["play","volumechange"]) {
+                        document.addEventListener(event, e => {
+                            if (e.target instanceof HTMLMediaElement && !e.target.muted) e.target.muted = true;
+                        }, true);
+                    }"#,
+                    false,
+                );
+            }
+            builder
         }
         Page::Captcha { html, user_agent } => {
             local_page = Some((CAPTCHA_URL.to_owned(), html));
@@ -247,6 +278,7 @@ pub(super) fn start(
                 still: still.clone(),
                 local_page,
                 is_relay,
+                draws_covered,
             },
         );
     });
@@ -387,7 +419,7 @@ impl Surface {
     }
 
     fn capture(&self) {
-        if self.clip.0.isHiddenOrHasHiddenAncestor()
+        if (!self.draws_covered && self.clip.0.isHiddenOrHasHiddenAncestor())
             || self
                 .clip
                 .0

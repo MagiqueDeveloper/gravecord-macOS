@@ -1594,11 +1594,8 @@ impl<D: SampleBytes + Clone> ClipFile<D> {
         mixed
     }
 
-    /// Folds multiple audio tracks down into a single stereo Opus track so standard players hear all kept tracks.
-    pub fn fold_audio_to_single_stereo(&mut self) {
-        if self.audio.len() <= 1 {
-            return;
-        }
+    /// Every audio track mixed together, as interleaved stereo.
+    pub fn decode_mixed_stereo(&self) -> Vec<f32> {
         let mut mixed: Vec<f32> = Vec::new();
         for track in &self.audio {
             let pcm =
@@ -1606,6 +1603,15 @@ impl<D: SampleBytes + Clone> ClipFile<D> {
             accumulate_pcm(&mut mixed, &pcm);
         }
         clamp_pcm(&mut mixed);
+        mixed
+    }
+
+    /// Folds multiple audio tracks down into a single stereo Opus track so standard players hear all kept tracks.
+    pub fn fold_audio_to_single_stereo(&mut self) {
+        if self.audio.len() <= 1 {
+            return;
+        }
+        let mixed = self.decode_mixed_stereo();
         let (pre_skip, packets) = crate::audio::encode_stereo_packets(&mixed);
         if !packets.is_empty() {
             self.audio = vec![AudioInput {

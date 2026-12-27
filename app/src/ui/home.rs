@@ -200,6 +200,7 @@ impl Root {
                 favorites: false,
                 nitro: false,
                 guild_guide: false,
+                guild_space: false,
                 channel_browser: false,
                 discover: None,
                 quests: false,
@@ -221,6 +222,7 @@ impl Root {
         self.library.open = false;
         self.nitro_open = false;
         self.guild_guide_open = false;
+        self.guild_space_open = false;
         self.channel_browser_open = false;
         let channel_changed = channel != self.channel;
         if channel_changed {
@@ -991,7 +993,16 @@ impl Root {
                                                 look.text,
                                                 cx,
                                             ) {
-                                                super::plugin_hooks::Peek::Keep => presence,
+                                                // Not in the pinned client: LastOnline
+                                                // (`plugin_hooks/last_online.rs`).
+                                                super::plugin_hooks::Peek::Keep => self.or_last_online(
+                                                    presence,
+                                                    &recipient,
+                                                    &status,
+                                                    super::plugin_hooks::last_online::List::DirectMessages,
+                                                    look.text,
+                                                    cx,
+                                                ),
                                                 super::plugin_hooks::Peek::Empty => None,
                                                 super::plugin_hooks::Peek::Line(line) => Some(line),
                                             }

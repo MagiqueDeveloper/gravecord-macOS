@@ -14,15 +14,16 @@
 //! The detector behind automatic sensitivity is WebRTC's (`webrtc_vad.rs`, mode `VERY_AGGRESSIVE`) when Advanced Voice
 //! Activity is off, as in the official engine. With it on, the official engine asks Krisp's voice model, opens over
 //! `vadKrispActivationThreshold`, and falls back to WebRTC's detector when the model is missing or overloaded. Krisp's
-//! model is not available here. In its place WebRTC's RNN voice detector (`sonora-agc2`, BSD-3-Clause) opens the gate
-//! (a calibration, not a port), and WebRTC's detector keeps it open: once open, a block either detector calls speech
-//! holds it for another 250 ms. Behind DeepFilterNet (Krisp's noise suppression in the official client) WebRTC's
-//! detector may open it too, for the quiet last words the RNN misses after a pause; behind standard suppression or
-//! none it may not, as it takes fans and key clicks for speech there and Krisp's model would not (`vad_lab`).
+//! model is not available here; the DPDFNet network (`dc-denoise`) answers in its place, whatever the noise suppression
+//! choice: the share of each block's energy it keeps as speech opens the gate and holds it. Keyboards, fans and other
+//! rooms' noise stay out with Standard and None too, where they used to go out for as long as they went on after a word.
+//! Without the network (while it loads, or on a processor too slow for it) WebRTC's RNN voice detector (`sonora-agc2`,
+//! BSD-3-Clause) opens the gate and either of WebRTC's detectors holds it.
 //!
 //! A manual threshold is decided before processing, not after as in the official engine (`audio::process_frame`): it is
 //! calibrated against the microphone, and after noise suppression a change of filters could close it on a quiet
-//! syllable at the same input level.
+//! syllable at the same input level. While the network suppresses the noise, a block must also hold speech by the
+//! network's share: a key press over the threshold would else light the ring and send the silence that is left of it.
 //!
 //! The level shown on the meters, and the one a manual threshold is held against, follows the browser engine's
 //! analyser (module 510098, class `F`): every 20 ms, the last 512 samples go through a Blackman window and an FFT,
@@ -36,7 +37,7 @@ use realfft::{RealFftPlanner, RealToComplex};
 use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
 
 use crate::Frame;
-use crate::process::{ProcessingPrefs, Suppression};
+use crate::process::ProcessingPrefs;
 use crate::webrtc_vad::WebRtcVad;
 
 /// No periodic reset for the RNN. Gain control resets its copy every 1.5 s (`VAD_RESET_PERIOD_MS`) to
@@ -61,13 +62,26 @@ const TRAILING: u32 = 25;
 /// The RNN's speech probability from which a block is speech: Krisp's default `vadKrispActivationThreshold` (754712
 /// `t3`). The official engine raises it to 0.8 while gain control is on, on Krisp's scale; this detector reads 0.7 to
 /// 0.9 on most clear speech, so 0.8 closed the gate inside sentences.
-const ACTIVATION: f32 = 0.5;
+const RNN_ACTIVATION: f32 = 0.5;
 
-/// How the gate decides: the RNN's speech probability from which a block is speech, and the 10 ms decisions it
-/// stays open after the last one that was speech.
+/// The share of a block's energy the network keeps from which the block is speech: clear speech keeps 0.7 to 0.8 of it,
+/// loud typing under 0.2 in 99 blocks of 100. Once open, a quarter of it is enough, for the quiet ends of words.
+const ACTIVATION: f32 = 0.5;
+const HOLDING: f32 = 0.2;
+
+/// The share the network must keep of a block that is over a manual threshold. Typing keeps less even here, and from
+/// 0.2 up the ends of quiet words went missing.
+const OVER_THRESHOLD: f32 = 0.1;
+/// The network's word on a block comes this many blocks after the sound (`Processor::LISTENING`): the microphone
+/// counts as over the threshold for as long.
+const NETWORK_LATE: u32 = 3;
+
+/// How the gate decides: the share the network keeps from which a block is speech, closed and open, and the 10 ms
+/// decisions it stays open after the last one that was speech.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Tuning {
     pub activation: f32,
+    pub holding: f32,
     pub trailing: u32,
 }
 
@@ -75,6 +89,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             activation: ACTIVATION,
+            holding: HOLDING,
             trailing: TRAILING,
         }
     }
@@ -86,16 +101,18 @@ pub(crate) struct Gate {
     scratch: Vec<f32>,
     spectrum: Vec<Complex32>,
     smoothed: [f32; BINS],
-    /// Opens the gate while Advanced Voice Activity is on.
+    /// Opens the gate while Advanced Voice Activity is on and the network is not there (loading, too slow a processor).
     rnn: VoiceActivityDetectorWrapper,
-    /// The official engine's own detector: alone with Advanced Voice Activity off; with it on, it holds the gate open,
-    /// and opens it only behind DeepFilterNet.
+    /// The official engine's own detector: alone with Advanced Voice Activity off; with it on and no network, it holds
+    /// the gate open.
     webrtc: WebRtcVad,
     tuning: Tuning,
     /// The RNN's last probability, for the bench.
     pub(crate) last_probability: f32,
     /// Decisions since the last one that was speech: the official engine's time since its last stamp, in 10 ms.
     since_speech: u32,
+    /// Decisions since the microphone was last over a manual threshold.
+    since_loud: u32,
     /// When push to talk was let go, for its release delay.
     released_at: Option<Instant>,
     held_before: bool,
@@ -137,6 +154,7 @@ impl Gate {
             tuning,
             last_probability: 0.0,
             since_speech: tuning.trailing,
+            since_loud: u32::MAX,
             released_at: None,
             held_before: false,
         }
@@ -182,8 +200,14 @@ impl Gate {
     }
 
     /// One frame through the detector: the level for the meters, and whether the frame goes out. The frame is two of
-    /// the engine's 10 ms decisions; it goes out when the input is speaking at either.
-    pub fn update(&mut self, frame: &Frame, prefs: &ProcessingPrefs) -> (f32, bool) {
+    /// the engine's 10 ms decisions; it goes out when the input is speaking at either. `heard` is what the network
+    /// kept of each as speech.
+    pub fn update(
+        &mut self,
+        frame: &Frame,
+        prefs: &ProcessingPrefs,
+        heard: Option<[f32; 2]>,
+    ) -> (f32, bool) {
         let level = self.level(frame);
         let shown = if level.is_finite() {
             level.max(FLOOR_DB)
@@ -196,20 +220,38 @@ impl Gate {
         }
         let auto = prefs.auto_threshold();
         let advanced = prefs.advanced_voice_activity();
-        let webrtc_opens = prefs.suppression() == Suppression::DeepFilterNet;
         let mut speaking = false;
-        for block in frame.as_chunks::<BLOCK>().0 {
+        for (index, block) in frame.as_chunks::<BLOCK>().0.iter().enumerate() {
+            let open = self.since_speech < self.tuning.trailing;
             let speech = if !auto {
-                // 0x180090760: the frame counts when the threshold is at or under its level.
-                prefs.threshold_db() <= level
+                // 0x180090760: the frame counts when the threshold is at or under its level. One the network took out
+                // of the microphone is silence by now, whatever its level was.
+                let loud = prefs.threshold_db() <= level;
+                self.since_loud = if loud {
+                    0
+                } else {
+                    self.since_loud.saturating_add(1)
+                };
+                match heard {
+                    Some(heard) => {
+                        self.since_loud <= NETWORK_LATE && heard[index] >= OVER_THRESHOLD
+                    }
+                    None => loud,
+                }
+            } else if let (true, Some(heard)) = (advanced, heard) {
+                self.last_probability = heard[index];
+                heard[index]
+                    >= if open {
+                        self.tuning.holding
+                    } else {
+                        self.tuning.activation
+                    }
             } else {
                 // 0x180197470: `WebRtcVad_Process` returning 1.
                 let webrtc = self.webrtc.process(&crate::webrtc_vad::to_i16(block));
                 if advanced {
                     self.last_probability = self.rnn_probability(block);
-                    let open = self.since_speech < self.tuning.trailing;
-                    self.last_probability >= self.tuning.activation
-                        || (webrtc && (open || webrtc_opens))
+                    self.last_probability >= RNN_ACTIVATION || (webrtc && open)
                 } else {
                     webrtc
                 }
@@ -262,16 +304,16 @@ mod tests {
         prefs.set_auto_threshold(false);
         prefs.set_threshold_db(-60.0);
         let mut gate = Gate::new();
-        let (quiet_level, open) = gate.update(&[0.0; 960], &prefs);
+        let (quiet_level, open) = gate.update(&[0.0; 960], &prefs, None);
         assert_eq!(quiet_level, FLOOR_DB);
         assert!(!open);
-        let (level, open) = gate.update(&tone(0.3), &prefs);
+        let (level, open) = gate.update(&tone(0.3), &prefs, None);
         assert!(level > -60.0 && level < 0.0, "level {level}");
         assert!(open);
         // The time smoothing (0.1) leaves the first silent frame 20 dB down, still over -60 dB: both its 10 ms
         // decisions count as speech too. Then 24 decisions (twelve frames) inside the 250 ms, and the 25th closes.
         let opened: Vec<bool> = (0..30)
-            .map(|_| gate.update(&[0.0; 960], &prefs).1)
+            .map(|_| gate.update(&[0.0; 960], &prefs, None).1)
             .collect();
         assert_eq!(opened.iter().filter(|open| **open).count(), 13);
         assert!(opened[..13].iter().all(|open| *open));
@@ -335,7 +377,7 @@ mod tests {
         let mut gate = Gate::new();
         let open: Vec<bool> = frames
             .iter()
-            .map(|frame| gate.update(frame, &prefs).1)
+            .map(|frame| gate.update(frame, &prefs, None).1)
             .collect();
         let flags = detector_flags(&frames);
         assert_eq!(open, official_timeline(&flags));
@@ -354,16 +396,16 @@ mod tests {
     }
 
     #[test]
-    fn behind_standard_suppression_the_rnn_opens_and_either_detector_holds() {
+    fn without_the_network_the_rnn_opens_and_either_detector_holds() {
         let prefs = ProcessingPrefs::new();
         prefs.set_auto_threshold(true);
         prefs.set_advanced_voice_activity(true);
-        prefs.set_suppression(Suppression::Standard);
+        prefs.set_suppression(crate::process::Suppression::Standard);
         let frames = trailing_phrase();
         let mut gate = Gate::new();
         let open: Vec<bool> = frames
             .iter()
-            .map(|frame| gate.update(frame, &prefs).1)
+            .map(|frame| gate.update(frame, &prefs, None).1)
             .collect();
         // The same detectors on their own, through the rule: the RNN opens, either holds.
         let webrtc = detector_flags(&frames);
@@ -377,7 +419,7 @@ mod tests {
             .zip(&webrtc)
             .map(|(block, webrtc)| {
                 let was_open = since < TRAILING;
-                let rnn_speech = rnn.rnn_probability(&block) >= ACTIVATION;
+                let rnn_speech = rnn.rnn_probability(&block) >= RNN_ACTIVATION;
                 by_rnn |= rnn_speech;
                 held_by_webrtc |= was_open && *webrtc && !rnn_speech;
                 since = if rnn_speech || (was_open && *webrtc) {
@@ -396,23 +438,18 @@ mod tests {
     }
 
     #[test]
-    fn behind_deepfilternet_either_detector_opens() {
+    fn with_the_network_clear_speech_opens_and_quieter_speech_holds() {
         let prefs = ProcessingPrefs::new();
-        prefs.set_auto_threshold(true);
-        prefs.set_advanced_voice_activity(true);
-        prefs.set_suppression(Suppression::DeepFilterNet);
-        let frames = trailing_phrase();
         let mut gate = Gate::new();
-        let open: Vec<bool> = frames
-            .iter()
-            .map(|frame| gate.update(frame, &prefs).1)
-            .collect();
-        let fallback = official_timeline(&detector_flags(&frames));
-        for (n, (open, fallback)) in open.iter().zip(&fallback).enumerate() {
-            assert!(*open || !*fallback, "closed at frame {n}");
-        }
-        assert!(!open[..100].iter().any(|open| *open));
-        assert!(!open[200..].iter().any(|open| *open));
+        // Loud enough for WebRTC's detectors: they have no say.
+        let loud = trailing_phrase()[100];
+        let mut sends = |heard: [f32; 2]| gate.update(&loud, &prefs, Some(heard)).1;
+        assert!(!sends([0.1, 0.3]), "a key");
+        assert!(sends([0.1, 0.6]));
+        assert!((0..50).all(|_| sends([0.1, 0.3])), "the end of a word");
+        // 250 ms from the last block that was speech.
+        assert_eq!((0..50).filter(|_| sends([0.1, 0.1])).count(), 12);
+        assert!(!sends([0.3, 0.3]));
     }
 
     /// The cost per 20 ms frame of each detector and of the whole gate; meaningful in an optimized build
@@ -459,7 +496,7 @@ mod tests {
             let start = Instant::now();
             for _ in 0..rounds {
                 for frame in &frames {
-                    std::hint::black_box(gate.update(frame, &prefs));
+                    std::hint::black_box(gate.update(frame, &prefs, None));
                 }
             }
             println!(
@@ -475,10 +512,10 @@ mod tests {
         prefs.set_push_to_talk(true);
         prefs.set_push_to_talk_delay_ms(0);
         let mut gate = Gate::new();
-        assert!(!gate.update(&tone(0.3), &prefs).1, "loud but not held");
+        assert!(!gate.update(&tone(0.3), &prefs, None).1, "loud but not held");
         prefs.set_push_to_talk_held(true);
-        assert!(gate.update(&[0.0; 960], &prefs).1, "held, even silent");
+        assert!(gate.update(&[0.0; 960], &prefs, None).1, "held, even silent");
         prefs.set_push_to_talk_held(false);
-        assert!(!gate.update(&tone(0.3), &prefs).1, "released, no delay");
+        assert!(!gate.update(&tone(0.3), &prefs, None).1, "released, no delay");
     }
 }

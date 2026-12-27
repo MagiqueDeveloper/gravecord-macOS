@@ -1458,8 +1458,8 @@ impl Root {
                         let rgb = cx
                             .background_executor()
                             .spawn(async move {
-                                let decoded = image::load_from_memory(&bytes).ok()?;
-                                crate::palette::avatar_palette(decoded.to_rgba8().as_raw())
+                                let decoded = crate::pictures::load(&bytes)?;
+                                crate::palette::avatar_palette(decoded.into_rgba8().as_raw())
                                     .first()
                                     .copied()
                             })
@@ -2880,7 +2880,13 @@ impl Root {
             }
             failed
         };
-        let (background, theme_gradient) = if stream_tile || video_tiles::shows_video(&person.tile)
+        let selected = self.vv.focus.tile == Some((user_id, kind));
+        // The strip's copy of the focused tile plays no video (`!selected` in modules 555148 and 83982): a stream is
+        // an empty tile under its icon, a camera the avatar.
+        let copy = selected && preview;
+        let camera_failed = camera_failed && !copy;
+        let (background, theme_gradient) = if stream_tile
+            || (video_tiles::shows_video(&person.tile) && !copy)
         {
             (mid("--primary-700"), None)
         } else {
@@ -2907,14 +2913,13 @@ impl Root {
                     .object_fit(gpui::ObjectFit::Cover)
             });
         // The focused stream's quality and LIVE sit in the header instead.
-        let selected = self.vv.focus.tile == Some((user_id, kind));
         let is_focus = selected && !preview;
         let zoom_controls = stream_tile && is_focus && video;
         // Module 555148's stream tile (not focused) and 83982's tile of our own camera carry the AV warning of
         // module 275731 / 289552 (`av_errors`).
         let own_camera_tile =
             !stream_tile && self.stores.current_user.as_ref().map(|me| me.id) == Some(user_id);
-        let warning = if stream_tile && !is_focus {
+        let warning = if stream_tile && !selected {
             self.av_warning_icon(user_id, "tile", cx)
         } else if own_camera_tile {
             self.av_warning_icon(0, "tile", cx)
@@ -3142,6 +3147,11 @@ impl Root {
                 ))
             })
             .when(!person.hidden && !person.ended, |this| {
+                let media = match person.tile.kind {
+                    TileKind::Stream if copy => TileMedia::None,
+                    TileKind::User if copy => TileMedia::Avatar,
+                    _ => media,
+                };
                 this.child(self.tile_media(media, person, layout, preview, cx))
             })
             .when(person.hidden, |this| {
@@ -3159,7 +3169,7 @@ impl Root {
             .when(camera_failed, |this| {
                 this.child(self.camera_failed_content(user_id, layout.tile_width, is_focus, cx))
             })
-            .when(loading && !person.hidden && !camera_failed, |this| {
+            .when(loading && !copy && !person.hidden && !camera_failed, |this| {
                 this.child(if stream_tile {
                     stream_loading(layout.tile_width, layout.tile_height)
                 } else {
@@ -3187,6 +3197,7 @@ impl Root {
             .when(
                 stream_tile
                     && !waiting
+                    && !copy
                     && !self.vv.popout_render
                     && self.stores.current_user.as_ref().map(|me| me.id) == Some(user_id)
                     && super::voice_video::pause_own_preview_unfocused()
@@ -3195,7 +3206,7 @@ impl Root {
             )
             // Module 175203, selectedScreen_7NOr2f. Keep the label
             // and options above this scrim, and the tile itself clickable.
-            .when(preview && selected, |this| {
+            .when(copy, |this| {
                 let glyph = if stream_tile {
                     "voice_view_stream"
                 } else if video_tiles::shows_video(&person.tile) {

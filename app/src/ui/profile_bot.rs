@@ -1035,7 +1035,7 @@ impl Root {
                 return None;
             }
             self.stores.members.get(guild, id)?;
-            self.profile_role_chips_for(guild, id, default)
+            self.profile_role_chips_for(guild, id, default, cx)
                 .map(|roles| {
                     section(dc_intl::t("LPJmL/"), palette)
                         .child(roles)

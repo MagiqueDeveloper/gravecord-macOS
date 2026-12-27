@@ -7,7 +7,9 @@
 //! (`STICKER_PACKS_FETCH_SUCCESS`), once an hour at most.
 
 use crate::Id;
+use crate::fields::fields;
 use crate::frecency::{Frecency, Kind, Usage};
+use crate::names;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -74,17 +76,30 @@ pub struct Sticker {
 
 impl Sticker {
     pub fn from_value(value: &Value) -> Option<Self> {
+        fields!(value =>
+            id: b"id",
+            name: b"name",
+            description: b"description",
+            tags: b"tags",
+            kind: b"type",
+            format_type: b"format_type",
+            guild: b"guild_id",
+            pack: b"pack_id",
+            available: b"available",
+            user_id: b"user_id",
+            user: b"user",
+        );
         Some(Self {
-            id: sid(&value["id"])?,
-            name: text(&value["name"])?,
-            description: text(&value["description"]),
-            tags: text(&value["tags"]),
-            kind: value["type"].as_u64().unwrap_or(0),
-            format_type: value["format_type"].as_u64()?,
-            guild_id: sid(&value["guild_id"]),
-            pack_id: sid(&value["pack_id"]),
-            available: value["available"].as_bool().unwrap_or(true),
-            user_id: sid(&value["user_id"]).or_else(|| sid(&value["user"]["id"])),
+            id: sid(id)?,
+            name: text(name)?,
+            description: text(description),
+            tags: text(tags),
+            kind: kind.as_u64().unwrap_or(0),
+            format_type: format_type.as_u64()?,
+            guild_id: sid(guild),
+            pack_id: sid(pack),
+            available: available.as_bool().unwrap_or(true),
+            user_id: sid(user_id).or_else(|| sid(&user["id"])),
         })
     }
 
@@ -259,22 +274,6 @@ pub struct CategoryInputs<'a> {
     pub frequent: &'a [Id],
     pub favorites_name: &'a str,
     pub recent_name: &'a str,
-}
-
-/// The `type`s a search value can have (`cG`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MetaKind {
-    StickerName,
-    Tag,
-    CorrelatedEmoji,
-    GuildName,
-    PackName,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Meta {
-    pub kind: MetaKind,
-    pub value: String,
 }
 
 /// A search hit with its score (`queryStickers`' `{sticker, comparator, score}`).
@@ -616,46 +615,6 @@ impl StickersStore {
         all
     }
 
-    /// The values `getStickerMetadataMap` keeps for one sticker, for `queryStickers` to match.
-    pub fn metadata(
-        &self,
-        sticker: &Sticker,
-        emoji: impl Fn(&str) -> Vec<String>,
-        guild_name: impl Fn(Id) -> Option<String>,
-    ) -> Vec<Meta> {
-        let mut out = vec![Meta {
-            kind: MetaKind::StickerName,
-            value: sticker.name.trim().to_lowercase(),
-        }];
-        if sticker.is_guild() {
-            if let Some(tags) = sticker.tags.as_deref() {
-                out.push(Meta {
-                    kind: MetaKind::Tag,
-                    value: tags.trim().to_lowercase(),
-                });
-                if let Some(name) = sticker.guild_id.and_then(&guild_name) {
-                    let name = name.trim().to_lowercase();
-                    if !name.is_empty() {
-                        out.push(Meta {
-                            kind: MetaKind::GuildName,
-                            value: name,
-                        });
-                    }
-                }
-                out.extend(emoji(tags).into_iter().map(|value| Meta {
-                    kind: MetaKind::CorrelatedEmoji,
-                    value,
-                }));
-            }
-        } else if let Some(pack) = sticker.pack_id.and_then(|pack| self.pack(pack)) {
-            out.push(Meta {
-                kind: MetaKind::PackName,
-                value: pack.name.clone(),
-            });
-        }
-        out
-    }
-
     /// `queryStickers([query], true)`: every sticker with a value that equals the query (10 times its weight), starts
     /// with it (7) or, for names, contains it (5), best first. The weights are 11 for a sticker name, 8 for a server
     /// or pack name, 6 for a related emoji and 1 for tags; a used sticker's score scales by its frecency over 100.
@@ -671,7 +630,28 @@ impl StickersStore {
         if query.is_empty() {
             return Vec::new();
         }
+        // 10 for the query itself, 7 when the value starts with it, 5 when it contains it and `inside` counts.
+        let score = |value: &str, inside: bool| {
+            let lower;
+            let value = if value.is_ascii() {
+                value
+            } else {
+                lower = value.to_lowercase();
+                &lower
+            };
+            let (value, query) = (value.as_bytes(), query.as_bytes());
+            if names::starts(value, query) {
+                if value.len() == query.len() { 10. } else { 7. }
+            } else if inside && names::contains(value, query) {
+                5.
+            } else {
+                0f64
+            }
+        };
         let frecency = self.frecency();
+        let used: HashSet<&str> = frecency.usage().iter().map(|(id, _)| id.as_str()).collect();
+        // The stickers of a server come together: its name is compared once for them.
+        let mut of_guild: Option<(Id, f64)> = None;
         let mut seen: HashSet<Id> = HashSet::new();
         let mut found: Vec<Found> = Vec::new();
         let guild = self.guild.values().flatten();
@@ -680,31 +660,36 @@ impl StickersStore {
             if !keep(sticker) || seen.contains(&sticker.id) {
                 continue;
             }
-            let mut best = 0f64;
-            for meta in self.metadata(sticker, &emoji, &guild_name) {
-                let weight = match meta.kind {
-                    MetaKind::StickerName => 11.,
-                    MetaKind::CorrelatedEmoji => 6.,
-                    MetaKind::Tag => 1.,
-                    MetaKind::GuildName | MetaKind::PackName => 8.,
-                };
-                let value = meta.value.to_lowercase();
-                let score = if value == query {
-                    10. * weight
-                } else if value.starts_with(&query) {
-                    7. * weight
-                } else if matches!(
-                    meta.kind,
-                    MetaKind::GuildName | MetaKind::PackName | MetaKind::StickerName
-                ) && value.contains(&query)
-                {
-                    5. * weight
-                } else {
-                    0.
-                };
-                best = best.max(score);
+            // The values `getStickerMetadataMap` keeps for it.
+            let mut best = 11. * score(sticker.name.trim(), true);
+            if sticker.is_guild() {
+                if let Some(tags) = sticker.tags.as_deref() {
+                    best = best.max(score(tags.trim(), false));
+                    if let Some(id) = sticker.guild_id {
+                        let name = match of_guild {
+                            Some((known, name)) if known == id => name,
+                            _ => guild_name(id).map_or(0., |name| 8. * score(name.trim(), true)),
+                        };
+                        of_guild = Some((id, name));
+                        best = best.max(name);
+                    }
+                    // A related emoji gives 60 at most.
+                    if best < 60. {
+                        for value in emoji(tags) {
+                            best = best.max(6. * score(&value, false));
+                        }
+                    }
+                }
+            } else if let Some(pack) = sticker.pack_id.and_then(|pack| self.pack(pack)) {
+                best = best.max(8. * score(&pack.name, true));
             }
-            if let Some(frecent) = frecency.score(&sticker.id.to_string(), now_ms) {
+            if best == 0. {
+                continue;
+            }
+            let id = sticker.id.to_string();
+            if used.contains(id.as_str())
+                && let Some(frecent) = frecency.score(&id, now_ms)
+            {
                 best *= frecent / 100.;
             }
             if best > 0. {
@@ -1089,5 +1074,175 @@ mod tests {
         assert_eq!(slots(0), 5);
         assert_eq!(slots(2), 30);
         assert_eq!(slots(7), 60);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MetaKind {
+        StickerName,
+        Tag,
+        CorrelatedEmoji,
+        GuildName,
+        PackName,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Meta {
+        kind: MetaKind,
+        value: String,
+    }
+
+    /// The search done the plain way, with a lower-case copy of every value.
+    impl StickersStore {
+        fn metadata(
+            &self,
+            sticker: &Sticker,
+            emoji: impl Fn(&str) -> Vec<String>,
+            guild_name: impl Fn(Id) -> Option<String>,
+        ) -> Vec<Meta> {
+            let mut out = vec![Meta {
+                kind: MetaKind::StickerName,
+                value: sticker.name.trim().to_lowercase(),
+            }];
+            if sticker.is_guild() {
+                if let Some(tags) = sticker.tags.as_deref() {
+                    out.push(Meta {
+                        kind: MetaKind::Tag,
+                        value: tags.trim().to_lowercase(),
+                    });
+                    if let Some(name) = sticker.guild_id.and_then(&guild_name) {
+                        let name = name.trim().to_lowercase();
+                        if !name.is_empty() {
+                            out.push(Meta {
+                                kind: MetaKind::GuildName,
+                                value: name,
+                            });
+                        }
+                    }
+                    out.extend(emoji(tags).into_iter().map(|value| Meta {
+                        kind: MetaKind::CorrelatedEmoji,
+                        value,
+                    }));
+                }
+            } else if let Some(pack) = sticker.pack_id.and_then(|pack| self.pack(pack)) {
+                out.push(Meta {
+                    kind: MetaKind::PackName,
+                    value: pack.name.clone(),
+                });
+            }
+            out
+        }
+
+        fn plain_search(
+            &self,
+            query: &str,
+            now_ms: u64,
+            emoji: impl Fn(&str) -> Vec<String>,
+            guild_name: impl Fn(Id) -> Option<String>,
+            keep: impl Fn(&Sticker) -> bool,
+        ) -> Vec<Found> {
+            let query = query.trim().to_lowercase();
+            if query.is_empty() {
+                return Vec::new();
+            }
+            let frecency = self.frecency();
+            let mut seen: HashSet<Id> = HashSet::new();
+            let mut found: Vec<Found> = Vec::new();
+            let guild = self.guild.values().flatten();
+            let pack = self.packs.iter().flat_map(|pack| &pack.stickers);
+            for sticker in guild.chain(pack) {
+                if !keep(sticker) || seen.contains(&sticker.id) {
+                    continue;
+                }
+                let mut best = 0f64;
+                for meta in self.metadata(sticker, &emoji, &guild_name) {
+                    let weight = match meta.kind {
+                        MetaKind::StickerName => 11.,
+                        MetaKind::CorrelatedEmoji => 6.,
+                        MetaKind::Tag => 1.,
+                        MetaKind::GuildName | MetaKind::PackName => 8.,
+                    };
+                    let value = meta.value.to_lowercase();
+                    let score = if value == query {
+                        10. * weight
+                    } else if value.starts_with(&query) {
+                        7. * weight
+                    } else if matches!(
+                        meta.kind,
+                        MetaKind::GuildName | MetaKind::PackName | MetaKind::StickerName
+                    ) && value.contains(&query)
+                    {
+                        5. * weight
+                    } else {
+                        0.
+                    };
+                    best = best.max(score);
+                }
+                if let Some(frecent) = frecency.score(&sticker.id.to_string(), now_ms) {
+                    best *= frecent / 100.;
+                }
+                if best > 0. {
+                    seen.insert(sticker.id);
+                    found.push(Found {
+                        sticker: sticker.clone(),
+                        score: best,
+                    });
+                }
+            }
+            // lodash `sortBy` is stable.
+            found.sort_by(|a, b| b.score.total_cmp(&a.score));
+            found
+        }
+    }
+
+    #[test]
+    fn a_search_finds_what_the_plain_way_finds() {
+        let words = ["Sad", "sad", "SADNESS", "not sad", "wave", "Dalga", "\u{130}yi", "\u{212a}ing", "\u{3a3}\u{391}\u{3a3}", "", " ", "\u{1f44b}"];
+        let mut seed = 0x5eed_0001u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for _ in 0..300 {
+            let mut store = StickersStore::default();
+            let text = |next: &mut dyn FnMut(usize) -> usize| {
+                format!("{}{}", words[next(words.len())], words[next(words.len())])
+            };
+            let packs: Vec<Value> = (0..2)
+                .map(|pack| {
+                    let stickers: Vec<Value> = (0..4)
+                        .map(|at| json!({"id": format!("{}", pack * 4 + at + 1), "name": text(&mut next), "type": 1, "format_type": 3, "pack_id": format!("{}", pack + 1)}))
+                        .collect();
+                    json!({"id": format!("{}", pack + 1), "name": text(&mut next), "stickers": stickers})
+                })
+                .collect();
+            store.set_packs(&json!({"sticker_packs": packs}));
+            let guilds: Vec<Value> = (0..3)
+                .map(|guild| {
+                    let stickers: Vec<Value> = (0..5)
+                        .map(|at| {
+                            let mut sticker = guild_sticker(&format!("{}", 100 + guild * 5 + at), &format!("{}", 20 + guild), &text(&mut next));
+                            sticker["tags"] = json!(text(&mut next));
+                            sticker
+                        })
+                        .collect();
+                    json!({"id": format!("{}", 20 + guild), "stickers": stickers})
+                })
+                .collect();
+            store.dispatch("READY", &json!({"guilds": guilds}));
+            store.track(&[1, 102, 104, 102], 1_000);
+            let names = [text(&mut next), text(&mut next)];
+            let guild_name = |id: Id| names.get(id as usize - 20).cloned();
+            let emoji = |tags: &str| {
+                if tags.len() > 5 { vec![tags.to_uppercase(), "Wave".to_owned()] } else { Vec::new() }
+            };
+            for query in words {
+                let quick = store.search(query, 2_000, emoji, guild_name, |sticker| sticker.id % 7 != 0);
+                let plain = store.plain_search(query, 2_000, emoji, guild_name, |sticker| sticker.id % 7 != 0);
+                // The order of servers in the map is the same within one store.
+                assert_eq!(quick, plain, "{query:?}");
+            }
+        }
     }
 }

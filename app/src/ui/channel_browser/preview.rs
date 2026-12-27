@@ -288,7 +288,7 @@ impl Root {
             .border_l_1()
             .border_r_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .child(header)
             .child(messages)
             .child(composer)

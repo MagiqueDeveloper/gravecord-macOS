@@ -114,6 +114,8 @@ pub(crate) struct CapturePolicy {
     pub fail_duplication: bool,
     pub fail_gdi: bool,
     pub stale_wgc: bool,
+    /// Not a seam: a clip recording, which only its owner sees ([`exclusive::window_gate`]).
+    pub recording: bool,
     #[cfg(test)]
     pub simulate_wgc_silent: bool,
     #[cfg(test)]
@@ -4306,9 +4308,11 @@ impl Capture {
     }
 
     /// Whether the shared window owns its monitor right now (never for a display).
-    pub(crate) fn exclusive_gate(&self) -> exclusive::Gate {
+    pub(crate) fn exclusive_gate(&self, recording: bool) -> exclusive::Gate {
         match self.source {
-            TrackedSource::Window { handle, identity } => exclusive::window_gate(handle, identity),
+            TrackedSource::Window { handle, identity } => {
+                exclusive::window_gate(handle, identity, recording)
+            }
             TrackedSource::Display { .. } => Err(exclusive::Blocked::Gone),
         }
     }
@@ -4580,7 +4584,8 @@ impl Capture {
                 "exclusive fullscreen capture requires a window",
             ));
         };
-        let owned = exclusive::window_gate(handle, identity).map_err(|blocked| {
+        let recording = params.policy.recording;
+        let owned = exclusive::window_gate(handle, identity, recording).map_err(|blocked| {
             Error::unavailable(format!("the monitor is not used: {}", blocked.label()))
         })?;
         #[cfg(test)]
@@ -4592,7 +4597,7 @@ impl Capture {
             return Self::spawn_exclusive_window(
                 Locked(desk),
                 owned,
-                (handle, identity),
+                (handle, identity, recording),
                 want,
                 (None, None, None),
             );
@@ -4624,7 +4629,7 @@ impl Capture {
         let started = Self::spawn_exclusive_window(
             Locked(desk),
             owned,
-            (handle, identity),
+            (handle, identity, recording),
             want,
             (Some(Arc::clone(&reader)), adapter_luid, adapter_vendor),
         );
@@ -4637,7 +4642,7 @@ impl Capture {
     fn spawn_exclusive_window(
         desk: Locked<impl exclusive::Desk + 'static>,
         owned: exclusive::Owned,
-        (handle, identity): (u64, gdi::WindowIdentity),
+        (handle, identity, recording): (u64, gdi::WindowIdentity, bool),
         want: Arc<dyn Fn() -> bool + Send + Sync>,
         (reader, adapter_luid, adapter_vendor): (Option<SharedReader>, Option<u64>, Option<u32>),
     ) -> Result<Self> {
@@ -4659,7 +4664,7 @@ impl Capture {
                         &mut desk,
                         owned,
                         exclusive::present_clock(),
-                        || exclusive::window_gate(handle, identity),
+                        || exclusive::window_gate(handle, identity, recording),
                         &*want,
                         &stop,
                     );

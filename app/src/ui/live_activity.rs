@@ -209,6 +209,16 @@ fn playback_span(activity: &Value) -> Option<(i64, i64)> {
     (end > start).then_some((start, end))
 }
 
+/// The time an activity's timestamps are read against. Discord's clock for Spotify and for everyone else: a computer
+/// that is slow or fast would show them all off by as much. What this computer's own programs report is on its clock.
+fn activity_now(own: bool, activity: &Value) -> i64 {
+    if own && activity["name"] != "Spotify" {
+        chrono::Utc::now().timestamp_millis()
+    } else {
+        dc_http::spotify::server_now_ms()
+    }
+}
+
 pub(super) fn elapsed(activity: &Value, now: i64) -> Option<String> {
     let start =
         millis(&activity["timestamps"]["start"]).or_else(|| millis(&activity["created_at"]))?;
@@ -1124,7 +1134,6 @@ impl Root {
         } else {
             overlay_edge
         };
-        let now = chrono::Utc::now().timestamp_millis();
         let stacked = !bare_direct && pick.is_none() && !large && activities.len() > 1;
         activities
             .into_iter()
@@ -1148,6 +1157,7 @@ impl Root {
                     .and_then(|a| a.first());
                 // `tk` leaves Connect Account out of the card of this account's own activity.
                 let own = self.stores.me().is_some_and(|me| me.id == user);
+                let now = activity_now(own, activity);
                 let connect_url = application.filter(|_| !own).and_then(|application| {
                     needs_account_link(
                         application,
@@ -1413,7 +1423,6 @@ impl Root {
                     );
                 }
                 if let Some((start, end)) = playback {
-                    let now = dc_http::spotify::server_now_ms();
                     let progress =
                         ((now - start) as f32 / (end - start) as f32).clamp(0., 1.);
                     // Module 753713: the bar is a progress bar named Playback progress whose value reads "{elapsed} of
@@ -2641,6 +2650,47 @@ mod tests {
         assert_eq!(poster_height(&show, 100.), 150.);
         let game = json!({"type": 0, "application_id": "1"});
         assert_eq!(poster_height(&game, 60.), 60.);
+    }
+
+    /// The size a 100x150 picture is laid out at.
+    #[cfg(feature = "capture")]
+    fn poster_size(
+        cx: &mut gpui::TestAppContext,
+        place: impl FnOnce(gpui::Img) -> gpui::Div + 'static,
+    ) -> (f32, f32) {
+        let pixels = image::RgbaImage::from_pixel(100, 150, image::Rgba([1, 2, 3, 255]));
+        let picture = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+        let window = cx.add_empty_window();
+        window.draw(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(px(300.), px(300.)),
+            move |_, _| {
+                place(
+                    img(picture)
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .debug_selector(|| "poster".into()),
+                )
+            },
+        );
+        let bounds = window.debug_bounds("poster").expect("the picture is drawn");
+        (bounds.size.width.as_f32(), bounds.size.height.as_f32())
+    }
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn a_tall_picture_stays_inside_the_box_it_is_given(cx: &mut gpui::TestAppContext) {
+        let square = || div().size(px(60.));
+        assert_eq!(poster_size(cx, move |p| square().child(p.size(px(60.)))), (60., 60.));
+        assert_eq!(poster_size(cx, move |p| square().child(p.size_full())), (60., 60.));
+        assert_eq!(poster_size(cx, move |p| square().flex().child(p.size_full())), (60., 60.));
+    }
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn a_picture_in_a_box_with_no_height_takes_its_ratio(cx: &mut gpui::TestAppContext) {
+        let narrow = || div().w(px(60.));
+        assert_eq!(poster_size(cx, move |p| div().child(narrow().child(p.size_full()))), (60., 90.));
+        assert_eq!(poster_size(cx, move |p| div().child(narrow().child(p.w(px(60.))))), (60., 90.));
     }
 
     #[test]

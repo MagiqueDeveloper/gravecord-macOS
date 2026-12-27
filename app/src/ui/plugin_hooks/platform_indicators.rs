@@ -66,13 +66,13 @@ pub(super) fn icon_spec(platform: &str, console: &str, small: bool) -> (&'static
     (file, width - shrink, height - shrink)
 }
 
-/// `useStatusFillColor`.
+/// `useStatusFillColor`: module 935154's raw colours, which a colour theme does not mix.
 fn status_tint(status: &str) -> &'static str {
     match status {
-        "idle" => "--icon-status-idle",
-        "dnd" => "--icon-status-dnd",
-        "online" => "--icon-status-online",
-        _ => "--icon-status-offline",
+        "idle" => "--yellow-new-30",
+        "dnd" => "--red-new-46",
+        "online" => "--green-new-38",
+        _ => "--neutral-34",
     }
 }
 
@@ -257,7 +257,7 @@ mod tests {
             icon_spec("something", "equicord", false),
             ("plugin_platform_desktop", 20., 20.)
         );
-        assert_eq!(status_tint("dnd"), "--icon-status-dnd");
+        assert_eq!(status_tint("dnd"), "--red-new-46");
     }
 
     #[test]

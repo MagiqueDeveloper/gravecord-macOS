@@ -3,23 +3,26 @@
 //! they leave half empty stay with the process for good. [`Alloc`] is the system allocator with two additions. What a
 //! thread allocates inside [`scope`] comes from segments of address space of its own, handed out from front to back,
 //! and a segment goes back to the system as a whole once everything in it was freed, by any thread. Outside a scope small
-//! blocks come packed from `small`, and larger ones from the system allocator, which is all there is on platforms
-//! other than Windows.
+//! blocks come packed from `small` on Windows, and everything else from the system allocator. glibc's `malloc_trim`
+//! frees the pages inside its heap too, and there `small` held no less memory and was slower with several threads, so
+//! Linux has the segments only. Other platforms have the system allocator alone.
 
 #[cfg(windows)]
 use crate::small;
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(not(target_os = "linux"))]
+use std::alloc::System;
+use std::alloc::{GlobalAlloc, Layout};
 
 /// A payload of at least this many bytes is parsed inside a [`scope`]; a smaller one is not worth a segment.
 pub const LARGE_PAYLOAD: usize = 64 * 1024;
 
-/// The global allocator: the segments of [`scope`] inside one, spans of small blocks (`small`), and `System`.
+/// The global allocator: the segments of [`scope`] inside one, on Windows spans of small blocks (`small`), and `System`.
 pub struct Alloc;
 
 /// Runs `make` with this thread's allocations in segments. What it returns may live on and be freed anywhere; a block
 /// that outlives the others keeps its whole segment.
 pub fn scope<R>(make: impl FnOnce() -> R) -> R {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _scope = segments::enter();
     make()
 }
@@ -33,11 +36,24 @@ pub fn scope_for<R>(bytes: usize, make: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Has the allocator count what the program holds of the system allocator from now on, for [`counted`]. The graphics
+/// driver and the C libraries use that heap too, and nothing else tells their blocks from ours.
+#[cfg(target_os = "linux")]
+pub fn count() {
+    system::COUNTING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bytes in the program's blocks of the system allocator, with what it adds to each; `None` unless [`count`] was called.
+#[cfg(target_os = "linux")]
+pub fn counted() -> Option<usize> {
+    system::counted()
+}
+
 /// How many segments hold memory now.
 pub fn segments_in_use() -> usize {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return segments::in_use();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
@@ -65,13 +81,13 @@ pub fn small_blocks() -> SmallBlocks {
     SmallBlocks::default()
 }
 
-/// Gives the memory of small blocks that holds none now back to the system.
+/// Gives the memory of small blocks that holds none now back to the system. A segment needs no such call.
 pub fn release_empty() {
     #[cfg(windows)]
     small::release_empty();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 unsafe impl GlobalAlloc for Alloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe { System.alloc(layout) }
@@ -87,6 +103,122 @@ unsafe impl GlobalAlloc for Alloc {
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         unsafe { System.realloc(pointer, layout, new_size) }
+    }
+}
+
+/// Moves a block to where `new` is allocated now; null, and the block as it was, when nothing can be had.
+///
+/// # Safety
+/// `pointer` is a block of [`Alloc`] with `layout`.
+#[cfg(any(windows, target_os = "linux"))]
+unsafe fn move_block(pointer: *mut u8, layout: Layout, new: Layout) -> *mut u8 {
+    unsafe {
+        let moved = Alloc.alloc(new);
+        if !moved.is_null() {
+            moved.copy_from_nonoverlapping(pointer, layout.size().min(new.size()));
+            Alloc.dealloc(pointer, layout);
+        }
+        moved
+    }
+}
+
+/// The system allocator, counted while [`count`] asks for it.
+#[cfg(target_os = "linux")]
+mod system {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+    pub(super) static COUNTING: AtomicBool = AtomicBool::new(false);
+    /// Below zero when more was freed of what was there before the count began.
+    static BYTES: AtomicIsize = AtomicIsize::new(0);
+
+    pub(super) fn counted() -> Option<usize> {
+        COUNTING
+            .load(Ordering::Relaxed)
+            .then(|| BYTES.load(Ordering::Relaxed).max(0) as usize)
+    }
+
+    /// What glibc's heap spends on a block: its usable size and the word in front of it.
+    #[cold]
+    fn size(block: *mut u8) -> isize {
+        if block.is_null() {
+            return 0;
+        }
+        // SAFETY: a live block of the system allocator, which is `malloc`.
+        let usable = unsafe { libc::malloc_usable_size(block.cast()) };
+        (usable + size_of::<usize>()) as isize
+    }
+
+    #[inline]
+    fn made(block: *mut u8) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            BYTES.fetch_add(size(block), Ordering::Relaxed);
+        }
+        block
+    }
+
+    #[inline]
+    pub(super) unsafe fn alloc(layout: Layout) -> *mut u8 {
+        made(unsafe { System.alloc(layout) })
+    }
+
+    #[inline]
+    pub(super) unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+        made(unsafe { System.alloc_zeroed(layout) })
+    }
+
+    #[inline]
+    pub(super) unsafe fn dealloc(block: *mut u8, layout: Layout) {
+        if COUNTING.load(Ordering::Relaxed) {
+            BYTES.fetch_sub(size(block), Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(block, layout) }
+    }
+
+    #[inline]
+    pub(super) unsafe fn realloc(block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if !COUNTING.load(Ordering::Relaxed) {
+            return unsafe { System.realloc(block, layout, new_size) };
+        }
+        let before = size(block);
+        let moved = unsafe { System.realloc(block, layout, new_size) };
+        if !moved.is_null() {
+            BYTES.fetch_add(size(moved) - before, Ordering::Relaxed);
+        }
+        moved
+    }
+}
+
+// SAFETY: a block comes from `System` or a segment, and the address alone says which, so it is freed and resized where
+// it was made. A segment's block is inside committed memory that no other block overlaps (`segments::alloc`) and that
+// stays committed until every block of the segment was freed.
+#[cfg(target_os = "linux")]
+unsafe impl GlobalAlloc for Alloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        segments::alloc(layout).unwrap_or_else(|| unsafe { system::alloc(layout) })
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // The system zeroes the memory it commits, and a segment hands out no byte twice before it is given back.
+        segments::alloc(layout).unwrap_or_else(|| unsafe { system::alloc_zeroed(layout) })
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        match segments::of(pointer) {
+            Some(segment) => segments::free(segment, 1),
+            None => unsafe { system::dealloc(pointer, layout) },
+        }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if segments::of(pointer).is_none() {
+            return unsafe { system::realloc(pointer, layout, new_size) };
+        }
+        if new_size <= layout.size() || segments::grow(pointer, layout.size(), new_size) {
+            return pointer;
+        }
+        // SAFETY: the caller promises that `new_size` is a valid size for this alignment.
+        unsafe { move_block(pointer, layout, Layout::from_size_align_unchecked(new_size, layout.align())) }
     }
 }
 
@@ -139,26 +271,16 @@ unsafe impl GlobalAlloc for Alloc {
         } else if new_size > small::LARGEST {
             return unsafe { System.realloc(pointer, layout, new_size) };
         }
-        let moved = unsafe { self.alloc(new) };
-        if !moved.is_null() {
-            unsafe {
-                moved.copy_from_nonoverlapping(pointer, layout.size().min(new_size));
-                self.dealloc(pointer, layout);
-            }
-        }
-        moved
+        unsafe { move_block(pointer, layout, new) }
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod segments {
+    use crate::pages;
     use std::alloc::Layout;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
-        VirtualAlloc, VirtualFree,
-    };
 
     const SEGMENT: usize = 1 << 20;
     const SEGMENTS: usize = 256;
@@ -230,22 +352,14 @@ mod segments {
         if BASE.load(Ordering::Acquire) != 0 {
             return;
         }
-        // SAFETY: reserves address space at a place the system picks.
-        let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                SEGMENT * SEGMENTS,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-            )
-        };
-        if !base.is_null()
+        let base = pages::reserve(SEGMENT * SEGMENTS);
+        if base != 0
             && BASE
-                .compare_exchange(0, base as usize, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
             // SAFETY: another thread's reservation is the one in use; this one was never handed out.
-            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+            unsafe { pages::release(base, SEGMENT * SEGMENTS) };
         }
     }
 
@@ -313,16 +427,8 @@ mod segments {
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         })?;
-        // SAFETY: commits this segment's part of the reservation, which is only this thread's now.
-        let memory = unsafe {
-            VirtualAlloc(
-                (base + segment * SEGMENT) as *const _,
-                SEGMENT,
-                MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
-        if memory.is_null() {
+        // SAFETY: this segment's part of the reservation, which is only this thread's now.
+        if !unsafe { pages::commit(base + segment * SEGMENT, SEGMENT) } {
             TAKEN[segment].store(false, Ordering::Release);
             return None;
         }
@@ -351,8 +457,15 @@ mod segments {
     fn give_back(segment: usize) {
         let base = BASE.load(Ordering::Relaxed);
         // SAFETY: no block of the segment is left, and no thread takes it before `TAKEN` is cleared.
-        unsafe { VirtualFree((base + segment * SEGMENT) as *mut _, SEGMENT, MEM_DECOMMIT) };
+        unsafe { pages::decommit(base + segment * SEGMENT, SEGMENT) };
         TAKEN[segment].store(false, Ordering::Release);
+    }
+
+    /// Where the segments are, for a test.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn range() -> std::ops::Range<usize> {
+        let base = BASE.load(Ordering::Relaxed);
+        base..base + SEGMENT * SEGMENTS
     }
 
     pub(super) fn in_use() -> usize {
@@ -363,7 +476,7 @@ mod segments {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
     use serde_json::Value;
@@ -493,5 +606,153 @@ mod tests {
         }
         assert_eq!(seen, 32);
         assert_eq!(segments_in_use(), 0);
+    }
+
+    #[test]
+    fn blocks_come_from_the_system_allocator_when_a_segment_gets_no_memory() {
+        let _alone = alone();
+        let text = payload(2_000);
+        crate::pages::REFUSE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let tree: Value = scope(|| {
+            let zeroed = vec![0u8; 5_000];
+            assert!(!in_segment(zeroed.as_ptr()));
+            assert!(zeroed.iter().all(|byte| *byte == 0));
+            serde_json::from_str(&text).unwrap()
+        });
+        crate::pages::REFUSE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(segments_in_use(), 0);
+        assert_eq!(tree.to_string(), text);
+        // The next scope gets its segment again.
+        assert!(in_segment(scope(|| Box::new([1u8; 64])).as_ptr()));
+        assert_eq!(segments_in_use(), 0);
+    }
+
+    #[test]
+    fn a_segment_starts_zeroed_after_it_was_used() {
+        let _alone = alone();
+        let mut places = Vec::new();
+        for _ in 0..2 {
+            let written = scope(|| {
+                let mut block = vec![0u8; 200_000];
+                assert!(block.iter().all(|byte| *byte == 0));
+                block.fill(0xff);
+                block
+            });
+            assert!(in_segment(written.as_ptr()));
+            places.push(written.as_ptr() as usize);
+        }
+        assert_eq!(places[0], places[1]);
+        assert_eq!(segments_in_use(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocks_of_the_system_allocator_are_counted_once_asked_for() {
+        // Far more than the other tests hold at a time.
+        const LARGE: usize = 512 << 20;
+        let _alone = alone();
+        let about = |bytes: usize| {
+            let counted = counted().unwrap();
+            assert!(counted.abs_diff(bytes) < LARGE / 8, "{counted} for {bytes}");
+        };
+        count();
+        about(0);
+        let mut block: Vec<u8> = Vec::with_capacity(LARGE);
+        about(LARGE);
+        block.reserve_exact(2 * LARGE);
+        about(2 * LARGE);
+        let zeroed = vec![0u8; LARGE];
+        about(3 * LARGE);
+        drop(block);
+        about(LARGE);
+        drop(zeroed);
+        about(0);
+    }
+
+    /// Bytes of memory behind the segments, as the kernel counts them.
+    #[cfg(target_os = "linux")]
+    fn resident() -> usize {
+        let segments = segments::range();
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let (mut inside, mut kib) = (false, 0);
+        for line in smaps.lines() {
+            let start = line.split_once('-').map(|(start, _)| usize::from_str_radix(start, 16));
+            if let Some(Ok(start)) = start {
+                inside = segments.contains(&start);
+            } else if let (true, Some(size)) = (inside, line.strip_prefix("Pss:")) {
+                kib += size.trim().trim_end_matches(" kB").parse::<usize>().unwrap();
+            }
+        }
+        kib * 1024
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernel_gets_the_pages_of_a_dropped_tree_back() {
+        let _alone = alone();
+        let text = payload(20_000);
+        let tree: Value = scope_for(text.len(), || serde_json::from_str(&text).unwrap());
+        let segments = segments_in_use();
+        assert!(resident() > (segments - 1) << 20, "{} bytes in {segments} segments", resident());
+        drop(tree);
+        assert_eq!(resident(), 0);
+    }
+
+    /// Prints what stays of parsed payloads while another thread keeps some small blocks, with segments and without.
+    /// The threads of the app share two arenas, so a parse has company in its own; here one arena stands for that:
+    /// `GLIBC_TUNABLES=glibc.malloc.arena_max=1 cargo test --release -p dc-proto -- --ignored --nocapture scope_against`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a measurement"]
+    fn scope_against_the_system_allocator() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _alone = alone();
+        let anonymous = || {
+            unsafe { libc::malloc_trim(0) };
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kib = |name| {
+                let value = status.lines().find_map(|line| line.strip_prefix(name))?;
+                value.trim().trim_end_matches(" kB").parse::<usize>().ok()
+            };
+            // WSL1 has no `RssAnon`; the file pages of a test barely move.
+            (kib("RssAnon:").or_else(|| kib("VmRSS:")).unwrap() + kib("VmSwap:").unwrap_or(0)) as f64 / 1024.
+        };
+        let text = payload(60_000);
+        for scoped in [false, true, false, true] {
+            let before = anonymous();
+            let stop = AtomicBool::new(false);
+            let (kept, parsing) = std::thread::scope(|threads| {
+                let other = threads.spawn(|| {
+                    let mut kept: Vec<Box<[u8]>> = Vec::with_capacity(1 << 20);
+                    while !stop.load(Ordering::Relaxed) {
+                        for at in 0..200usize {
+                            let block = vec![1u8; 16 + at].into_boxed_slice();
+                            if at.is_multiple_of(20) {
+                                kept.push(block);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                    }
+                    kept
+                });
+                let mut parsing = std::time::Duration::ZERO;
+                for _ in 0..6 {
+                    let started = std::time::Instant::now();
+                    let parse = || serde_json::from_str::<Value>(&text).unwrap();
+                    let tree = if scoped { scope(parse) } else { parse() };
+                    parsing += started.elapsed();
+                    drop(tree);
+                    unsafe { libc::malloc_trim(0) };
+                }
+                stop.store(true, Ordering::Relaxed);
+                (other.join().unwrap(), parsing / 6)
+            });
+            println!(
+                "segments {scoped}: {:.1} MiB more for {} kept blocks, {parsing:?} a parse of {:.1} MiB",
+                anonymous() - before,
+                kept.len(),
+                text.len() as f64 / 1048576.,
+            );
+        }
     }
 }

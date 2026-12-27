@@ -27,6 +27,10 @@ pub(super) enum Tone {
     /// Primary while its request is in flight (`loading`, module 657718): the label is hidden (`opacity:0`), three
     /// pulsing dots take its place, and the click does nothing.
     PrimaryLoading,
+    /// The same for a secondary button (Resend SMS? while the code is sent).
+    SecondaryLoading,
+    /// The same for a critical button (Delete Server while the server decides).
+    CriticalLoading,
     /// Expressive Nitro/Boost gradient button (`expressive` variant, modules 291453 & 50292).
     Expressive,
 }
@@ -185,7 +189,7 @@ fn footer_button_shape(
     cx: &mut Context<Root>,
 ) -> AnyElement {
     let (background, border, text) = match spec.tone {
-        Tone::Secondary => (
+        Tone::Secondary | Tone::SecondaryLoading => (
             color("--control-secondary-background-default"),
             color("--border-muted"),
             color("--control-secondary-text-default"),
@@ -200,7 +204,7 @@ fn footer_button_shape(
             color("--control-connected-border-default"),
             color("--control-connected-text-default"),
         ),
-        Tone::Critical => (
+        Tone::Critical | Tone::CriticalLoading => (
             color("--control-critical-primary-background-default"),
             color("--control-critical-primary-border-default"),
             color("--white"),
@@ -218,12 +222,12 @@ fn footer_button_shape(
     };
     // The `:hover` and `:active` colours of the variant, as the design system button sets them.
     let family = match spec.tone {
-        Tone::Secondary => "secondary",
+        Tone::Secondary | Tone::SecondaryLoading => "secondary",
         Tone::Primary | Tone::PrimaryDisabled | Tone::PrimaryLoading | Tone::Expressive => {
             "primary"
         }
         Tone::Active => "connected",
-        Tone::Critical => "critical-primary",
+        Tone::Critical | Tone::CriticalLoading => "critical-primary",
         Tone::CriticalSecondary => "critical-secondary",
     };
     let state_colors = |state: &str| {
@@ -237,7 +241,10 @@ fn footer_button_shape(
     let active = state_colors("active");
     let run = std::rc::Rc::new(spec.run);
     let keyboard_run = run.clone();
-    let loading = spec.tone == Tone::PrimaryLoading;
+    let loading = matches!(
+        spec.tone,
+        Tone::PrimaryLoading | Tone::SecondaryLoading | Tone::CriticalLoading
+    );
     // A loading button swallows clicks and hover (`ea = disabled || loading`), but keeps full opacity.
     let disabled = spec.tone == Tone::PrimaryDisabled || loading;
     // `opacity:.5` fades the button as one layer in CSS: its label shows half over the dialog, not over its own
@@ -335,7 +342,14 @@ fn footer_button_shape(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(super::components::dots(spec.id, "--white")),
+                        .child(super::components::dots(
+                            spec.id,
+                            if spec.tone == Tone::SecondaryLoading {
+                                "--control-secondary-text-default"
+                            } else {
+                                "--white"
+                            },
+                        )),
                 )
         })
         .on_key_down(
@@ -768,6 +782,7 @@ impl Root {
             self.friend_menu.is_some(),
             self.profile_menu.is_some(),
             self.file_menu.is_some(),
+            self.youtube_menu_open(),
             self.audio_menu.is_some(),
             self.account_switcher_open(),
             self.search_filters.is_some(),

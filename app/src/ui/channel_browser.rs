@@ -579,11 +579,13 @@ impl Root {
         to.favorites = false;
         to.channel = None;
         to.guild_guide = false;
+        to.guild_space = false;
         to.channel_browser = true;
         self.history.visit(from, to);
         self.favorites_view = false;
         self.channel = None;
         self.guild_guide_open = false;
+        self.guild_space_open = false;
         self.channel_browser_open = true;
         self.member_view = None;
         // Another route: the onboarding flow (`GUILD_ONBOARDING`) is left.
@@ -620,7 +622,6 @@ impl Root {
                 let mut editor = Editor::new(style, cx);
                 editor.set_scrolling_single_line();
                 editor.set_placeholder(dc_intl::tr("Search Channels").into());
-                editor.set_reports_all_edits(true);
                 editor
             });
             let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -960,7 +961,7 @@ impl Root {
             .rounded(px(crate::ui::theme_radius(8.)))
             .p(px(16.))
             .mb(px(24.))
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .child(div().flex().items_center().child(art).child(text))
             .child(
                 div()
@@ -1077,7 +1078,7 @@ impl Root {
                 row.border_b_1().rounded_b(px(crate::ui::theme_radius(8.)))
             })
             .when(first, |row| row.rounded_t(px(crate::ui::theme_radius(8.))))
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .when(!parent_followed, |row| {
                 row.cursor_pointer()
                     .hover(|style| style.bg(color("--background-mod-subtle")))

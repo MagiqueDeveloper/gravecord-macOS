@@ -1669,8 +1669,8 @@ pub fn start_named(
 }
 
 impl Hook {
-    /// The hook reads the keys itself; no desktop gives the keybind another trigger.
-    pub fn trigger_description(&self) -> Option<String> {
+    /// The hook reads the keys itself; no portal takes part.
+    pub fn portal_state(&self) -> Option<crate::portal::PortalState> {
         None
     }
 

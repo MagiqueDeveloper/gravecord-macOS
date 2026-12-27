@@ -704,7 +704,7 @@ impl Root {
             .size_full()
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .flex()
             .flex_col()
             .child(div().h(px(72.)).flex_none().p(px(16.)).child(field))
@@ -918,7 +918,7 @@ impl Root {
                         .overflow_hidden()
                         .border_1()
                         .border_color(color("--border-subtle"))
-                        .bg(color("--background-base-lower"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                         .cursor_pointer()
                         .children(cover.map(|image| {
                             img(image)
@@ -1010,7 +1010,7 @@ impl Root {
                     .rounded(px(10.))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .child(match image {

@@ -6,8 +6,8 @@ use gpui::{
     App, Background, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element,
     ElementId, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla, Image, InspectorElementId,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ShapedLine, SharedString, Size, Style, Styled, TextAlign,
-    TextRun, TransformationMatrix, Window, fill, point, px, quad, size,
+    Pixels, Point, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun,
+    TransformationMatrix, Window, fill, point, px, quad, size,
 };
 use std::cell::{Cell, RefCell};
 use std::cmp::{max, min};
@@ -1096,6 +1096,40 @@ pub struct Laid {
     right_aligned: bool,
 }
 
+/// The room a block was laid out in: the width its lines wrap at and the indent of the first one.
+type Room = (Option<Pixels>, Pixels);
+
+/// The last two layouts of a block within one frame. The flex layout asks a block for its size several times and
+/// mostly in the same one or two widths, so an answer is kept until a third width comes.
+#[derive(Default)]
+struct KnownLines {
+    /// The room of the lines the block holds now.
+    now: Option<Room>,
+    /// The lines before those.
+    before: Option<(Room, Laid)>,
+}
+
+impl KnownLines {
+    /// Makes `laid` the lines of the block in `room`, which `lay` works out when they are not known. Without a room
+    /// the lines depend on more than that and are worked out each time.
+    fn lay(&mut self, laid: &mut Laid, room: Option<Room>, lay: impl FnOnce() -> Laid) {
+        let Some(room) = room else {
+            *self = Self::default();
+            *laid = lay();
+            return;
+        };
+        if self.now == Some(room) {
+            return;
+        }
+        let next = match self.before.take() {
+            Some((known, lines)) if known == room => lines,
+            _ => lay(),
+        };
+        let last = std::mem::replace(laid, next);
+        self.before = self.now.replace(room).map(|known| (known, last));
+    }
+}
+
 /// `-webkit-line-clamp`: the lines past `lines` are left out and the last kept line ends in an ellipsis, cut further
 /// until the ellipsis fits. An emoji or a boxed piece at the end of that line goes, since the ellipsis follows text.
 /// `more` says text follows this block (a later block of a [`ClampGroup`]), so a block that ends on the last line
@@ -1237,11 +1271,46 @@ pub(crate) fn one_line(text: &str) -> SharedString {
 }
 
 fn shape(piece: &Piece, text: &str, window: &Window) -> ShapedLine {
+    shape_directed(piece, text, false, window)
+}
+
+/// [`shape`]; `right_to_left`: all of `text` runs that way.
+fn shape_directed(
+    piece: &Piece,
+    text: &str,
+    right_to_left: bool,
+    window: &Window,
+) -> ShapedLine {
     // A channel mention's name, or an emoji whose picture is not drawn, takes the colour emoji font as text does.
     let runs = crate::emoji_font::split_run(text, run_for(piece, text.len()));
-    window
-        .text_system()
-        .shape_line(SharedString::from(text.to_owned()), piece.size, &runs, None)
+    shape_runs(piece.size, text, runs, right_to_left, window)
+}
+
+/// `text` in `runs`; `right_to_left`: all of it runs that way.
+pub(crate) fn shape_runs(
+    size: Pixels,
+    text: &str,
+    mut runs: Vec<TextRun>,
+    right_to_left: bool,
+    window: &Window,
+) -> ShapedLine {
+    // Text that starts without a letter ("(" or "!)") does not show that it runs right to left: a mark before it does,
+    // so its brackets are mirrored and its order is right. The mark is cut off again.
+    const MARK: &str = "\u{200f}";
+    let line = |text: String, runs: &[TextRun]| {
+        window
+            .text_system()
+            .shape_line(SharedString::from(text), size, runs, None)
+    };
+    match runs.first_mut() {
+        Some(first) if right_to_left && !text.trim().is_empty() && !bidi::starts_rtl(text) => {
+            first.len += MARK.len();
+            line(format!("{MARK}{text}"), &runs)
+                .split_at(MARK.len())
+                .1
+        }
+        _ => line(text.to_owned(), &runs),
+    }
 }
 
 fn place(
@@ -1427,7 +1496,20 @@ fn lay_out_segment(
     window: &Window,
 ) -> bool {
     let (seg_offset, seg_text) = seg;
-    let whole = shape(piece, seg_text, window);
+    let directions = laid.bidi.clone();
+    // `text` of the segment, from its byte `at` on, in the direction it runs there.
+    let shape_part = |at: usize, text: &str| {
+        let level = directions
+            .as_deref()
+            .and_then(|bidi| bidi.level_of(text, seg_offset + at));
+        shape_directed(
+            piece,
+            text,
+            level.is_some_and(|level| level % 2 == 1),
+            window,
+        )
+    };
+    let whole = shape_part(0, seg_text);
     let fits = cfg
         .max_width
         .is_none_or(|limit| *x + whole.width + (cfg.padding.0 + cfg.padding.1) + cfg.icon <= limit);
@@ -1461,7 +1543,7 @@ fn lay_out_segment(
             if parts.len() > 1 {
                 let last = parts.len() - 1;
                 for (part, (range, _)) in parts.into_iter().enumerate() {
-                    let shaped = shape(piece, &seg_text[range.clone()], window);
+                    let shaped = shape_part(range.start, &seg_text[range.clone()]);
                     place(
                         laid,
                         x,
@@ -1511,7 +1593,7 @@ fn lay_out_segment(
                 laid.lines += 1;
                 *x = px(0.);
             }
-            let shaped = shape(piece, &seg_text[start..end], window);
+            let shaped = shape_part(start, &seg_text[start..end]);
             place(
                 laid,
                 x,
@@ -1525,7 +1607,7 @@ fn lay_out_segment(
         return false;
     }
     for (at, word) in split_words(levels.as_deref(), seg_text, seg_offset) {
-        let shaped = shape(piece, word, window);
+        let shaped = shape_part(at, word);
         let trimmed_len = word.trim_end_matches([' ', '\t']).len();
         let word_visible =
             visible_width(&shaped, trimmed_len) + (cfg.padding.0 + cfg.padding.1) + cfg.icon;
@@ -1547,7 +1629,7 @@ fn lay_out_segment(
                 }
             });
             for (sub_at, sub) in slices {
-                let sub_shaped = shape(piece, sub, window);
+                let sub_shaped = shape_part(at + sub_at, sub);
                 place(
                     laid,
                     x,
@@ -1906,6 +1988,22 @@ thread_local! {
     static AUX_PRESS: std::cell::Cell<Option<PressState>> = const { std::cell::Cell::new(None) };
     /// Where the link under the pointer is drawn, in window coordinates, as the last pointer move found it.
     static LINK_UNDER_POINTER: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Whether the press going on clicked a link, a mention, a spoiler or a picture in a text.
+    static PIECE_CLICKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A press starts on something that is clickable itself and holds text.
+pub fn forget_piece_click() {
+    PIECE_CLICKED.set(false);
+}
+
+/// Whether the press that ends now belonged to something in a text, and so not to what holds the text. The text gets
+/// a release before what holds it.
+pub fn piece_took_click() -> bool {
+    PIECE_CLICKED.get()
 }
 
 /// The content moved under the pointer (a wheel scroll, other rows): the link found by the last move is no longer
@@ -2341,6 +2439,7 @@ impl Inline {
             let down_hitbox = hitbox.clone();
             let target = press_target(self.selectable.as_ref(), bounds);
             let selection = self.selectable.as_ref().map(|s| s.selection.clone());
+            let pieces = self.pieces.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
                 if phase == DispatchPhase::Bubble
                     && event.button == MouseButton::Left
@@ -2378,6 +2477,9 @@ impl Inline {
                     .fragment_at(event.position - bounds.origin, line_height)
                     && press_matches_release(pressed, target, piece, has_selection)
                 {
+                    if pieces.get(piece).is_some_and(Piece::is_interactive) {
+                        PIECE_CLICKED.set(true);
+                    }
                     if let Some(handler) = &click_at {
                         handler(
                             piece,
@@ -2531,6 +2633,7 @@ impl Element for Inline {
         let group = self.group.clone();
         let indent = self.first_line_indent.clone();
         let direction = self.direction;
+        let known_lines = RefCell::new(KnownLines::default());
         let id =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
                 let limit = known.width.or(match available.width {
@@ -2541,22 +2644,29 @@ impl Element for Inline {
                 let indent = indent
                     .as_ref()
                     .map_or(px(0.), |indent| indent(window).max(px(0.)));
-                let mut result = lay_out(&pieces, wrap_at, truncate, indent, direction, window);
-                if let Some(group) = &group {
-                    clamp_in_group(&mut result, group, &pieces, wrap_at, direction, window);
-                } else if let Some((lines, cut)) = &clamp {
-                    clamp_lines(&mut result, *lines, &pieces, wrap_at, (false, None), window);
+                let mut laid = laid.borrow_mut();
+                // A block of a group is cut by what the blocks before it took, which its own room does not tell.
+                let room = group.is_none().then_some((wrap_at, indent));
+                known_lines.borrow_mut().lay(&mut laid, room, || {
+                    let mut result = lay_out(&pieces, wrap_at, truncate, indent, direction, window);
+                    if let Some(group) = &group {
+                        clamp_in_group(&mut result, group, &pieces, wrap_at, direction, window);
+                    } else if let Some((lines, _)) = &clamp {
+                        clamp_lines(&mut result, *lines, &pieces, wrap_at, (false, None), window);
+                    }
+                    order_lines(&mut result, &pieces, wrap_at, direction);
+                    result
+                });
+                let result = &*laid;
+                if let Some((_, cut)) = clamp.as_ref().filter(|_| group.is_none()) {
                     cut.set(result.cut);
                 }
-                order_lines(&mut result, &pieces, wrap_at, direction);
                 let width = if fill_width || result.right_aligned {
                     limit.map_or(result.width, |w| result.width.max(w))
                 } else {
                     result.width
                 };
-                let measured: Size<Pixels> = size(width, line_height * result.lines as f32);
-                *laid.borrow_mut() = result;
-                measured
+                size(width, line_height * result.lines as f32)
             });
         (id, ())
     }
@@ -2830,6 +2940,7 @@ impl Element for Inline {
                     _ => (point(left, top), self.line_height),
                 },
             };
+            let right_to_left = fragment.shaped.runs.iter().all(|run| run.rtl);
             let shaped = if let Some(colors) = &piece.gradient {
                 // The gradient slides while the pointer is on the mention (`gradientUsernameAnimation`).
                 let sliding = piece.hover.is_some()
@@ -2855,17 +2966,17 @@ impl Element for Inline {
                         offset,
                     ),
                 );
-                Some(window.text_system().shape_line(
-                    SharedString::from(text.to_owned()),
-                    piece.size,
-                    &runs,
-                    None,
-                ))
+                Some(shape_runs(piece.size, text, runs, right_to_left, window))
             } else {
                 recolored.map(|text| {
                     let mut shown = piece.clone();
                     shown.color = text;
-                    shape(&shown, fragment.shaped.text.as_ref(), window)
+                    shape_directed(
+                        &shown,
+                        fragment.shaped.text.as_ref(),
+                        right_to_left,
+                        window,
+                    )
                 })
             };
             let wiggle_offset = if let Some((code, amp, glyph_idx)) = piece.wiggle
@@ -4779,5 +4890,55 @@ mod tests {
             },
         );
         assert_eq!(selection.selected_blocks_text(), ":blob: b");
+    }
+}
+
+#[cfg(test)]
+mod known_lines_tests {
+    use super::*;
+
+    /// The rooms a flex layout asks for, in any order: the block always holds the lines of the room asked last, as
+    /// when they are worked out every time, and a room among the last two is not worked out again.
+    #[test]
+    fn a_room_asked_again_is_not_laid_out_again() {
+        let lines_in = |room: Room| Laid {
+            lines: room.0.map_or(1, |width| (900. / f32::from(width)) as usize),
+            width: room.0.unwrap_or(px(900.)) + room.1,
+            ..Laid::default()
+        };
+        let widths = [None, Some(px(100.)), Some(px(300.)), Some(px(450.))];
+        let mut seed = 0x9e37_79b9_u32;
+        let mut known = KnownLines::default();
+        let mut laid = Laid::default();
+        let (mut asked, mut worked_out) = (Vec::new(), 0);
+        for _ in 0..4000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let room = (widths[seed as usize % 4], px((seed >> 8 & 1) as f32 * 40.));
+            let expect_known = asked.iter().rev().take(2).any(|last| *last == room);
+            let before = worked_out;
+            known.lay(&mut laid, Some(room), || {
+                worked_out += 1;
+                lines_in(room)
+            });
+            assert_eq!(worked_out == before, expect_known, "{room:?} after {asked:?}");
+            let plain = lines_in(room);
+            assert_eq!((laid.lines, laid.width), (plain.lines, plain.width));
+            asked.retain(|last| *last != room);
+            asked.push(room);
+        }
+        // Lines that depend on more than the room are worked out each time, and not taken for known ones after.
+        let room = (Some(px(100.)), px(0.));
+        for _ in 0..2 {
+            let before = worked_out;
+            known.lay(&mut laid, None, || {
+                worked_out += 1;
+                Laid::default()
+            });
+            assert_eq!(worked_out, before + 1);
+        }
+        known.lay(&mut laid, Some(room), || lines_in(room));
+        assert_eq!(laid.lines, 9);
     }
 }

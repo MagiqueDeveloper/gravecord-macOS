@@ -3,7 +3,7 @@
 # Read by tools/gen-plugins-md.py; a plugin moves to the PORTED table of the generator once it is built.
 AdvancedPermissions	native	-	Channel permission settings (app/src/ui/channel_settings.rs) and server role permissions (app/src/ui/server_role_editor.rs) always display full advanced permissions without a simplified permissions card.
 AlwaysExpandRoles	native	-	Profile popouts and modals (profile_other.rs, full_profile.rs) already display all member role chips without a collapse toggle or chevron.
-BlockKrisp	n/a	-	Stops the Krisp noise module from loading (privacy); gravecord has no Krisp module at all, the "Krisp" choice in voice settings is local DeepFilterNet, so there is nothing to block.
+BlockKrisp	n/a	-	Stops the Krisp noise module from loading (privacy); gravecord has no Krisp module at all, the "Krisp" choice in voice settings is local DPDFNet, so there is nothing to block.
 ConsoleJanitor	n/a	-	Silences Discord's console loggers and the Spotify logger that leaks a token into the devtools console; gravecord has no devtools console or JS loggers.
 ConsoleShortcuts	n/a	-	Adds short aliases on window for the devtools console (webpack finders and stores); a dev tool for the mod, gravecord has no JS window or console.
 DevCompanion	n/a	-	Dev tool for the mod itself: a websocket (port 8485) to the Vencord Companion VS Code extension to extract, diff and test webpack modules and patches. gravecord has no webpack or patch system.

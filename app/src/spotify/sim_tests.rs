@@ -76,6 +76,13 @@ struct Player {
     reports: Vec<(i64, i64)>,
     dropped_seeks: u32,
     plays: u32,
+    /// Every track that started.
+    started: Vec<String>,
+    /// The tracks of the host's playlist, and what reading them answers.
+    playlist: Vec<&'static str>,
+    playlist_status: u16,
+    /// Whether a play inside the playlist names the asked track for a moment before the playlist's first one starts.
+    names_it_first: bool,
 }
 
 fn running_at(segments: &[(i64, i64)], at: i64) -> Option<i64> {
@@ -153,7 +160,30 @@ impl Sim {
                     .as_str()
                     .or_else(|| body["uris"][0].as_str())
                     .unwrap_or_default();
-                player.track = uri.rsplit(':').next().map(str::to_owned);
+                let mut track = uri.rsplit(':').next().unwrap_or_default().to_owned();
+                // A track the playlist does not have: Spotify starts the playlist at its first one.
+                if !player.playlist.is_empty()
+                    && body["context_uri"].is_string()
+                    && !player.playlist.contains(&track.as_str())
+                {
+                    let first = player.playlist[0].to_owned();
+                    if player.names_it_first {
+                        let sim = self.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(700)).await;
+                            {
+                                let mut player = sim.player.lock().unwrap();
+                                player.started.push(first.clone());
+                                player.track = Some(first);
+                            }
+                            sim.publish_after(0);
+                        });
+                    } else {
+                        track = first;
+                    }
+                }
+                player.started.push(track.clone());
+                player.track = Some(track);
                 let requested = body["position_ms"].as_i64().unwrap_or(0);
                 player.plays += 1;
                 let ignored = (cold && self.device.cold_ignores_position)
@@ -192,6 +222,12 @@ impl Sim {
                 self.publish_after(self.device.seek_latency_ms + self.device.dealer_delay_ms);
                 (204, String::new())
             }
+            ("GET", "/playlists/doom/tracks") if player.playlist_status == 200 => {
+                let items: Vec<Value> =
+                    player.playlist.iter().map(|id| json!({"track": {"id": id}})).collect();
+                (200, json!({"total": items.len(), "items": items}).to_string())
+            }
+            ("GET", "/playlists/doom/tracks") => (player.playlist_status, "{}".to_owned()),
             ("GET", "/me/player/devices") => (
                 200,
                 json!({"devices": [{"id": "pc", "name": "PC", "type": "Computer",
@@ -333,6 +369,8 @@ struct Run {
     api: Arc<Spotify>,
     commands: mpsc::UnboundedSender<(u64, Operation)>,
     updates: mpsc::UnboundedReceiver<Update>,
+    /// The worker said that a track was played outside the host's playlist.
+    alone: bool,
     _worker: OwnedTask,
 }
 
@@ -383,6 +421,7 @@ async fn start(device: Device) -> Run {
         api,
         commands,
         updates,
+        alone: false,
         _worker: worker,
     }
 }
@@ -396,6 +435,9 @@ impl Run {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(remaining, self.updates.recv()).await {
                 Ok(Some(Update::SpotifyReply { request: done, .. })) if done == request => break,
+                Ok(Some(Update::Dispatch { name, .. })) if name == "SPOTIFY_SYNC_ALONE" => {
+                    self.alone = true;
+                }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => panic!("the worker never answered request {request}"),
             }
@@ -611,6 +653,58 @@ async fn the_next_track_of_a_shared_album_starts_by_itself() {
     let player = run.sim.player.lock().unwrap();
     assert_eq!(player.plays, plays, "the track was started a second time");
     assert_eq!(player.segments.last().unwrap().1, 0, "the track was sought in");
+}
+
+/// The host queues a track from elsewhere and skips to it from the last track of a playlist. The listener hears that
+/// track and not the playlist's first one, or only a moment of it when nothing is known about the playlist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_track_the_host_queued_does_not_start_the_playlist_again() {
+    for (status, names_it_first) in [(200, false), (404, false), (500, false), (500, true)] {
+        let mut run = start(FAST_DESKTOP).await;
+        {
+            let mut player = run.sim.player.lock().unwrap();
+            player.playlist = vec!["first", "last"];
+            player.playlist_status = status;
+            player.names_it_first = names_it_first;
+        }
+        let mut store = listener_store(true);
+        let activity = |track: &str, start: i64| {
+            let mut activity = host_activity(start);
+            activity["sync_id"] = json!(track);
+            activity["metadata"]["context_uri"] = json!("spotify:playlist:doom");
+            activity
+        };
+        let joined = wall_ms();
+        let old_start = joined - HOST_AT_MS;
+        let plan = store
+            .start_sync(2, &activity("last", old_start), run.api.server_now_ms())
+            .unwrap();
+        run.commands.send((1, Operation::SyncPlay(plan))).unwrap();
+        run.settle(1, joined, old_start).await;
+
+        let skipped = wall_ms();
+        let step = store.presence_step(
+            &json!({"user": {"id": "2"}, "activities": [activity("queued", skipped)]}),
+            run.api.server_now_ms(),
+        );
+        let SyncStep::Replay(plan) = step else {
+            panic!("a new track is a new command, got {step:?}");
+        };
+        assert_eq!(plan.context_uri.as_deref(), Some("spotify:playlist:doom"));
+        run.commands.send((2, Operation::SyncPlay(plan))).unwrap();
+        let (reached, drift) = run.settle(2, skipped, skipped).await;
+        let started = run.sim.player.lock().unwrap().started.clone();
+        eprintln!("status {status}, late {names_it_first}: {started:?}, on the host's position after {reached:?} ms, drift {drift} ms");
+        let expected: &[&str] = match (status, names_it_first) {
+            (500, false) => &["last", "first", "queued"],
+            (500, true) => &["last", "queued", "first", "queued"],
+            _ => &["last", "queued"],
+        };
+        assert_eq!(started, expected);
+        assert!(drift.abs() <= TOLERANCE_MS, "listener {drift} ms from the host");
+        assert!(reached.is_some_and(|ms| ms < 2_500), "took {reached:?}");
+        assert!(run.alone);
+    }
 }
 
 /// Re-sync on a player that accepts seeks and ignores them: the track is started again at the host's position.

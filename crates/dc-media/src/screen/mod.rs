@@ -12,6 +12,7 @@ mod app_audio;
 pub mod audio;
 #[cfg(target_os = "linux")]
 mod audio_linux;
+mod heard;
 mod settings;
 #[cfg(windows)]
 mod soundshare;

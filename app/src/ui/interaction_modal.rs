@@ -241,7 +241,6 @@ fn field_editor(
     }
     // Enter submits the form, not the field: what was typed stays in the field and is read from it by the submit.
     editor.set_keeps_text(true);
-    editor.set_reports_all_edits(true);
     if let Some(placeholder) = &input.placeholder {
         editor.set_placeholder(placeholder.clone());
     }

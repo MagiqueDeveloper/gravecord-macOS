@@ -62,7 +62,7 @@ pub(super) struct Pending {
 /// `DELETE /channels/{thread}` (`deleteChannel`, module 435183) for a thread.
 pub(super) fn delete_thread_request(thread: Id) -> Request {
     Request::Rest {
-        key: None,
+        key: Some(super::saved::TELL_REFUSAL.to_owned()),
         method: reqwest::Method::DELETE,
         route: format!("/channels/{thread}"),
         body: None,

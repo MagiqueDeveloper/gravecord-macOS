@@ -434,7 +434,7 @@ impl Root {
                                                         .w_full()
                                                         .h(px(h))
                                                         .rounded_t(px(8.))
-                                                        .bg(color("--background-base-lower"))
+                                                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                                         .border_t_2()
                                                         .border_color(accent)
                                                         .flex()
@@ -488,7 +488,7 @@ impl Root {
                                     .px(px(12.))
                                     .py(px(10.))
                                     .rounded(px(8.))
-                                    .bg(color("--background-base-lower"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -750,7 +750,7 @@ impl Root {
                             .id("leaderboard-share-toggle")
                             .p(px(12.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -862,7 +862,7 @@ impl Root {
                                     .px(px(12.))
                                     .py(px(8.))
                                     .rounded(px(8.))
-                                    .bg(color("--background-base-lower"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                     .flex()
                                     .justify_between()
                                     .text_size(px(13.))
@@ -895,7 +895,7 @@ impl Root {
                                     .px(px(12.))
                                     .py(px(8.))
                                     .rounded(px(8.))
-                                    .bg(color("--background-base-lower"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                     .flex()
                                     .justify_between()
                                     .text_size(px(13.))
@@ -1028,7 +1028,7 @@ impl Root {
                                 .child(view_cta)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.game_leaderboard_overlay = None;
-                                    this.open_guild_space(target_guild, cx);
+                                    this.open_server_hub(target_guild, cx);
                                 })),
                         )
                     })

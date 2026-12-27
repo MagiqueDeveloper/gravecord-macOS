@@ -89,3 +89,52 @@ mod tests {
         assert!(!quiet(&dispatch("READY")));
     }
 }
+
+#[cfg(all(test, feature = "capture"))]
+mod applied {
+    use super::*;
+    use gpui::{AppContext, TestAppContext};
+    use serde_json::{Value, json};
+
+    fn ready(server: &str) -> Value {
+        json!({
+            "session_id": "one",
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{"id": "7", "properties": {"name": server, "owner_id": "2"}, "channels": []}],
+        })
+    }
+
+    /// What was read of a READY before it came is what the stores hold after it, and nothing of it is left waiting.
+    #[test]
+    fn a_ready_takes_what_was_read_ahead_of_it() {
+        // The root view is deep in a debug build.
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                root.update(&mut app, |root, cx| {
+                    let ahead = dc_state::ready::Ready::read(&ready("read ahead"));
+                    root.update(Update::ReadyAhead(Box::new(ahead)), cx);
+                    assert!(root.stores.guilds.is_empty());
+                    root.update(
+                        Update::Dispatch {
+                            name: "READY".to_owned(),
+                            data: ready("read again"),
+                        },
+                        cx,
+                    );
+                    assert_eq!(root.stores.guilds[0].name, "read ahead");
+                    assert!(root.stores.take_spent().is_none());
+                });
+                app.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

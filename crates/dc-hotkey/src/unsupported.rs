@@ -39,7 +39,7 @@ impl Hook {
         let _ = enabled;
     }
 
-    pub fn trigger_description(&self) -> Option<String> {
+    pub fn portal_state(&self) -> Option<crate::portal::PortalState> {
         None
     }
 

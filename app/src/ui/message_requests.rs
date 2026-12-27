@@ -220,6 +220,7 @@ impl Root {
         self.quests.open = false;
         self.nitro_open = false;
         self.guild_guide_open = false;
+        self.guild_space_open = false;
         self.channel_browser_open = false;
         self.guild = None;
         self.channel = None;
@@ -1130,7 +1131,7 @@ impl Root {
                             .when(index + 1 < count.min(3), |this| this.mr(px(-3.)))
                             .rounded(px(5.))
                             .overflow_hidden()
-                            .bg(color("--background-base-lowest"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                             .children(image.map(|image| img(image).size(px(16.)).rounded(px(5.))))
                     })),
             )
@@ -1213,23 +1214,17 @@ impl Root {
             .flex()
             .items_center()
             .when_some(user.clone(), |this, user| {
-                // `avatar_z_gUBg`: 20px with the status cut into its corner, 8px before the title; the hidden
-                // "Direct Message" prefix before it takes 1px.
+                // `avatar_z_gUBg` (module 849205): 20px with the status, or the phone of `isMobileOnline`, cut into
+                // its corner, 8px before the title; the hidden "Direct Message" prefix before it takes 1px.
                 let presence = self.stores.status(user.id).to_owned();
-                let (key, url) = avatar_source(&user);
-                let picture = self.images.get(&key).cloned();
-                if picture.is_none() {
-                    self.want_image(key, url, cx);
-                }
                 let user_id = user.id;
-                let avatar = div()
-                    .relative()
-                    .size(px(20.))
-                    .children(picture.map(|picture| img(picture).size(px(20.)).rounded_full()))
-                    .child(super::status_dot_small(
-                        &presence,
-                        "--background-base-lower",
-                    ));
+                let avatar = self.status_avatar(
+                    &user,
+                    &presence,
+                    super::member_avatars::Size::Small20,
+                    "dm-header",
+                    cx,
+                );
                 let trigger = if system_dm {
                     avatar.id("mr-header-avatar-static").ml(px(1.)).flex_none()
                 } else {
@@ -1374,7 +1369,7 @@ impl Root {
             } else {
                 "--border-subtle"
             }))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .when(floating, |this| {
                 // `floating_FrbQJp`: `box-shadow: 0 8px 40px var(--opacity-black-52)`.
                 this.shadow(vec![gpui::BoxShadow {

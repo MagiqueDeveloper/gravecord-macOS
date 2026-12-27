@@ -11,7 +11,7 @@ use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
 use dc_state::Id;
 use gpui::{
-    AnyElement, BoxShadow, Context, Entity, FontWeight, Hsla, IntoElement, MouseButton,
+    AnyElement, BoxShadow, Context, Entity, Focusable, FontWeight, Hsla, IntoElement, MouseButton,
     MouseDownEvent, Pixels, Point, ScrollHandle, Subscription, anchored, deferred, div, hsla, img,
     linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
 };
@@ -32,9 +32,30 @@ fn popout_message_max_height(viewport_height: f32) -> f32 {
 /// The popout's message field, its vertical scroll handle, caret-follow memory, and subscription.
 pub(crate) struct PopoutMessage {
     pub editor: Entity<Editor>,
+    /// The name its placeholder shows.
+    pub(super) name: String,
     scroll: ScrollHandle,
     caret_seen: Rc<Cell<Option<(usize, usize)>>>,
     _events: Subscription,
+}
+
+/// The message field's fill (module 784886): `.container_q6l9qz` (701335) on a themed profile, else the inline text
+/// area's own (`.inlineContainer_2x8-Qn`, 962953), also under a colour theme.
+fn message_fill(themed: bool, light: bool) -> &'static str {
+    match (themed, light) {
+        (true, true) => "--opacity-black-8",
+        (true, false) => "--opacity-white-12",
+        (false, _) => "--input-background-default",
+    }
+}
+
+/// The message field's 1px border, inside which it is 44px tall; a themed profile's has none.
+fn message_border(themed: bool, focused: bool) -> Option<&'static str> {
+    (!themed).then_some(if focused {
+        "--border-subtle"
+    } else {
+        "--input-border-default"
+    })
 }
 
 fn ordered_role_ids(guild: &dc_state::Guild, ids: &[Id]) -> Vec<Id> {
@@ -69,8 +90,9 @@ impl Root {
         guild: Id,
         user: Id,
         strong: Hsla,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.profile_role_chip_list(guild, user, strong, None, None)
+        self.profile_role_chip_list(guild, user, strong, None, Some(cx))
     }
 
     pub(super) fn profile_role_chips_with_palette(
@@ -105,7 +127,7 @@ impl Root {
             return None;
         };
         let none = roles.is_empty();
-        // 403369 passes allowEditing for the profile popout, including a member with no roles.
+        // 403369 (popout) and 503026 (full profile) pass allowEditing, including for a member with no roles.
         let can_add =
             cx.is_some() && self.my_permission(guild.id, None, dc_state::permissions::MANAGE_ROLES);
         // Not in the pinned client: PermissionsViewer's button after the list (`plugin_hooks/permissions_viewer.rs`).
@@ -306,16 +328,12 @@ impl Root {
                                             "--interactive-icon-default"
                                         },
                                     ))
-                                    .on_mouse_up(
-                                        gpui::MouseButton::Left,
-                                        move |_, _, app: &mut gpui::App| {
-                                            app.stop_propagation();
-                                            let _ = weak_remove.update(app, |this, cx| {
-                                                this.remove_member_role(guild_id, user, id, cx);
-                                            });
-                                        },
-                                    )
-                                    .on_click(|_, _, cx| cx.stop_propagation()),
+                                    .on_click(move |_, _, app| {
+                                        app.stop_propagation();
+                                        let _ = weak_remove.update(app, |this, cx| {
+                                            this.remove_member_role(guild_id, user, id, cx);
+                                        });
+                                    }),
                             )
                         })
                 }))
@@ -327,14 +345,43 @@ impl Root {
         )
     }
 
-    /// The "Message @name" field for `user`'s popout.
-    pub(super) fn popout_message(&mut self, user: Id, cx: &mut Context<Self>) -> PopoutMessage {
-        let name = self
-            .stores
+    /// The name in "Message @name" (module 784886): `getName(guildId, channelId, user)`, the server nickname first.
+    fn popout_message_name(&self, user: Id) -> String {
+        self.stores
             .users
             .get(&user)
-            .map(|known| known.display_name().to_owned())
-            .unwrap_or_default();
+            .map(|known| self.guild_display_name(known))
+            .unwrap_or_default()
+    }
+
+    /// The open popout's field follows the person's name: their nickname can arrive after the popout opened.
+    pub(super) fn refresh_popout_name(&mut self, cx: &mut Context<Self>) {
+        let Some(user) = self
+            .profile
+            .as_ref()
+            .filter(|popout| popout.message.is_some())
+            .map(|popout| popout.user)
+        else {
+            return;
+        };
+        let name = self.popout_message_name(user);
+        if let Some(message) = self
+            .profile
+            .as_mut()
+            .and_then(|popout| popout.message.as_mut())
+            && message.name != name
+        {
+            message.editor.update(cx, |editor, cx| {
+                editor.set_placeholder(dc_intl::format("0ZQw/X", &[("name", name.clone().into())]));
+                cx.notify();
+            });
+            message.name = name;
+        }
+    }
+
+    /// The "Message @name" field for `user`'s popout.
+    pub(super) fn popout_message(&mut self, user: Id, cx: &mut Context<Self>) -> PopoutMessage {
+        let name = self.popout_message_name(user);
         let palette = self.profile_palette(user, self.guild, false);
         let max_len = self.account_premium().max_message_length();
         let editor = cx.new(|cx| {
@@ -371,6 +418,7 @@ impl Root {
         });
         PopoutMessage {
             editor,
+            name,
             scroll: ScrollHandle::new(),
             caret_seen: Rc::new(Cell::new(None)),
             _events: events,
@@ -556,6 +604,7 @@ impl Root {
                 .right(px(10.))
                 .flex()
                 .gap(px(8.))
+                .children(self.profile_mod_view_button(id, cx))
                 .child(self.profile_friend_button_at(id, "popout-friend", cx))
                 .child(self.profile_more_button_at(id, "popout-more", cx))
                 .into_any_element()
@@ -834,6 +883,9 @@ impl Root {
                 .filter(|_| message_shown)
                 .map(|message| {
                     let focus_editor = message.editor.clone();
+                    let focused = message.editor.read(cx).focus_handle(cx).is_focused(window);
+                    let border = message_border(palette.themed, focused);
+                    let edge = if border.is_some() { 2. } else { 0. };
                     let scroll = message.scroll.clone();
                     div()
                         .px(px(16.))
@@ -843,10 +895,13 @@ impl Root {
                             // 50vh with `overflow-x: hidden; overflow-y: scroll`, sticky top-right 44px emoji slot.
                             div()
                                 .relative()
-                                .min_h(px(POPOUT_MESSAGE_MIN_HEIGHT))
-                                .max_h(px(message_max_h))
+                                .min_h(px(POPOUT_MESSAGE_MIN_HEIGHT + edge))
+                                .max_h(px(message_max_h + edge))
                                 .rounded(px(crate::ui::theme_radius(8.)))
-                                .bg(palette.token("--background-mod-subtle"))
+                                .bg(palette.token(message_fill(palette.themed, light)))
+                                .when_some(border, |this, border| {
+                                    this.border_1().border_color(palette.token(border))
+                                })
                                 .overflow_hidden()
                                 .flex()
                                 .items_start()
@@ -1103,6 +1158,40 @@ impl Root {
         )
     }
 
+    /// Module 348434 `Z`: "Open in Mod View" first on the banner of a member of the server shown, for an account that
+    /// may moderate it (985925 `q`), not on its own popout. It closes the popout.
+    fn profile_mod_view_button(&self, user: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let own = self.stores.me().is_some_and(|me| me.id == user);
+        let guild = self
+            .guild
+            .filter(|guild| !own && self.can_open_mod_view(*guild))?;
+        let palette = self.profile_palette(user, self.guild, false);
+        let light = palette
+            .theme
+            .as_ref()
+            .is_some_and(super::profile_theme::ProfileTheme::light);
+        Some(
+            self.with_tip(
+                "popout-mod-view",
+                super::tooltip::Tip::text(dc_intl::t!("kj3tz2"), super::tooltip::Side::Top),
+                div()
+                    .id("popout-mod-view-button")
+                    .cursor_pointer()
+                    .child(super::dm_profile::round_button_themed(
+                        "moderation",
+                        palette.themed,
+                        light,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.clear_profile_popout();
+                        this.open_mod_view(guild, user, cx);
+                    })),
+                cx,
+            )
+            .into_any_element(),
+        )
+    }
+
     /// The banner friend button under any probe key, its menu opening to the left of it.
     pub(super) fn profile_friend_button_at(
         &self,
@@ -1190,6 +1279,17 @@ impl Root {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_message_field_is_filled_as_the_profile_is_themed() {
+        // `design/dom/popouts/pt-decorated-member` and `mobile-profile` (themed), `pt-member-multi` (not themed).
+        assert_eq!(message_fill(true, false), "--opacity-white-12");
+        assert_eq!(message_fill(true, true), "--opacity-black-8");
+        assert_eq!(message_fill(false, false), "--input-background-default");
+        assert_eq!(message_border(true, true), None);
+        assert_eq!(message_border(false, true), Some("--border-subtle"));
+        assert_eq!(message_border(false, false), Some("--input-border-default"));
+    }
 
     #[test]
     fn profile_roles_follow_hierarchy_and_put_linked_roles_last() {

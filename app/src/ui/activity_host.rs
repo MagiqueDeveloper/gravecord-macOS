@@ -1116,7 +1116,16 @@ impl Root {
         } else {
             self.activity_stage()
         }
-        .map(|bounds| Placement::whole(Area::logical(bounds, scale)));
+        .map(|bounds| {
+            let whole = Placement::whole(Area::logical(bounds, scale));
+            match self.server_hub_clip().filter(|_| !pip) {
+                Some(clip) => Placement {
+                    shown: super::web_frames::placement_of(clip, clip, scale).shown,
+                    ..whole
+                },
+                None => whole,
+            }
+        });
         if self.activities.host.is_none() {
             let (Some(bounds), Some(ctx)) = (stage, self.activity_context()) else {
                 return;
@@ -1225,10 +1234,12 @@ impl Root {
                     HostEvent::Loaded => "#loaded",
                     HostEvent::Message { .. } => "#message",
                     HostEvent::Failed(_) => "#failed",
+                    HostEvent::Escape => "#escape",
                 }
                 .to_owned(),
             );
             match event {
+                HostEvent::Escape => {}
                 HostEvent::Failed(why) => {
                     tracing::warn!("activity page failed: {why}");
                     failure = Some(why);
@@ -2098,7 +2109,7 @@ impl Root {
                                         .px(px(10.))
                                         .h(px(26.))
                                         .rounded(px(6.))
-                                        .bg(color("--background-base-lowest"))
+                                        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                         .border_1()
                                         .border_color(color("--border-subtle"))
                                         .child(icon("home_quests", 14., "--icon-subtle"))
@@ -2190,6 +2201,30 @@ impl Root {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The running activity's page over the whole of its parent, or the spinner until it has a URL. Whoever draws it
+    /// sets `stage_seen`.
+    pub(super) fn activity_stage_view(&self) -> AnyElement {
+        let has_page = self
+            .activities
+            .running
+            .as_ref()
+            .is_some_and(|running| running.url.is_some());
+        let stage = div().relative().size_full();
+        if has_page {
+            stage
+                .child(self.anchor_probe("activity-stage"))
+                .child(self.web_frames.probe_stage(STAGE_ANCHOR.to_owned()))
+                .into_any_element()
+        } else {
+            stage
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(super::voice_view::spinner())
+                .into_any_element()
+        }
     }
 
     /// Renders the inline Activity stage panel when an activity is running in the currently viewed text/DM channel.

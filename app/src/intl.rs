@@ -10,8 +10,7 @@
 //! settings proto, so the next start shows the language before READY.
 
 use gpui::App;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
 
 const STORAGE_KEY: &str = "intl.locale";
 
@@ -162,6 +161,36 @@ fn set_load_error(error: Option<String>) {
     }
 }
 
+type Load = std::thread::JoinHandle<Result<(), String>>;
+
+/// The load `preload` started, until `apply` asks for its locale.
+static PRELOAD: Mutex<Option<(&'static str, Load)>> = Mutex::new(None);
+
+/// Starts reading the catalog the window opens in, so that its first frame shows it and not en-US. Only from the disk
+/// cache: what is not there yet is left to `apply`.
+pub fn preload() {
+    let code = startup_locale();
+    if dc_intl::is_loaded(code) {
+        return;
+    }
+    let load = std::thread::Builder::new()
+        .name("intl-read".to_owned())
+        .spawn(move || {
+            let result = load_from(code, cache_path, |missing| {
+                if missing.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Err("not on disk yet".to_owned())
+                }
+            });
+            crate::start_trace::mark("locale_loaded");
+            result
+        });
+    if let (Ok(load), Ok(mut preload)) = (load, PRELOAD.lock()) {
+        *preload = Some((code, load));
+    }
+}
+
 fn loading() -> &'static Mutex<Vec<&'static str>> {
     static LOADING: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
     LOADING.get_or_init(Mutex::default)
@@ -188,23 +217,19 @@ pub fn apply(code: &'static str, cx: &mut App) {
         loading.push(code);
     }
     set_load_error(None);
-    let slot: Arc<Mutex<Option<Result<(), String>>>> = Arc::default();
-    let worker = slot.clone();
+    let started = PRELOAD.lock().ok().and_then(|mut preload| preload.take());
+    let (loaded, result) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let result = load(code);
-        if let Ok(mut slot) = worker.lock() {
-            *slot = Some(result);
-        }
+        let ready = started
+            .filter(|(started, _)| *started == code)
+            .and_then(|(_, load)| load.join().ok())
+            .is_some_and(|result| result.is_ok());
+        let _ = loaded.send(if ready { Ok(()) } else { load(code) });
     });
     cx.spawn(async move |cx| {
-        let result = loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(30))
-                .await;
-            if let Some(done) = slot.lock().ok().and_then(|mut slot| slot.take()) {
-                break done;
-            }
-        };
+        let result = result
+            .await
+            .unwrap_or_else(|_| Err("the loader stopped".to_owned()));
         match result {
             Ok(()) => tracing::info!(locale = code, "interface catalog ready"),
             // Module 638421's error page; the next change of locale tries again.
@@ -381,6 +406,7 @@ mod guard {
         "ui/friends.rs",
         "ui/quickswitcher.rs",
         "ui/destructive.rs",
+        "ui/mfa_step.rs",
         "ui/modal.rs",
         "ui/settings.rs",
         "ui/settings/account_dialogs.rs",

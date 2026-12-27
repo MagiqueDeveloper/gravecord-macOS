@@ -8,8 +8,11 @@
 //! visible part, hides while a layer of the app is drawn over it, and closes when the
 //! box is no longer drawn (the message scrolled out of the list or the channel changed), as the official list unmounts
 //! the frame. One player plays at a time; Play on another embed moves it there, and a Spotify card's preview closes it.
+//!
+//! A YouTube video has a card of the app's own (`youtube_card.rs`) whose player is opened here too: it takes the
+//! card's commands, so a preview pauses it.
 use super::Root;
-use dc_webhost::WebHost;
+use dc_webhost::{HostEvent, WebHost};
 use gpui::{Context, Window};
 
 /// The anchor the playing embed's box records its bounds under.
@@ -109,6 +112,38 @@ impl Root {
         self.web_frames.painted.borrow_mut().unlink(ANCHOR);
         self.web_frames.stills.forget(ANCHOR);
         self.provider_player = None;
+        self.youtube_cards.borrow_mut().close();
+    }
+
+    /// What the player's page said since the last call.
+    pub(super) fn provider_player_events(&self) -> Vec<HostEvent> {
+        self.provider_player
+            .as_ref()
+            .and_then(|player| player.web.as_ref())
+            .map(WebHost::poll)
+            .unwrap_or_default()
+    }
+
+    /// Hands the player's page `message`, for the frame of `origin` in it.
+    pub(super) fn provider_player_post(&self, message: &serde_json::Value, origin: &str) {
+        if let Some(web) = self.provider_player.as_ref().and_then(|player| player.web.as_ref()) {
+            web.post(message, origin);
+        }
+    }
+
+    /// Runs `script` in the page around the player.
+    pub(super) fn provider_player_run(&self, script: &str) {
+        if let Some(web) = self.provider_player.as_ref().and_then(|player| player.web.as_ref()) {
+            web.evaluate(script);
+        }
+    }
+
+    /// Asks the player for a picture of its page.
+    #[cfg(feature = "capture")]
+    pub(super) fn provider_player_picture(&self) {
+        if let Some(web) = self.provider_player.as_ref().and_then(|player| player.web.as_ref()) {
+            web.capture();
+        }
     }
 
     /// The player's view goes out of sight until the box is drawn again.
@@ -119,6 +154,7 @@ impl Root {
             web.set_visible(false);
             player.visible = false;
         }
+        self.youtube_pause();
     }
 
     pub(super) fn provider_playing(&self, key: &str) -> bool {
@@ -143,9 +179,7 @@ impl Root {
             // The box's paint hid the view already; it closes once the box stays gone.
             player.unseen += 1;
             if player.unseen > GRACE_FRAMES {
-                painted.borrow_mut().unlink(ANCHOR);
-                self.provider_player = None;
-                self.web_frames.stills.forget(ANCHOR);
+                self.provider_player_close();
                 cx.notify();
             }
             return;
@@ -163,13 +197,20 @@ impl Root {
             } else {
                 dc_webhost::YoutubeEmbedPolicy::default()
             };
-            match WebHost::player_with_youtube(
-                window,
-                dir,
-                placement,
-                &player.url,
-                policy,
-            ) {
+            let card = self.youtube_cards.borrow().corners();
+            let opened = match card {
+                Some(corners) => WebHost::youtube_player(
+                    window,
+                    dir,
+                    placement,
+                    &player.url,
+                    policy,
+                    corners,
+                    super::youtube_card::SILENT,
+                ),
+                None => WebHost::player_with_youtube(window, dir, placement, &player.url, policy),
+            };
+            match opened {
                 Ok(web) => {
                     web.set_visible(visible);
                     painted.borrow_mut().link(ANCHOR, web.placer(), placement);
@@ -179,7 +220,9 @@ impl Root {
                 }
                 Err(error) => {
                     tracing::warn!("provider player could not open: {error}");
-                    self.provider_player = None;
+                    self.youtube_unopened();
+                    self.provider_player_close();
+                    cx.notify();
                 }
             }
             return;
@@ -188,6 +231,8 @@ impl Root {
             if visible != player.visible {
                 web.set_visible(visible);
                 player.visible = visible;
+                #[cfg(feature = "capture")]
+                self.youtube_cards.borrow_mut().note_view(visible);
             }
             // While a layer is over it the box draws the player as it last looked.
             if self.web_frames.stills.keep(ANCHOR, web, visible) {

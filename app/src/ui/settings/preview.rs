@@ -8,12 +8,13 @@
 //! 64px past every side of it, opaque down to the wrapper's bottom and fading out 52px below (`mask-image`
 //! `#000 calc(100% - 64px)`, `transparent calc(100% - 12px)`), and lets the pointer through.
 
+use super::client_theme::solid;
 use super::{Root, color, panel_nudge};
 use crate::ui::{avatar_source, desaturated, format_timestamp, name_styles, saturation, scrollbar};
 use dc_intl::Arg;
 use dc_state::User;
 use gpui::{
-    AnyElement, FontWeight, IntoElement, ParentElement, Rgba, ScrollHandle, Styled, Window, div,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, Rgba, ScrollHandle, Styled, Window, div,
     img, prelude::*, px,
 };
 use std::borrow::Cow;
@@ -170,9 +171,14 @@ impl Root {
     }
 
     /// The stuck wrapper over the scroller, under its scrollbar: the cover, the title and the box.
-    pub(super) fn accessibility_preview(&self, window: &mut Window) -> AnyElement {
+    pub(super) fn accessibility_preview(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let layout = self.preview_layout(window);
-        let page = color("--background-base-low");
+        // The panel's own colour, not the translucent layer `color()` gives the token under a colour theme.
+        let page = solid("--background-base-low");
         let mut clear = page;
         clear.a = 0.;
         let width: f32 = window.viewport_size().width.into();
@@ -254,7 +260,7 @@ impl Root {
                                     .border_color(color("--border-normal"))
                                     .bg(page)
                                     .overflow_hidden()
-                                    .child(self.preview_scroll(layout, scroll.clone(), stamp))
+                                    .child(self.preview_scroll(layout, scroll.clone(), stamp, cx))
                                     .child(
                                         div()
                                             .absolute()
@@ -277,16 +283,16 @@ impl Root {
 
     fn preview_member(&self, index: u8, status: &'static str) -> gpui::Div {
         let image = self.images.get(&format!("avatar:default:{index}")).cloned();
-        let ring = "--background-base-low";
+        let surface = solid("--background-base-low");
         div()
             .relative()
             .size(px(32.))
             .flex_none()
             .children(image.map(|image| img(image).size(px(32.)).rounded_full()))
             .child(if status == "mobile" {
-                mobile_status_32(ring).into_any_element()
+                mobile_status_32(surface).into_any_element()
             } else {
-                crate::ui::status_dot_sized(status, ring, 10., 3.).into_any_element()
+                crate::ui::status_dot_on(status, surface, 10., 3.).into_any_element()
             })
     }
 
@@ -347,8 +353,17 @@ impl Root {
         layout: Layout,
         scroll: ScrollHandle,
         stamp: i64,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let user = self.stores.current_user.clone().unwrap_or_default();
+        // The message list's avatar of the author: their decoration goes over it (48px on the 40px avatar).
+        let decoration = (!crate::ui::theme_hides_decorations(true))
+            .then(|| self.equipped_decoration_in(&user, None))
+            .flatten()
+            .and_then(|worn| {
+                let side = crate::ui::cdn::side_for(48., self.ui_scale.get());
+                self.decoration_static_image(worn, side, cx)
+            });
         let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let size = self.chat_font_size();
         let line = (size * 1.375).round();
@@ -438,6 +453,13 @@ impl Root {
                     this.child(body(div()).child(after.clone()))
                 })
         };
+        // `primary_guild` of the author `createMessage` writes (module 963852 `Vi`): the server tag shows.
+        let tag = || {
+            user.tag
+                .as_ref()
+                .filter(|_| !crate::ui::plugin_hooks::declutter::hides_clan_tag())
+                .map(|tag| self.author_tag_chip(tag))
+        };
         let first_top = PADDING + 2.;
         let content = if compact {
             // Compact lines: the time, the name and the text on one line, no avatars.
@@ -450,6 +472,7 @@ impl Root {
                     .gap(px(4.))
                     .child(stamp_text(div()).child(time.clone()))
                     .child(self.preview_name(&user))
+                    .children(tag().map(|tag| tag.ml(px(0.))))
             };
             div()
                 .absolute()
@@ -482,22 +505,27 @@ impl Root {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
                     .child(self.preview_name(&user))
-                    .child(stamp_text(div()).child(time.clone()))
+                    .children(tag())
+                    .child(stamp_text(div()).ml(px(8.)).child(time.clone()))
             };
             let author_avatar = || {
                 div()
                     .absolute()
                     .left(px(PADDING))
                     .size(px(40.))
-                    .rounded_full()
-                    .overflow_hidden()
                     .children(
                         avatar
                             .clone()
                             .map(|image| img(image).size(px(40.)).rounded_full()),
                     )
+                    .children(decoration.clone().map(|image| {
+                        img(image)
+                            .absolute()
+                            .left(px(-4.))
+                            .top(px(-4.))
+                            .size(px(48.))
+                    }))
             };
             div()
                 .absolute()
@@ -586,7 +614,7 @@ impl Root {
 
 /// The phone of a member online on mobile at 32px (`svg-mask-status-online-mobile`, 573435 geometry for `SIZE_32`):
 /// a 10x15 phone in a 16x21 hole reaching 3px past the corner, its screen and button cut out.
-fn mobile_status_32(ring: &str) -> gpui::Div {
+fn mobile_status_32(surface: Rgba) -> gpui::Div {
     div()
         .absolute()
         .right(px(-3.))
@@ -594,7 +622,7 @@ fn mobile_status_32(ring: &str) -> gpui::Div {
         .w(px(16.))
         .h(px(21.))
         .rounded(px(4.2))
-        .bg(color(ring))
+        .bg(surface)
         .child(
             div()
                 .absolute()
@@ -610,7 +638,7 @@ fn mobile_status_32(ring: &str) -> gpui::Div {
                         .left(px(1.25))
                         .top(px(2.5))
                         .size(px(7.5))
-                        .bg(color(ring)),
+                        .bg(surface),
                 )
                 .child(
                     div()
@@ -619,7 +647,7 @@ fn mobile_status_32(ring: &str) -> gpui::Div {
                         .top(px(11.25))
                         .size(px(2.5))
                         .rounded_full()
-                        .bg(color(ring)),
+                        .bg(surface),
                 ),
         )
 }

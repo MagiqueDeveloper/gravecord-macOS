@@ -12,6 +12,7 @@
 //!
 //! Masks are `f32` in 0..1, one per pixel, 1 on the person.
 
+use crate::lanes::{self, Lanes, Work};
 use std::num::NonZeroUsize;
 
 /// The graph's `$segmentation_smoothing_ratio` default.
@@ -112,37 +113,93 @@ pub fn bilateral(mask: &mut Mask, sigma_space: f32, sigma_color: f32) {
     if sigma_space <= 0.0 || mask.width == 0 || mask.height == 0 {
         return;
     }
-    let radius = (2.0 * sigma_space).ceil() as isize;
-    let space: Vec<f32> = (-radius..=radius)
+    let radius = (2.0 * sigma_space).ceil() as usize;
+    let space: Vec<f32> = (0..=radius)
         .map(|d| (-((d * d) as f32) / (2.0 * sigma_space * sigma_space)).exp())
         .collect();
-    let color = 1.0 / (2.0 * sigma_color * sigma_color);
-    let (w, h) = (mask.width as isize, mask.height as isize);
-    let pass = |src: &[f32], horizontal: bool| -> Vec<f32> {
-        let mut out = vec![0.0; src.len()];
-        for y in 0..h {
-            for x in 0..w {
-                let center = src[(y * w + x) as usize];
-                let (mut sum, mut total) = (0.0, 0.0);
-                for (k, d) in (-radius..=radius).enumerate() {
-                    let (sx, sy) = if horizontal {
-                        ((x + d).clamp(0, w - 1), y)
-                    } else {
-                        (x, (y + d).clamp(0, h - 1))
-                    };
-                    let value = src[(sy * w + sx) as usize];
-                    let diff = value - center;
-                    let weight = space[k] * (-diff * diff * color).exp();
-                    sum += value * weight;
-                    total += weight;
+    let mut sides = (mask.width, mask.height);
+    let mut turned = vec![0.0; mask.values.len()];
+    // Along the rows, the result turned on its side, and the same once more.
+    for _ in 0..2 {
+        lanes::run(Bilateral {
+            from: &mask.values,
+            width: sides.0,
+            space: &space,
+            color: 1.0 / (2.0 * sigma_color * sigma_color),
+            to: &mut turned,
+        });
+        std::mem::swap(&mut mask.values, &mut turned);
+        sides = (sides.1, sides.0);
+    }
+}
+
+/// One pass along the rows of `from`. The rows of the result are the columns of `to`.
+struct Bilateral<'a> {
+    from: &'a [f32],
+    width: usize,
+    /// The weights by distance.
+    space: &'a [f32],
+    color: f32,
+    to: &'a mut [f32],
+}
+
+impl Work for Bilateral<'_> {
+    #[inline(always)]
+    fn work<L: Lanes>(self, lanes: L) {
+        let (width, radius) = (self.width, self.space.len() - 1);
+        let height = self.from.len() / width;
+        let color = lanes.set(self.color);
+        let mut line = vec![0.0; radius + width.next_multiple_of(8) + radius + 8];
+        // How alike two values are is the same seen from either: for each distance, by the place of the left one.
+        let stride = line.len();
+        let mut alike = vec![1.0; stride * (radius + 1)];
+        let mut out = vec![0.0; width.next_multiple_of(8)];
+        for (y, row) in self.from.chunks_exact(width).enumerate() {
+            line[..radius].fill(row[0]);
+            line[radius..][..width].copy_from_slice(row);
+            line[radius + width..].fill(row[width - 1]);
+            for (distance, alike) in alike.chunks_exact_mut(stride).enumerate().skip(1) {
+                for at in (0..radius + width).step_by(8) {
+                    let near = lanes.load_at(&line, at);
+                    let diff = lanes.sub(lanes.load_at(&line, at + distance), near);
+                    let square = lanes.mul(lanes.sub(lanes.set(0.0), diff), diff);
+                    lanes.store_at(exp(lanes, lanes.mul(square, color)), alike, at);
                 }
-                out[(y * w + x) as usize] = sum / total;
+            }
+            for x in (0..width).step_by(8) {
+                let (mut sum, mut total) = (lanes.set(0.0), lanes.set(0.0));
+                for tap in 0..=2 * radius {
+                    let distance = tap.abs_diff(radius);
+                    let left = x + tap.min(radius);
+                    let weight = lanes.load_at(&alike[distance * stride..][..stride], left);
+                    let weight = lanes.mul(lanes.set(self.space[distance]), weight);
+                    let value = lanes.load_at(&line, x + tap);
+                    sum = lanes.add(sum, lanes.mul(value, weight));
+                    total = lanes.add(total, weight);
+                }
+                lanes.store_at(lanes.div(sum, total), &mut out, x);
+            }
+            for (x, value) in out[..width].iter().enumerate() {
+                self.to[x * height + y] = *value;
             }
         }
-        out
-    };
-    let across = pass(&mask.values, true);
-    mask.values = pass(&across, false);
+    }
+}
+
+/// `exp` of eight numbers that are zero or less.
+#[inline(always)]
+fn exp<L: Lanes>(lanes: L, value: L::Eight) -> L::Eight {
+    // So close to zero that the nearest number to the result is 1: most of a mask is all but flat.
+    const FLAT: f32 = -1.0 / (1 << 26) as f32;
+    if lanes.all_above(value, lanes.set(FLAT)) {
+        return lanes.set(1.0);
+    }
+    let mut values = [0.0; 8];
+    lanes.store(value, &mut values);
+    for value in &mut values {
+        *value = if *value > FLAT { 1.0 } else { value.exp() };
+    }
+    lanes.load(&values)
 }
 
 /// `SegmentationSmoothingCalculator`'s shader: pulls an uncertain new value towards the previous one.
@@ -192,6 +249,91 @@ fn sample_row(
     }
 }
 
+/// [`axis`] for eight places at a time: the source indices, and the weight of the second. After the end it is index 0.
+struct Places {
+    near: [u32; 8],
+    far: [u32; 8],
+    weight: [f32; 8],
+}
+
+fn places(axis: &[(usize, usize, f32)]) -> Vec<Places> {
+    let eight = |axis: &[(usize, usize, f32)]| {
+        let mut places = Places {
+            near: [0; 8],
+            far: [0; 8],
+            weight: [0.0; 8],
+        };
+        for (i, (near, far, weight)) in axis.iter().enumerate() {
+            (places.near[i], places.far[i], places.weight[i]) = (*near as u32, *far as u32, *weight);
+        }
+        places
+    };
+    axis.chunks(8).map(eight).collect()
+}
+
+/// `row` stretched along the places `xs`.
+#[inline(always)]
+fn stretch<L: Lanes>(lanes: L, row: &[f32], xs: &[Places], out: &mut [f32]) {
+    for (at, xs) in xs.iter().enumerate() {
+        let (near, far) = (lanes.pick(row, &xs.near), lanes.pick(row, &xs.far));
+        let weight = lanes.load(&xs.weight);
+        let value = lanes.mix(near, far, lanes.sub(lanes.set(1.0), weight), weight);
+        lanes.store_at(value, out, at * 8);
+    }
+}
+
+/// Writes the opaque pixels between two rows of red, green and blue.
+#[inline(always)]
+fn put_between<L: Lanes>(lanes: L, [top, bottom]: [&[f32]; 2], weight: f32, line: &mut [u8]) {
+    let width = line.len() / 4;
+    let (near, far) = (lanes.set(1.0 - weight), lanes.set(weight));
+    let (eights, rest) = line.as_chunks_mut::<4>().0.as_chunks_mut::<8>();
+    let mut spare = [[0; 4]; 8];
+    let last = (!rest.is_empty()).then_some(&mut spare);
+    for (at, eight) in eights.iter_mut().chain(last).enumerate() {
+        let mut colours = [lanes.set(0.0); 3];
+        for (colour, value) in colours.iter_mut().enumerate() {
+            let place = colour * width + at * 8;
+            // In the last eight the numbers after the end of the row are of the next colour, and not used.
+            *value = lanes.mix(lanes.load_at(top, place), lanes.load_at(bottom, place), near, far);
+        }
+        lanes.put_colours(colours, eight);
+    }
+    rest.copy_from_slice(&spare[..rest.len()]);
+}
+
+/// The two rows a stretched one is mixed from, each stretched across once.
+struct Pair {
+    /// Which rows they are.
+    rows: [usize; 2],
+    lines: [Vec<f32>; 2],
+}
+
+impl Pair {
+    fn new(len: usize) -> Self {
+        Self {
+            rows: [usize::MAX; 2],
+            lines: [vec![0.0; len], vec![0.0; len]],
+        }
+    }
+
+    /// Has `stretch` make the lines of rows `top` and `bottom` that are not there yet.
+    #[inline(always)]
+    fn hold(&mut self, [top, bottom]: [usize; 2], mut stretch: impl FnMut(usize, &mut [f32])) -> [&[f32]; 2] {
+        if self.rows[0] != top && self.rows[1] == top {
+            self.rows.swap(0, 1);
+            self.lines.swap(0, 1);
+        }
+        for (at, row) in [top, bottom].into_iter().enumerate() {
+            if self.rows[at] != row {
+                stretch(row, &mut self.lines[at]);
+                self.rows[at] = row;
+            }
+        }
+        [&self.lines[0], &self.lines[1]]
+    }
+}
+
 /// The mask stretched to `width` x `height`, bilinear at pixel centres.
 pub fn upsample(mask: &Mask, width: usize, height: usize, out: &mut Vec<f32>) {
     out.clear();
@@ -208,7 +350,8 @@ pub fn upsample(mask: &Mask, width: usize, height: usize, out: &mut Vec<f32>) {
     });
 }
 
-type Band = std::sync::RwLock<Vec<[f32; 3]>>;
+/// Rows of red, then of green, then of blue.
+type Band = std::sync::RwLock<Vec<f32>>;
 
 /// Work buffers for [`blur`], kept between frames: the blur-size mask and the two picture buffers the passes
 /// alternate between, each split into one band of rows per thread.
@@ -249,68 +392,118 @@ fn taps(step: f32) -> [Tap; 6] {
     ]
 }
 
-/// A tap resolved for one position along the pass's axis: the two clamped texels and the weights.
-#[derive(Clone, Copy)]
-struct Resolved {
-    a: usize,
-    b: usize,
-    frac: f32,
-    weight: f32,
+/// A blur pass over the rows of one band.
+struct Pass<'a> {
+    rows: &'a Rows<'a>,
+    mask: &'a [f32],
+    first: usize,
+    step: f32,
+    horizontal: bool,
+    out: &'a mut [f32],
 }
 
-/// The taps of one pass for every position along an axis `len` long.
-fn pass_taps(len: usize, step: f32) -> Vec<[Resolved; 6]> {
-    let offsets = taps(step);
-    let last = len as isize - 1;
-    (0..len as isize)
-        .map(|i| {
-            offsets.map(|tap| Resolved {
-                a: (i + tap.base).clamp(0, last) as usize,
-                b: (i + tap.base + 1).clamp(0, last) as usize,
-                frac: tap.frac,
-                weight: tap.weight,
-            })
-        })
-        .collect()
-}
-
-/// `sample_frame` of the blur shader for one tap: the sample mixed towards the centre texel where it is the person.
-#[inline]
-fn mixed(center: [f32; 3], a: [f32; 3], b: [f32; 3], person: f32, frac: f32) -> [f32; 3] {
-    let mut out = [0.0; 3];
-    for c in 0..3 {
-        let sample = a[c] * (1.0 - frac) + b[c] * frac;
-        out[c] = sample + (center[c] - sample) * person;
-    }
-    out
-}
-
-/// A horizontal `BlurCalculator` pass of one row.
-fn blur_row_across(src: &[[f32; 3]], mask: &[f32], table: &[[Resolved; 6]], out: &mut [[f32; 3]]) {
-    for ((value, center), taps) in out.iter_mut().zip(src).zip(table) {
-        let mut sum = [
-            center[0] * WEIGHT_0,
-            center[1] * WEIGHT_0,
-            center[2] * WEIGHT_0,
-        ];
-        for tap in taps {
-            let person = mask[tap.a] * (1.0 - tap.frac) + mask[tap.b] * tap.frac;
-            let sample = mixed(*center, src[tap.a], src[tap.b], person, tap.frac);
-            for c in 0..3 {
-                sum[c] += sample[c] * tap.weight;
+impl Work for Pass<'_> {
+    #[inline(always)]
+    fn work<L: Lanes>(self, lanes: L) {
+        let taps = taps(self.step);
+        let width = self.rows.width;
+        // The farthest texel that a tap reads.
+        let reach = (OFFSETS[2] * self.step).ceil() as usize + 1;
+        // The three colours and the mask with their ends drawn out, for the taps that reach past them.
+        let mut wide = [const { Vec::new() }; 4];
+        if self.horizontal {
+            wide = [(); 4].map(|()| vec![0.0; width.next_multiple_of(8) + 2 * reach + 8]);
+        }
+        let last = self.mask.len() / width - 1;
+        for (row, out) in self.out.chunks_exact_mut(3 * width).enumerate() {
+            let y = self.first + row;
+            let center = self.rows.row(y);
+            if self.horizontal {
+                let sources = center.chunks_exact(width).chain([&self.mask[y * width..][..width]]);
+                for (wide, source) in wide.iter_mut().zip(sources) {
+                    wide[..reach].fill(source[0]);
+                    wide[reach..][..width].copy_from_slice(source);
+                    wide[reach + width..].fill(source[width - 1]);
+                }
+                let [r, g, b, mask] = &wide;
+                let from = |tap: Tap, texel: usize| {
+                    let at = reach.saturating_add_signed(tap.base) + texel;
+                    ([&r[at..], &g[at..], &b[at..]], &mask[at..])
+                };
+                blur_row(lanes, center, taps.map(|tap| [from(tap, 0), from(tap, 1)]), &taps, out);
+            } else {
+                let from = |tap: Tap, texel: usize| {
+                    let row = (y + texel).saturating_add_signed(tap.base).min(last);
+                    let colours = self.rows.row(row);
+                    let colours = [0, 1, 2].map(|colour| &colours[colour * width..][..width]);
+                    (colours, &self.mask[row * width..][..width])
+                };
+                blur_row(lanes, center, taps.map(|tap| [from(tap, 0), from(tap, 1)]), &taps, out);
             }
         }
-        *value = sum;
     }
 }
 
-fn write_band(band: &Band) -> std::sync::RwLockWriteGuard<'_, Vec<[f32; 3]>> {
+/// Red, green and blue of a row, and its mask.
+type Texels<'a> = ([&'a [f32]; 3], &'a [f32]);
+
+/// One row of a blur pass: `sources` are the two rows of texels each tap lies between.
+#[inline(always)]
+fn blur_row<L: Lanes>(lanes: L, center: &[f32], sources: [[Texels; 2]; 6], taps: &[Tap; 6], out: &mut [f32]) {
+    let width = center.len() / 3;
+    let (red, rest) = out.split_at_mut(width);
+    let (green, blue) = rest.split_at_mut(width);
+    let out = [red, green, blue];
+    let center = [0, 1, 2].map(|colour| &center[colour * width..][..width]);
+    let mut weights = [[lanes.set(0.0); 3]; 6];
+    for (weights, tap) in weights.iter_mut().zip(taps) {
+        *weights = [lanes.set(1.0 - tap.frac), lanes.set(tap.frac), lanes.set(tap.weight)];
+    }
+    for x in (0..width).step_by(8) {
+        let red = lanes.load_at(center[0], x);
+        let green = lanes.load_at(center[1], x);
+        let blue = lanes.load_at(center[2], x);
+        let weight = lanes.set(WEIGHT_0);
+        // Written out for each colour so that the sums stay in registers.
+        let mut r = lanes.mul(red, weight);
+        let mut g = lanes.mul(green, weight);
+        let mut b = lanes.mul(blue, weight);
+        for ([(low, low_mask), (high, high_mask)], weights) in sources.iter().zip(&weights) {
+            let (low_mask, high_mask) = (lanes.load_at(low_mask, x), lanes.load_at(high_mask, x));
+            let person = lanes.mix(low_mask, high_mask, weights[0], weights[1]);
+            r = lanes.add(r, sample(lanes, low[0], high[0], x, red, person, weights));
+            g = lanes.add(g, sample(lanes, low[1], high[1], x, green, person, weights));
+            b = lanes.add(b, sample(lanes, low[2], high[2], x, blue, person, weights));
+        }
+        lanes.store_at(r, out[0], x);
+        lanes.store_at(g, out[1], x);
+        lanes.store_at(b, out[2], x);
+    }
+}
+
+/// `sample_frame` of the blur shader for one tap, by its weight: the sample mixed towards the centre texel where it is
+/// the person.
+#[inline(always)]
+fn sample<L: Lanes>(
+    lanes: L,
+    low: &[f32],
+    high: &[f32],
+    x: usize,
+    center: L::Eight,
+    person: L::Eight,
+    [near, far, weight]: &[L::Eight; 3],
+) -> L::Eight {
+    let sample = lanes.mix(lanes.load_at(low, x), lanes.load_at(high, x), *near, *far);
+    lanes.mul(lanes.add(sample, lanes.mul(lanes.sub(center, sample), person)), *weight)
+}
+
+fn write_band(band: &Band) -> std::sync::RwLockWriteGuard<'_, Vec<f32>> {
     band.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The rows the passes read: one read guard per band of `per` rows.
 struct Rows<'a> {
-    guards: Vec<std::sync::RwLockReadGuard<'a, Vec<[f32; 3]>>>,
+    guards: Vec<std::sync::RwLockReadGuard<'a, Vec<f32>>>,
     per: usize,
     width: usize,
 }
@@ -327,36 +520,76 @@ impl<'a> Rows<'a> {
         }
     }
 
-    fn row(&self, y: usize) -> &[[f32; 3]] {
-        &self.guards[y / self.per][(y % self.per) * self.width..][..self.width]
+    /// Red, green and blue of row `y`, one after the other.
+    fn row(&self, y: usize) -> &[f32] {
+        &self.guards[y / self.per][(y % self.per) * 3 * self.width..][..3 * self.width]
     }
 }
 
-/// A vertical `BlurCalculator` pass of row `y`.
-fn blur_row_down(
-    rows: &Rows<'_>,
-    mask: &[f32],
-    y: usize,
-    taps: &[Resolved; 6],
-    out: &mut [[f32; 3]],
-) {
-    let width = rows.width;
-    let center = rows.row(y);
-    for (value, c) in out.iter_mut().zip(center) {
-        *value = [c[0] * WEIGHT_0, c[1] * WEIGHT_0, c[2] * WEIGHT_0];
-    }
-    for tap in taps {
-        let (above, below) = (rows.row(tap.a), rows.row(tap.b));
-        let (mask_a, mask_b) = (
-            &mask[tap.a * width..][..width],
-            &mask[tap.b * width..][..width],
-        );
-        for x in 0..width {
-            let person = mask_a[x] * (1.0 - tap.frac) + mask_b[x] * tap.frac;
-            let sample = mixed(center[x], above[x], below[x], person, tap.frac);
-            for c in 0..3 {
-                out[x][c] += sample[c] * tap.weight;
+/// Averages of [`BLUR_SCALE`] by [`BLUR_SCALE`] pixels of a frame, from row `first` of the result on.
+struct Halve<'a> {
+    rgba: &'a [u8],
+    width: usize,
+    height: usize,
+    first: usize,
+    out: &'a mut [f32],
+}
+
+impl Work for Halve<'_> {
+    #[inline(always)]
+    fn work<L: Lanes>(self, lanes: L) {
+        let width = self.width.div_ceil(BLUR_SCALE);
+        let four = lanes.set(4.0);
+        for (row, line) in self.out.chunks_exact_mut(3 * width).enumerate() {
+            let y = (self.first + row) * BLUR_SCALE;
+            let rows = y..(y + BLUR_SCALE).min(self.height);
+            let source = |y: usize| self.rgba[y * self.width * 4..][..self.width * 4].as_chunks::<4>().0;
+            let mut done = 0;
+            if rows.len() == 2 {
+                let rows = source(y).as_chunks::<16>().0.iter().zip(source(y + 1).as_chunks::<16>().0);
+                for (top, bottom) in rows {
+                    let (top, bottom) = (lanes.pairs(top), lanes.pairs(bottom));
+                    for colour in 0..3 {
+                        let sum = lanes.add(top[colour], bottom[colour]);
+                        lanes.store_at(lanes.div(sum, four), &mut line[colour * width..][..width], done);
+                    }
+                    done += 8;
+                }
             }
+            for x in done..width {
+                let columns = x * BLUR_SCALE..((x + 1) * BLUR_SCALE).min(self.width);
+                let count = (rows.len() * columns.len()) as f32;
+                for colour in 0..3 {
+                    let pixels = rows.clone().flat_map(|y| &source(y)[columns.clone()]);
+                    let sum: f32 = pixels.map(|pixel| f32::from(pixel[colour])).sum();
+                    line[colour * width + x] = sum / count;
+                }
+            }
+        }
+    }
+}
+
+/// Stretches the blurred room back to the size of the frame, from row `first` of it on.
+struct Enlarge<'a> {
+    rows: &'a Rows<'a>,
+    width: usize,
+    xs: &'a [Places],
+    ys: &'a [(usize, usize, f32)],
+    out: &'a mut [u8],
+}
+
+impl Work for Enlarge<'_> {
+    #[inline(always)]
+    fn work<L: Lanes>(self, lanes: L) {
+        let (small, width) = (self.rows.width, self.width);
+        let mut pair = Pair::new(3 * width);
+        for (line, (top, bottom, weight)) in self.out.chunks_exact_mut(width * 4).zip(self.ys) {
+            let rows = pair.hold([*top, *bottom], |row, line| {
+                for (from, to) in self.rows.row(row).chunks_exact(small).zip(line.chunks_exact_mut(width)) {
+                    stretch(lanes, from, self.xs, to);
+                }
+            });
+            put_between(lanes, rows, *weight, line);
         }
     }
 }
@@ -404,24 +637,21 @@ pub fn blur(
     if buffers.shape != (sw, sh, per) || buffers.front.len() != workers {
         let make = || -> Vec<Band> {
             (0..workers)
-                .map(|i| Band::new(vec![[0.0; 3]; per.min(sh - i * per) * sw]))
+                .map(|i| Band::new(vec![0.0; per.min(sh - i * per) * 3 * sw]))
                 .collect()
         };
         buffers.front = make();
         buffers.back = make();
         buffers.shape = (sw, sh, per);
     }
-    let passes: Vec<(bool, Vec<[Resolved; 6]>)> = (0..2 * iterations)
+    // Whether a pass is horizontal, and its step.
+    let passes: Vec<(bool, f32)> = (0..2 * iterations)
         .map(|pass| {
             let step = (iterations - pass / 2 + 1) as f32 / BLUR_SCALE as f32;
-            let horizontal = pass % 2 == 0;
-            (
-                horizontal,
-                pass_taps(if horizontal { sw } else { sh }, step),
-            )
+            (pass % 2 == 0, step)
         })
         .collect();
-    let up_x = axis(sw, width);
+    let up_x = places(&axis(sw, width));
     let up_y = axis(sh, height);
     let barrier = std::sync::Barrier::new(workers);
     let out_rows = per * BLUR_SCALE;
@@ -438,46 +668,29 @@ pub fn blur(
             let (passes, barrier, up_x, up_y) = (&passes, &barrier, &up_x, &up_y);
             scope.spawn(move || {
                 let first = index * per;
-                {
-                    // Average BLUR_SCALE x BLUR_SCALE blocks of the frame.
-                    let mut own = write_band(&front[index]);
-                    for (row, line) in own.chunks_exact_mut(sw).enumerate() {
-                        let y = first + row;
-                        let rows = y * BLUR_SCALE..((y + 1) * BLUR_SCALE).min(height);
-                        for (x, value) in line.iter_mut().enumerate() {
-                            let (mut sum, mut n) = ([0.0f32; 3], 0.0);
-                            for yy in rows.clone() {
-                                for xx in x * BLUR_SCALE..((x + 1) * BLUR_SCALE).min(width) {
-                                    let p = (yy * width + xx) * 4;
-                                    for c in 0..3 {
-                                        sum[c] += f32::from(rgba[p + c]);
-                                    }
-                                    n += 1.0;
-                                }
-                            }
-                            *value = [sum[0] / n, sum[1] / n, sum[2] / n];
-                        }
-                    }
-                }
+                lanes::run(Halve {
+                    rgba,
+                    width,
+                    height,
+                    first,
+                    out: &mut write_band(&front[index]),
+                });
                 barrier.wait();
-                for (pass, (horizontal, table)) in passes.iter().enumerate() {
+                for (pass, (horizontal, step)) in passes.iter().enumerate() {
                     let (src, dst) = if pass % 2 == 0 {
                         (front, back)
                     } else {
                         (back, front)
                     };
                     {
-                        let mut own = write_band(&dst[index]);
-                        let rows = Rows::read(src, per, sw);
-                        for (row, line) in own.chunks_exact_mut(sw).enumerate() {
-                            let y = first + row;
-                            if *horizontal {
-                                let mask_row = &small_mask[y * sw..][..sw];
-                                blur_row_across(rows.row(y), mask_row, table, line);
-                            } else {
-                                blur_row_down(&rows, small_mask, y, &table[y], line);
-                            }
-                        }
+                        lanes::run(Pass {
+                            rows: &Rows::read(src, per, sw),
+                            mask: small_mask,
+                            first,
+                            step: *step,
+                            horizontal: *horizontal,
+                            out: &mut write_band(&dst[index]),
+                        });
                     }
                     barrier.wait();
                 }
@@ -485,19 +698,13 @@ pub fn blur(
                 let Some(out) = out else {
                     return;
                 };
-                let rows = Rows::read(result, per, sw);
-                for (row, line) in out.chunks_exact_mut(width * 4).enumerate() {
-                    let (y0, y1, ty) = up_y[index * out_rows + row];
-                    let (top, bottom) = (rows.row(y0), rows.row(y1));
-                    for (pixel, &(x0, x1, tx)) in line.chunks_exact_mut(4).zip(up_x) {
-                        for c in 0..3 {
-                            let upper = top[x0][c] * (1.0 - tx) + top[x1][c] * tx;
-                            let lower = bottom[x0][c] * (1.0 - tx) + bottom[x1][c] * tx;
-                            pixel[c] =
-                                (upper * (1.0 - ty) + lower * ty).round().clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                }
+                lanes::run(Enlarge {
+                    rows: &Rows::read(result, per, sw),
+                    width,
+                    xs: up_x,
+                    ys: &up_y[index * out_rows..],
+                    out,
+                });
             });
         }
     });
@@ -526,24 +733,58 @@ pub fn cover(
             (x0, (x0 + 1).min(source_w - 1), fx - x0 as f32)
         })
         .collect();
-    bands(&mut out, width * 4, |first, band| {
-        for (row, line) in band.chunks_exact_mut(width * 4).enumerate() {
-            let y = first + row;
+    let xs = places(&xs);
+    let ys: Vec<(usize, usize, f32)> = (0..height)
+        .map(|y| {
             let fy =
                 (((y as f32 + 0.5 + offset_y) / scale) - 0.5).clamp(0.0, (source_h - 1) as f32);
-            let (y0, ty) = (fy.floor() as usize, fy.fract());
-            let y1 = (y0 + 1).min(source_h - 1);
-            for (pixel, &(x0, x1, tx)) in line.chunks_exact_mut(4).zip(&xs) {
-                for c in 0..3 {
-                    let at = |yy: usize, xx: usize| f32::from(source[(yy * source_w + xx) * 4 + c]);
-                    let top = at(y0, x0) * (1.0 - tx) + at(y0, x1) * tx;
-                    let bottom = at(y1, x0) * (1.0 - tx) + at(y1, x1) * tx;
-                    pixel[c] = (top * (1.0 - ty) + bottom * ty).round() as u8;
-                }
-            }
-        }
+            let y0 = fy.floor() as usize;
+            (y0, (y0 + 1).min(source_h - 1), fy.fract())
+        })
+        .collect();
+    bands(&mut out, width * 4, |first, band| {
+        lanes::run(Cover {
+            source: source.as_chunks().0,
+            source_w,
+            xs: &xs,
+            ys: &ys[first..],
+            width,
+            out: band,
+        });
     });
     out
+}
+
+struct Cover<'a> {
+    source: &'a [[u8; 4]],
+    source_w: usize,
+    xs: &'a [Places],
+    ys: &'a [(usize, usize, f32)],
+    width: usize,
+    out: &'a mut [u8],
+}
+
+impl Work for Cover<'_> {
+    #[inline(always)]
+    fn work<L: Lanes>(self, lanes: L) {
+        let width = self.width;
+        let mut pair = Pair::new(3 * width);
+        for (line, (top, bottom, weight)) in self.out.chunks_exact_mut(width * 4).zip(self.ys) {
+            let rows = pair.hold([*top, *bottom], |row, line| {
+                let source = &self.source[row * self.source_w..][..self.source_w];
+                for (at, xs) in self.xs.iter().enumerate() {
+                    let (near, far) = (lanes.pick_colours(source, &xs.near), lanes.pick_colours(source, &xs.far));
+                    let weight = lanes.load(&xs.weight);
+                    let rest = lanes.sub(lanes.set(1.0), weight);
+                    for colour in 0..3 {
+                        let value = lanes.mix(near[colour], far[colour], rest, weight);
+                        lanes.store_at(value, &mut line[colour * width..][..width], at * 8);
+                    }
+                }
+            });
+            put_between(lanes, rows, *weight, line);
+        }
+    }
 }
 
 /// `LightWrapCalculator`'s mix, in place: the camera where the mask says person, `background` elsewhere. `mask` may be
@@ -565,38 +806,91 @@ pub fn light_wrap(
     {
         return;
     }
-    let xs = axis(mask.width, width);
+    let xs = places(&axis(mask.width, width));
     let ys = axis(mask.height, height);
     bands(
         &mut camera[..width * height * 4],
         width * 4,
         |first, band| {
-            let mut weights = vec![0.0; width];
-            for (row, line) in band.chunks_exact_mut(width * 4).enumerate() {
-                let y = first + row;
-                sample_row(mask, ys[y], &xs, &mut weights);
-                let backs = background[y * width * 4..][..width * 4].chunks_exact(4);
-                for ((pixel, back), &m) in line.chunks_exact_mut(4).zip(backs).zip(&weights) {
-                    let weight = if m >= threshold {
-                        m.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    for c in 0..3 {
-                        let mixed = f32::from(back[c])
-                            + (f32::from(pixel[c]) - f32::from(back[c])) * weight;
-                        pixel[c] = mixed.round().clamp(0.0, 255.0) as u8;
-                    }
-                    pixel[3] = 255;
-                }
-            }
+            lanes::run(LightWrap {
+                camera: band,
+                background: &background[first * width * 4..],
+                mask,
+                threshold,
+                xs: &xs,
+                ys: &ys[first..],
+                width,
+            });
         },
     );
+}
+
+struct LightWrap<'a> {
+    camera: &'a mut [u8],
+    background: &'a [u8],
+    mask: &'a Mask,
+    threshold: f32,
+    xs: &'a [Places],
+    ys: &'a [(usize, usize, f32)],
+    width: usize,
+}
+
+impl Work for LightWrap<'_> {
+    #[inline(always)]
+    fn work<L: Lanes>(self, lanes: L) {
+        let width = self.width;
+        let mut pair = Pair::new(width);
+        let rows = self.camera.chunks_exact_mut(width * 4).zip(self.background.chunks_exact(width * 4));
+        for ((line, back), (top, bottom, weight)) in rows.zip(self.ys) {
+            let rows = pair.hold([*top, *bottom], |row, line| {
+                stretch(lanes, &self.mask.values[row * self.mask.width..][..self.mask.width], self.xs, line);
+            });
+            let (eights, rest) = line.as_chunks_mut::<4>().0.as_chunks_mut::<8>();
+            let (backs, back) = back.as_chunks::<4>().0.as_chunks::<8>();
+            let mut at = 0;
+            for (eight, back) in eights.iter_mut().zip(backs) {
+                wrap(lanes, eight, back, rows, at, *weight, self.threshold);
+                at += 8;
+            }
+            if !rest.is_empty() {
+                let (mut eight, mut behind) = ([[0; 4]; 8], [[0; 4]; 8]);
+                eight[..rest.len()].copy_from_slice(rest);
+                behind[..rest.len()].copy_from_slice(back);
+                wrap(lanes, &mut eight, &behind, rows, at, *weight, self.threshold);
+                rest.copy_from_slice(&eight[..rest.len()]);
+            }
+        }
+    }
+}
+
+/// Eight pixels of [`light_wrap`], by the mask between two rows at `at`.
+#[inline(always)]
+fn wrap<L: Lanes>(
+    lanes: L,
+    camera: &mut [[u8; 4]; 8],
+    background: &[[u8; 4]; 8],
+    [top, bottom]: [&[f32]; 2],
+    at: usize,
+    weight: f32,
+    threshold: f32,
+) {
+    let (near, far) = (lanes.set(1.0 - weight), lanes.set(weight));
+    let person = lanes.mix(lanes.load_at(top, at), lanes.load_at(bottom, at), near, far);
+    let person = lanes.or_zero(person, lanes.set(threshold));
+    let person = lanes.min(lanes.set(1.0), lanes.max(lanes.set(0.0), person));
+    let mut colours = lanes.colours(camera);
+    let background = lanes.colours(background);
+    for (colour, back) in colours.iter_mut().zip(background) {
+        *colour = lanes.add(back, lanes.mul(lanes.sub(*colour, back), person));
+    }
+    lanes.put_colours(colours, camera);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lanes::tests::both_ways;
+    use crate::webp::tests::Random;
 
     fn full(width: usize, height: usize, values: Vec<f32>) -> Mask {
         Mask {
@@ -776,26 +1070,28 @@ mod tests {
         assert!(input.chunks_exact(3).all(|p| p == [1.0, 0.0, 0.2]));
     }
 
-    /// The blur as one pass after the other on one thread with the mask at frame size, the way it was written first:
-    /// the banded version must give the same picture.
-    fn reference_blur(rgba: &[u8], width: usize, height: usize, mask: &[f32]) -> Vec<u8> {
+    /// The blur as one pass after the other on one thread, the way it was written first: the banded version must give
+    /// the same picture.
+    fn reference_blur(rgba: &[u8], width: usize, height: usize, mask: &Mask) -> Vec<u8> {
         let (sw, sh) = (width.div_ceil(BLUR_SCALE), height.div_ceil(BLUR_SCALE));
         let mut color = vec![[0.0f32; 3]; sw * sh];
         let mut small = vec![0.0f32; sw * sh];
+        let (mask_xs, mask_ys) = (axis(mask.width, sw), axis(mask.height, sh));
+        for (line, y) in small.chunks_exact_mut(sw).zip(mask_ys) {
+            sample_row(mask, y, &mask_xs, line);
+        }
         for y in 0..sh {
             for x in 0..sw {
-                let (mut sum, mut person, mut n) = ([0.0f32; 3], 0.0, 0.0);
+                let (mut sum, mut n) = ([0.0f32; 3], 0.0);
                 for yy in y * BLUR_SCALE..((y + 1) * BLUR_SCALE).min(height) {
                     for xx in x * BLUR_SCALE..((x + 1) * BLUR_SCALE).min(width) {
                         for c in 0..3 {
                             sum[c] += f32::from(rgba[(yy * width + xx) * 4 + c]);
                         }
-                        person += mask[yy * width + xx];
                         n += 1.0;
                     }
                 }
                 color[y * sw + x] = [sum[0] / n, sum[1] / n, sum[2] / n];
-                small[y * sw + x] = person / n;
             }
         }
         for pass in 0..2 * BLUR_ITERATIONS {
@@ -816,9 +1112,9 @@ mod tests {
                         };
                         let (a, b) = (index(tap.base), index(tap.base + 1));
                         let person = small[a] * (1.0 - tap.frac) + small[b] * tap.frac;
-                        let sample = mixed(center, color[a], color[b], person, tap.frac);
                         for c in 0..3 {
-                            sum[c] += sample[c] * tap.weight;
+                            let sample = color[a][c] * (1.0 - tap.frac) + color[b][c] * tap.frac;
+                            sum[c] += (sample + (center[c] - sample) * person) * tap.weight;
                         }
                     }
                     out[(y * sw as isize + x) as usize] = sum;
@@ -844,40 +1140,128 @@ mod tests {
         room
     }
 
+    /// Values that are certain, all but certain, or anything between.
+    fn random_mask(random: &mut Random, width: usize, height: usize) -> Mask {
+        let kind = random.below(3);
+        let mut value = 0.0f32;
+        let values = (0..width * height).map(|_| {
+            if kind == 0 || random.below(9) == 0 {
+                value = random.below(1001) as f32 / 1000.0;
+            } else if random.below(5) == 0 {
+                value = [0.0, 1.0, 1e-12, 0.999_999][random.below(4)];
+            }
+            value
+        });
+        full(width, height, values.collect())
+    }
+
     #[test]
-    fn the_banded_blur_matches_the_pass_by_pass_one() {
-        let (w, h) = (96, 62);
-        let frame: Vec<u8> = (0..w * h * 4).map(|i| ((i * 37) % 251) as u8).collect();
-        let mask: Vec<f32> = (0..w * h)
-            .map(|i| if (i % w) * 3 < w { 1.0 } else { 0.0 })
-            .collect();
-        let mut room = Vec::new();
-        blur(
-            &frame,
-            w,
-            h,
-            &full(w, h, mask.clone()),
-            BLUR_ITERATIONS,
-            &mut BlurBuffers::default(),
-            &mut room,
-        );
-        let reference = reference_blur(&frame, w, h, &mask);
-        let worst = room
-            .iter()
-            .zip(&reference)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap();
-        assert!(worst <= 1, "largest difference {worst}");
+    fn every_step_gives_what_it_gives_pixel_by_pixel() {
+        let mut random = Random(9);
+        for round in 0..60 {
+            let (w, h) = (1 + random.below(90), 1 + random.below(60));
+            let (mw, mh) = (1 + random.below(50), 1 + random.below(40));
+            let mask = random_mask(&mut random, mw, mh);
+            let camera = random.bytes(w * h * 4);
+            let (sw, sh) = (1 + random.below(120), 1 + random.below(80));
+            let source = random.bytes(sw * sh * 4);
+            let (room, covered) = (reference_blur(&camera, w, h, &mask), reference_cover(&source, sw, sh, w, h));
+            let threshold = [0.0, 0.3][round % 2];
+            let wrapped = reference_light_wrap(&camera, w, h, &covered, &mask, threshold);
+            let (space, color) = [(2.0, 0.3), (0.6, 0.3), (10.0, 0.1)][round % 3];
+            let filtered = reference_bilateral(&mask, space, color);
+            both_ways(|| {
+                let mut out = Vec::new();
+                blur(&camera, w, h, &mask, BLUR_ITERATIONS, &mut BlurBuffers::default(), &mut out);
+                assert!(out == room, "blur {w}x{h}, mask {mw}x{mh}");
+                assert!(cover(&source, sw, sh, w, h) == covered, "cover {sw}x{sh} to {w}x{h}");
+                let mut out = camera.clone();
+                light_wrap(&mut out, w, h, &covered, &mask, threshold);
+                assert!(out == wrapped, "light wrap {w}x{h}, mask {mw}x{mh}");
+                let mut out = mask.clone();
+                bilateral(&mut out, space, color);
+                let same = out.values.iter().zip(&filtered).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "bilateral {mw}x{mh}");
+            });
+        }
+    }
+
+    fn reference_cover(source: &[u8], sw: usize, sh: usize, width: usize, height: usize) -> Vec<u8> {
+        let scale = (width as f32 / sw as f32).max(height as f32 / sh as f32);
+        let place = |at: usize, from: usize, to: usize| {
+            let offset = (from as f32 * scale - to as f32) / 2.0;
+            let f = (((at as f32 + 0.5 + offset) / scale) - 0.5).clamp(0.0, (from - 1) as f32);
+            (f.floor() as usize, (f.floor() as usize + 1).min(from - 1), f - f.floor())
+        };
+        let mut out = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let ((x0, x1, tx), (y0, y1, ty)) = (place(x, sw, width), place(y, sh, height));
+                for c in 0..3 {
+                    let at = |yy: usize, xx: usize| f32::from(source[(yy * sw + xx) * 4 + c]);
+                    let top = at(y0, x0) * (1.0 - tx) + at(y0, x1) * tx;
+                    let bottom = at(y1, x0) * (1.0 - tx) + at(y1, x1) * tx;
+                    out.push((top * (1.0 - ty) + bottom * ty).round() as u8);
+                }
+                out.push(255);
+            }
+        }
+        out
+    }
+
+    fn reference_light_wrap(
+        camera: &[u8],
+        width: usize,
+        height: usize,
+        background: &[u8],
+        mask: &Mask,
+        threshold: f32,
+    ) -> Vec<u8> {
+        let (xs, ys) = (axis(mask.width, width), axis(mask.height, height));
+        let mut weights = vec![0.0; width * height];
+        for (line, y) in weights.chunks_exact_mut(width).zip(ys) {
+            sample_row(mask, y, &xs, line);
+        }
+        let mut out = camera.to_vec();
+        for ((pixel, back), weight) in out.chunks_exact_mut(4).zip(background.chunks_exact(4)).zip(weights) {
+            let weight = if weight >= threshold { weight.clamp(0.0, 1.0) } else { 0.0 };
+            for c in 0..3 {
+                let (front, back) = (f32::from(pixel[c]), f32::from(back[c]));
+                pixel[c] = (back + (front - back) * weight).round().clamp(0.0, 255.0) as u8;
+            }
+            pixel[3] = 255;
+        }
+        out
+    }
+
+    fn reference_bilateral(mask: &Mask, sigma_space: f32, sigma_color: f32) -> Vec<f32> {
+        let radius = (2.0 * sigma_space).ceil() as isize;
+        let color = 1.0 / (2.0 * sigma_color * sigma_color);
+        let (w, h) = (mask.width as isize, mask.height as isize);
+        let mut values = mask.values.clone();
+        for (dx, dy) in [(1, 0), (0, 1)] {
+            let at = |x: isize, y: isize| values[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+            let filtered = (0..w * h).map(|i| {
+                let (x, y) = (i % w, i / w);
+                let (mut sum, mut total) = (0.0, 0.0);
+                for d in -radius..=radius {
+                    let diff = at(x + d * dx, y + d * dy) - at(x, y);
+                    let space = (-((d * d) as f32) / (2.0 * sigma_space * sigma_space)).exp();
+                    let weight = space * (-diff * diff * color).exp();
+                    sum += at(x + d * dx, y + d * dy) * weight;
+                    total += weight;
+                }
+                sum / total
+            });
+            values = filtered.collect();
+        }
+        values
     }
 
     #[test]
     fn bench_blur_banded_against_pass_by_pass_at_640x480() {
         let (w, h) = (640, 480);
         let frame: Vec<u8> = (0..w * h * 4).map(|i| ((i * 37) % 251) as u8).collect();
-        let mask: Vec<f32> = (0..w * h)
-            .map(|i| if (i % w) * 2 < w { 1.0 } else { 0.0 })
-            .collect();
         let model_mask = Mask {
             width: 256,
             height: 256,
@@ -887,7 +1271,7 @@ mod tests {
         };
         let started = std::time::Instant::now();
         for _ in 0..3 {
-            reference_blur(&frame, w, h, &mask);
+            reference_blur(&frame, w, h, &model_mask);
         }
         let before = started.elapsed().as_secs_f64() * 1000.0 / 3.0;
         let mut buffers = BlurBuffers::default();

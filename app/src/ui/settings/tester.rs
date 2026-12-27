@@ -12,7 +12,7 @@ use super::{ButtonKind, button, color, divider, mask_icon};
 use crate::ui::{Root, motion};
 use crate::updater::{self, Channel, State, Version};
 use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*, px, svg};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// Invite code for the Gravecord community server, opened inside gravecord through the existing invite modal.
@@ -31,8 +31,58 @@ pub(crate) fn releases_url() -> String {
     format!("{}/releases", updater::repository().trim_end_matches('/'))
 }
 
-/// Who testers send their logs to.
-pub(crate) const CONTACT: &str = "loreanxavier";
+/// The Gravecord server and its #help forum.
+const HELP: (dc_state::Id, dc_state::Id) = (1_578_732_708_551_589_920, 1_579_160_308_386_373_702);
+
+/// The report file of the Report a Bug page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) enum Report {
+    #[default]
+    None,
+    Saving,
+    Saved(crate::bug_report::Saved),
+    Failed(String),
+}
+
+impl Report {
+    /// The page is opened anew: a report saved on an earlier visit says nothing about the problem of this one.
+    pub(in crate::ui) fn reopened(&mut self) {
+        if *self != Self::Saving {
+            *self = Self::None;
+        }
+    }
+
+    /// What the page says about it.
+    fn text(&self, logging: bool) -> String {
+        match self {
+            Self::None if !logging => "gravecord has kept no log so far, so a report could not say what went wrong. \
+                 Keep a log from now on, make the problem happen again, then save the report."
+                .to_owned(),
+            Self::None => "Puts the logs, the last crash and your version into one file. Save it soon after the \
+                 problem. If you had to restart in between, that is fine too."
+                .to_owned(),
+            Self::Saving => "Collecting the logs...".to_owned(),
+            Self::Saved(saved) => {
+                let name = saved.path.file_name().unwrap_or_default().to_string_lossy();
+                let folder = saved.path.parent().and_then(Path::file_name).unwrap_or_default();
+                format!(
+                    "{name} ({}) is in {}. Attach it to your post.",
+                    size_text(saved.bytes),
+                    folder.to_string_lossy()
+                )
+            }
+            Self::Failed(why) => format!("The report could not be saved: {why}"),
+        }
+    }
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes < 100_000 {
+        format!("{} KB", bytes.div_ceil(1000))
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+    }
+}
 
 /// Live private working set sample and its cancellable 2-second refresh task.
 #[derive(Default)]
@@ -342,33 +392,6 @@ fn row(
         )
         .child(div().flex_none().flex().gap(px(8.)).children(controls))
         .into_any_element()
-}
-
-/// The log files a bug report needs, as (title, description, path, whether it is a folder).
-pub(crate) fn report_files() -> Vec<(&'static str, &'static str, PathBuf, bool)> {
-    let Some(data) = crate::storage::data_dir() else {
-        return Vec::new();
-    };
-    vec![
-        (
-            "App logs",
-            "What the app did, one file per start (the newest five are kept).",
-            crate::logging::tester_folder().unwrap_or_else(|| data.join("logs")),
-            true,
-        ),
-        (
-            "Crash log",
-            "Written when the app closes on an error.",
-            data.join("panic.log"),
-            false,
-        ),
-        (
-            "Voice logs",
-            "Written while Debug Logging is on in Voice & Video > Advanced.",
-            data.join("voice"),
-            true,
-        ),
-    ]
 }
 
 /// Shows a file in Explorer (a folder opens; a file is selected in its folder). A capture run only logs it.
@@ -691,7 +714,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .child(segment("gravecord-channel-stable", Channel::Stable, "Stable", cx))
             .child(segment("gravecord-channel-nightly", Channel::Nightly, "Nightly", cx))
             .into_any_element();
@@ -759,7 +782,7 @@ impl Root {
                     .flex_col()
                     .gap(px(4.))
                     .child(label("Report a bug"))
-                    .child(subtle("Logs, crash files and where to send them.")),
+                    .child(subtle("Save everything needed in one file and send it.")),
             )
             .child(mask_icon(
                 "settings_chevron",
@@ -804,154 +827,136 @@ impl Root {
         sections
     }
 
+    /// A button of the Report a Bug page.
+    fn bug_report_button(
+        &self,
+        key: &'static str,
+        text: &'static str,
+        kind: ButtonKind,
+        press: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.settings_stop(
+            div()
+                .id(key)
+                .flex_none()
+                .rounded(px(8.))
+                .child(button(SharedString::from(format!("{key}-button")), text, kind)),
+            key,
+            8.,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| press(this, cx)))
+        .into_any_element()
+    }
+
+    /// Saves the report file off the interface thread.
+    fn save_report(&mut self, cx: &mut Context<Self>) {
+        if self.settings_extra.report == Report::Saving {
+            return;
+        }
+        self.settings_extra.report = Report::Saving;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async { crate::bug_report::save() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_extra.report = match saved {
+                    Ok(saved) => Report::Saved(saved),
+                    Err(why) => {
+                        tracing::warn!("the report could not be saved: {why}");
+                        Report::Failed(why)
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The #help forum of the Gravecord server, or the invite for someone who is not in it.
+    fn open_help(&mut self, cx: &mut Context<Self>) {
+        let (guild, channel) = HELP;
+        if self.stores.guilds.iter().any(|known| known.id == guild) {
+            self.close_settings(cx);
+            self.select(guild, Some(channel));
+            cx.notify();
+        } else {
+            self.open_invite_link(GRAVECORD_INVITE_CODE, cx);
+        }
+    }
+
     pub(super) fn report_bug_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use ButtonKind::{Primary, Secondary};
         let logging = crate::logging::tester_folder().is_some();
-        let issues_btn = self
-            .settings_stop(
+        let report = &self.settings_extra.report;
+        let mut buttons = Vec::new();
+        match report {
+            Report::None if !logging => {
+                buttons.push(self.bug_report_button("report-keep", "Keep a Log", Primary, |_, cx| {
+                    set_keep_log(true);
+                    cx.notify();
+                }, cx));
+                buttons.push(self.bug_report_button("report-save", "Save Anyway", Secondary, Self::save_report, cx));
+            }
+            Report::None => {
+                buttons.push(self.bug_report_button("report-save", "Save Report", Primary, Self::save_report, cx));
+            }
+            Report::Saving => buttons.push(
                 div()
-                    .id("report-open-issues-press")
-                    .flex_none()
-                    .rounded(px(8.))
-                    .child(button(
-                        "report-open-issues",
-                        "Open GitHub Issues",
-                        ButtonKind::Primary,
-                    )),
-                "report-open-issues",
-                8.,
-                cx,
-            )
-            .on_click(cx.listener(|_, _, _, cx| {
-                if crate::storage::is_capture_run() {
-                    tracing::info!("report a bug: issues (capture no-op)");
-                } else {
-                    cx.open_url(&issues_url());
-                }
-            }));
-        let copy_contact_btn = self
-            .settings_stop(
-                div()
-                    .id("report-copy-contact-press")
-                    .flex_none()
-                    .rounded(px(8.))
-                    .child(button(
-                        "report-copy-contact",
-                        "Copy Discord Username",
-                        ButtonKind::Secondary,
-                    )),
-                "report-copy-contact",
-                8.,
-                cx,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(CONTACT.to_owned()));
-                this.put_app_toast("Copied!".to_owned(), true, cx);
-            }));
-        let intro = div()
+                    .opacity(0.5)
+                    .child(button("report-saving", "Save Report", Primary))
+                    .into_any_element(),
+            ),
+            Report::Saved(saved) => {
+                let path = saved.path.clone();
+                buttons.push(self.bug_report_button("report-show", "Show in Folder", Primary, move |_, cx| reveal(&path, cx), cx));
+                buttons.push(self.bug_report_button("report-save", "Save a New One", Secondary, Self::save_report, cx));
+            }
+            Report::Failed(_) => {
+                buttons.push(self.bug_report_button("report-save", "Try Again", Primary, Self::save_report, cx));
+            }
+        }
+        let card = div()
             .p(px(16.))
             .rounded(px(8.))
             .bg(color("--background-mod-subtle"))
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(label("Something went wrong?"))
-            .child(subtle(format!(
-                "Open an issue on GitHub Issues (a free GitHub account is enough) and attach the files below, or send \
-                 them to {CONTACT} on Discord. Say what you did and what happened; a screenshot or video helps too. The \
-                 logs say what the app did; they hold no password or token."
-            )))
+            .child(label(match report {
+                Report::Saved(_) => "Report saved",
+                _ => "Report file",
+            }))
+            .child(subtle(report.text(logging)))
+            .child(div().flex().flex_wrap().gap(px(8.)).pt(px(4.)).children(buttons))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .pt(px(4.))
-                    .child(issues_btn)
-                    .child(copy_contact_btn),
+                subtle(
+                    "There is no password, token or message in it. It can name accounts, channels and folders of \
+                     your PC.",
+                )
+                .text_size(px(12.))
+                .line_height(px(16.)),
             )
             .into_any_element();
-        // The whole version and commit: a report has to say which build it is about.
-        let build = format!(
-            "{} ({})",
-            updater::current_version(),
-            crate::provenance::short()
+        let help = row(
+            "Post it in #help",
+            "On the Gravecord server. Say what you did and what happened; a screenshot or video helps too.",
+            vec![self.bug_report_button("report-open-help", "Open #help", Secondary, Self::open_help, cx)],
         );
-        let copied = build.clone();
-        let version = row(
-            "Version",
-            build,
-            vec![
-                self.settings_stop(
-                    div()
-                        .id("report-copy-version-press")
-                        .flex_none()
-                        .rounded(px(8.))
-                        .child(button("report-copy-version", "Copy", ButtonKind::Secondary)),
-                    "report-copy-version",
-                    8.,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                    this.put_app_toast("Copied!".to_owned(), true, cx);
-                }))
-                .into_any_element(),
-            ],
-        );
-        let files: Vec<AnyElement> = report_files()
-            .into_iter()
-            .enumerate()
-            .map(|(index, (title, about, path, _))| {
-                let shown = path.display().to_string();
-                let (open, copy) = (path.clone(), shown.clone());
-                let open_key = format!("report-open-{index}");
-                let copy_key = format!("report-copy-{index}");
-                let description = if title == "App logs" && !logging {
-                    "Off: only tester builds keep one. Turn it on below, then do what went wrong again.".to_owned()
+        let issues = row(
+            "Or open an issue on GitHub",
+            "Everyone can read it there. A free account is enough.",
+            vec![self.bug_report_button("report-open-issues", "Open GitHub", Secondary, |_, cx| {
+                if crate::storage::is_capture_run() {
+                    tracing::info!("report a bug: issues (capture no-op)");
                 } else {
-                    format!("{about}\n{shown}")
-                };
-                row(
-                    title,
-                    description,
-                    vec![
-                        self.settings_stop(
-                            div()
-                                .id(SharedString::from(open_key.clone()))
-                                .rounded(px(8.))
-                                .child(button(
-                                    SharedString::from(format!("report-open-button-{index}")),
-                                    "Open Folder",
-                                    ButtonKind::Secondary,
-                                )),
-                            &open_key,
-                            8.,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| reveal(&open, cx)))
-                        .into_any_element(),
-                        self.settings_stop(
-                            div()
-                                .id(SharedString::from(copy_key.clone()))
-                                .rounded(px(8.))
-                                .child(button(
-                                    SharedString::from(format!("report-copy-button-{index}")),
-                                    "Copy Path",
-                                    ButtonKind::Secondary,
-                                )),
-                            &copy_key,
-                            8.,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            this.put_app_toast("Copied!".to_owned(), true, cx);
-                        }))
-                        .into_any_element(),
-                    ],
-                )
-            })
-            .collect();
+                    cx.open_url(&issues_url());
+                }
+            }, cx)],
+        );
         let keep = (!updater::tester_build()).then(|| {
             let switch = self.settings_stop(
                 super::render::plain_switch(
@@ -965,22 +970,46 @@ impl Root {
                 cx,
             );
             row(
-                "Keep a log file",
-                "Tester builds always keep one. Here it starts now and on every start until it is turned off.",
+                "Keep a log",
+                "Stays on this PC until you send a report. Nightly versions always keep one.",
                 vec![switch.into_any_element()],
             )
         });
+        let folder = logging.then(|| {
+            self.bug_report_button("report-open-logs", "Open Log Folder", Secondary, |_, cx| {
+                if let Some(folder) = crate::logging::tester_folder() {
+                    reveal(&folder, cx);
+                }
+            }, cx)
+        });
+        let copy = self.bug_report_button("report-copy-version", "Copy", Secondary, |this, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(crate::bug_report::build()));
+            this.put_app_toast("Copied!".to_owned(), true, cx);
+        }, cx);
+        // The whole version and commit: a report has to say which build it is about.
+        let version = row(
+            "Version",
+            crate::bug_report::build(),
+            folder.into_iter().chain([copy]).collect(),
+        );
         vec![
             heading("Report a Bug"),
-            intro,
-            div().h(px(24.)).into_any_element(),
+            card,
             div()
                 .flex()
                 .flex_col()
                 .gap(px(24.))
-                .child(version)
-                .children(files)
+                .pt(px(24.))
+                .child(help)
+                .child(issues)
+                .into_any_element(),
+            divider(),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(24.))
                 .children(keep)
+                .child(version)
                 .into_any_element(),
         ]
     }
@@ -1121,6 +1150,27 @@ mod tests {
         );
         assert!(!no_updater.enabled);
         assert!(no_updater.note.unwrap().contains("does not update itself"));
+    }
+
+    #[test]
+    fn a_report_says_where_it_is_and_what_is_missing() {
+        let saved = Report::Saved(crate::bug_report::Saved {
+            path: Path::new("home").join("Downloads").join("gravecord-report-1.zip"),
+            bytes: 1_240_000,
+        });
+        assert_eq!(
+            saved.text(true),
+            "gravecord-report-1.zip (1.2 MB) is in Downloads. Attach it to your post."
+        );
+        assert_ne!(Report::None.text(true), Report::None.text(false));
+        assert_eq!((size_text(400), size_text(99_001)), ("1 KB".into(), "100 KB".into()));
+        // A new visit starts over, but a report on its way to the disk is still told about.
+        let mut report = saved;
+        report.reopened();
+        assert_eq!(report, Report::None);
+        report = Report::Saving;
+        report.reopened();
+        assert_eq!(report, Report::Saving);
     }
 
     #[test]

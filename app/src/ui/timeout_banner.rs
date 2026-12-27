@@ -187,7 +187,7 @@ impl Root {
             .mb(px(16.))
             .p(px(12.))
             .rounded(px(4.))
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .flex()
             .justify_between()
             .overflow_hidden()
@@ -298,7 +298,7 @@ impl Root {
                         .max_h(px(20.))
                         .p(px(8.))
                         .rounded(px(8.))
-                        .bg(color("--background-base-low"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                         .child(icon(
                             "mod_info_clock_warning",
                             20.,

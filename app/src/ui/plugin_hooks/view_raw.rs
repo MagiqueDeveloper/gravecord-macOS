@@ -239,7 +239,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .font_family("Consolas")
             .text_size(px(12.))
             .line_height(px(17.))

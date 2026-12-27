@@ -259,6 +259,14 @@ fn test_excluded_affinity_hwnds() -> &'static Mutex<HashSet<u64>> {
     EXCLUDED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Whether the window is left out of every capture, a duplicated monitor included (`WDA_EXCLUDEFROMCAPTURE`).
+pub(crate) fn window_excluded_from_capture(hwnd: HWND) -> bool {
+    let mut affinity = 0u32;
+    // SAFETY: read-only Win32 query into an initialized local `u32`.
+    unsafe { GetWindowDisplayAffinity(hwnd, &raw mut affinity) }.is_ok()
+        && affinity == windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE.0
+}
+
 /// Returns `true` only when `GetWindowDisplayAffinity` succeeds and reports `WDA_NONE`.
 /// Fails closed if the query fails or any display affinity is set.
 pub(crate) fn window_display_affinity_allowed(hwnd: HWND) -> bool {

@@ -1250,6 +1250,57 @@ fn typing_dots_are_drawn_again_only_when_one_of_them_changes() {
     assert!(frames <= 100, "{frames}");
 }
 
+/// The emoji of a custom typing indicator: the main view alone is asked to draw them again, and only when one moves.
+#[test]
+fn typing_emoji_redraw_the_main_view_alone_and_only_when_one_moves() {
+    use dc_state::typing_style::TypingAnimation;
+    let view = gpui::EntityId::from(4245u64);
+    reset_for_tests();
+    typing::reset_for_tests();
+    set_main_view(view);
+    for (animation, period) in [
+        (TypingAnimation::None, 1280.),
+        (TypingAnimation::Pulse, 1280.),
+        (TypingAnimation::Ring, 1600.),
+        (TypingAnimation::Wave, 1280.),
+    ] {
+        // The three emoji at `ms`, and the time they ask to be drawn again.
+        let look = |ms: f64| {
+            freeze(Some(ms));
+            begin_view(view);
+            let emoji = over_regions(|| {
+                [0, 1, 2].map(|index| typing::emoji_move(9, animation as u64, animation, index))
+            });
+            with(|motion| {
+                assert!(!motion.active && !motion.active_views.contains(&view));
+                assert!(!motion.wants_frame(view));
+                (emoji, motion.local_from.get(&view).copied())
+            })
+        };
+        let (mut ms, mut frames) = (0., 0);
+        while ms < period * 2. {
+            let (emoji, again) = look(ms);
+            let Some(again) = again else {
+                assert_eq!(animation, TypingAnimation::None);
+                break;
+            };
+            assert!(again >= ms);
+            let mut between = ms + 1.;
+            while between < again - 1e-6 {
+                assert_eq!(look(between).0, emoji, "{animation:?}: {between} after {ms}");
+                between += 1.;
+            }
+            // On a step's edge the clock's rounding can leave the emoji a moment short of it.
+            ms = again.max(ms + 0.01);
+            frames += 1;
+        }
+        // One step every 25 ms for all three.
+        assert!(f64::from(frames) <= period * 2. / 25. + 8., "{animation:?}: {frames}");
+    }
+    freeze(None);
+    leave_view();
+}
+
 #[test]
 fn rows_that_are_not_drawn_ask_for_no_frame() {
     let view = gpui::EntityId::from(4244u64);

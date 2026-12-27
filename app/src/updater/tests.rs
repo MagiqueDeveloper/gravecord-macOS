@@ -533,6 +533,8 @@ enum Route {
     Truncated(Vec<u8>, usize),
     /// Answers nothing for this long, then closes the connection.
     Stall(Duration),
+    /// The first `.1` answers stop halfway and stay silent for `.2`; the ones after are whole.
+    StallsAtFirst(Vec<u8>, usize, Duration),
 }
 
 struct Server {
@@ -625,6 +627,16 @@ fn handle(
         Some(Route::Stall(wait)) => {
             std::thread::sleep(*wait);
         }
+        Some(Route::StallsAtFirst(body, times, wait)) => {
+            let asked = log.lock().unwrap().iter().filter(|seen| **seen == path).count();
+            let _ = stream.write_all(head("200 OK", "", body.len()).as_bytes());
+            if asked > *times {
+                let _ = stream.write_all(body);
+            } else {
+                let _ = stream.write_all(&body[..body.len() / 2]);
+                std::thread::sleep(*wait);
+            }
+        }
         Some(Route::Truncated(body, sent)) => {
             let _ = stream.write_all(head("200 OK", "", body.len()).as_bytes());
             let _ = stream.write_all(&body[..*sent]);
@@ -707,6 +719,65 @@ async fn an_unreachable_feed_is_an_error_the_caller_only_logs() {
     )
     .await;
     assert!(outcome.is_err());
+}
+
+/// The release a feed names when its first `stalls` answers stop halfway, and how often it was asked.
+async fn after_stalls(stalls: usize) -> (Result<Option<Manifest>>, usize) {
+    let json = feed_json("0.5.0", "gravecord-setup.exe", b"fake setup file");
+    let silence = Duration::from_millis(500);
+    let server = Server::start(HashMap::from([(
+        "/update.json",
+        Route::StallsAtFirst(json.into_bytes(), stalls, silence),
+    )]));
+    let feed = server.url("/update.json");
+    let outcome = fetch_release_within(
+        &client_for(&feed),
+        &feed,
+        Policy::loopback_for_tests(),
+        Asset::Setup,
+        Duration::from_millis(250),
+    )
+    .await;
+    (outcome, server.requests().len())
+}
+
+#[tokio::test]
+async fn a_feed_that_stalls_halfway_is_asked_again() {
+    let (outcome, asked) = after_stalls(1).await;
+    assert_eq!(outcome.unwrap().unwrap().version, version("0.5.0"));
+    assert_eq!(asked, 2);
+}
+
+#[tokio::test]
+async fn a_feed_that_keeps_stalling_is_given_up_and_named_in_plain_words() {
+    let (outcome, asked) = after_stalls(usize::MAX).await;
+    assert_eq!(asked, FEED_TRIES);
+    assert_eq!(
+        failure_in_words(&outcome.unwrap_err()),
+        "the update server took too long to answer"
+    );
+}
+
+#[tokio::test]
+async fn a_feed_that_cannot_be_reached_is_not_asked_again() {
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let feed = Url::parse(&format!("http://127.0.0.1:{port}/update.json")).unwrap();
+    let error = check(
+        &client_for(&feed),
+        &feed,
+        Policy::loopback_for_tests(),
+        &version("0.0.0"),
+    )
+    .await
+    .unwrap_err();
+    assert!(!broke_off(&error));
+    assert_eq!(
+        failure_in_words(&error),
+        "the update server could not be reached"
+    );
 }
 
 #[tokio::test]

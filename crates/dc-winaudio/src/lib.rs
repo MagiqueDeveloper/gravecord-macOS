@@ -8,11 +8,17 @@
 pub mod attenuation;
 #[cfg(windows)]
 mod endpoints;
+#[cfg(windows)]
+mod microphone;
 pub mod qos;
 #[cfg(windows)]
 mod wasapi;
 
 pub use attenuation::{Controller, Settings};
+#[cfg(windows)]
+pub use microphone::{RATE as RAW_MICROPHONE_RATE, RawMicrophone};
+#[cfg(windows)]
+pub use wasapi::{AppSound, AppSounds};
 pub use qos::{Plan, QosError, QosFlow};
 
 use std::path::Path;

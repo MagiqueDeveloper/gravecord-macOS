@@ -337,7 +337,7 @@ impl Root {
                 .child(self.guild_display_name(&message.author)),
             cx,
         );
-        let prev_media_width = self.media_width_override.replace(Some(308.));
+        let prev_media_width = self.media_width_override.replace(Some(314.));
         let prev_block_offset = self.block_offset_override.replace(
             crate::inline::scoped_block_offset(crate::inline::PINNED_BLOCK_OFFSET, card_index),
         );
@@ -389,7 +389,7 @@ impl Root {
                             .child(author_trigger)
                             .child(
                                 div()
-                                    .ml(px(4.))
+                                    .ml(px(8.))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-muted"))

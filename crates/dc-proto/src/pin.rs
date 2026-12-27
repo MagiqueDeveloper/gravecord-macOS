@@ -1,13 +1,13 @@
 //! Values of the pinned build. Moving the pin changes these together.
 //! Sources: `design/snapshot/BUILD`, `WEB_BUILD.json`, `TRAFFIC/identify.json`.
 
-/// The web build the live client of the same desktop version reports (`client_build_number` of
-/// `TRAFFIC/login-page-logged-out.json`); the rest of the pin is the snapshot's (`design/snapshot/BUILD`).
-pub const CLIENT_BUILD_NUMBER: u32 = 688956;
+/// The web build the live client of the same desktop version reports. The gateway
+/// capabilities of that build are the ones below; the rest of the pin is the snapshot's (`design/snapshot/BUILD`).
+pub const CLIENT_BUILD_NUMBER: u32 = 700817;
 pub const CLIENT_VERSION: &str = "1.0.9267";
 pub const RELEASE_CHANNEL: &str = "stable";
-/// `VERSION_HASH` in `WEB_BUILD.json`.
-pub const VERSION_HASH: &str = "ddd3ac868c0b62c053a5f99f95007f819560e30e";
+/// `GLOBAL_ENV.VERSION_HASH` of the same web build.
+pub const VERSION_HASH: &str = "99135869e21828fca888b077da0bf5f3cf790bb2";
 pub const ELECTRON_VERSION: &str = "44.10.0";
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9267 Chrome/152.0.7977.169 Electron/44.10.0 Safari/537.36";
 pub const SEC_CH_UA: &str = "\"Not?A_Brand\";v=\"24\", \"Chromium\";v=\"152\"";
@@ -21,7 +21,7 @@ pub const GATEWAY_ENDPOINT: &str = "wss://gateway.discord.gg";
 /// Module 868, `capabilities`: 1734653, or this value with channel obfuscation on, as the pinned session sent.
 pub const GATEWAY_CAPABILITIES: u64 = 1767421;
 /// Module 903063, `client_heartbeat_version`.
-pub const QOS_HEARTBEAT_VERSION: u64 = 31;
+pub const QOS_HEARTBEAT_VERSION: u64 = 32;
 
 /// Discord's epoch, the zero of every snowflake.
 pub const SNOWFLAKE_EPOCH_MS: u64 = 1_420_070_400_000;

@@ -45,6 +45,11 @@ pub(in crate::ui) fn active_tint() -> Option<[u8; 3]> {
     crate::plugins::with(read_in)
 }
 
+/// Counts an [`overlay`] whose answer was kept from an earlier call, as asking it again would have.
+pub(in crate::ui) fn count_overlay() {
+    crate::plugins::note(ID);
+}
+
 fn mix_weight(name: &str, tint_is_light: bool, theme_is_light: bool) -> Option<f32> {
     let base_list = if theme_is_light {
         theme_mix_tokens::BASE_LIGHT

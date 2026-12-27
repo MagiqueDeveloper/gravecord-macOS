@@ -7,9 +7,10 @@
 //!
 //! The player keeps the official states: the metadata (the length) loads the first time the pointer is over the card
 //! (`preload: "none"` then `"metadata"`), the time reads "-:-- / -:--" until then, the play button turns into pause
-//! while playing and into the replay arrow when the end is reached, a click or drag on the bar seeks (a drag pauses
-//! and resumes at its end), and the volume button toggles the mute with the vertical slider over it. The sound goes
-//! through the same engine as the voice messages (the silent one in capture runs).
+//! from the press on (`renderPlayIcon` shows the player's own `playing`, not the element's) and into the replay arrow
+//! when the end is reached, a click or drag on the bar seeks (a drag pauses and resumes at its end), and the volume
+//! button toggles the mute with the vertical slider over it. The sound goes through the same engine as the voice
+//! messages (the silent one in capture runs).
 
 use super::tooltip::{Side, Tip};
 use super::voice_message::{Hub, Load, fraction_of};
@@ -60,72 +61,104 @@ pub(super) fn clock_pair(current: Option<f64>, duration: Option<f64>) -> (String
 }
 
 /// Module 153440 `handleBuffer`: the rail's buffered part is read from the audio element's `buffered` ranges on the
-/// `progress` event, debounced 400 ms (trailing), and a range shorter than one second is skipped. The whole file is
-/// fetched and decoded here when the pointer enters the card, so the range is the whole clip from the moment the load
-/// completes (the one `progress` the element would fire for a small file), shown 400 ms later. A file the element
-/// would only have buffered in part cannot be told apart without range requests.
+/// `progress` event, debounced 400 ms (trailing), and a range shorter than one second is skipped. Here they are the
+/// parts of the file that are in, shown from 400 ms after the length is known.
 pub(super) const BUFFER_DELAY_MS: f64 = 400.;
 pub(super) const BUFFER_MIN_SECONDS: f64 = 1.;
 
 /// What one frame shows of a card.
-struct View {
+pub(super) struct View {
     /// The length, once the metadata is in.
     duration: Option<f64>,
     current: f64,
-    playing: bool,
+    /// Playing, or about to once enough of the file is in.
+    pub(super) playing: bool,
     /// The end was reached: the button offers a replay.
     ended: bool,
-    /// Something of the file was played or sought: the rail shows the buffered part (a paused card that never
-    /// played has none).
-    buffered: bool,
+    /// The parts of the file that are in, as `(start, width)` shares of the rail.
+    buffered: Vec<(f32, f32)>,
     slider_open: bool,
 }
 
 impl Hub {
-    fn audio_view(&mut self, key: &str) -> View {
+    pub(super) fn audio_view(&mut self, key: &str) -> View {
         let load = self.load(key);
-        let duration = match &load {
-            Some(Load::Ready(clip)) => Some(clip.seconds()),
-            _ => None,
-        };
+        let seconds = self.clip_seconds(key);
+        if seconds.is_some() {
+            self.pill(key).length = seconds;
+        }
+        let duration = seconds.or_else(|| self.pill(key).length);
         let span = duration.unwrap_or(0.);
         self.start_if_ready(key, span);
         let status = crate::sounds::voice_player().status();
         let me = status.key.as_deref() == Some(key);
         let now = super::motion::now();
         let slider_drag = self.volume_drag.as_deref() == Some(key);
-        let wants = self.pills.get(key).is_some_and(|pill| pill.want_play);
+        // A file that cannot be played shows nothing but the play button again (the `<audio>` of `eh` in module
+        // 153440 has no error handler); the reason is in the log, and the next press tries again.
+        let starting = self.starting(key, &status);
         let pill = self.pill(key);
         if me && pill.drag.is_none() {
             pill.cached = status.position.min(span);
         }
-        let playing = me && status.playing;
+        let playing = me && status.playing || starting;
         let ended = duration.is_some_and(|whole| {
             pill.cached > 0.
                 && clock(pill.cached) == clock(whole)
                 && !playing
                 && pill.drag.is_none()
         });
-        let loading = matches!(load, Some(Load::Loading)) || wants && duration.is_none();
-        if duration.is_some() && pill.ready_at.is_none() {
+        let loading = matches!(load, Some(Load::Loading));
+        if seconds.is_some() && pill.ready_at.is_none() {
             pill.ready_at = Some(now);
         }
-        // The rail's buffered part: the whole clip, 400 ms after the load completed (`handleBuffer`).
-        let long_enough = duration.is_some_and(|whole| whole >= BUFFER_MIN_SECONDS);
-        let buffered = long_enough && pill.ready_at.is_some_and(|at| now - at >= BUFFER_DELAY_MS);
+        // The rail's buffered part, from 400 ms after the length is known (`handleBuffer`).
+        let shown = pill.ready_at.is_some_and(|at| now - at >= BUFFER_DELAY_MS);
         let filling = pill.ready_at.is_some_and(|at| now - at < BUFFER_DELAY_MS);
+        let (current, slider_open) =
+            (pill.cached, slider_drag || pill.volume_open || pill.over());
+        let source = self.source(key);
         if playing || loading || filling {
             super::motion::keep_animating();
+        } else if source.as_ref().is_some_and(|source| source.is_arriving()) {
+            super::motion::keep_animating_here_from(now + BUFFER_DELAY_MS);
         }
+        let buffered = match (seconds, source) {
+            (Some(seconds), Some(source)) if shown => {
+                buffered_parts(&source.downloaded_ranges(), source.total(), seconds)
+            }
+            // Decoded whole.
+            (Some(seconds), None) if shown => buffered_parts(&[(0, 1)], Some(1), seconds),
+            _ => Vec::new(),
+        };
         View {
             duration,
-            current: pill.cached,
+            current,
             playing,
             ended,
             buffered,
-            slider_open: slider_drag || pill.volume_open || pill.over(),
+            slider_open,
         }
     }
+}
+
+/// The byte `ranges` of a file of `total` bytes and `seconds` as `(start, width)` shares of the rail, without those
+/// shorter than [`BUFFER_MIN_SECONDS`].
+fn buffered_parts(
+    ranges: &[(usize, usize)],
+    total: Option<usize>,
+    seconds: f64,
+) -> Vec<(f32, f32)> {
+    let Some(total) = total.filter(|total| *total > 0) else {
+        return Vec::new();
+    };
+    let share = |bytes: usize| bytes as f64 / total as f64;
+    ranges
+        .iter()
+        .map(|(from, to)| (share(*from), share(to.saturating_sub(*from))))
+        .filter(|(_, width)| width * seconds >= BUFFER_MIN_SECONDS)
+        .map(|(start, width)| (start as f32, width as f32))
+        .collect()
 }
 
 /// Deterministic hub key and GPUI element salt for an audio embed (`(message_id, embed_index, proxy_url)`).
@@ -155,7 +188,7 @@ struct AudioBar<'a> {
     span: f64,
     fraction: f32,
     loaded: bool,
-    buffered: bool,
+    buffered: Vec<(f32, f32)>,
     over: bool,
     preview: f32,
     dragging: bool,
@@ -575,7 +608,7 @@ impl Root {
             .rounded(px(super::theme_radii().sm_or(8.)))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .when(playable, move |this| {
                 this.on_hover(move |hovered, window, _| {
                     let mut hub = over_hub.borrow_mut();
@@ -708,7 +741,7 @@ impl Root {
             .flex()
             .rounded(px(5.))
             .overflow_hidden()
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .opacity(0.);
         // While the volume slider is open the group stays hidden (the golden's group is at opacity 0 then).
         if !slider_open {
@@ -814,11 +847,7 @@ impl Root {
             fraction,
             preview,
             preview_shown: show,
-            buffered_ranges: if buffered {
-                vec![(0.0, 1.0)]
-            } else {
-                Vec::new()
-            },
+            buffered_ranges: buffered,
             bubble_text,
             bubble_at: preview,
         });
@@ -951,7 +980,8 @@ impl Root {
                         _ => 0.,
                     };
                     let status = crate::sounds::voice_player().status();
-                    let playing = status.key.as_deref() == Some(key.as_str()) && status.playing;
+                    let playing = status.key.as_deref() == Some(key.as_str()) && status.playing
+                        || hub.borrow().starting(&key, &status);
                     if (*verb == "play") != playing {
                         hub.borrow_mut().toggle(&key, &attachment.url, span);
                     }
@@ -1022,7 +1052,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEY, clock, clock_pair, embed_audio_key};
+    use super::{KEY, buffered_parts, clock, clock_pair, embed_audio_key};
 
     #[test]
     fn the_clock_is_minutes_and_two_digit_seconds_of_the_whole_seconds() {
@@ -1060,6 +1090,15 @@ mod tests {
         assert_eq!(size(1024), "1.00 KB");
         assert_eq!(size(64_617), "63.10 KB");
         assert_eq!(size(5 * 1024 * 1024), "5.00 MB");
+    }
+
+    #[test]
+    fn the_rail_shows_the_parts_of_the_file_that_are_in_from_a_second_on() {
+        let ranges = [(0, 250), (500, 505), (900, 1000)];
+        // Half a percent of a hundred seconds is too short to show.
+        assert_eq!(buffered_parts(&ranges, Some(1000), 100.), [(0., 0.25), (0.9, 0.1)]);
+        assert_eq!(buffered_parts(&[(0, 1)], Some(1), 0.5), []);
+        assert_eq!(buffered_parts(&ranges, None, 100.), []);
     }
 
     #[test]

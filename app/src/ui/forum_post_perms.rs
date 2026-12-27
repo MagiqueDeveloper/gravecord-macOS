@@ -9,6 +9,7 @@
 use super::{Root, color, icon};
 use crate::net::Request;
 use dc_state::Id;
+use dc_state::permissions::Overwrite;
 use gpui::{
     AnyElement, Context, FontWeight, HighlightStyle, IntoElement, StyledText, deferred, div,
     prelude::*, px, rgba,
@@ -18,6 +19,7 @@ use std::collections::HashSet;
 
 const SEND_MESSAGES: u64 = 1 << 11;
 const VIEW_CHANNEL: u64 = 1 << 10;
+pub(crate) const SAVE_PREFIX: &str = "forum-post-perms:";
 
 #[derive(Clone, Debug)]
 pub(crate) struct ForumPostPermsModal {
@@ -27,6 +29,63 @@ pub(crate) struct ForumPostPermsModal {
     pub let_everyone_post: bool,
     pub selected_roles: HashSet<Id>,
     pub has_error: bool,
+    /// Writes still without an answer; the dialog closes when all of them went through.
+    pub saving: usize,
+}
+
+impl ForumPostPermsModal {
+    fn permission(&self) -> u64 {
+        if self.is_private {
+            VIEW_CHANNEL | SEND_MESSAGES
+        } else {
+            SEND_MESSAGES
+        }
+    }
+}
+
+/// The overwrites to write, `None` for one to delete (`K` of module 698325). What else a role is allowed or denied in
+/// the forum stays as it is. The official client also deletes the overwrite of every role that is not picked; here
+/// only a role that could post and was taken out changes, so a role that is muted on purpose stays muted.
+fn post_perm_changes(
+    guild: Id,
+    overwrites: &[Overwrite],
+    permission: u64,
+    everyone: bool,
+    picked: &HashSet<Id>,
+    before: &[Id],
+) -> Vec<(Id, Option<(u64, u64)>)> {
+    let now = |role: Id| {
+        overwrites
+            .iter()
+            .find(|entry| entry.kind == 0 && entry.id == role)
+            .map_or((0, 0), |entry| (entry.allow, entry.deny))
+    };
+    let mut changes = Vec::new();
+    let mut set = |role: Id, next: (u64, u64)| {
+        if next != now(role) {
+            changes.push((role, Some(next)));
+        }
+    };
+    let mut allowed: Vec<Id> = picked.iter().copied().collect();
+    allowed.sort_unstable();
+    allowed.extend(everyone.then_some(guild));
+    for role in allowed {
+        let (allow, deny) = now(role);
+        set(role, (allow | permission, deny & !permission));
+    }
+    if !everyone {
+        let (allow, deny) = now(guild);
+        set(guild, (allow & !permission, deny | permission));
+    }
+    for role in before {
+        if *role == guild || picked.contains(role) {
+            continue;
+        }
+        let (allow, deny) = now(*role);
+        let next = (allow & !permission, deny);
+        changes.push((*role, (next != (0, 0)).then_some(next)));
+    }
+    changes
 }
 
 /// `PUT /channels/{channelId}/permissions/{roleId}` (module 698325).
@@ -37,7 +96,7 @@ pub(crate) fn put_forum_post_perm_request(
     deny: u64,
 ) -> Request {
     Request::Rest {
-        key: None,
+        key: Some(format!("{SAVE_PREFIX}{channel_id}:{role_id}")),
         method: reqwest::Method::PUT,
         route: format!("/channels/{channel_id}/permissions/{role_id}"),
         body: Some(json!({
@@ -52,7 +111,7 @@ pub(crate) fn put_forum_post_perm_request(
 /// `DELETE /channels/{channelId}/permissions/{roleId}` (module 698325).
 pub(crate) fn delete_forum_post_perm_request(channel_id: Id, role_id: Id) -> Request {
     Request::Rest {
-        key: None,
+        key: Some(format!("{SAVE_PREFIX}{channel_id}:{role_id}")),
         method: reqwest::Method::DELETE,
         route: format!("/channels/{channel_id}/permissions/{role_id}"),
         body: None,
@@ -88,51 +147,117 @@ impl Root {
         channel_id: Id,
         cx: &mut Context<Self>,
     ) {
+        let Some((guild, channel)) = self.stores.guild_channel(channel_id) else {
+            return;
+        };
+        let permission = super::forums::states::post_permission(guild, channel);
+        let selected_roles = super::forums::states::posting_roles(guild, channel)
+            .into_iter()
+            .filter(|role| *role != guild.id)
+            .collect();
         self.forum_post_perms_modal = Some(ForumPostPermsModal {
             guild_id,
             channel_id,
-            is_private: false,
-            let_everyone_post: true,
-            selected_roles: HashSet::new(),
+            is_private: permission & VIEW_CHANNEL != 0,
+            let_everyone_post: dc_state::permissions::everyone_can(guild, channel, permission),
+            selected_roles,
             has_error: false,
+            saving: 0,
         });
+        cx.notify();
+    }
+
+    pub(super) fn save_forum_post_perms(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self
+            .forum_post_perms_modal
+            .clone()
+            .filter(|modal| modal.saving == 0)
+        else {
+            return;
+        };
+        cx.notify();
+        let Some((guild, channel)) = self.stores.guild_channel(modal.channel_id) else {
+            self.forum_post_perms_modal = None;
+            return;
+        };
+        let before = super::forums::states::posting_roles(guild, channel);
+        let changes = post_perm_changes(
+            guild.id,
+            &channel.overwrites,
+            modal.permission(),
+            modal.let_everyone_post,
+            &modal.selected_roles,
+            &before,
+        );
+        if changes.is_empty() {
+            self.forum_post_perms_modal = None;
+        } else if let Some(open) = self.forum_post_perms_modal.as_mut() {
+            open.saving = changes.len();
+            open.has_error = false;
+        }
+        for (role, set) in changes {
+            let _ = self.requests.send(match set {
+                Some((allow, deny)) => {
+                    put_forum_post_perm_request(modal.channel_id, role, allow, deny)
+                }
+                None => delete_forum_post_perm_request(modal.channel_id, role),
+            });
+        }
+    }
+
+    /// The answer to one write: the dialog stays open with `mgZKZP` when any of them failed.
+    pub(super) fn forum_post_perms_answered(
+        &mut self,
+        key: &str,
+        ok: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = key
+            .strip_prefix(SAVE_PREFIX)
+            .and_then(|rest| rest.split(':').next())
+            .and_then(|id| id.parse::<Id>().ok());
+        let Some(modal) = self
+            .forum_post_perms_modal
+            .as_mut()
+            .filter(|modal| modal.saving > 0 && Some(modal.channel_id) == channel)
+        else {
+            return;
+        };
+        modal.saving -= 1;
+        modal.has_error |= !ok;
+        if modal.saving == 0 && !modal.has_error {
+            self.forum_post_perms_modal = None;
+        }
         cx.notify();
     }
 
     /// Modal layer for "Who can create a post?" (`698325`).
     pub(super) fn forum_post_perms_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.forum_post_perms_modal.as_ref()?;
-        let can_save = modal.let_everyone_post || !modal.selected_roles.is_empty();
+        let can_save =
+            modal.saving == 0 && (modal.let_everyone_post || !modal.selected_roles.is_empty());
         let guild_id = modal.guild_id;
-        let channel_id = modal.channel_id;
-        let perm_bits = if modal.is_private {
-            VIEW_CHANNEL | SEND_MESSAGES
-        } else {
-            SEND_MESSAGES
-        };
-
-        let mut roles: Vec<(Id, String, u32)> = self
+        let mut roles: Vec<(Id, String, gpui::Rgba)> = self
             .stores
             .guild(guild_id)
-            .map(|g| {
-                let mut v: Vec<(Id, String, u32)> = g
-                    .roles
-                    .iter()
-                    .filter(|(rid, _)| **rid != g.id)
-                    .map(|(rid, name)| (*rid, name.clone(), 0x5865f2))
-                    .collect();
-                v.sort_by_key(|(_, n, _)| n.to_lowercase());
-                v
+            .map(|guild| {
+                super::plugin_hooks::permissions_viewer::sorted_roles(guild)
+                    .into_iter()
+                    .filter(|role| *role != guild.id)
+                    .map(|role| {
+                        let name = guild.roles.get(&role).cloned().unwrap_or_default();
+                        (role, name, super::forums::states::role_dot(guild, role))
+                    })
+                    .collect()
             })
             .unwrap_or_default();
-        if roles.is_empty() {
+        if roles.is_empty() && cfg!(feature = "capture") {
             roles = vec![
-                (8001, "Moderators".to_owned(), 0x57f287),
-                (8002, "Contributors".to_owned(), 0xfee75c),
-                (8003, "Members".to_owned(), 0x5865f2),
+                (8001, "Moderators".to_owned(), rgba(0x57f287ff)),
+                (8002, "Contributors".to_owned(), rgba(0xfee75cff)),
+                (8003, "Members".to_owned(), rgba(0x5865f2ff)),
             ];
         }
-        let all_role_ids: Vec<Id> = roles.iter().map(|(id, _, _)| *id).collect();
 
         Some(
             deferred(
@@ -218,7 +343,7 @@ impl Root {
                                             .rounded(px(8.))
                                             .border_1()
                                             .border_color(color("--background-base-lowest"))
-                                            .bg(color("--background-base-lower"))
+                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                                             .p(px(10.))
                                             .flex()
                                             .flex_col()
@@ -229,7 +354,7 @@ impl Root {
                                                     .text_color(color("--text-muted"))
                                                     .child(dc_intl::t("8kKqCW")),
                                             )
-                                            .children(roles.into_iter().take(5).map(
+                                            .child(div().id("fpp-roles").max_h(px(5. * 34.)).overflow_y_scroll().children(roles.into_iter().map(
                                                 |(rid, rname, col)| {
                                                     let picked =
                                                         modal.selected_roles.contains(&rid);
@@ -259,9 +384,7 @@ impl Root {
                                                                     div()
                                                                         .size(px(8.))
                                                                         .rounded_full()
-                                                                        .bg(rgba(
-                                                                            (col << 8) | 0xff,
-                                                                        )),
+                                                                        .bg(col),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -279,7 +402,7 @@ impl Root {
                                                             move |this, _, _, cx| {
                                                                 if let Some(m) = this
                                                                     .forum_post_perms_modal
-                                                                    .as_mut()
+                                                                    .as_mut().filter(|m| m.saving == 0)
                                                                 {
                                                                     if !m
                                                                         .selected_roles
@@ -294,7 +417,7 @@ impl Root {
                                                             },
                                                         ))
                                                 },
-                                            )),
+                                            ))),
                                     )
                                     // Let @everyone post toggle row (`.row_nKMVXR`)
                                     .child(
@@ -307,7 +430,7 @@ impl Root {
                                             .gap(px(12.))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(m) =
-                                                    this.forum_post_perms_modal.as_mut()
+                                                    this.forum_post_perms_modal.as_mut().filter(|m| m.saving == 0)
                                                 {
                                                     m.let_everyone_post = !m.let_everyone_post;
                                                     m.has_error = false;
@@ -397,41 +520,9 @@ impl Root {
                                             .text_color(color("--control-primary-text-default"))
                                             .child(dc_intl::t("R3BPH+"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !can_save {
-                                                    return;
+                                                if can_save {
+                                                    this.save_forum_post_perms(cx);
                                                 }
-                                                if let Some(m) = this.forum_post_perms_modal.take()
-                                                {
-                                                    if m.let_everyone_post {
-                                                        let _ = this.requests.send(
-                                                            put_forum_post_perm_request(
-                                                                channel_id, guild_id, perm_bits, 0,
-                                                            ),
-                                                        );
-                                                    } else {
-                                                        let _ = this.requests.send(
-                                                            put_forum_post_perm_request(
-                                                                channel_id, guild_id, 0, perm_bits,
-                                                            ),
-                                                        );
-                                                    }
-                                                    for rid in &all_role_ids {
-                                                        if m.selected_roles.contains(rid) {
-                                                            let _ = this.requests.send(
-                                                                put_forum_post_perm_request(
-                                                                    channel_id, *rid, perm_bits, 0,
-                                                                ),
-                                                            );
-                                                        } else {
-                                                            let _ = this.requests.send(
-                                                                delete_forum_post_perm_request(
-                                                                    channel_id, *rid,
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                                cx.notify();
                                             })),
                                     ),
                             ),
@@ -466,6 +557,7 @@ impl Root {
                     let_everyone_post: false,
                     selected_roles: selected,
                     has_error: true,
+                    saving: 0,
                 });
                 cx.notify();
                 "forum-post-perms: error".to_owned()
@@ -480,10 +572,59 @@ impl Root {
                     let_everyone_post: true,
                     selected_roles: selected,
                     has_error: false,
+                    saving: 0,
                 });
                 cx.notify();
                 "forum-post-perms: open".to_owned()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OTHER: u64 = 1 << 15;
+
+    fn overwrite(id: Id, allow: u64, deny: u64) -> Overwrite {
+        Overwrite {
+            id,
+            kind: 0,
+            allow,
+            deny,
+        }
+    }
+
+    #[test]
+    fn saving_changes_only_who_may_post() {
+        let now = [
+            overwrite(1, 0, OTHER),
+            overwrite(2, SEND_MESSAGES | OTHER, 0),
+            overwrite(3, SEND_MESSAGES, 0),
+            overwrite(4, 0, SEND_MESSAGES),
+        ];
+        let changes = |everyone, picked: &[Id]| {
+            post_perm_changes(
+                1,
+                &now,
+                SEND_MESSAGES,
+                everyone,
+                &picked.iter().copied().collect(),
+                &[1, 2, 3],
+            )
+        };
+        // Nothing but the @everyone line, whose other denial stays.
+        assert_eq!(changes(true, &[2, 3]), [(1, Some((SEND_MESSAGES, OTHER)))]);
+        // Closed to everyone; role 2 keeps its other permission, role 3 has nothing left, role 4 stays muted.
+        assert_eq!(
+            changes(false, &[5]),
+            [
+                (5, Some((SEND_MESSAGES, 0))),
+                (1, Some((0, OTHER | SEND_MESSAGES))),
+                (2, Some((OTHER, 0))),
+                (3, None),
+            ]
+        );
     }
 }

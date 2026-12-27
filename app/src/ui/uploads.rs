@@ -6,12 +6,12 @@ use super::{Root, color, icon};
 use dc_proto::pin;
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, DispatchPhase, ExternalPaths, FontWeight,
-    HitboxBehavior, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, ScrollHandle, SharedString, TouchRegion, canvas, div, fill,
-    hsla, img, point, prelude::*, px, rgb, size,
+    HighlightStyle, HitboxBehavior, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, ScrollHandle, SharedString, StyledText,
+    TouchRegion, canvas, div, fill, hsla, img, point, prelude::*, px, rgb, size,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// `h` in module 453771, in order: the first rule that matches decides. Type rules test the MIME type, name rules
 /// the lower-cased file name.
@@ -165,6 +165,15 @@ fn mime_of(path: &std::path::Path) -> Option<&'static str> {
     })
 }
 
+type Cover = Arc<OnceLock<Option<Arc<Image>>>>;
+
+/// A card that is there before all of its picture is ([`Root::spawn_previews`]).
+pub(super) struct Unfinished {
+    path: PathBuf,
+    /// The picture and where its cover goes. `None` for a video, which has no picture yet.
+    picture: Option<(Arc<Image>, Cover)>,
+}
+
 pub(crate) struct Pending {
     pub path: PathBuf,
     pub name: String,
@@ -172,8 +181,9 @@ pub(crate) struct Pending {
     pub(super) preview: Option<Arc<Image>>,
     /// The picture's own size, for fitting it into the card.
     pub(super) picture: Option<(u32, u32)>,
-    /// The picture as a card shows it under the spoiler mark: blurred, over the spoiler background.
-    blurred: Option<Arc<Image>>,
+    /// The picture as a card shows it under the spoiler mark: blurred, over the spoiler background. Made off the UI
+    /// thread once the card is there, or when it is first asked for.
+    blurred: Cover,
     /// The alt text set in Modify Attachment.
     pub description: Option<String>,
     /// Not in the pinned client: the card's AnonymiseFileNames switch, `None` until pressed (`plugin_hooks.rs`).
@@ -219,14 +229,12 @@ impl Pending {
         let name = path.file_name()?.to_string_lossy().into_owned();
         let mime = mime_of(&path);
         let kind = file_kind(&name, mime);
-        let mut blurred = None;
         let (preview, picture) = if kind == "image" {
             let bytes = std::fs::read(&path).ok()?;
-            let decoded = image::load_from_memory(&bytes).ok();
-            let size = decoded
-                .as_ref()
-                .map(|decoded| (decoded.width(), decoded.height()));
-            blurred = decoded.as_ref().and_then(spoiler_bake);
+            let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok());
             let format = match mime {
                 Some("image/jpeg") => ImageFormat::Jpeg,
                 Some("image/gif") => ImageFormat::Gif,
@@ -244,16 +252,22 @@ impl Pending {
             kind,
             preview,
             picture,
-            blurred,
+            blurred: Cover::default(),
             description: None,
             anonymise: None,
             thumbnail: false,
         })
     }
 
+    /// What hides the picture under the spoiler mark. `None` without that mark, or without a picture that can be read.
+    fn cover(&self) -> Option<Arc<Image>> {
+        let preview = self.preview.as_ref().filter(|_| self.is_spoiler())?;
+        self.blurred.get_or_init(|| spoiler_cover(preview)).clone()
+    }
+
     /// The picture as a small card or tile shows it (blurred under the spoiler mark) and its own size.
     pub(super) fn tile_picture(&self) -> Option<(Arc<Image>, (u32, u32))> {
-        let cover = self.is_spoiler().then(|| self.blurred.clone()).flatten();
+        let cover = self.cover();
         Some((cover.or_else(|| self.preview.clone())?, self.picture?))
     }
 
@@ -305,20 +319,25 @@ impl Pending {
     }
 }
 
+/// [`spoiler_bake`] of a file.
+fn spoiler_cover(picture: &Image) -> Option<Arc<Image>> {
+    spoiler_bake(crate::pictures::load(picture.bytes())?)
+}
+
 /// The spoiler cover of a picture: the picture fitted to the card's media box, blurred with a 28px radius and laid at
 /// 28% over `--__spoiler-background-color--hidden` (oklab 0.516 0.0027 -0.0139, rgb 102 103 112). The radius and the
 /// share are fitted to the pixels of `design/golden/windows/upload/row-image-spoiler` (mean error under 2 levels).
-fn spoiler_bake(decoded: &image::DynamicImage) -> Option<Arc<Image>> {
+fn spoiler_bake(decoded: image::DynamicImage) -> Option<Arc<Image>> {
     const COVER: [f32; 3] = [102., 103., 112.];
     const SHARE: f32 = 0.28;
     let (width, height) = fitted((decoded.width(), decoded.height()));
-    let small = decoded
-        .resize_exact(
-            width.round().max(1.) as u32,
-            height.round().max(1.) as u32,
-            image::imageops::FilterType::Triangle,
-        )
-        .to_rgba8();
+    let small = crate::pictures::resize_read(
+        decoded,
+        width.round().max(1.) as u32,
+        height.round().max(1.) as u32,
+        dc_media::scale::Filter::Triangle,
+    )
+    .into_rgba8();
     let mut blurred = image::imageops::blur(&small, 28.);
     for pixel in blurred.pixels_mut() {
         for (channel, cover) in pixel.0.iter_mut().zip(COVER) {
@@ -481,14 +500,14 @@ fn decode_video_preview(path: &std::path::Path) -> Option<VideoPreview> {
     let bytes = std::fs::read(path).ok()?;
     let rgba = crate::video_clip::mp4_first_frame_rgba(&bytes)?;
     let size = (rgba.width(), rgba.height());
-    let decoded = image::DynamicImage::ImageRgba8(rgba);
-    let blurred = spoiler_bake(&decoded);
     let (fw, fh) = fitted(size);
-    let thumb = decoded.resize_exact(
+    let thumb = crate::pictures::resize(
+        &rgba,
         (fw.round().max(1.) as u32).saturating_mul(2),
         (fh.round().max(1.) as u32).saturating_mul(2),
-        image::imageops::FilterType::Triangle,
+        dc_media::scale::Filter::Triangle,
     );
+    let blurred = spoiler_bake(rgba.into());
     let mut png = Vec::new();
     thumb
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -513,46 +532,65 @@ impl Root {
     pub(super) fn build_pending_batch(
         &mut self,
         paths: Vec<PathBuf>,
-    ) -> (Vec<Pending>, Vec<PathBuf>) {
+    ) -> (Vec<Pending>, Vec<Unfinished>) {
         let mut built = Vec::new();
-        let mut video_paths = Vec::new();
+        let mut unfinished = Vec::new();
         for path in paths {
             if let Some(pending) = Pending::new(path) {
                 // The art of the kind also draws the card of the message that sends this file.
                 self.request_image(kind_icon_key(pending.kind), kind_icon_url(pending.kind));
-                if pending.kind == "video" && pending.preview.is_none() {
-                    video_paths.push(pending.path.clone());
+                let picture = pending.preview.clone();
+                if pending.kind == "video" || picture.is_some() {
+                    unfinished.push(Unfinished {
+                        path: pending.path.clone(),
+                        picture: picture.map(|picture| (picture, pending.blurred.clone())),
+                    });
                 }
                 built.push(pending);
             }
         }
-        (built, video_paths)
+        (built, unfinished)
     }
 
-    pub(super) fn spawn_video_previews(
+    /// Reads the pictures of new cards: a video's first one, and what a picture looks like under the spoiler mark.
+    pub(super) fn spawn_previews(
         &self,
-        video_paths: Vec<PathBuf>,
+        unfinished: Vec<Unfinished>,
         target_channel: Option<dc_state::Id>,
         cx: &mut Context<Self>,
     ) {
-        for path in video_paths {
+        for Unfinished { path, picture } in unfinished {
             cx.spawn(async move |this, cx| {
                 let worker_path = path.clone();
-                let decoded = cx
+                // `None` when the card can stay as it is, `Some(None)` when its picture cannot be read.
+                let change = cx
                     .background_executor()
-                    .spawn(async move { decode_video_preview(&worker_path) })
+                    .spawn(async move {
+                        let Some((picture, cover)) = picture else {
+                            return decode_video_preview(&worker_path).map(Some);
+                        };
+                        let cover = cover.get_or_init(|| spoiler_cover(&picture));
+                        cover.is_none().then_some(None)
+                    })
                     .await;
-                if let Some(decoded) = decoded {
+                if let Some(decoded) = change {
                     let _ = this.update(cx, |root, cx| {
                         root.sync_channel_attachments();
-                        let apply = |list: &mut Vec<Pending>| -> bool {
+                        let apply = |list: &mut [Pending]| -> bool {
                             let mut changed = false;
                             for item in list {
-                                if item.path == path && item.preview.is_none() {
-                                    item.preview = Some(decoded.preview.clone());
-                                    item.picture = Some(decoded.size);
-                                    item.blurred = decoded.blurred.clone();
-                                    changed = true;
+                                if item.path != path {
+                                    continue;
+                                }
+                                if let Some(decoded) = &decoded {
+                                    if item.preview.is_none() {
+                                        item.preview = Some(decoded.preview.clone());
+                                        item.picture = Some(decoded.size);
+                                        item.blurred = Arc::new(decoded.blurred.clone().into());
+                                        changed = true;
+                                    }
+                                } else {
+                                    changed |= item.picture.take().is_some();
                                 }
                             }
                             changed
@@ -570,6 +608,11 @@ impl Root {
                         }
                         for files in root.post_files_mut() {
                             updated |= apply(files);
+                        }
+                        if let Some(command) = root.slash.pending.as_mut() {
+                            for (_, file) in &mut command.files {
+                                updated |= apply(std::slice::from_mut(file));
+                            }
                         }
                         if updated {
                             cx.notify();
@@ -595,15 +638,25 @@ impl Root {
             cx.notify();
             return;
         }
-        let (built, video_paths) = self.build_pending_batch(paths);
+        let (built, unfinished) = self.build_pending_batch(paths);
         self.composer_draft
             .pending_files_entry(channel)
             .extend(built);
-        self.spawn_video_previews(video_paths, Some(channel), cx);
+        self.spawn_previews(unfinished, Some(channel), cx);
         cx.notify();
     }
 
+    /// Files for the composer: the message's row, or a file option of the open command.
     pub(crate) fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let cropping = self.image_crop.crop.is_some() || self.image_crop.select.is_some();
+        if self.command_takes_files() && !cropping {
+            self.give_command_file(paths, cx);
+        } else {
+            self.attach_files_to_row(paths, cx);
+        }
+    }
+
+    pub(super) fn attach_files_to_row(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.sync_channel_attachments();
         if super::plugin_hooks::better_image_editor::on()
             && let Some(purpose) = self
@@ -647,9 +700,9 @@ impl Root {
             cx.notify();
             return;
         }
-        let (built, video_paths) = self.build_pending_batch(paths);
+        let (built, unfinished) = self.build_pending_batch(paths);
         self.pending_files.extend(built);
-        self.spawn_video_previews(video_paths, self.channel, cx);
+        self.spawn_previews(unfinished, self.channel, cx);
         cx.notify();
     }
 
@@ -698,8 +751,8 @@ impl Root {
     }
 
     /// Whether opening the main composer's native file picker is allowed in the current context.
-    /// Unlike `upload_area_allowed` (module 738876), an active slash command still permits picking files
-    /// through its attachment option cards, while settings/profile layers, NSFW gates, and channels without
+    /// Unlike `upload_area_allowed` (module 738876), an active slash command still permits picking files, which then
+    /// go to its file options, while settings/profile layers, NSFW gates, and channels without
     /// `ATTACH_FILES` / `SEND_MESSAGES` are blocked.
     pub(super) fn can_pick_files(&self) -> bool {
         if self.settings.is_some()
@@ -786,14 +839,47 @@ impl Root {
         self.attach_files(paths.paths().to_vec(), cx);
     }
 
-    fn upload_card(&self, index: usize, pending: &Pending, cx: &mut Context<Self>) -> AnyElement {
+    /// A file's card (module 914905): of the message, or of the command option `option`, which names it and only offers
+    /// Remove Attachment (`canEdit` false).
+    fn upload_card(
+        &self,
+        index: usize,
+        pending: &Pending,
+        option: Option<&super::slash::Opt>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = pending
+            .name
+            .strip_prefix(SPOILER_PREFIX)
+            .unwrap_or(&pending.name)
+            .to_owned();
+        // An option's label is `body-md/normal` (16/20) in the row of the 14/18 name.
+        let (label, label_size, label_line) = match option {
+            Some(option) => {
+                let text = format!("{}: {name}", option.display_name());
+                let file = text.len() - name.len()..text.len();
+                let brand = HighlightStyle {
+                    color: Some(color("--text-brand").into()),
+                    ..Default::default()
+                };
+                (
+                    StyledText::new(text)
+                        .with_highlights([(file, brand)])
+                        .into_any_element(),
+                    16.,
+                    20.,
+                )
+            }
+            None => (name.into_any_element(), 14., 18.),
+        };
+        let removed_option = option.map(|option| option.name.clone());
+        let shrink = |height: f32| ((192. - label_line) / height).min(1.);
         let media = match (&pending.preview, pending.picture) {
             (Some(preview), Some(picture)) => {
                 let (width, height) = fitted(picture);
-                let cover = pending
-                    .is_spoiler()
-                    .then(|| pending.blurred.clone())
-                    .flatten();
+                let scale = shrink(height);
+                let (width, height) = (width * scale, height * scale);
+                let cover = pending.cover();
                 let shown = cover.clone().unwrap_or_else(|| preview.clone());
                 let preview_for_lightbox = preview.clone();
                 let filename_for_lightbox = pending.name.clone();
@@ -920,18 +1006,21 @@ impl Root {
             .flex_none()
             .w(px(218.))
             .h(px(218.))
-            .p(px(8.))
+            .p(px(9.))
             .rounded(px(8.))
-            .border_1()
-            .border_color(color("--border-normal"))
             .bg(color("--background-surface-high"))
-            .shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.14),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(4.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(card_shadow())
+            .children(super::settings::client_theme::surface_higher_cover(8.))
+            // The border is a box of its own: an element's own border is drawn over its children, and it went across
+            // the buttons in the corner.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--border-normal")),
+            )
             .child(
                 div()
                     .size_full()
@@ -941,29 +1030,23 @@ impl Root {
                     .when(pending.preview.is_none(), |this| this.child(div().flex_1()))
                     .child(
                         div()
-                            .h(px(26.))
+                            .h(px(8. + label_line))
                             .pt(px(8.))
-                            .text_size(px(14.))
-                            .line_height(px(18.))
+                            .text_size(px(label_size))
+                            .line_height(px(label_line))
                             .text_color(color("--text-default"))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(
-                                pending
-                                    .name
-                                    .strip_prefix(SPOILER_PREFIX)
-                                    .unwrap_or(&pending.name)
-                                    .to_owned(),
-                            ),
+                            .child(label),
                     ),
             )
             // `actionBar_JyxBSo`: pinned to the corner and pushed out by a quarter of its size.
             .child(
                 div()
                     .absolute()
-                    .top(px(-1.))
-                    .right(px(-17.))
+                    .top_0()
+                    .right(px(-16.))
                     // The bar lies over the picture, which opens on a click of its own.
                     .block_mouse_except_scroll()
                     .h(px(34.))
@@ -973,100 +1056,103 @@ impl Root {
                     .border_1()
                     .border_color(hsla(0., 0., 1., 0.08))
                     .flex()
-                    // Not in the pinned client: AnonymiseFileNames' switch, first in the bar (`plugin_hooks.rs`).
-                    .children(super::plugin_hooks::anonymise_default().map(|default| {
-                        let on = pending.anonymise.unwrap_or(default);
-                        action(
-                            format!("upload-anonymise-{index}"),
-                            if on {
-                                "plugin_anon_on"
-                            } else {
-                                "plugin_anon_off"
-                            },
-                            "--interactive-text-default",
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(pending) = this.pending_files.get_mut(index) {
-                                pending.anonymise = Some(!on);
-                            }
-                            cx.notify();
-                        }))
-                    }))
-                    .child(
-                        self.with_tip(
-                            format!("upload-spoiler-tip-{index}"),
-                            super::tooltip::Tip::body(
-                                super::tooltip::Body::Text(dc_intl::t("cuurzA").into()),
-                                super::tooltip::Side::Top,
-                            ),
-                            action(
-                                format!("upload-spoiler-{index}"),
-                                // The eye becomes the slashed eye while the card is a spoiler.
-                                if pending.is_spoiler() {
-                                    "eye_slash"
-                                } else {
-                                    "upload_spoiler"
-                                },
-                                "--interactive-text-default",
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
+                    .when(option.is_none(), |bar| {
+                        bar
+                            // Not in the pinned client: AnonymiseFileNames' switch, first in the bar (`plugin_hooks.rs`).
+                            .children(super::plugin_hooks::anonymise_default().map(|default| {
+                                let on = pending.anonymise.unwrap_or(default);
+                                action(
+                                    format!("upload-anonymise-{index}"),
+                                    if on {
+                                        "plugin_anon_on"
+                                    } else {
+                                        "plugin_anon_off"
+                                    },
+                                    "--interactive-text-default",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(pending) = this.pending_files.get_mut(index) {
-                                        pending.name = toggle_spoiler(&pending.name);
+                                        pending.anonymise = Some(!on);
                                     }
                                     cx.notify();
-                                },
-                            )),
-                            cx,
-                        ),
-                    )
-                    .child(
-                        self.with_tip(
-                            format!("upload-modify-tip-{index}"),
-                            super::tooltip::Tip::body(
-                                super::tooltip::Body::Text(dc_intl::t("Y8ujqr").into()),
-                                super::tooltip::Side::Top,
-                            ),
-                            action(
-                                format!("upload-modify-{index}"),
-                                "upload_modify",
-                                "--interactive-text-default",
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.open_modify_attachment(index, window, cx)
-                                },
-                            )),
-                            cx,
-                        ),
-                    )
-                    .children(
-                        (super::plugin_hooks::remix_revived::on() && pending.kind == "image").then(
-                            || {
-                                let path_clone = pending.path.clone();
+                                }))
+                            }))
+                            .child(
                                 self.with_tip(
-                                    format!("upload-remix-tip-{index}"),
+                                    format!("upload-spoiler-tip-{index}"),
                                     super::tooltip::Tip::body(
-                                        super::tooltip::Body::Text("Remix Image".into()),
+                                        super::tooltip::Body::Text(dc_intl::t("cuurzA").into()),
                                         super::tooltip::Side::Top,
                                     ),
                                     action(
-                                        format!("upload-remix-{index}"),
-                                        "clips_pencil",
+                                        format!("upload-spoiler-{index}"),
+                                        // The eye becomes the slashed eye while the card is a spoiler.
+                                        if pending.is_spoiler() {
+                                            "eye_slash"
+                                        } else {
+                                            "upload_spoiler"
+                                        },
                                         "--interactive-text-default",
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_remix_from_path(
-                                            path_clone.clone(),
-                                            Some(index),
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(pending) = this.pending_files.get_mut(index) {
+                                                pending.name = toggle_spoiler(&pending.name);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                     cx,
-                                )
-                            },
-                        ),
-                    )
+                                ),
+                            )
+                            .child(
+                                self.with_tip(
+                                    format!("upload-modify-tip-{index}"),
+                                    super::tooltip::Tip::body(
+                                        super::tooltip::Body::Text(dc_intl::t("Y8ujqr").into()),
+                                        super::tooltip::Side::Top,
+                                    ),
+                                    action(
+                                        format!("upload-modify-{index}"),
+                                        "upload_modify",
+                                        "--interactive-text-default",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_modify_attachment(index, window, cx)
+                                        },
+                                    )),
+                                    cx,
+                                ),
+                            )
+                            .children(
+                                (super::plugin_hooks::remix_revived::on() && pending.kind == "image").then(
+                                    || {
+                                        let path_clone = pending.path.clone();
+                                        self.with_tip(
+                                            format!("upload-remix-tip-{index}"),
+                                            super::tooltip::Tip::body(
+                                                super::tooltip::Body::Text("Remix Image".into()),
+                                                super::tooltip::Side::Top,
+                                            ),
+                                            action(
+                                                format!("upload-remix-{index}"),
+                                                "clips_pencil",
+                                                "--interactive-text-default",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_remix_from_path(
+                                                    path_clone.clone(),
+                                                    Some(index),
+                                                    cx,
+                                                );
+                                            })),
+                                            cx,
+                                        )
+                                    },
+                                ),
+                            )
+                    })
                     .child(
                         self.with_tip(
                             format!("upload-remove-tip-{index}"),
@@ -1081,7 +1167,9 @@ impl Root {
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    if index < this.pending_files.len() {
+                                    if let Some(option) = &removed_option {
+                                        this.remove_command_file(option, cx);
+                                    } else if index < this.pending_files.len() {
                                         this.pending_files.remove(index);
                                         this.on_pending_file_removed(index);
                                     }
@@ -1111,7 +1199,7 @@ impl Root {
             self.pending_files
                 .iter()
                 .enumerate()
-                .map(|(index, pending)| self.upload_card(index, pending, cx))
+                .map(|(index, pending)| self.upload_card(index, pending, None, cx))
                 .chain(staged)
                 .collect()
         };
@@ -1179,124 +1267,122 @@ impl Root {
         )
     }
 
-    /// Renders `102077` (`j` in `ChannelAttachmentArea`) cards for active slash command
-    /// `ATTACHMENT` (`11`) options: dashed `200x200` empty drop/click card (`emptyOption_GdswDh`,
-    /// `optionName_GdswDh`, `IJyOUf` / `JJzx48`) or filled `"{option}: {filename}"` card.
+    /// The cards of the open command's file options (`j` in module 102077): a dashed one that takes a file, or the
+    /// file it was given.
     fn slash_attachment_option_cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(pending) = self.slash.pending.as_ref() else {
             return Vec::new();
         };
-        let opts = super::slash::active_options(&pending.cmd, &pending.filled);
-        opts.iter()
-            .filter(|opt| opt.kind == super::slash::ATTACHMENT)
+        pending
+            .file_cards()
+            .into_iter()
             .enumerate()
-            .map(|(idx, opt)| {
-                let opt_name = opt.name.clone();
-                let filled_name = pending
-                    .filled
-                    .iter()
-                    .find(|f| f.opt.name == opt.name)
-                    .map(|f| f.shown.clone());
-                if let Some(filename) = filled_name {
-                    div()
-                        .id(format!("slash-attachment-filled-{idx}"))
-                        .w(px(200.))
-                        .h(px(200.))
-                        .p(px(8.))
-                        .rounded(px(8.))
-                        .bg(color("--background-surface-high"))
-                        .border_1()
-                        .border_color(color("--border-normal"))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(8.))
-                        .child(icon("cp_upload", 44., "--text-brand"))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(
-                                    div()
-                                        .text_color(color("--text-default"))
-                                        .child(format!("{opt_name}: ")),
-                                )
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(color("--text-brand"))
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(filename),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .id(format!("slash-attachment-empty-{idx}"))
-                        .relative()
-                        .w(px(200.))
-                        .h(px(200.))
-                        .p(px(8.))
-                        .rounded(px(8.))
-                        .bg(color("--background-surface-high"))
-                        .border_2()
-                        .border_dashed()
-                        .border_color(color("--text-default"))
-                        .hover(|s| s.border_color(color("--text-link")))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_files(cx);
-                        }))
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(8.))
-                                .right(px(8.))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .bg(color("--background-base-lowest"))
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-default"))
-                                .child(opt_name),
-                        )
-                        .child(
-                            div()
-                                .w(px(160.))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(icon("cp_upload", 56., "--text-muted"))
-                                .child(
-                                    div()
-                                        .text_center()
-                                        .text_size(px(13.))
-                                        .line_height(px(18.))
-                                        .text_color(color("--text-muted"))
-                                        .child(slash_attachment_help_text(None)),
-                                ),
-                        )
-                        .into_any_element()
-                }
+            .map(|(index, opt)| match pending.file(&opt.name) {
+                Some(file) => self.upload_card(index, file, Some(opt), cx),
+                None => self.empty_option_card(index, opt, cx),
             })
             .collect()
     }
+
+    /// `emptyOption_GdswDh` over `upload_JyxBSo`: 200px of content, 8px of padding and a 2px dashed border, which
+    /// turns `--text-link` with the option's name while files are over it.
+    fn empty_option_card(
+        &self,
+        index: usize,
+        opt: &super::slash::Opt,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = format!("slash-file-{index}");
+        let group = SharedString::from(id.clone());
+        let (picked, dropped) = (opt.name.clone(), opt.name.clone());
+        let art = self.images.get(OPTION_ART.0).cloned();
+        div()
+            .debug_selector(|| id.clone())
+            .id(group.clone())
+            .group(group.clone())
+            .relative()
+            .flex_none()
+            .w(px(220.))
+            .h(px(220.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .bg(color("--background-surface-high"))
+            .border_2()
+            .border_dashed()
+            .border_color(color("--text-default"))
+            .shadow(card_shadow())
+            .children(super::settings::client_theme::bordered_higher_cover(8., 2.))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(color("--text-link")))
+            .cursor_pointer()
+            .flex()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pick_command_file_with(&picked, super::native_dialog::open_paths_with, cx);
+            }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.drop_on_command_option(&dropped, paths, cx);
+            }))
+            // `commandOptionContainer_GdswDh`: 80% wide, centred.
+            .child(
+                div()
+                    .m_auto()
+                    .w(px(160.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(100.))
+                            .flex()
+                            .justify_center()
+                            .children(art.map(|art| img(art).w(px(160.)).h(px(100.)))),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .text_color(color("--text-default"))
+                            .child(slash_attachment_help_text(
+                                file_types_text(&opt.file_types).as_deref(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(super::settings::client_theme::solid(
+                        "--background-base-lowest",
+                    ))
+                    .text_color(color("--text-default"))
+                    .group_drag_over::<ExternalPaths>(group, |style| {
+                        style.text_color(color("--text-link"))
+                    })
+                    .child(opt.display_name().to_owned()),
+            )
+            .into_any_element()
+    }
+}
+
+/// `optionIcon_GdswDh`, 100px tall: its key among the pictures and its file under `/assets/`.
+pub(super) const OPTION_ART: (&str, &str) = ("filekind:command-option", "27c3681a77f271c6.svg");
+
+pub(super) fn option_art_url() -> String {
+    format!("{}/assets/{}", pin::WEBAPP_ORIGIN, OPTION_ART.1)
+}
+
+/// `--shadow-low` as the cards draw it.
+fn card_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: hsla(0., 0., 0., 0.14),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(4.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
 }
 
 /// Help copy for an empty `102077` slash-command attachment option slot (`IJyOUf` / `JJzx48`).
@@ -1310,54 +1396,90 @@ pub(super) fn slash_attachment_help_text(types: Option<&str>) -> String {
     }
 }
 
-/// Validates a file extension against an optional slash-command `fileTypes` allowlist (`102077` / `424170.M1`).
-/// Returns `Err((title, body))` using `azO1Pe` / `5U9LSo` when rejected.
-#[allow(dead_code)]
-pub(super) fn validate_slash_attachment_ext(
-    filename: &str,
-    allowed_types: &[&str],
-) -> Result<(), (String, String)> {
-    if allowed_types.is_empty() {
-        return Ok(());
+/// The kinds of file an option can name, with their word and their extensions (module 424170).
+const FILE_TYPES: [(&str, &str, &[&str]); 3] = [
+    (
+        "image",
+        "0r2WwT",
+        &["png", "gif", "jpg", "jpeg", "jfif", "webp", "avif"],
+    ),
+    ("video", "al+5qH", &["mp4", "mov", "qt", "webm"]),
+    (
+        "audio",
+        "Kzll3E",
+        &["mp3", "m4a", "wav", "ogg", "opus", "flac"],
+    ),
+];
+
+/// `allowedExtensions` of module 424170, without their dot; empty when every file is allowed.
+fn file_type_extensions(types: &[String]) -> Vec<&str> {
+    let mut extensions: Vec<&str> = types
+        .iter()
+        .filter_map(|kind| kind.strip_prefix('.'))
+        .collect();
+    for (kind, _, own) in FILE_TYPES {
+        if types.iter().any(|known| known == kind) {
+            extensions.extend(own);
+        }
     }
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let matches = allowed_types.iter().any(|t| match *t {
-        "image" => matches!(
-            ext.as_str(),
-            "png" | "gif" | "jpg" | "jpeg" | "jfif" | "webp" | "avif"
-        ),
-        "video" => matches!(ext.as_str(), "mp4" | "mov" | "qt" | "webm"),
-        "audio" => matches!(
-            ext.as_str(),
-            "mp3" | "m4a" | "wav" | "ogg" | "opus" | "flac"
-        ),
-        other => other.trim_start_matches('.').eq_ignore_ascii_case(&ext),
-    });
-    if matches {
-        Ok(())
-    } else {
-        let joined = allowed_types.join(", ");
-        Err((
-            dc_intl::t("azO1Pe").to_owned(),
-            dc_intl::format(
-                "5U9LSo",
-                &[(
-                    "types",
-                    dc_intl::Arg::Str(std::borrow::Cow::Borrowed(&joined)),
-                )],
-            ),
-        ))
+    extensions
+}
+
+/// `validateFilenames` of module 424170.
+pub(super) fn file_type_allowed(types: &[String], filename: &str) -> bool {
+    let extensions = file_type_extensions(types);
+    let name = filename.to_lowercase();
+    extensions.is_empty()
+        || extensions
+            .iter()
+            .any(|extension| name.ends_with(&format!(".{extension}")))
+}
+
+/// `typesFormattedString` of module 424170: "image, video, or .pdf".
+pub(super) fn file_types_text(types: &[String]) -> Option<String> {
+    let mut words: Vec<&str> = FILE_TYPES
+        .iter()
+        .filter(|(kind, _, _)| types.iter().any(|known| known == kind))
+        .map(|(_, word, _)| dc_intl::t(word))
+        .collect();
+    let mut extensions: Vec<&str> = types
+        .iter()
+        .map(String::as_str)
+        .filter(|kind| kind.starts_with('.'))
+        .collect();
+    extensions.sort_unstable();
+    words.extend(extensions);
+    match words.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        [one, two] => Some(format!("{one} or {two}")),
+        [first @ .., last] => Some(format!("{}, or {last}", first.join(", "))),
     }
+}
+
+/// The filters of an option's file dialog, as `(name, spec)` pairs: its extensions, then every file.
+pub(super) fn file_type_filters(types: &[String]) -> Vec<(String, String)> {
+    let spec = file_type_extensions(types)
+        .iter()
+        .map(|extension| format!("*.{extension}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    (!spec.is_empty())
+        .then(|| (spec.clone(), spec))
+        .into_iter()
+        .chain(
+            super::native_dialog::ALL_FILTERS
+                .iter()
+                .map(|filter| (filter.name.to_owned(), filter.spec.to_owned())),
+        )
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        file_kind, slash_attachment_help_text, toggle_spoiler, validate_slash_attachment_ext,
+        Pending, file_kind, file_type_allowed, file_type_filters, file_types_text, spoiler_bake,
+        slash_attachment_help_text, toggle_spoiler,
     };
 
     #[test]
@@ -1367,15 +1489,62 @@ mod tests {
             "Drag and drop or click to upload file"
         );
         assert!(slash_attachment_help_text(Some("image")).contains("image"));
-        assert!(validate_slash_attachment_ext("photo.png", &["image"]).is_ok());
-        let err = validate_slash_attachment_ext("notes.txt", &["image"]).unwrap_err();
-        assert_eq!(err.0, "Invalid file type");
-        assert!(err.1.contains("image"));
         for k in [
-            "IJyOUf", "JJzx48", "0r2WwT", "al+5qH", "Kzll3E", "azO1Pe", "5U9LSo",
+            "IJyOUf", "JJzx48", "0r2WwT", "al+5qH", "Kzll3E", "azO1Pe", "5U9LSo", "GRdFni",
+            "JZJQL2", "fxEKdS", "9h1/1p",
         ] {
             assert!(dc_intl::has_key(k), "missing 102077 key {k}");
         }
+    }
+
+    #[test]
+    fn a_picture_is_covered_only_under_the_spoiler_mark() {
+        let folder = std::env::temp_dir().join(format!("gravecord-cover-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let picture = image::RgbaImage::from_fn(300, 90, |x, y| image::Rgba([x as u8, y as u8, 7, 255]));
+        let path = folder.join("cat.png");
+        picture.save(&path).unwrap();
+        let mut card = Pending::new(path.clone()).unwrap();
+        assert_eq!(card.picture, Some((300, 90)));
+        assert!(card.cover().is_none());
+        card.name = toggle_spoiler(&card.name);
+        let cover = card.cover().unwrap();
+        assert_eq!(cover.bytes(), spoiler_bake(picture.into()).unwrap().bytes());
+        assert!(std::sync::Arc::ptr_eq(&cover, &card.cover().unwrap()));
+
+        // The header is whole, the rest is not.
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..60]).unwrap();
+        card = Pending::new(path).unwrap();
+        card.name = toggle_spoiler(&card.name);
+        assert!(card.picture.is_some() && card.cover().is_none());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn file_types_are_checked_and_named_as_module_424170_does() {
+        let types = |list: &[&str]| -> Vec<String> { list.iter().map(|&t| t.to_owned()).collect() };
+        assert!(file_type_allowed(&[], "anything"));
+        assert!(file_type_allowed(&types(&["image"]), "Photo.PNG"));
+        assert!(!file_type_allowed(&types(&["image"]), "png"));
+        assert!(!file_type_allowed(&types(&["image"]), "notes.txt"));
+        assert!(file_type_allowed(&types(&["image", ".tar.gz"]), "a.tar.gz"));
+        // A word that is no kind and has no dot allows everything, as an empty list does.
+        assert!(file_type_allowed(&types(&["model"]), "notes.txt"));
+        assert_eq!(file_types_text(&[]), None);
+        assert_eq!(file_types_text(&types(&["video"])).as_deref(), Some("video"));
+        assert_eq!(
+            file_types_text(&types(&[".zip", "image"])).as_deref(),
+            Some("image or .zip")
+        );
+        assert_eq!(
+            file_types_text(&types(&[".zip", ".pdf", "audio"])).as_deref(),
+            Some("audio, .pdf, or .zip")
+        );
+        let filters = file_type_filters(&types(&["video"]));
+        assert_eq!(filters[0].1, "*.mp4;*.mov;*.qt;*.webm");
+        assert_eq!(filters.len(), 2);
+        assert_eq!(file_type_filters(&[]).len(), 1);
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! experiment `2026-07-typing-users-css-dots`, module 345870; else the springing SVG dots of module 863610). The chat's
 //! typing line (module 620014 `X`) uses the same two kinds of dots.
 //!
-//! The avatar's round cut-out is drawn, as everywhere in this client, as a disc of the background colour; the typing
-//! cut-out is the same in the wider pill shape.
+//! The avatar under the corner is already cut out (`member_avatars.rs`, `avatar_cut.rs`), in the wider pill shape while
+//! typing.
 use super::{color, motion};
 use gpui::{AnyElement, IntoElement, div, prelude::*, px};
 
@@ -243,42 +243,18 @@ pub(super) fn chat_dots(css: bool) -> AnyElement {
     }
 }
 
-/// The status corner of an avatar of `size` px: the status dot, or the typing pill with its dots, springing between
-/// the two (`{tension: 1200, friction: 70}`, module 97808 `g`) and the dots sliding in (`{tension: 900, friction:
-/// 50}`, module 863610). `ring` is the colour the cut-out is drawn in, `key` names this avatar for its springs.
-/// Children are absolutely placed in the avatar's own box (the pill reaches past its right edge).
-pub(super) fn status_corner(
-    status: &str,
-    typing: bool,
-    ring: &str,
-    size: f32,
-    key: u64,
-    css: bool,
-) -> AnyElement {
-    status_corner_inner(status, typing, Some(ring), size, key, css)
-}
-
-/// Typing pill and animated dots without an opaque background ring, used when the avatar and decoration canvases
-/// already cut out the transparent hole underneath.
+/// The typing pill of an avatar of `size` px with its dots, springing out of the status dot (`{tension: 1200, friction:
+/// 70}`, module 97808 `g`) and the dots sliding in (`{tension: 900, friction: 50}`, module 863610). `key` names this
+/// avatar for its springs. Children are absolutely placed in the avatar's own box (the pill reaches past its right
+/// edge).
 pub(super) fn typing_pill_overlay(
     status: &str,
     size: f32,
     key: u64,
     css: bool,
 ) -> AnyElement {
-    status_corner_inner(status, true, None, size, key, css)
-}
-
-fn status_corner_inner(
-    status: &str,
-    typing: bool,
-    ring: Option<&str>,
-    size: f32,
-    key: u64,
-    css: bool,
-) -> AnyElement {
     let spec = spec(size);
-    let target = if typing { 1. } else { 0. };
+    let target = 1.;
     // A window without focus moves at once (`animate-never` while `document.hasFocus()` is false).
     let morph = if motion::window_active() {
         motion::spring_from(
@@ -300,36 +276,13 @@ fn status_corner_inner(
     } else {
         target
     };
-    let morph = morph.max(0.);
-    if morph <= 0.001 && !typing {
-        let ring = ring.unwrap_or("--background-base-lowest");
-        return if spec.status >= 12. {
-            super::status_dot_40(status, ring).into_any_element()
-        } else {
-            super::status_dot(status, ring).into_any_element()
-        };
-    }
-    let hole = cutout(spec, morph);
-    let shape = pill(spec, morph);
+    let shape = pill(spec, morph.max(0.));
     let (centres, r) = dot_centres(spec);
-    let show_dots = if css { typing } else { enter > 0.001 || typing };
     div()
         .absolute()
         .left_0()
         .top_0()
         .size(px(size))
-        .when_some(ring, |this, ring| {
-            this.child(
-                div()
-                    .absolute()
-                    .left(px(hole.x))
-                    .top(px(hole.y))
-                    .w(px(hole.w))
-                    .h(px(hole.h))
-                    .rounded(px(hole.radius))
-                    .bg(color(ring)),
-            )
-        })
         .child(
             div()
                 .absolute()
@@ -340,15 +293,13 @@ fn status_corner_inner(
                 .rounded(px(shape.radius))
                 .bg(color(status_tint(status))),
         )
-        .when(show_dots, |corner| {
-            corner.child(
-                div()
-                    .absolute()
-                    .left(px(centres[0].0 - r))
-                    .top(px(centres[0].1 - r))
-                    .child(dots(r, "--white", css, enter)),
-            )
-        })
+        .child(
+            div()
+                .absolute()
+                .left(px(centres[0].0 - r))
+                .top(px(centres[0].1 - r))
+                .child(dots(r, "--white", css, enter)),
+        )
         .into_any_element()
 }
 

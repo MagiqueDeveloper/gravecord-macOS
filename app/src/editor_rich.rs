@@ -7,10 +7,16 @@
 //! `--font-weight-medium`, `padding:0 2px`), drawn as the message pills are, or a custom emoji (`.emoji`: 1.375em,
 //! `vertical-align:bottom`). It never breaks across rows.
 //!
+//! A paragraph with right-to-left text is laid out here too, voids or not: gpui wraps a line in the order it is drawn,
+//! which puts the end of such text on the first row. Slate sets `dir="rtl"` on a paragraph whose first strong
+//! character is right to left (module 235599), so its rows end at the right edge.
+//!
 //! Inline code does break across rows: `.editor_SHcSVi` sets `word-break: break-word`, which the code span inherits,
 //! so a row breaks at the last line-break opportunity that fits and, when a run has none, between graphemes.
 
 use super::{EditorStyle, TokenSpan};
+use crate::bidi::Bidi;
+use crate::inline::shape_runs;
 use gpui::{
     App, Bounds, Corners, Hsla, Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun,
     TransformationMatrix, Window, WrappedLine, fill, point, px, size,
@@ -158,12 +164,19 @@ impl TokenBox {
 
 pub(super) struct RichLine {
     rows: Vec<Row>,
+    /// How far the text is moved down in its row, as [`Line::Plain`]'s.
+    shift: Pixels,
+    /// The field's width where the paragraph runs right to left: its rows end at the right edge.
+    right_edge: Option<Pixels>,
 }
 
 struct Row {
     start: usize,
     end: usize,
+    /// Where the row starts and how wide it is.
+    x: Pixels,
     width: Pixels,
+    /// In the order they are drawn, from the left.
     pieces: Vec<Piece>,
 }
 
@@ -171,7 +184,46 @@ struct Piece {
     range: Range<usize>,
     x: Pixels,
     width: Pixels,
+    /// It runs right to left: its start is its right edge.
+    right_to_left: bool,
     body: Body,
+}
+
+/// The x of offset `at` in `shaped`. Text that runs right to left but was shaped left to right (a space, or a box)
+/// is counted from its other end.
+fn text_x(shaped: &ShapedLine, right_to_left: bool, at: usize) -> Pixels {
+    let x = shaped.x_for_index(at);
+    if right_to_left && !shaped.runs.iter().any(|run| run.rtl) {
+        shaped.width - x
+    } else {
+        x
+    }
+}
+
+/// The offset nearest to `x`, read as [`text_x`] reads it.
+fn text_index(shaped: &ShapedLine, right_to_left: bool, x: Pixels) -> usize {
+    if right_to_left && !shaped.runs.iter().any(|run| run.rtl) {
+        shaped.closest_index_for_x((shaped.width - x).max(px(0.)))
+    } else {
+        shaped.closest_index_for_x(x.max(px(0.)))
+    }
+}
+
+/// The paragraph as its direction is read: a void counts as a character without one, whatever its raw text says.
+/// Byte offsets stay.
+pub(super) fn direction_text<'a>(
+    paragraph: &str,
+    voids: impl Iterator<Item = &'a Range<usize>>,
+) -> String {
+    let mut text = String::with_capacity(paragraph.len());
+    let mut at = 0;
+    for range in voids {
+        text.push_str(&paragraph[at..range.start]);
+        text.extend(std::iter::repeat_n('!', range.len()));
+        at = range.end;
+    }
+    text.push_str(&paragraph[at..]);
+    text
 }
 
 enum Body {
@@ -207,10 +259,7 @@ impl Line {
             Line::Plain(line, _) => line.position_for_index(local, line_height),
             Line::Rich(rich) => {
                 let index = rich.rows.iter().rposition(|row| row.start <= local)?;
-                Some(point(
-                    rich.rows[index].x_at(local),
-                    line_height * index as f32,
-                ))
+                Some(point(rich.caret_x(index, local), line_height * index as f32))
             }
         }
     }
@@ -229,22 +278,33 @@ impl Line {
                         return match &piece.body {
                             Body::Text(shaped, _) => {
                                 piece.range.start
-                                    + shaped.closest_index_for_x((at.x - piece.x).max(px(0.)))
+                                    + text_index(shaped, piece.right_to_left, at.x - piece.x)
                             }
                             Body::Token(shaped, look) => {
                                 piece.range.start
-                                    + shaped.closest_index_for_x(
-                                        (at.x - piece.x - look.text_dx()).max(px(0.)),
+                                    + text_index(
+                                        shaped,
+                                        piece.right_to_left,
+                                        at.x - piece.x - look.text_dx(),
                                     )
                             }
-                            Body::Atom { .. } if at.x < piece.x + piece.width / 2. => {
+                            Body::Atom { .. }
+                                if (at.x < piece.x + piece.width / 2.) != piece.right_to_left =>
+                            {
                                 piece.range.start
                             }
                             Body::Atom { .. } => piece.range.end,
                         };
                     }
                 }
-                row.end
+                // Past the right end, where a right-to-left row starts.
+                match row.pieces.last() {
+                    Some(piece) if rich.right_edge.is_some() && piece.right_to_left => {
+                        piece.range.start
+                    }
+                    Some(piece) if rich.right_edge.is_some() => piece.range.end,
+                    _ => row.end,
+                }
             }
         }
     }
@@ -298,7 +358,20 @@ impl Line {
                 for (index, row) in rich.rows.iter().enumerate() {
                     let first = from.max(row.start);
                     let last = to.min(row.end);
-                    if first < last {
+                    // What is selected can lie apart in a row of both directions.
+                    if first < last && row.pieces.iter().any(|piece| piece.right_to_left) {
+                        for piece in &row.pieces {
+                            let first = first.max(piece.range.start);
+                            let last = last.min(piece.range.end);
+                            if first < last {
+                                let (a, b) = (piece.x_at(first), piece.x_at(last));
+                                result.push(Bounds::new(
+                                    point(a.min(b), line_height * index as f32),
+                                    size((a - b).abs(), line_height),
+                                ));
+                            }
+                        }
+                    } else if first < last {
                         let from_x = row.x_at(first);
                         let to_x = row.x_at(last);
                         let left = from_x.min(to_x);
@@ -337,6 +410,8 @@ impl Line {
                                 if let Some(code) = code {
                                     paint_code_box(code, piece, left, top, window);
                                     text_top += code.style.shift;
+                                } else {
+                                    text_top += rich.shift;
                                 }
                                 let _ = shaped.paint(
                                     point(left, text_top),
@@ -508,25 +583,38 @@ impl RichLine {
         let index = (f32::from(y) / f32::from(line_height)).floor().max(0.) as usize;
         self.rows.get(index.min(self.rows.len().checked_sub(1)?))
     }
+
+    /// The x of the caret at `local` on row `row`. The caret at the right edge stays inside the field.
+    pub(super) fn caret_x(&self, row: usize, local: usize) -> Pixels {
+        let x = self.rows.get(row).map_or(px(0.), |row| row.x_at(local));
+        self.right_edge.map_or(x, |edge| x.min(edge - px(1.)))
+    }
 }
 
 impl Row {
+    /// Between two pieces the offset belongs to the one before it in the text.
     fn x_at(&self, local: usize) -> Pixels {
-        for piece in &self.pieces {
-            if piece.range.start <= local && local <= piece.range.end {
-                return match &piece.body {
-                    Body::Text(shaped, _) => {
-                        piece.x + shaped.x_for_index(local - piece.range.start)
-                    }
-                    Body::Token(shaped, look) => {
-                        piece.x + look.text_dx() + shaped.x_for_index(local - piece.range.start)
-                    }
-                    Body::Atom { .. } if local == piece.range.start => piece.x,
-                    Body::Atom { .. } => piece.x + piece.width,
-                };
+        let holds = |piece: &&Piece| piece.range.start < local && local <= piece.range.end;
+        self.pieces
+            .iter()
+            .find(holds)
+            .or_else(|| self.pieces.iter().find(|piece| piece.range.start == local))
+            .map_or(self.x + self.width, |piece| piece.x_at(local))
+    }
+}
+
+impl Piece {
+    /// The x of `local`, an offset of the paragraph inside this piece or at one of its ends.
+    fn x_at(&self, local: usize) -> Pixels {
+        let at = local - self.range.start;
+        match &self.body {
+            Body::Text(shaped, _) => self.x + text_x(shaped, self.right_to_left, at),
+            Body::Token(shaped, look) => {
+                self.x + look.text_dx() + text_x(shaped, self.right_to_left, at)
             }
+            Body::Atom { .. } if (at == 0) != self.right_to_left => self.x,
+            Body::Atom { .. } => self.x + self.width,
         }
-        self.width
     }
 }
 
@@ -627,7 +715,8 @@ fn break_rows(cells: &[Cell], opportunities: &[usize], limit: f32) -> Vec<usize>
     breaks
 }
 
-/// A paragraph with voids: `atoms` are byte ranges of `paragraph` with their looks, `runs` style the whole paragraph.
+/// A paragraph with voids, or with right-to-left text: `atoms` are byte ranges of `paragraph` with their looks,
+/// `runs` style the whole paragraph. `text` is the size of its text and how far that is moved down.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rich_line(
     paragraph: &str,
@@ -637,12 +726,13 @@ pub(super) fn rich_line(
     // The search box's filter and answer boxes.
     tokens: &[TokenSpan],
     runs: &[TextRun],
+    text: (Pixels, Pixels),
     style: &EditorStyle,
     width: Option<Pixels>,
     window: &Window,
 ) -> RichLine {
     let system = window.text_system();
-    let font_size = px(style.size);
+    let (font_size, shift) = text;
     // The paragraph as text stretches and voids, in order.
     enum Item {
         Text(Range<usize>),
@@ -753,9 +843,42 @@ pub(super) fn rich_line(
         }
         items = split;
     }
+    let bidi = Bidi::new(
+        &direction_text(paragraph, atoms.iter().map(|(range, _)| range)),
+        true,
+    );
+    // Each byte's level; empty where nothing runs right to left.
+    let mut levels: Vec<u8> = bidi.as_ref().map_or_else(Vec::new, |bidi| {
+        (0..paragraph.len()).map(|at| bidi.level_at(at)).collect()
+    });
+    let paragraph_level = bidi.as_ref().map_or(0, |bidi| bidi.paragraph_level_at(0));
+    // Text of several directions, one item for each stretch.
+    let split_levels = |items: Vec<Item>, levels: &[u8]| -> Vec<Item> {
+        let mut split = Vec::new();
+        for item in items {
+            match item {
+                Item::Text(range) if !levels.is_empty() => {
+                    let mut at = range.start;
+                    for stretch in levels[range].chunk_by(|a, b| a == b) {
+                        split.push(Item::Text(at..at + stretch.len()));
+                        at += stretch.len();
+                    }
+                }
+                item => split.push(item),
+            }
+        }
+        split
+    };
+    let odd = |level: u8| level % 2 == 1;
+    // Whether all of `range` runs right to left.
+    let right_to_left = |range: &Range<usize>, levels: &[u8]| {
+        !levels.is_empty() && levels[range.clone()].iter().all(|level| odd(*level))
+    };
+    let items = split_levels(items, &levels);
     let breaks: Vec<usize> = match width {
-        // Code is measured in its own font, which gpui's one-font wrapper cannot do.
-        Some(width) if code.is_some() => {
+        // Code is measured in its own font, which gpui's one-font wrapper cannot do. Letters that join are as wide as
+        // they are drawn, not as each is alone.
+        Some(width) if code.is_some() || bidi.is_some() => {
             let mut cells = Vec::new();
             // The text the break opportunities are found in: a box stands in as letters, which keep it attached to
             // the words beside it, as gpui's wrapper does.
@@ -763,11 +886,12 @@ pub(super) fn rich_line(
             for item in &items {
                 match item {
                     Item::Text(range) => {
-                        let shaped = system.shape_line(
-                            SharedString::from(paragraph[range.clone()].to_owned()),
+                        let shaped = shape_runs(
                             font_size,
-                            &slice_runs(runs, range),
-                            None,
+                            &paragraph[range.clone()],
+                            slice_runs(runs, range),
+                            right_to_left(range, &levels),
+                            window,
                         );
                         grapheme_cells(&paragraph[range.clone()], range.start, &shaped, &mut cells);
                         probe.push_str(&paragraph[range.clone()]);
@@ -827,6 +951,15 @@ pub(super) fn rich_line(
     let mut edges = vec![0];
     edges.extend(breaks);
     edges.push(paragraph.len());
+    // Spaces at a row's end go where the paragraph ends (rule L1).
+    if !levels.is_empty() {
+        for pair in edges.windows(2) {
+            let kept = paragraph[pair[0]..pair[1]].trim_end_matches([' ', '\t']).len();
+            levels[pair[0] + kept..pair[1]].fill(paragraph_level);
+        }
+    }
+    let items = split_levels(items, &levels);
+    let right_edge = width.filter(|_| odd(paragraph_level));
     let mut rows = Vec::new();
     for pair in edges.windows(2) {
         let (start, end) = (pair[0], pair[1]);
@@ -839,18 +972,20 @@ pub(super) fn rich_line(
                     if from >= to {
                         continue;
                     }
-                    let piece_runs = slice_runs(runs, &(from..to));
-                    let shaped = system.shape_line(
-                        SharedString::from(paragraph[from..to].to_owned()),
+                    let right_to_left = right_to_left(&(from..to), &levels);
+                    let shaped = shape_runs(
                         font_size,
-                        &piece_runs,
-                        None,
+                        &paragraph[from..to],
+                        slice_runs(runs, &(from..to)),
+                        right_to_left,
+                        window,
                     );
                     let width = shaped.width;
                     pieces.push(Piece {
                         range: from..to,
                         x,
                         width,
+                        right_to_left,
                         body: Body::Text(shaped, None),
                     });
                     x += width;
@@ -880,6 +1015,7 @@ pub(super) fn rich_line(
                         range: from..to,
                         x,
                         width,
+                        right_to_left: right_to_left(&(from..to), &levels),
                         body: Body::Text(shaped, look),
                     });
                     x += width;
@@ -893,6 +1029,7 @@ pub(super) fn rich_line(
                         range: range.clone(),
                         x,
                         width,
+                        right_to_left: right_to_left(range, &levels),
                         body: Body::Token((**shaped).clone(), *look),
                     });
                     x += width;
@@ -905,6 +1042,7 @@ pub(super) fn rich_line(
                         range: range.clone(),
                         x,
                         width: *width,
+                        right_to_left: right_to_left(range, &levels),
                         body: Body::Atom {
                             look: look.clone(),
                             label: label.as_deref().cloned(),
@@ -914,14 +1052,42 @@ pub(super) fn rich_line(
                 }
             }
         }
+        let left = right_edge.map_or(px(0.), |edge| edge - x);
+        if !levels.is_empty() {
+            pieces = in_drawn_order(pieces, &levels, left);
+        }
         rows.push(Row {
             start,
             end,
+            x: left,
             width: x,
             pieces,
         });
     }
-    RichLine { rows }
+    RichLine {
+        rows,
+        shift,
+        right_edge,
+    }
+}
+
+/// A row's pieces from left to right, the first at `left`.
+fn in_drawn_order(pieces: Vec<Piece>, levels: &[u8], left: Pixels) -> Vec<Piece> {
+    let own: Vec<u8> = pieces
+        .iter()
+        .map(|piece| levels[piece.range.clone()].iter().copied().min().unwrap_or(0))
+        .collect();
+    let mut pieces: Vec<Option<Piece>> = pieces.into_iter().map(Some).collect();
+    let mut x = left;
+    crate::bidi::visual_order(&own)
+        .into_iter()
+        .filter_map(|index| pieces[index].take())
+        .map(|mut piece| {
+            piece.x = x;
+            x += piece.width;
+            piece
+        })
+        .collect()
 }
 
 #[cfg(test)]

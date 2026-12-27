@@ -135,7 +135,7 @@ impl Root {
                         .text_color(color("--interactive-text-hover"))
                 })
                 .on_click(cx.listener(|root, _, _, cx| {
-                    root.clips_save(cx);
+                    root.clips_save_or_say(cx);
                     cx.notify();
                 }))
                 .child(svg().path("icons/clips_auto.svg").size(px(20.)));

@@ -431,6 +431,7 @@ impl Root {
                 favorites: false,
                 nitro: false,
                 guild_guide: false,
+                guild_space: false,
                 channel_browser: false,
                 discover: None,
                 quests: true,
@@ -449,6 +450,7 @@ impl Root {
         self.shop.open = false;
         self.nitro_open = false;
         self.guild_guide_open = false;
+        self.guild_space_open = false;
         self.channel_browser_open = false;
         self.guild = None;
         self.channel = None;
@@ -3557,7 +3559,7 @@ impl Root {
             .h(px(side))
             .rounded(px(16.))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .children(picture.map(|picture| {
                 div()
                     .absolute()
@@ -4805,7 +4807,7 @@ impl Root {
                                 .rounded(px(16.))
                                 .border_1()
                                 .border_color(color("--border-subtle"))
-                                .bg(color("--background-base-lowest"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
@@ -4942,7 +4944,7 @@ impl Root {
                     .rounded_full()
                     .border_2()
                     .border_color(ring_border)
-                    .bg(color("--background-base-lowest"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_center()

@@ -498,7 +498,9 @@ impl Root {
                                         .mt(px(9.))
                                         .p(px(16.))
                                         .rounded(px(super::theme_radii().sm_or(8.)))
-                                        .bg(color("--background-base-low"))
+                                        .bg(super::settings::client_theme::solid(
+                                            "--background-base-low",
+                                        ))
                                         .text_center()
                                         .child(text(
                                             dc_intl::t!("ngJ/5u"),
@@ -738,7 +740,7 @@ impl Root {
                     )],
                 ),
                 Some(1) => dc_intl::t!("HyGHj7").into(),
-                _ => elapsed(activity, now()),
+                _ => elapsed(activity, dc_http::spotify::server_now_ms().max(0) as u64),
             }
         } else {
             dc_intl::t!("grGyaf").into()
@@ -1053,7 +1055,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .rounded(px(super::theme_radii().md_or(12.)))
-                    .bg(color("--background-base-lower")),
+                    .bg(super::settings::client_theme::solid("--background-base-lower")),
                 )
             })
             .into_any_element()
@@ -1113,7 +1115,12 @@ impl Root {
             )
         };
         let time_line = (rich && !music && activity.value["timestamps"].is_object())
-            .then(|| super::live_activity::play_time(&activity.value, now() as i64))
+            .then(|| {
+                super::live_activity::play_time(
+                    &activity.value,
+                    dc_http::spotify::server_now_ms(),
+                )
+            })
             .flatten();
         let art = super::live_activity::asset_url(&activity.value, "large_image").and_then(|url| {
             self.want_image(url.clone(), url.clone(), cx);

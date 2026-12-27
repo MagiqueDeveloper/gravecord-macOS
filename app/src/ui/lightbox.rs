@@ -239,7 +239,7 @@ pub(super) fn items_of(message: &Message) -> Vec<Item> {
             });
         }
     }
-    for component in &message.extra.components {
+    for component in super::components::drawn(message) {
         collect_component_items(message.id, component, &mut items);
     }
     items

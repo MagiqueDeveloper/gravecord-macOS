@@ -381,7 +381,6 @@ impl Root {
                 style.placeholder = "--input-placeholder-text-default".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_scrolling_single_line();
-                editor.set_reports_all_edits(true);
                 editor
             });
             // Typing (`ep`): the query changes, the list opens and no row is active.

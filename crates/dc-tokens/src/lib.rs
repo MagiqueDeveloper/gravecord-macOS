@@ -39,6 +39,13 @@ impl Theme {
         Some(table[index].1)
     }
 
+    /// The palette's own copy of a token's name, if it has the token.
+    pub fn known_name(self, name: &str) -> Option<&'static str> {
+        let table = self.table();
+        let index = table.binary_search_by(|(key, _)| (*key).cmp(name)).ok()?;
+        Some(table[index].0)
+    }
+
     /// The official declaration of a colour token that reads other variables (module 952007): `var(--blurple-36)` for
     /// `--icon-brand` on Darker. A theme that sets what it reads changes the token on official.
     pub fn derivation(self, name: &str) -> Option<&'static str> {
@@ -116,30 +123,53 @@ const TEXT_ONLY_EMOJI: [&str; 6] = [
     "\u{ae}\u{fe0f}",
 ];
 
+/// The longest key of `emoji::EMOJI_FILES`.
+const LONGEST_KEY: usize = {
+    let mut longest = 0;
+    let mut index = 0;
+    while index < emoji::EMOJI_FILES.len() {
+        if emoji::EMOJI_FILES[index].0.len() > longest {
+            longest = emoji::EMOJI_FILES[index].0.len();
+        }
+        index += 1;
+    }
+    longest
+};
+
 /// The asset file name of a unicode emoji (`getURL` of module 673375): without a zero width joiner the first
 /// variation selector is dropped, a joined sequence is looked up as it is, and the code points are joined as lower
-/// case hex with `-`. ™, © and ® have none.
-fn emoji_asset_key(text: &str) -> Option<String> {
+/// case hex with `-`. ™, © and ® have none, and neither has a text whose name is longer than any emoji's.
+fn emoji_asset_key<'a>(text: &str, name: &'a mut [u8; LONGEST_KEY]) -> Option<&'a str> {
     if TEXT_ONLY_EMOJI.contains(&text) {
         return None;
     }
-    let text = if text.contains('\u{200d}') {
-        std::borrow::Cow::Borrowed(text)
-    } else {
-        std::borrow::Cow::Owned(text.replacen('\u{fe0f}', "", 1))
-    };
-    let codepoints: Vec<String> = text
-        .chars()
-        .map(|character| format!("{:x}", u32::from(character)))
-        .collect();
-    Some(codepoints.join("-"))
+    let mut keep_selector = text.contains('\u{200d}');
+    let mut length = 0;
+    for character in text.chars() {
+        if character == '\u{fe0f}' && !keep_selector {
+            keep_selector = true;
+            continue;
+        }
+        if length > 0 {
+            *name.get_mut(length)? = b'-';
+            length += 1;
+        }
+        let code = u32::from(character);
+        let digits = (code | 1).ilog2() / 4 + 1;
+        for digit in (0..digits).rev() {
+            *name.get_mut(length)? = b"0123456789abcdef"[(code >> (4 * digit) & 15) as usize];
+            length += 1;
+        }
+    }
+    std::str::from_utf8(&name[..length]).ok()
 }
 
 /// The asset file of a unicode emoji, by `emoji_asset_key`.
 pub fn emoji_file(text: &str) -> Option<&'static str> {
-    let key = emoji_asset_key(text)?;
+    let mut name = [0; LONGEST_KEY];
+    let key = emoji_asset_key(text, &mut name)?;
     let index = emoji::EMOJI_FILES
-        .binary_search_by(|(known, _)| (*known).cmp(key.as_str()))
+        .binary_search_by(|(known, _)| (*known).cmp(key))
         .ok()?;
     Some(emoji::EMOJI_FILES[index].1)
 }
@@ -206,12 +236,9 @@ fn triggers_emoji_presentation(character: char) -> bool {
 /// presentation, and a BMP character outside `E` only parses as an emoji with `\uFE0F` or a joiner/modifier.
 pub fn emoji_prefix(text: &str) -> Option<usize> {
     let first = text.chars().next()?;
-    if first.is_ascii() && !matches!(first, '#' | '*' | '0'..='9') {
-        return None;
-    }
-    // Every emoji of the table begins in one of these: anything else (accented letters, CJK, Hangul) is text, without
-    // the lookups below.
-    if !first.is_ascii() && !may_begin_emoji(first) {
+    // Every emoji of the table but the keycaps (`1\u{20e3}`), which stay text here, begins in one of these: anything
+    // else (ASCII, accented letters, CJK, Hangul) is text, without the lookups below.
+    if first.is_ascii() || !may_begin_emoji(first) {
         return None;
     }
     let mut best = None;
@@ -222,8 +249,7 @@ pub fn emoji_prefix(text: &str) -> Option<usize> {
         }
     }
     best.filter(|&end| {
-        !first.is_ascii()
-            && !text[end..].starts_with('\u{fe0e}')
+        !text[end..].starts_with('\u{fe0e}')
             && text[..end].chars().any(triggers_emoji_presentation)
     })
 }
@@ -231,7 +257,7 @@ pub fn emoji_prefix(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Theme, UNKNOWN_TOKEN, emoji_asset_key, emoji_file, emoji_prefix, first_unknown, unknown,
+        LONGEST_KEY, Theme, UNKNOWN_TOKEN, emoji_asset_key, emoji_file, emoji_prefix, first_unknown, unknown,
     };
 
     /// The release path of `color` for a name no palette has: transparent, and warned about only the first time.
@@ -298,11 +324,105 @@ mod tests {
     #[test]
     fn a_lone_emoji_drops_its_first_variation_selector() {
         assert_eq!(emoji_file("\u{2764}\u{fe0f}"), emoji_file("\u{2764}"));
-        assert_eq!(emoji_asset_key("\u{2764}\u{fe0f}").as_deref(), Some("2764"));
+        let mut name = [0; LONGEST_KEY];
+        assert_eq!(emoji_asset_key("\u{2764}\u{fe0f}", &mut name), Some("2764"));
         assert_eq!(
-            emoji_asset_key("\u{2764}\u{fe0f}\u{fe0f}").as_deref(),
+            emoji_asset_key("\u{2764}\u{fe0f}\u{fe0f}", &mut name),
             Some("2764-fe0f")
         );
+    }
+
+    /// `emoji_file` and `emoji_prefix` as they were written first: a string per code point, and every lookup made for
+    /// a digit too.
+    mod before {
+        use crate::{TEXT_ONLY_EMOJI, emoji, may_begin_emoji, triggers_emoji_presentation};
+
+        pub fn emoji_asset_key(text: &str) -> Option<String> {
+            if TEXT_ONLY_EMOJI.contains(&text) {
+                return None;
+            }
+            let text = if text.contains('\u{200d}') {
+                std::borrow::Cow::Borrowed(text)
+            } else {
+                std::borrow::Cow::Owned(text.replacen('\u{fe0f}', "", 1))
+            };
+            let codepoints: Vec<String> = text
+                .chars()
+                .map(|character| format!("{:x}", u32::from(character)))
+                .collect();
+            Some(codepoints.join("-"))
+        }
+
+        pub fn emoji_file(text: &str) -> Option<&'static str> {
+            let key = emoji_asset_key(text)?;
+            let index = emoji::EMOJI_FILES
+                .binary_search_by(|(known, _)| (*known).cmp(key.as_str()))
+                .ok()?;
+            Some(emoji::EMOJI_FILES[index].1)
+        }
+
+        pub fn emoji_prefix(text: &str) -> Option<usize> {
+            let first = text.chars().next()?;
+            if first.is_ascii() && !matches!(first, '#' | '*' | '0'..='9') {
+                return None;
+            }
+            if !first.is_ascii() && !may_begin_emoji(first) {
+                return None;
+            }
+            let mut best = None;
+            for (index, character) in text.char_indices().take(12) {
+                let end = index + character.len_utf8();
+                if emoji_file(&text[..end]).is_some() {
+                    best = Some(end);
+                }
+            }
+            best.filter(|&end| {
+                !first.is_ascii()
+                    && !text[end..].starts_with('\u{fe0e}')
+                    && text[..end].chars().any(triggers_emoji_presentation)
+            })
+        }
+    }
+
+    /// Every emoji and random texts of emoji pieces, selectors, joiners, digits and other characters.
+    #[test]
+    fn emoji_lookups_answer_as_before() {
+        let mut seed: u64 = std::env::var("EMOJI_SEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or(5);
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let judge = |text: &str| {
+            assert_eq!(emoji_file(text), before::emoji_file(text), "{text:?}");
+            assert_eq!(emoji_prefix(text), before::emoji_prefix(text), "{text:?}");
+        };
+        let emojis = super::emoji_data::EMOJIS;
+        let others = [
+            "\u{fe0f}", "\u{fe0e}", "\u{200d}", "\u{20e3}", "\u{1f3fb}", "\u{1f3ff}", "#", "*", "7", "a", " ", "\0",
+            "\u{e9}", "\u{a9}", "\u{ae}", "\u{2122}", "\u{1f1f9}", "\u{10ffff}", "\u{7f}", "\u{fff}", "\u{1000}",
+        ];
+        for emoji in emojis {
+            judge(emoji.surrogates);
+            judge(&format!("{}\u{fe0f}", emoji.surrogates));
+            judge(&format!("{}\u{fe0e}", emoji.surrogates));
+        }
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..random(7) {
+                if random(3) == 0 {
+                    let mut pieces = emojis[random(emojis.len())].surrogates.chars();
+                    let skipped = random(2);
+                    text.extend(pieces.by_ref().skip(skipped));
+                } else {
+                    text.push_str(others[random(others.len())]);
+                }
+            }
+            judge(&text);
+        }
+        judge(&"\u{1f600}".repeat(4000));
+        judge(&"\u{1f600}\u{200d}".repeat(4000));
     }
 
     /// Every emoji of the data table, each skin tone variant included, has a picture except the text-only ones.
@@ -315,7 +435,7 @@ mod tests {
                 text_only.push(emoji.names[0]);
                 assert_eq!(emoji_file(emoji.surrogates), None, "{}", emoji.names[0]);
             } else if emoji_file(emoji.surrogates).is_none() {
-                missing.push((emoji.names[0], emoji_asset_key(emoji.surrogates)));
+                missing.push((emoji.names[0], before::emoji_asset_key(emoji.surrogates)));
             }
         }
         assert_eq!(missing, Vec::new());
@@ -384,12 +504,15 @@ mod tests {
             ),
         ];
         for (text, key, file) in cases {
-            assert_eq!(emoji_asset_key(text).as_deref(), Some(key));
+            assert_eq!(emoji_asset_key(text, &mut [0; LONGEST_KEY]), Some(key));
             assert_eq!(emoji_file(text), Some(file), "{key}");
         }
         // A joined sequence is looked up verbatim: the fully qualified eye in speech bubble has no file of its own.
         assert_eq!(
-            emoji_asset_key("\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}").as_deref(),
+            emoji_asset_key(
+                "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}",
+                &mut [0; LONGEST_KEY]
+            ),
             Some("1f441-fe0f-200d-1f5e8-fe0f")
         );
         assert_eq!(

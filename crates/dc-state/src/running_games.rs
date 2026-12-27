@@ -184,7 +184,7 @@ impl RunningGames {
     }
 
     /// `e$`: shown as the status when it is not hidden and detection is on for it.
-    fn shows(&self, game: &Game) -> bool {
+    pub fn shows(&self, game: &Game) -> bool {
         !game.hidden && self.is_detection_enabled(game)
     }
 

@@ -5,6 +5,8 @@ pub mod etf;
 pub mod frecency;
 pub mod identity;
 pub mod op;
+#[cfg(any(windows, target_os = "linux"))]
+mod pages;
 pub mod pin;
 pub mod qos;
 pub mod replay;

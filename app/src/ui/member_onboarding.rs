@@ -959,7 +959,7 @@ impl Root {
             .gap(px(12.))
             .p(px(20.))
             .rounded_b(px(crate::ui::theme_radius(12.)))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .child(div().flex().items_center().gap(px(16.)).children(back))
             .child(
                 div()
@@ -1080,7 +1080,7 @@ impl Root {
                     .justify_between()
                     .p(px(20.))
                     .rounded_b(px(crate::ui::theme_radius(12.)))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .child(
                         div()
                             .w_full()
@@ -1373,7 +1373,7 @@ impl Root {
                     .mt(px(32.))
                     .px(px(16.))
                     .rounded(px(crate::ui::theme_radius(12.)))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .children(rows),
             );
         let fade: Hsla = color("--modal-background").into();
@@ -1844,7 +1844,7 @@ impl Root {
                                     .flex_none()
                                     .size(px(40.))
                                     .rounded(px(crate::ui::theme_radius(10.)))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .border_1()
                                     .border_color(color("--border-subtle"))
                                     .flex()

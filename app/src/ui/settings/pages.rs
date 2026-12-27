@@ -2305,6 +2305,17 @@ const ACCESSIBILITY: &[Node] = &[
                 description: &[],
                 on: true,
             },
+            // Not in the pinned client.
+            Node::Switch {
+                key: "smooth_scrolling",
+                label: "Smooth scrolling",
+                badge: false,
+                description: &[(
+                    "Lists and chats glide when you turn the mouse wheel. Turn this off to move a whole step at once.",
+                    false,
+                )],
+                on: true,
+            },
             Node::Slider {
                 key: "toast_duration",
                 label: "Minimum notification duration",
@@ -2763,6 +2774,17 @@ const ACTIVITYPRIVACY: &[Node] = &[
                     false,
                 )],
                 on: true,
+            },
+            // Not in the pinned client (`game_time.rs`).
+            Node::Switch {
+                key: "gravecord_report_game_time",
+                label: "Report game time to Discord",
+                badge: false,
+                description: &[(
+                    "gravecord sends no analytics. Turn this on to tell Discord which detected game you play and for how long, so that recent activity and game streaks can count it.",
+                    false,
+                )],
+                on: false,
             },
         ],
     },

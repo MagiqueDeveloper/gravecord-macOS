@@ -9,6 +9,9 @@
 //! (a close measure, such as the length of a serialized body), `shallow` (elements at their own size, without the
 //! strings and lists they point to) or `count` (elements only).
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 use crate::mem_size::Size;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -51,11 +54,23 @@ pub(crate) struct Row {
     pub detail: bool,
 }
 
+fn requested() -> bool {
+    std::env::args().any(|arg| arg == "--mem-report")
+        || std::env::var("GRAVECORD_MEM_REPORT").as_deref() == Ok("1")
+}
+
+/// Has the allocator count its blocks when the report was asked for, so it can tell them from the blocks the graphics
+/// driver has on the same heap. Blocks made before this are not counted.
+#[cfg(target_os = "linux")]
+pub(crate) fn count_heap() {
+    if requested() {
+        dc_proto::scratch::count();
+    }
+}
+
 /// Where the report goes when it was asked for: `mem-report.txt` in the app's data folder.
 pub(crate) fn requested_path() -> Option<PathBuf> {
-    let asked = std::env::args().any(|arg| arg == "--mem-report")
-        || std::env::var("GRAVECORD_MEM_REPORT").as_deref() == Ok("1");
-    if !asked {
+    if !requested() {
         return None;
     }
     // The reports count their seconds from the first time this is asked, just before the window opens.
@@ -156,6 +171,8 @@ pub(crate) struct Process {
     /// holds at least [`LISTED_RESERVE`], largest first.
     pub reserved: u64,
     pub large_reserves: Vec<Reserve>,
+    /// The process counters as text, for a system whose counters are not those above.
+    pub system: Option<String>,
 }
 
 /// An allocation that reserves more address space than it commits.
@@ -242,6 +259,16 @@ pub(crate) fn render(
         "== memory report, {stage}, {uptime} s after start, window {}\n",
         if unfocused { "unfocused" } else { "focused" }
     ));
+    match &process.system {
+        Some(counters) => out.push_str(counters),
+        None => render_process(process, &mut out),
+    }
+    render_rows(process, rows, &mut out);
+    out
+}
+
+/// The process counters.
+fn render_process(process: &Process, out: &mut String) {
     out.push_str(&format!(
         "process: private {} (peak {}), working set {} (private {}), threads {}\n",
         mib(process.private),
@@ -388,6 +415,10 @@ pub(crate) fn render(
             .collect();
         out.push_str(&format!("largest modules: {}\n", listed.join(", ")));
     }
+}
+
+/// What the caches and stores hold, and what of the memory they leave unexplained.
+fn render_rows(process: &Process, rows: &[Row], out: &mut String) {
     let mut counted = 0u64;
     for row in rows {
         if !row.detail {
@@ -407,7 +438,6 @@ pub(crate) fn render(
         mib(process.heap_allocated.saturating_sub(counted)),
         mib(process.private.saturating_sub(process.heap_committed))
     ));
-    out
 }
 
 /// The process's private working set in bytes (the figure Windows Task Manager shows), or `None` when the platform
@@ -872,7 +902,12 @@ fn snapshot_modules(own: u32) -> Vec<(String, usize, u32)> {
     modules
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn process() -> Process {
+    linux::process()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn process() -> Process {
     Process::default()
 }

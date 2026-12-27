@@ -29,6 +29,31 @@ pub(super) enum HeaderPopout {
     GuildTag { guild: Id, anchor: Bounds<Pixels> },
     /// Module 54391 (`g`): Community Updates official Discord Staff info popout.
     CommunityUpdates { anchor: Bounds<Pixels> },
+    /// `ev` of module 549587: what the new member mark means, and a mention of the member.
+    NewMember {
+        user: Id,
+        name: String,
+        anchor: Bounds<Pixels>,
+    },
+}
+
+/// How long a member, or a server, counts as new (`maxDaysOld` of module 351001).
+const NEW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+/// `GuildMemberFlags.DID_REJOIN` (module 340837).
+const DID_REJOIN: u64 = 1;
+
+/// `HU` of module 351001: a person who joined for the first time in the last week, in a server older than that.
+fn is_new_member(member: &dc_state::members::Member, guild: Id, now_ms: i64) -> bool {
+    let guild_age = now_ms - ((guild >> 22) as i64 + DISCORD_EPOCH_MS);
+    guild_age >= NEW_MS
+        && !member.user.bot
+        && member.flags & DID_REJOIN == 0
+        && member
+            .joined_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| (0..=NEW_MS).contains(&(now_ms - at.timestamp_millis())))
 }
 
 /// Official Community Updates guild & author IDs (`455207.MZ`, module 54391).
@@ -306,6 +331,39 @@ impl Root {
         .into_any_element()
     }
 
+    /// The server tag as the message header draws it. `clanTagChiplet`: 6px before it; `chipletContainerInner`: 4px
+    /// radius, 0 4px padding, 17.94px tall beside a 14px badge and 11.52px semibold text (the capture).
+    pub(super) fn author_tag_chip(&self, tag: &dc_state::ServerTag) -> gpui::Div {
+        let badge = tag.badge_url().and_then(|url| {
+            let found = self.images.get(&url).cloned();
+            if found.is_none() {
+                self.images.want(url.clone(), url);
+            }
+            found
+        });
+        div()
+            .ml(px(6.))
+            .h(px(17.9375))
+            .px(px(4.))
+            .rounded(px(crate::ui::theme_radius(4.)))
+            .bg(color("--background-mod-strong"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .children(badge.map(|image| img(image).size(px(14.)).mr(px(2.))))
+            .child(
+                div()
+                    .max_w(px(70.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(11.52))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-default"))
+                    .child(SharedString::from(tag.tag.clone())),
+            )
+    }
+
     pub(super) fn message_author_tag(
         &self,
         message: &Message,
@@ -318,41 +376,13 @@ impl Root {
             && let Some(tag) = author.tag.as_ref()
         {
             let guild = tag.guild_id;
-            let badge = tag.badge_url().and_then(|url| {
-                let found = self.images.get(&url).cloned();
-                if found.is_none() {
-                    self.images.want(url.clone(), url);
-                }
-                found
-            });
             let key = format!("message-tag-{id}");
-            let chip = div()
+            let chip = self
+                .author_tag_chip(tag)
                 .id(SharedString::from(key.clone()))
                 .relative()
-                // `clanTagChiplet`: 6px before it; `chipletContainerInner`: 4px radius, 0 4px padding, 17.94px tall
-                // beside a 14px badge and 11.52px semibold text (the capture).
-                .ml(px(6.))
-                .h(px(17.9375))
-                .px(px(4.))
-                .rounded(px(crate::ui::theme_radius(4.)))
-                .bg(color("--background-mod-strong"))
-                .flex()
-                .flex_none()
-                .items_center()
                 .cursor_pointer()
                 .hover(|style| style.bg(color("--background-mod-muted")))
-                .children(badge.map(|image| img(image).size(px(14.)).mr(px(2.))))
-                .child(
-                    div()
-                        .max_w(px(70.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(11.52))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--text-default"))
-                        .child(SharedString::from(tag.tag.clone())),
-                )
                 .child(self.anchor_probe(key.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -412,6 +442,7 @@ impl Root {
                 }));
             chips.push(tipped.into_any_element());
         }
+        chips.extend(self.new_member_badge(message, cx));
         // Module 549587's badges after the role icon: the author's voice channel (module 75604 `G`).
         chips.extend(self.voice_badge(message, cx));
         // `709066`: `APP` or `OP`.
@@ -497,6 +528,105 @@ impl Root {
         )
     }
 
+    /// `eI` of module 549587, `newMemberBadge_P4-UkH`: a 20px leaf 4px after the name, for a new member.
+    fn new_member_badge(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let guild = self.current_guild()?.id;
+        let member = self.stores.members.get(guild, message.author.id)?;
+        if message.author.bot
+            || !is_new_member(member, guild, chrono::Utc::now().timestamp_millis())
+        {
+            return None;
+        }
+        let key = format!("message-new-member-{}", message.id);
+        let (user, name) = (message.author.id, message.author.username.clone());
+        Some(
+            self.with_tip(
+                key.clone(),
+                Tip::body(Body::Text(dc_intl::t("v/OYd2").into()), Side::Top),
+                div()
+                    .id(SharedString::from(format!("{key}-mark")))
+                    .debug_selector(|| "new-member-mark".into())
+                    .ml(px(4.))
+                    .mt(px(1.))
+                    .size(px(20.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .child(icon("new_user", 20., "--text-feedback-positive")),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let anchor = this.tip_anchors.borrow().get(key.as_str()).copied();
+                if let Some(anchor) = anchor {
+                    this.tip = None;
+                    this.tip_pending = None;
+                    this.header_popout = Some(HeaderPopout::NewMember {
+                        user,
+                        name: name.clone(),
+                        anchor,
+                    });
+                    cx.notify();
+                }
+            }))
+            .into_any_element(),
+        )
+    }
+
+    /// `ev` of module 549587: 16px of padding, the leaf at 40px beside the two lines, then the mention button.
+    fn new_member_card(&self, user: Id, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        let label = dc_intl::format("+xsVS6", &[("username", dc_intl::Arg::Str(name.into()))]);
+        shell()
+            .child(
+                div()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .mb(px(16.))
+                            .flex()
+                            .items_start()
+                            .child(
+                                div()
+                                    .mr(px(16.))
+                                    .flex_none()
+                                    .child(icon("new_user", 40., "--text-feedback-positive")),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        text(16., 20., 600., "--text-strong")
+                                            .mb(px(4.))
+                                            .child(dc_intl::t("v/OYd2")),
+                                    )
+                                    .child(
+                                        text(14., 18., 400., "--text-default")
+                                            .child(dc_intl::t("Z85MlD")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        small_button("new-member-mention", "", true)
+                            .child(SharedString::from(label))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // `INSERT_TEXT` with `<@id>` (module 448290 `C`).
+                                let mention = format!("<@{user}> ");
+                                this.composer
+                                    .update(cx, |composer, cx| composer.insert(&mention, cx));
+                                let focus =
+                                    gpui::Focusable::focus_handle(this.composer.read(cx), cx);
+                                window.focus(&focus, cx);
+                                this.close_header_popout(cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// `709066 _`: `.botTagCozy` (4px before it), `.rem` sizes (15px tall, 4.4px padding, 12.8px semibold text).
     pub(super) fn app_tag_chip(
         &self,
@@ -513,7 +643,8 @@ impl Root {
             .mt(px(if op { 4.1 } else { 3.6 }))
             .h(px(15.))
             .px(px(4.4))
-            .rounded(px(crate::ui::theme_radius(if op { 8. } else { 4. })))
+            // `.rem.botTag` is more specific than `.botTagOP`'s 8px.
+            .rounded(px(crate::ui::theme_radius(4.)))
             .flex()
             .flex_none()
             .items_center()
@@ -886,7 +1017,7 @@ impl Root {
             .px(px(16.))
             .py(px(24.))
             .rounded(px(crate::ui::theme_radius(8.)))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .border_1()
             .border_color(color("--border-subtle"))
             .flex()
@@ -1075,6 +1206,9 @@ impl Root {
                 (self.guild_profile_card(*guild, window, cx), *anchor)
             }
             HeaderPopout::CommunityUpdates { anchor } => (self.community_updates_card(cx), *anchor),
+            HeaderPopout::NewMember { user, name, anchor } => {
+                (self.new_member_card(*user, name, cx), *anchor)
+            }
         };
         // `position: "right"`, `align: "center"` (module 549587 `S`), flipping left when near the right window
         // edge so a wide popout stays beside its anchor instead of overlapping the card behind it.
@@ -1230,7 +1364,7 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                     .text_size(px(16.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
@@ -1373,7 +1507,7 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(color("--background-base-lowest"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                                 .text_size(px(16.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
@@ -1588,6 +1722,35 @@ pub(super) fn role_icon_key(role: Id, url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_member_is_new_for_a_week_unless_they_came_back() {
+        let now = 1_798_000_000_000_i64;
+        let day = 24 * 60 * 60 * 1000;
+        let at = |ms: i64| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let guild_made = |days: i64| ((now - days * day - DISCORD_EPOCH_MS) as u64) << 22;
+        let member = |days: i64, flags: u64, bot: bool| {
+            dc_state::members::Member::from_value(
+                &serde_json::json!({
+                    "user": {"id": "7", "username": "someone", "bot": bot},
+                    "joined_at": at(now - days * day),
+                    "flags": flags,
+                    "roles": [],
+                }),
+                None,
+            )
+            .unwrap()
+        };
+        assert!(is_new_member(&member(2, 0, false), guild_made(100), now));
+        assert!(!is_new_member(&member(8, 0, false), guild_made(100), now));
+        assert!(!is_new_member(&member(2, DID_REJOIN, false), guild_made(100), now));
+        assert!(!is_new_member(&member(2, 0, true), guild_made(100), now));
+        assert!(!is_new_member(&member(2, 0, false), guild_made(3), now));
+    }
 
     fn maps(icons: &[(Id, bool, i64)]) -> (HashMap<Id, RoleIcon>, HashMap<Id, dc_state::RoleInfo>) {
         let mut shown = HashMap::new();

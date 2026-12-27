@@ -6,6 +6,8 @@
 //! Apache-2.0), with the matrix and range fixed instead of carried per picture. The encoders here write no VUI colour
 //! description, so a viewer makes the same assumption.
 
+use crate::avx2::Avx2;
+
 /// Plane layout of [`Picture`]; every plane is tightly packed, row after row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -410,7 +412,7 @@ pub fn shrink_packed(
     out_height: usize,
 ) -> Option<Vec<u8>> {
     let mut out = vec![0u8; out_width.checked_mul(out_height)?.checked_mul(4)?];
-    shrink::<4>(pixels, width, height, out_width, out_height, &mut out)?;
+    shrink(pixels, width, height, out_width, out_height, &mut out)?;
     Some(out)
 }
 
@@ -424,11 +426,10 @@ pub fn shrink_packed_into(
     out_height: usize,
     out: &mut [u8],
 ) -> Option<()> {
-    shrink::<4>(pixels, width, height, out_width, out_height, out)
+    shrink(pixels, width, height, out_width, out_height, out)
 }
 
-/// [`shrink_packed`] for samples of `C` interleaved channels.
-fn shrink<const C: usize>(
+fn shrink(
     pixels: &[u8],
     width: usize,
     height: usize,
@@ -439,48 +440,80 @@ fn shrink<const C: usize>(
     if out_width == 0 || out_height == 0 || out_width > width || out_height > height {
         return None;
     }
-    if pixels.len() != width.checked_mul(height)?.checked_mul(C)?
-        || out.len() != out_width.checked_mul(out_height)?.checked_mul(C)?
+    if pixels.len() != width.checked_mul(height)?.checked_mul(4)?
+        || out.len() != out_width.checked_mul(out_height)?.checked_mul(4)?
     {
         return None;
     }
-    let columns = area_taps(width, out_width);
-    let rows = area_taps(height, out_height);
-    // Per destination row: the covered source rows summed by weight over the full width (contiguous, so it
-    // vectorizes), then that one row shrunk across. 8 fractional bits are kept between the passes.
-    let mut down = vec![0u32; width * C];
-    let mut kept = vec![0u16; width * C];
-    for ((first, weights), line) in rows.iter().zip(out.chunks_exact_mut(out_width * C)) {
-        down.fill(0);
-        for (row, weight) in pixels[first * width * C..]
-            .chunks_exact(width * C)
-            .zip(weights)
-        {
-            for (total, sample) in down.iter_mut().zip(row) {
-                *total += u32::from(*sample) * weight;
-            }
+    shrink_rows(
+        pixels,
+        width,
+        &area_taps(width, out_width),
+        &area_taps(height, out_height),
+        out,
+        Avx2::new(),
+    );
+    Some(())
+}
+
+/// Per destination row: the covered source rows summed by weight over the full width, then that one row shrunk across. 8
+/// fractional bits are kept between the passes.
+fn shrink_rows(
+    pixels: &[u8],
+    width: usize,
+    columns: &[(usize, Vec<i16>)],
+    rows: &[(usize, Vec<i16>)],
+    out: &mut [u8],
+    fast: Option<Avx2>,
+) {
+    const HALF: i32 = 1 << 15;
+    let line = width * 4;
+    let out_line = columns.len() * 4;
+    // Less `HALF`, so that a sum fits. One pixel more, for an odd number of weights.
+    let mut kept = vec![0i16; line + 4];
+    let mut pairs = Vec::new();
+    let columns: Vec<(usize, usize, usize)> = columns
+        .iter()
+        .map(|(first, weights)| {
+            let start = pairs.len();
+            pairs.extend(weights.chunks(2).map(|pair| [pair[0], pair.get(1).copied().unwrap_or(0)]));
+            (first * 4, start, pairs.len())
+        })
+        .collect();
+    for ((first, weights), out) in rows.iter().zip(out.chunks_exact_mut(out_line)) {
+        let covered = &pixels[first * line..(first + weights.len()) * line];
+        let done = fast.map_or(0, |fast| fast.average_rows(&mut kept[..line], covered, weights));
+        for (at, value) in kept[..line].iter_mut().enumerate().skip(done) {
+            let total: i32 = covered[at..]
+                .iter()
+                .step_by(line)
+                .zip(weights)
+                .map(|(sample, weight)| i32::from(*sample) * i32::from(*weight))
+                .sum();
+            *value = (((total + (1 << 3)) >> 4) - HALF) as i16;
         }
-        for (value, total) in kept.iter_mut().zip(&down) {
-            *value = ((total + (1 << 3)) >> 4) as u16;
+        let out = out.as_chunks_mut::<4>().0;
+        if let Some(fast) = fast {
+            fast.average_columns(out, &kept, &columns, &pairs);
+            continue;
         }
-        for ((first, weights), out) in columns.iter().zip(line.as_chunks_mut::<C>().0) {
-            let mut sum = [0u32; C];
-            for (sample, weight) in kept[first * C..].as_chunks::<C>().0.iter().zip(weights) {
-                for channel in 0..C {
-                    sum[channel] += u32::from(sample[channel]) * weight;
+        for ((first, start, end), out) in columns.iter().zip(out) {
+            let mut sum = [0i32; 4];
+            for (pixels, [a, b]) in kept[*first..].as_chunks::<8>().0.iter().zip(&pairs[*start..*end]) {
+                for (channel, sum) in sum.iter_mut().enumerate() {
+                    *sum += i32::from(pixels[channel]) * i32::from(*a)
+                        + i32::from(pixels[channel + 4]) * i32::from(*b);
                 }
             }
-            for channel in 0..C {
-                out[channel] = ((sum[channel] + (1 << 19)) >> 20).min(255) as u8;
-            }
+            // The weights add up to 4096.
+            *out = sum.map(|sum| ((sum + (HALF << 12) + (1 << 19)) >> 20).min(255) as u8);
         }
     }
-    Some(())
 }
 
 /// For each of `out` destination samples over `source` ones: the first source sample it covers and the 12-bit weights
 /// (summing to 4096) of the samples from there on.
-fn area_taps(source: usize, out: usize) -> Vec<(usize, Vec<u32>)> {
+fn area_taps(source: usize, out: usize) -> Vec<(usize, Vec<i16>)> {
     let ratio = source as f64 / out as f64;
     (0..out)
         .map(|index| {
@@ -489,16 +522,21 @@ fn area_taps(source: usize, out: usize) -> Vec<(usize, Vec<u32>)> {
                 ((index + 1) as f64 * ratio).min(source as f64),
             );
             let first = from.floor() as usize;
-            let mut weights: Vec<u32> = (first..(to.ceil() as usize).min(source))
+            let mut weights: Vec<i16> = (first..(to.ceil() as usize).min(source))
                 .map(|pixel| {
                     let cover = to.min(pixel as f64 + 1.0) - from.max(pixel as f64);
-                    (cover.max(0.0) / ratio * 4096.0).round() as u32
+                    (cover.max(0.0) / ratio * 4096.0).round() as i16
                 })
                 .collect();
-            // Rounding may leave the weights a little off 4096: the largest takes the difference.
-            let total: u32 = weights.iter().sum();
-            if let Some(largest) = weights.iter_mut().max() {
-                *largest = (*largest + 4096).saturating_sub(total);
+            // Rounding may leave the weights a little off 4096: the largest takes the difference, and the next largest
+            // what is more than it has.
+            let mut over = weights.iter().map(|weight| i32::from(*weight)).sum::<i32>() - 4096;
+            while over != 0
+                && let Some(largest) = weights.iter_mut().max()
+            {
+                let taken = over.min(i32::from(*largest));
+                *largest -= taken as i16;
+                over -= taken;
             }
             (first, weights)
         })
@@ -663,28 +701,30 @@ struct Planes<'a> {
     fixed: Fixed,
 }
 
+/// The buffers one row of the BGRA conversion works in, kept between rows and pictures.
+#[derive(Default)]
+pub(crate) struct ChromaLine {
+    /// Two chroma rows blended (times 4), with the first and the last sample once more on either side.
+    cb: Vec<i16>,
+    cr: Vec<i16>,
+    /// The same at every pixel (times 16), centred on 0.
+    wide_cb: Vec<i16>,
+    wide_cr: Vec<i16>,
+}
+
 impl Planes<'_> {
-    /// Cb and Cr of chroma column `x` on chroma row `y`.
-    fn sample(&self, x: usize, y: usize) -> (i32, i32) {
-        let chroma_width = self.width / 2;
-        if self.interleaved {
-            let at = (y * chroma_width + x) * 2;
-            (i32::from(self.chroma[at]), i32::from(self.chroma[at + 1]))
-        } else {
-            let plane = chroma_width * (self.height / 2);
-            let at = y * chroma_width + x;
-            (
-                i32::from(self.chroma[at]),
-                i32::from(self.chroma[plane + at]),
-            )
-        }
+    /// Converts the `out.len() / (width * 4)` rows from `first` on using caller-provided scratch storage.
+    fn rows_into(&self, first: usize, out: &mut [u8], line: &mut ChromaLine) {
+        self.rows(first, out, line, Avx2::new());
     }
 
-    /// Converts the `out.len() / (width * 4)` rows from `first` on using caller-provided scratch storage.
-    fn rows_into(&self, first: usize, out: &mut [u8], line: &mut Vec<(i32, i32)>) {
+    /// Each step does as many samples as `fast` can, and the rest one by one.
+    fn rows(&self, first: usize, out: &mut [u8], line: &mut ChromaLine, fast: Option<Avx2>) {
         let (width, chroma_width, chroma_height) = (self.width, self.width / 2, self.height / 2);
-        // The vertically blended chroma row, times 4.
-        line.resize(chroma_width, (0, 0));
+        line.cb.resize(chroma_width + 2, 0);
+        line.cr.resize(chroma_width + 2, 0);
+        line.wide_cb.resize(width, 0);
+        line.wide_cr.resize(width, 0);
         for (row, pixels) in out.chunks_exact_mut(width * 4).enumerate() {
             let y = first + row;
             let k = y / 2;
@@ -695,43 +735,77 @@ impl Planes<'_> {
             } else {
                 (k, (k + 1).min(chroma_height - 1))
             };
-            for (x, blended) in line.iter_mut().enumerate() {
-                let (a, b) = self.sample(x, near);
-                let (c, d) = self.sample(x, far);
-                *blended = (3 * a + c, 3 * b + d);
+            let blend = |near: u8, far: u8| 3 * i16::from(near) + i16::from(far);
+            let cb = &mut line.cb[1..=chroma_width];
+            let cr = &mut line.cr[1..=chroma_width];
+            if self.interleaved {
+                let row = |y: usize| &self.chroma[y * width..][..width];
+                let (near, far) = (row(near), row(far));
+                let done = fast.map_or(0, |fast| fast.blend_pairs(cb, cr, near, far));
+                let rows = near.as_chunks::<2>().0.iter().zip(far.as_chunks::<2>().0);
+                for ((cb, cr), (near, far)) in cb.iter_mut().zip(cr).zip(rows).skip(done) {
+                    *cb = blend(near[0], far[0]);
+                    *cr = blend(near[1], far[1]);
+                }
+            } else {
+                let (first, second) = self.chroma.split_at(chroma_width * chroma_height);
+                for (plane, line) in [(first, cb), (second, cr)] {
+                    let row = |y: usize| &plane[y * chroma_width..][..chroma_width];
+                    let (near, far) = (row(near), row(far));
+                    let done = fast.map_or(0, |fast| fast.blend_plane(line, near, far));
+                    for ((value, near), far) in line.iter_mut().zip(near).zip(far).skip(done) {
+                        *value = blend(*near, *far);
+                    }
+                }
             }
+            across(&mut line.cb, &mut line.wide_cb, self.fixed.centred, fast);
+            across(&mut line.cr, &mut line.wide_cr, self.fixed.centred, fast);
+            let fixed = &self.fixed;
             let luma = &self.luma[y * width..][..width];
-            for (x, (pixel, &value)) in pixels
+            let matrix = [fixed.black, fixed.luma, fixed.cr_r, fixed.cb_b, fixed.cb_g, fixed.cr_g];
+            let done = fast.map_or(0, |fast| {
+                fast.colours(pixels, luma, &line.wide_cb, &line.wide_cr, matrix)
+            });
+            for (((pixel, &luma), &cb), &cr) in pixels
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
                 .zip(luma)
-                .enumerate()
+                .zip(&line.wide_cb)
+                .zip(&line.wide_cr)
+                .skip(done)
             {
-                let j = x / 2;
-                // Centred samples: pixel x is at chroma position x / 2 - 1/4, between columns (j - 1, j) at 1:3 for
-                // even x and (j, j + 1) at 3:1 for odd x. Co-sited samples: an even pixel is on column j, an odd one
-                // half way between j and j + 1. Clamped at the edges.
-                let next = (j + 1).min(chroma_width - 1);
-                let (near, far) = match (self.fixed.centred, x.is_multiple_of(2)) {
-                    (true, true) => ((j, 3), (j.saturating_sub(1), 1)),
-                    (true, false) => ((j, 3), (next, 1)),
-                    (false, true) => ((j, 4), (j, 0)),
-                    (false, false) => ((j, 2), (next, 2)),
-                };
-                // Chroma times 16, centred.
-                let cb = near.1 * line[near.0].0 + far.1 * line[far.0].0 - 128 * 16;
-                let cr = near.1 * line[near.0].1 + far.1 * line[far.0].1 - 128 * 16;
-                let fixed = &self.fixed;
-                let luma = (i32::from(value) - fixed.black) * fixed.luma + (1 << 13);
-                let channel = |sum: i32| (sum >> 14).clamp(0, 255) as u8;
-                *pixel = [
-                    channel(luma + ((cb * fixed.cb_b) >> 4)),
-                    channel(luma - ((cb * fixed.cb_g + cr * fixed.cr_g) >> 4)),
-                    channel(luma + ((cr * fixed.cr_r) >> 4)),
-                    255,
-                ];
+                let (cb, cr) = (i32::from(cb), i32::from(cr));
+                let luma = (i32::from(luma) - fixed.black) * fixed.luma + (1 << 13);
+                let channel = |sum: i32| (sum >> 14).clamp(0, 255) as u32;
+                let blue = channel(luma + ((cb * fixed.cb_b) >> 4));
+                let green = channel(luma - ((cb * fixed.cb_g + cr * fixed.cr_g) >> 4));
+                let red = channel(luma + ((cr * fixed.cr_r) >> 4));
+                *pixel = (blue | green << 8 | red << 16 | 0xff00_0000).to_le_bytes();
             }
+        }
+    }
+}
+
+/// Spreads a blended chroma row over the pixels of a picture row, two for each sample. `line` has one sample more on
+/// either side, which this fills with its neighbour.
+fn across(line: &mut [i16], wide: &mut [i16], centred: bool, fast: Option<Avx2>) {
+    let last = line.len() - 1;
+    line[0] = line[1];
+    line[last] = line[last - 1];
+    let done = fast.map_or(0, |fast| fast.across(line, wide, centred));
+    let pairs = wide.as_chunks_mut::<2>().0.iter_mut().skip(done);
+    let samples = line[1..].iter().zip(&line[2..]).zip(&line[..]).skip(done);
+    if centred {
+        // Pixel x is at chroma position x / 2 - 1/4: between columns (j - 1, j) at 1:3 for even x and (j, j + 1) at
+        // 3:1 for odd x.
+        for (pair, ((here, next), before)) in pairs.zip(samples) {
+            *pair = [3 * here + before - 2048, 3 * here + next - 2048];
+        }
+    } else {
+        // An even pixel is on column j, an odd one half way between j and j + 1.
+        for (pair, ((here, next), _)) in pairs.zip(samples) {
+            *pair = [4 * here - 2048, 2 * here + 2 * next - 2048];
         }
     }
 }
@@ -885,6 +959,94 @@ mod tests {
         );
     }
 
+    /// Every pixel for itself, from the taps written out.
+    fn pixel_by_pixel(planes: &Planes, y: usize) -> Vec<u8> {
+        let (width, chroma_width, chroma_height) = (planes.width, planes.width / 2, planes.height / 2);
+        let sample = |x: usize, y: usize| {
+            let at = y * chroma_width + x;
+            let (cb, cr) = if planes.interleaved {
+                (planes.chroma[at * 2], planes.chroma[at * 2 + 1])
+            } else {
+                (planes.chroma[at], planes.chroma[chroma_width * chroma_height + at])
+            };
+            (i32::from(cb), i32::from(cr))
+        };
+        let row = if y.is_multiple_of(2) {
+            (y / 2).saturating_sub(1)
+        } else {
+            (y / 2 + 1).min(chroma_height - 1)
+        };
+        let line: Vec<(i32, i32)> = (0..chroma_width)
+            .map(|x| {
+                let ((a, b), (c, d)) = (sample(x, y / 2), sample(x, row));
+                (3 * a + c, 3 * b + d)
+            })
+            .collect();
+        let fixed = &planes.fixed;
+        (0..width)
+            .flat_map(|x| {
+                let j = x / 2;
+                let next = (j + 1).min(chroma_width - 1);
+                let (near, far) = match (fixed.centred, x.is_multiple_of(2)) {
+                    (true, true) => ((j, 3), (j.saturating_sub(1), 1)),
+                    (true, false) => ((j, 3), (next, 1)),
+                    (false, true) => ((j, 4), (j, 0)),
+                    (false, false) => ((j, 2), (next, 2)),
+                };
+                let cb = near.1 * line[near.0].0 + far.1 * line[far.0].0 - 128 * 16;
+                let cr = near.1 * line[near.0].1 + far.1 * line[far.0].1 - 128 * 16;
+                let luma = (i32::from(planes.luma[y * width + x]) - fixed.black) * fixed.luma + (1 << 13);
+                let channel = |sum: i32| (sum >> 14).clamp(0, 255) as u8;
+                [
+                    channel(luma + ((cb * fixed.cb_b) >> 4)),
+                    channel(luma - ((cb * fixed.cb_g + cr * fixed.cr_g) >> 4)),
+                    channel(luma + ((cr * fixed.cr_r) >> 4)),
+                    255,
+                ]
+            })
+            .collect()
+    }
+
+    /// Noise and extreme samples at many sizes in every colour, with and without AVX2.
+    #[test]
+    fn whole_rows_convert_like_single_pixels() {
+        let mut random = crate::webp::tests::Random(3);
+        for round in 0..300 {
+            let (width, height) = (2 * (1 + random.below(70)), 2 * (1 + random.below(9)));
+            let mut data = random.bytes(width * height * 3 / 2);
+            if round % 3 == 0 {
+                data.iter_mut().for_each(|sample| *sample = if *sample < 128 { 0 } else { 255 });
+            }
+            let (luma, chroma) = data.split_at(width * height);
+            let colour = Colour {
+                bt709: round & 1 != 0,
+                full_range: round & 2 != 0,
+                chroma_centred: round & 4 != 0,
+            };
+            let planes = Planes {
+                luma,
+                chroma,
+                width,
+                height,
+                interleaved: round & 8 != 0,
+                fixed: colour.fixed(),
+            };
+            let first = random.below(height);
+            let wanted: Vec<u8> = (first..height).flat_map(|y| pixel_by_pixel(&planes, y)).collect();
+            // Used before for a picture of another size.
+            let mut line = ChromaLine {
+                cb: vec![9; random.below(200)],
+                ..ChromaLine::default()
+            };
+            let mut out = vec![1; wanted.len()];
+            planes.rows_into(first, &mut out, &mut line);
+            assert!(out == wanted, "{width}x{height} from {first} {colour:?}");
+            out.fill(1);
+            planes.rows(first, &mut out, &mut line, None);
+            assert!(out == wanted, "{width}x{height} from {first} {colour:?}, plain");
+        }
+    }
+
     /// The fast BGRA path agrees with `to_rgba` (channels swapped) within one level on busy pictures of both 4:2:0
     /// layouts, at the edges too, and handles RGBA and odd sizes through the exact path.
     #[test]
@@ -963,6 +1125,74 @@ mod tests {
         assert!(shrink_packed(&red, 9, 6, 10, 6).is_none());
         assert!(shrink_packed(&red, 9, 6, 0, 1).is_none());
         assert!(shrink_packed(&red[4..], 9, 6, 3, 2).is_none());
+    }
+
+    /// Every channel of every pixel for itself, down first and then across.
+    fn shrunk_one_by_one(
+        pixels: &[u8],
+        width: usize,
+        rows: &[(usize, Vec<i16>)],
+        columns: &[(usize, Vec<i16>)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (top, down) in rows {
+            for (left, across) in columns {
+                for channel in 0..4 {
+                    let sum: u32 = across
+                        .iter()
+                        .enumerate()
+                        .map(|(x, weight)| {
+                            let column = down.iter().enumerate().map(|(y, weight)| {
+                                let at = ((top + y) * width + left + x) * 4 + channel;
+                                u32::from(pixels[at]) * *weight as u32
+                            });
+                            ((column.sum::<u32>() + 8) >> 4) * *weight as u32
+                        })
+                        .sum();
+                    out.push(((sum + (1 << 19)) >> 20).min(255) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    /// Noise and extreme samples at many sizes, with and without AVX2.
+    #[test]
+    fn whole_rows_shrink_like_single_pixels() {
+        let mut random = crate::webp::tests::Random(5);
+        for round in 0..200 {
+            let (width, height) = (1 + random.below(70), 1 + random.below(40));
+            let mut pixels = random.bytes(width * height * 4);
+            if round % 3 == 0 {
+                pixels.iter_mut().for_each(|sample| *sample = if *sample < 128 { 0 } else { 255 });
+            }
+            let (out_width, out_height) = (1 + random.below(width), 1 + random.below(height));
+            let (columns, rows) = (area_taps(width, out_width), area_taps(height, out_height));
+            let wanted = shrunk_one_by_one(&pixels, width, &rows, &columns);
+            for fast in [Avx2::new(), None] {
+                let mut out = vec![1; wanted.len()];
+                shrink_rows(&pixels, width, &columns, &rows, &mut out, fast);
+                assert!(
+                    out == wanted,
+                    "{width}x{height} to {out_width}x{out_height}, AVX2 {}",
+                    fast.is_some()
+                );
+            }
+        }
+    }
+
+    /// However many samples one covers, the weights add up, so that a white picture stays white.
+    #[test]
+    fn a_picture_shrinks_to_almost_nothing() {
+        for (width, height, out_width, out_height) in [(836, 772, 4, 3), (5000, 2, 1, 1), (3, 9000, 2, 1)] {
+            for (first, weights) in area_taps(width, out_width) {
+                assert!(first + weights.len() <= width);
+                assert_eq!(weights.iter().map(|weight| i32::from(*weight)).sum::<i32>(), 4096);
+            }
+            let white = vec![255; width * height * 4];
+            let small = shrink_packed(&white, width, height, out_width, out_height).unwrap();
+            assert!(small.iter().all(|sample| *sample == 255));
+        }
     }
 
     #[test]

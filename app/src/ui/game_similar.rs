@@ -108,7 +108,7 @@ impl Root {
         if let Some(icon) = icon {
             return div()
                 .size_full()
-                .bg(color("--background-base-low"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                 .flex()
                 .items_center()
                 .justify_center()

@@ -30,7 +30,7 @@ pub(super) fn circle_icon(image: &image::RgbaImage) -> image::RgbaImage {
 
 /// Decodes the avatar, cuts it and writes it where the toast can read it.
 fn write_circle_icon(bytes: &[u8], name: &str) -> Option<std::path::PathBuf> {
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let image = crate::pictures::load(bytes)?.into_rgba8();
     let dir = std::env::temp_dir().join("gravecord-notifications");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(name);
@@ -179,9 +179,9 @@ fn fallback_body_with(message: &Value, text: &dyn Fn(&dc_markdown::Span) -> Stri
 }
 
 /// Whether the gateway event `name` leaves every unread and mention count as it was, so the badge on the taskbar
-/// and the tray icon need no new look: someone's presence, someone typing.
+/// and the tray icon need no new look: someone's presence, someone typing, a page of a member list, a reaction.
 pub(super) fn event_keeps_counts(name: &str) -> bool {
-    matches!(name, "PRESENCE_UPDATE" | "TYPING_START")
+    dc_state::Stores::keeps_counts(name)
 }
 
 impl Root {
@@ -610,6 +610,8 @@ impl Root {
         }
         // Not in the pinned client: XSOverlay VR notifications (`plugin_hooks/xs_overlay.rs`).
         self.xs_overlay_on_message(message, channel, &author, &title, &body, cx);
+        // Not in the pinned client: OrbolayBridge (`plugin_hooks/orbolay_bridge.rs`).
+        self.orbolay_on_message(message, &author, &title, &body);
         if !deliver_desktop {
             return announced;
         }
@@ -992,6 +994,7 @@ mod tests {
     fn a_presence_or_a_typing_notice_leaves_the_badge_alone() {
         assert!(event_keeps_counts("PRESENCE_UPDATE"));
         assert!(event_keeps_counts("TYPING_START"));
+        assert!(event_keeps_counts("GUILD_MEMBER_LIST_UPDATE"));
         // Anything that can change what is unread, mentioned or asked of the account counts again.
         for name in [
             "MESSAGE_CREATE",

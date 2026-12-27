@@ -477,7 +477,7 @@ impl Root {
             .mb(px(12.))
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .flex()
             .flex_col()
             .child(
@@ -671,7 +671,7 @@ impl Root {
             .mt(px(4.))
             .mb(px(4.))
             .rounded(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -704,7 +704,7 @@ impl Root {
                 .pt(px(2.))
                 .pb(px(4.))
                 .rounded_b(px(8.))
-                .bg(color("--background-base-lowest"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                 .child(button("automod-actions", "DEoVWZ").on_click(cx.listener(
                     move |this, click: &gpui::ClickEvent, _, cx| {
                         cx.stop_propagation();

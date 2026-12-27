@@ -623,6 +623,8 @@ struct SyncTiming {
     settled_after: Duration,
     /// How long a track change is left to the listener's own player when it is about to go on by itself.
     advance_wait: Duration,
+    /// How long a play waits to learn whether its album or playlist has the track.
+    context_wait: Duration,
     transfer_settle: Duration,
     rate_limit_inline_max: Duration,
 }
@@ -636,6 +638,7 @@ impl SyncTiming {
         desktop_wait: Duration::from_millis(3600),
         settled_after: Duration::from_millis(2200),
         advance_wait: Duration::from_millis(1500),
+        context_wait: Duration::from_millis(1200),
         transfer_settle: Duration::from_millis(250),
         rate_limit_inline_max: Duration::from_secs(5),
     };
@@ -730,7 +733,11 @@ impl Observer {
     }
 }
 
-fn dispatch(updates: &mpsc::UnboundedSender<Update>, name: &'static str, data: Value) {
+fn dispatch(updates: &mpsc::UnboundedSender<Update>, name: &'static str, mut data: Value) {
+    // A state without a time would be read on this computer's clock, the session's deadlines are on Discord's.
+    if name == "SPOTIFY_PLAYER_STATE" && data.get("capturedAtMs").is_none() {
+        data["capturedAtMs"] = json!(dc_http::spotify::server_now_ms());
+    }
     let _ = updates.send(Update::Dispatch {
         name: name.into(),
         data,
@@ -1111,6 +1118,77 @@ async fn wait_watch_for_track(
     }
 }
 
+/// The listener's player went to a track that is neither `target` nor the one it played `before`: asked for a track
+/// its album or playlist does not have, Spotify starts that at its first track.
+fn went_elsewhere(
+    obs: Option<&ObservedPlayer>,
+    target: &str,
+    before: Option<&str>,
+    min_mono: Instant,
+) -> bool {
+    obs.is_some_and(|obs| {
+        obs.captured_mono >= min_mono
+            && obs.is_playing
+            && !obs.is_ad
+            && obs.track_id.is_some()
+            && !obs.matches_track(target)
+            && !before.is_some_and(|before| obs.matches_track(before))
+    })
+}
+
+/// Whether the player went on to another track after it had been confirmed on `target`: Spotify names the asked track
+/// first and drops it once it has read an album or playlist without it. A late frame of the track before looks the
+/// same, so the player is asked again.
+#[allow(clippy::too_many_arguments)]
+async fn left_for_another(
+    api: &Spotify,
+    updates: &mpsc::UnboundedSender<Update>,
+    account: &str,
+    last: &LastContext,
+    obs_tx: &watch::Sender<Option<ObservedPlayer>>,
+    watch_rx: &watch::Receiver<Option<ObservedPlayer>>,
+    target: &str,
+    min_mono: Instant,
+) -> bool {
+    if !went_elsewhere(watch_rx.borrow().as_ref(), target, None, min_mono) {
+        return false;
+    }
+    poll_player(api, updates, account, last, obs_tx)
+        .await
+        .is_none_or(|obs| went_elsewhere(Some(&obs), target, None, min_mono))
+}
+
+/// `confirm_playing` for a track asked for inside an album or playlist, given up as soon as the player goes elsewhere.
+#[allow(clippy::too_many_arguments)]
+async fn confirm_in_context(
+    api: &Spotify,
+    updates: &mpsc::UnboundedSender<Update>,
+    account: &str,
+    last: &LastContext,
+    obs_tx: &watch::Sender<Option<ObservedPlayer>>,
+    watch_rx: &mut watch::Receiver<Option<ObservedPlayer>>,
+    target: &str,
+    before: Option<&str>,
+    min_mono: Instant,
+    timing: SyncTiming,
+) -> Option<ObservedPlayer> {
+    let mut elsewhere = watch_rx.clone();
+    tokio::select! {
+        confirmed = confirm_playing(
+            api, updates, account, last, obs_tx, watch_rx, target, min_mono, timing,
+        ) => confirmed,
+        _ = async {
+            let left = elsewhere
+                .wait_for(|obs| went_elsewhere(obs.as_ref(), target, before, min_mono))
+                .await
+                .is_ok();
+            if !left {
+                std::future::pending::<()>().await;
+            }
+        } => None,
+    }
+}
+
 /// Confirms playback first via the dealer `watch` channel (zero extra HTTP call!), falling back to
 /// bounded `GET /me/player` polls that also publish/dispatch the observed snapshot.
 #[allow(clippy::too_many_arguments)]
@@ -1200,6 +1278,9 @@ async fn settled_reading(
         {
             return obs;
         }
+        if went_elsewhere(Some(&obs), target, None, first.captured_mono) {
+            return first;
+        }
     }
     tokio::time::sleep_until(deadline).await;
     poll_player(api, updates, account, last, obs_tx)
@@ -1268,9 +1349,59 @@ fn compute_drift_ms(host_start_ms: i64, host_ahead_bias_ms: i64, obs: &ObservedP
 /// 9. Reads the position again once the track has loaded (`settled_reading`), updates `DeviceLatency` from it, seeks to
 ///    the host (`settle_to_host`) and dispatches `SpotifySyncConfirmed`.
 ///
-/// Nothing is sent when the listener's player goes on to the track by itself (`advanced_by_itself`).
+/// Nothing is sent when the listener's player goes on to the track by itself (`advanced_by_itself`). A track that ended
+/// up as another one of the host's album or playlist is asked for once more, alone.
 #[allow(clippy::too_many_arguments)]
 async fn sync_play_verified_with<F>(
+    api: &Spotify,
+    updates: &mpsc::UnboundedSender<Update>,
+    account: &str,
+    plan: &Play,
+    last: &LastContext,
+    obs_tx: &watch::Sender<Option<ObservedPlayer>>,
+    watch_rx: &mut watch::Receiver<Option<ObservedPlayer>>,
+    latencies: &LatencyMap,
+    timing: SyncTiming,
+    launch_uri: F,
+) -> Result<(Option<i64>, i64), FailureReason>
+where
+    F: Fn(&str),
+{
+    let started = Instant::now();
+    let result = sync_play_once(
+        api, updates, account, plan, last, obs_tx, watch_rx, latencies, timing, &launch_uri,
+    )
+    .await;
+    let elsewhere = matches!(result, Err(FailureReason::DeviceIgnored))
+        && plan.host_start_ms.is_some()
+        && plan.context_uri.is_some()
+        && went_elsewhere(watch_rx.borrow().as_ref(), &plan.track_id, None, started);
+    if !elsewhere {
+        return result;
+    }
+    tracing::info!("Spotify listen along: the host's playlist went on to another track, asking for the track alone");
+    let alone = Play {
+        context_uri: None,
+        expect_advance: false,
+        device_needs_activate: false,
+        ..plan.clone()
+    };
+    let result = sync_play_once(
+        api, updates, account, &alone, last, obs_tx, watch_rx, latencies, timing, &launch_uri,
+    )
+    .await;
+    if result.is_ok() {
+        dispatch(
+            updates,
+            "SPOTIFY_SYNC_ALONE",
+            json!({"generation": plan.generation}),
+        );
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_play_once<F>(
     api: &Spotify,
     updates: &mpsc::UnboundedSender<Update>,
     account: &str,
@@ -1328,6 +1459,32 @@ where
         }
         working.device_needs_activate = false;
     }
+
+    // A track the host queued is not in the album or playlist it plays from, and Spotify would start that at its
+    // first track, as it would a playlist that is not there for this account. Not known in time, the track is asked for
+    // inside it and the answer is watched.
+    if working.host_start_ms.is_some()
+        && let Some(context) = working.context_uri.as_deref()
+    {
+        let has = tokio::time::timeout(
+            timing.context_wait,
+            api.context_has(context, &working.track_id),
+        )
+        .await;
+        let missing = match &has {
+            Ok(Ok(has)) => *has == Some(false),
+            Ok(Err(error)) => matches!(error.status_code(), Some(403 | 404)),
+            Err(_) => false,
+        };
+        if missing {
+            tracing::info!("Spotify listen along: the track is not in a playlist this account has, played alone");
+            working.context_uri = None;
+        }
+    }
+    let before = watch_rx
+        .borrow()
+        .as_ref()
+        .and_then(|obs| obs.track_id.clone());
 
     let (cmd_sent_mono, used_lead_ms, last_sent_pos) = loop {
         let (play_lead, _) = device_leads(latencies, &device_id, api.rtt_ms());
@@ -1414,18 +1571,67 @@ where
     let mut confirmed_lead = used_lead_ms;
     let mut confirmed_pos = last_sent_pos;
     let mut sent_mono = cmd_sent_mono;
-    let mut confirmed = confirm_playing(
-        api,
-        updates,
-        account,
-        last,
-        obs_tx,
-        watch_rx,
-        &working.track_id,
-        cmd_sent_mono,
-        timing,
-    )
-    .await;
+    let mut confirmed = if working.host_start_ms.is_some() && working.context_uri.is_some() {
+        confirm_in_context(
+            api,
+            updates,
+            account,
+            last,
+            obs_tx,
+            watch_rx,
+            &working.track_id,
+            before.as_deref(),
+            cmd_sent_mono,
+            timing,
+        )
+        .await
+    } else {
+        confirm_playing(
+            api,
+            updates,
+            account,
+            last,
+            obs_tx,
+            watch_rx,
+            &working.track_id,
+            cmd_sent_mono,
+            timing,
+        )
+        .await
+    };
+
+    let elsewhere = confirmed.is_none()
+        && working.host_start_ms.is_some()
+        && working.context_uri.is_some()
+        && went_elsewhere(
+            watch_rx.borrow().as_ref(),
+            &working.track_id,
+            before.as_deref(),
+            cmd_sent_mono,
+        );
+    if elsewhere {
+        tracing::info!("Spotify listen along: another track of the host's playlist started, asking for the track alone");
+        working.context_uri = None;
+        let (play_lead, _) = device_leads(latencies, &device_id, api.rtt_ms());
+        working.position_ms = live_plan_position(api, &working, play_lead, started);
+        confirmed_lead = play_lead;
+        confirmed_pos = working.position_ms;
+        sent_mono = Instant::now();
+        if api.play(&device_id, &working.body(), None).await.is_ok() {
+            confirmed = confirm_playing(
+                api,
+                updates,
+                account,
+                last,
+                obs_tx,
+                watch_rx,
+                &working.track_id,
+                sent_mono,
+                timing,
+            )
+            .await;
+        }
+    }
 
     if confirmed.is_none() {
         tracing::info!("Spotify play request did not take; transferring playback");
@@ -1536,6 +1742,13 @@ where
         return Err(FailureReason::DeviceIgnored);
     };
 
+    if plan.context_uri.is_some() && working.context_uri.is_none() {
+        dispatch(
+            updates,
+            "SPOTIFY_SYNC_ALONE",
+            json!({"generation": plan.generation}),
+        );
+    }
     dispatch(
         updates,
         "SPOTIFY_PLAYER_PLAY",
@@ -1577,6 +1790,22 @@ where
             api, updates, account, last, obs_tx, watch_rx, latencies, &target, drift, timing,
         )
         .await;
+    }
+    if working.host_start_ms.is_some()
+        && left_for_another(
+            api,
+            updates,
+            account,
+            last,
+            obs_tx,
+            watch_rx,
+            &working.track_id,
+            sent_mono,
+        )
+        .await
+    {
+        tracing::info!("Spotify listen along: the player left the host's track for another one");
+        return Err(FailureReason::DeviceIgnored);
     }
     sync_confirmed(updates, working.generation, drift_ms);
 
@@ -2112,7 +2341,6 @@ async fn session(
         tokio::select! {
             _ = tokio::time::sleep_until(at) => {}
             _ = wake.notified() => {
-                api.reset_clock();
                 delay = Duration::from_millis(500);
             }
         }
@@ -2124,9 +2352,13 @@ type Job = Result<(), Error>;
 /// The context the account's current player state holds (`getPlayerState(e).context` of module 655116).
 type LastContext = Arc<std::sync::Mutex<Option<Value>>>;
 
+/// The longest a player state waits for the playlist it plays from.
+const CONTEXT_FETCH: Duration = Duration::from_millis(1_500);
+
 /// `ec` of module 655116: a provider player snapshot becomes `SPOTIFY_PLAYER_STATE` with its context: an album is
-/// its own context, a playlist is fetched once per uri and kept only while public. A failed playlist fetch other than
-/// a 404 dispatches nothing, as the official promise rejects.
+/// its own context, a playlist is fetched once per uri and kept only while public. The official promise rejects
+/// when that fetch fails and the track change is never seen; here the track goes on without its playlist, and so it
+/// does when the answer takes longer than `CONTEXT_FETCH`.
 async fn player_state_event_at(
     api: &Spotify,
     account: &str,
@@ -2139,12 +2371,13 @@ async fn player_state_event_at(
     let context = match context_source(state, previous.as_ref()) {
         ContextSource::None => Value::Null,
         ContextSource::Ready(context) => context,
-        ContextSource::Playlist(id) => match api.playlist(&id).await {
-            Ok(body) => body,
-            Err(error) if error.status_code() == Some(404) => Value::Null,
-            Err(error @ (Error::Revoked | Error::RateLimited(_))) => return Err(error),
-            Err(_) => return Ok(None),
-        },
+        ContextSource::Playlist(id) => {
+            match tokio::time::timeout(CONTEXT_FETCH, api.playlist(&id)).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(Error::Revoked)) => return Err(Error::Revoked),
+                Ok(Err(_)) | Err(_) => Value::Null,
+            }
+        }
     };
     Ok(Some(event_with_context_at(
         account,
@@ -2408,7 +2641,6 @@ async fn connection(
                 return Err(Error::Transport);
             }
             _ = wake.notified() => {
-                api.reset_clock();
                 dealer.ping().await?;
                 awaiting_pong = Some(Instant::now() + timing.pong_timeout);
                 spawn_player_probe(
@@ -2681,6 +2913,26 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_track_change_is_seen_when_its_playlist_cannot_be_read() {
+        for status in [403, 404, 429, 500, 503] {
+            let (discord_base, ..) =
+                http_stub(vec![(200, r#"{"access_token":"tok"}"#.to_owned())]).await;
+            let (api_base, _task) = http_stub(vec![(status, "{}".to_owned())]).await;
+            let api = loopback_spotify(discord_base, api_base, "ws://127.0.0.1:9".to_owned());
+            let state = json!({"is_playing": true, "progress_ms": 0,
+                "context": {"type": "playlist", "uri": "spotify:playlist:abc"},
+                "item": {"type": "track", "id": "picked", "name": "Picked", "duration_ms": 200_000,
+                    "album": {"id": "al", "name": "Al", "type": "album", "images": []}, "artists": []}});
+            let event = player_state_event_at(&api, "spot", &state, 1_000, &LastContext::default())
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("nothing was told after a {status}"));
+            assert_eq!(event["track"]["id"], "picked");
+            assert!(event["context"].is_null());
+        }
+    }
+
     fn fast_sync_timing() -> SyncTiming {
         SyncTiming {
             watch_wait: Duration::from_millis(40),
@@ -2690,6 +2942,7 @@ mod tests {
             desktop_wait: Duration::from_millis(40),
             settled_after: Duration::from_millis(60),
             advance_wait: Duration::from_millis(60),
+            context_wait: Duration::from_millis(500),
             transfer_settle: Duration::ZERO,
             rate_limit_inline_max: Duration::from_millis(100),
         }

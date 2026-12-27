@@ -943,7 +943,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-low"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .cursor_pointer()
                     .hover(|style| {
                         style
@@ -1051,7 +1051,7 @@ impl Root {
                             .size(px(56.))
                             .rounded(px(17.))
                             .p(px(4.))
-                            .bg(color("--background-base-low"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                             .group_hover(group, |style| {
                                 style.bg(color("--background-surface-high"))
                             })

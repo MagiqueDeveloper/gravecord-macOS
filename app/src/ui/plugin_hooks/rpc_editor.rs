@@ -3,7 +3,7 @@
 
 use crate::plugins::State;
 use crate::plugins::rpc_editor::{ReplaceRule, parse_rules, transform_activities};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const ID: &str = "RPCEditor";
 
@@ -23,10 +23,25 @@ pub(in crate::ui) fn transform(activities: Vec<Value>) -> Vec<Value> {
     transform_activities(activities, &rules)
 }
 
+/// Whether the plugin leaves `game` on your status as the game it is: a rule that names it otherwise, or makes it
+/// something else than a game, hides what is played.
+pub(in crate::ui) fn keeps_game(game: &dc_state::running_games::Game) -> bool {
+    crate::plugins::bypassed() || same_game(game, &crate::plugins::with(read_rules))
+}
+
+fn same_game(game: &dc_state::running_games::Game, rules: &[ReplaceRule]) -> bool {
+    let mut activity = json!({"type": 0, "name": game.name});
+    if let Some(id) = &game.id {
+        activity["application_id"] = json!(id);
+    }
+    transform_activities(vec![activity.clone()], rules)
+        .first()
+        .is_some_and(|out| out["type"] == activity["type"] && out["name"] == activity["name"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn off_state_and_rule_loading_follow_rpc_editor() {
@@ -45,5 +60,20 @@ mod tests {
             &rules,
         );
         assert_eq!(out[0]["name"], "Renamed");
+    }
+
+    #[test]
+    fn a_rule_that_renames_a_game_or_changes_its_type_hides_it() {
+        let game = dc_state::running_games::Game {
+            id: Some("111".into()),
+            name: Some("Orig".into()),
+            ..Default::default()
+        };
+        let with = |rule: Value| same_game(&game, &parse_rules(&json!([rule])));
+        assert!(same_game(&game, &[]));
+        assert!(with(json!({"appId": "111", "newDetails": "In a match"})));
+        assert!(with(json!({"appId": "222", "newName": "Renamed"})));
+        assert!(!with(json!({"appId": "111", "newName": "Renamed"})));
+        assert!(!with(json!({"appId": "Orig", "newActivityType": 2})));
     }
 }

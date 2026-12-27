@@ -1,3 +1,5 @@
+use std::mem;
+
 use serde_json::Value;
 
 use crate::{
@@ -35,12 +37,6 @@ pub struct ShapeKeyframe {
     hold: bool,
     out_easing: EasingHandle,
     in_easing: EasingHandle,
-}
-
-#[derive(Debug, Clone)]
-struct SpatialSample {
-    distance: f32,
-    point: Vec<f32>,
 }
 
 impl EasingHandle {
@@ -117,17 +113,6 @@ pub fn sample_numbers_from_keyframes(
             return None;
         }
 
-        let values = current
-            .start
-            .iter()
-            .zip(end.iter())
-            .enumerate()
-            .map(|(index, (start, end))| {
-                let eased =
-                    eased_progress(progress, &current.out_easing, &current.in_easing, index);
-                start + (end - start) * eased
-            })
-            .collect();
         if let Some(spatial) = current.spatial.as_ref() {
             return sample_spatial_bezier(
                 &current.start,
@@ -136,7 +121,19 @@ pub fn sample_numbers_from_keyframes(
                 eased_progress(progress, &current.out_easing, &current.in_easing, 0),
             );
         }
-        return Some(values);
+        return Some(
+            current
+                .start
+                .iter()
+                .zip(end.iter())
+                .enumerate()
+                .map(|(index, (start, end))| {
+                    let eased =
+                        eased_progress(progress, &current.out_easing, &current.in_easing, index);
+                    start + (end - start) * eased
+                })
+                .collect(),
+        );
     }
 
     Some(keyframes.last()?.start.clone())
@@ -512,84 +509,57 @@ fn sample_spatial_bezier(
 
     let control1 = add_components(start, &spatial.out_tangent);
     let control2 = add_components(end, &spatial.in_tangent);
-    let samples = build_spatial_samples(start, end, &control1, &control2, CURVE_SEGMENTS);
-    let total_length = samples.last()?.distance;
+    let point = |index: usize, out: &mut Vec<f32>| {
+        let t = index as f32 / (CURVE_SEGMENTS - 1) as f32;
+        out.clear();
+        out.extend(
+            start
+                .iter()
+                .zip(&control1)
+                .zip(&control2)
+                .zip(end)
+                .map(|(((start, control1), control2), end)| {
+                    cubic_bezier_point(t, *start, *control1, *control2, *end)
+                }),
+        );
+    };
+    // The length of the curve up to each of its points. Only two of the points themselves are needed later on.
+    let mut distances = [0.0; CURVE_SEGMENTS];
+    let (mut current, mut next) = (Vec::with_capacity(start.len()), Vec::with_capacity(start.len()));
+    let mut total_length = 0.0;
+    point(0, &mut current);
+    for (index, distance) in distances.iter_mut().enumerate().skip(1) {
+        point(index, &mut next);
+        total_length += euclidean_distance(&current, &next);
+        *distance = total_length;
+        mem::swap(&mut current, &mut next);
+    }
     if total_length <= f32::EPSILON {
         return Some(start.to_vec());
     }
 
     let target_distance = total_length * progress.clamp(0.0, 1.0);
-    for window in samples.windows(2) {
-        let current = &window[0];
-        let next = &window[1];
-        if target_distance > next.distance {
+    for (index, window) in distances.windows(2).enumerate() {
+        if target_distance > window[1] {
             continue;
         }
 
-        let segment_length = next.distance - current.distance;
+        point(index, &mut current);
+        let segment_length = window[1] - window[0];
         if segment_length <= f32::EPSILON {
-            return Some(current.point.clone());
+            return Some(current);
         }
 
-        let segment_progress = (target_distance - current.distance) / segment_length;
-        return Some(
-            current
-                .point
-                .iter()
-                .zip(next.point.iter())
-                .map(|(start, end)| start + (end - start) * segment_progress)
-                .collect(),
-        );
-    }
-
-    Some(samples.last()?.point.clone())
-}
-
-fn build_spatial_samples(
-    start: &[f32],
-    end: &[f32],
-    control1: &[f32],
-    control2: &[f32],
-    segments: usize,
-) -> Vec<SpatialSample> {
-    let segments = segments.max(2);
-    let mut samples = Vec::with_capacity(segments);
-    let mut last_point: Option<Vec<f32>> = None;
-    let mut distance = 0.0;
-
-    for index in 0..segments {
-        let t = index as f32 / (segments - 1) as f32;
-        let point = cubic_bezier_point_vec(t, start, control1, control2, end);
-        if let Some(previous) = last_point.as_ref() {
-            distance += euclidean_distance(previous, &point);
+        let segment_progress = (target_distance - window[0]) / segment_length;
+        point(index + 1, &mut next);
+        for (start, end) in current.iter_mut().zip(&next) {
+            *start += (end - *start) * segment_progress;
         }
-
-        samples.push(SpatialSample {
-            distance,
-            point: point.clone(),
-        });
-        last_point = Some(point);
+        return Some(current);
     }
 
-    samples
-}
-
-fn cubic_bezier_point_vec(
-    t: f32,
-    start: &[f32],
-    control1: &[f32],
-    control2: &[f32],
-    end: &[f32],
-) -> Vec<f32> {
-    start
-        .iter()
-        .zip(control1.iter())
-        .zip(control2.iter())
-        .zip(end.iter())
-        .map(|(((start, control1), control2), end)| {
-            cubic_bezier_point(t, *start, *control1, *control2, *end)
-        })
-        .collect()
+    // The last point is what the loop above ended with.
+    Some(current)
 }
 
 fn add_components(lhs: &[f32], rhs: &[f32]) -> Vec<f32> {
@@ -751,6 +721,64 @@ mod tests {
         let sampled = sample_numbers(&value, 5.0).unwrap();
         assert!((sampled[0] - 50.0).abs() < 1e-2, "{sampled:?}");
         assert!((sampled[1] - 20.0).abs() < 1e-2, "{sampled:?}");
+    }
+
+    /// The same bits as from keeping every point of the curve and looking the distance up among them.
+    #[test]
+    fn a_point_on_a_curve_is_the_one_that_all_of_its_points_give() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            match state >> 60 {
+                0 => 0.0,
+                1 => 1e30,
+                _ => ((state >> 40) & 0xFFFF) as f32 / 64.0 - 512.0,
+            }
+        };
+        for round in 0..2000 {
+            let mut some = |len: usize| (0..len).map(|_| random()).collect::<Vec<_>>();
+            let len = round % 4;
+            let start = some(len);
+            let end = if round % 9 == 0 { start.clone() } else { some(len) };
+            let mut spatial = SpatialTangent { out_tangent: some(len), in_tangent: some(len) };
+            if round % 7 == 0 {
+                spatial.out_tangent.fill(0.0);
+                spatial.in_tangent.fill(0.0);
+            }
+            let progress = [-0.5, 0.0, 1.0, 1.5, random().abs() / 512.0][round % 5];
+
+            let control1 = add_components(&start, &spatial.out_tangent);
+            let control2 = add_components(&end, &spatial.in_tangent);
+            let mut points: Vec<(f32, Vec<f32>)> = Vec::new();
+            for index in 0..150 {
+                let t = index as f32 / 149.0;
+                let point: Vec<f32> = (0..len)
+                    .map(|at| cubic_bezier_point(t, start[at], control1[at], control2[at], end[at]))
+                    .collect();
+                let distance = points.last().map_or(0.0, |(far, last)| far + euclidean_distance(last, &point));
+                points.push((distance, point));
+            }
+            let total = points[149].0;
+            let target = total * progress.clamp(0.0, 1.0);
+            let expected = if total <= f32::EPSILON {
+                start.clone()
+            } else {
+                match points.windows(2).find(|window| !(target > window[1].0)) {
+                    Some([(near, from), (far, _)]) if far - near <= f32::EPSILON => from.clone(),
+                    Some([(near, from), (far, to)]) => {
+                        let part = (target - near) / (far - near);
+                        from.iter().zip(to).map(|(from, to)| from + (to - from) * part).collect()
+                    }
+                    _ => points[149].1.clone(),
+                }
+            };
+            let bits = |point: &[f32]| {
+                let same_nan = |value: &f32| if value.is_nan() { f32::NAN } else { *value };
+                point.iter().map(|value| same_nan(value).to_bits()).collect::<Vec<_>>()
+            };
+            let sampled = sample_spatial_bezier(&start, &end, &spatial, progress).unwrap();
+            assert_eq!(bits(&sampled), bits(&expected), "round {round}");
+        }
     }
 
     #[test]

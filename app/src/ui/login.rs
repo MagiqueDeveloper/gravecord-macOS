@@ -352,7 +352,6 @@ impl LoginView {
                 editor.set_masked(masked);
                 // Paste and Backspace/Delete must also notify the view so the MFA Confirm button and phone-code chip
                 // update immediately when a code or number is pasted in.
-                editor.set_reports_all_edits(true);
                 // The form's `<input>`s are in the tab order: Tab from the email reaches the password, also where the
                 // window's own Tab handling moves the focus (the Add Account dialog).
                 editor.set_tab_stop(true, cx);
@@ -376,7 +375,6 @@ impl LoginView {
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
-            editor.set_reports_all_edits(true);
             editor.set_placeholder(dc_intl::t("hGOODh").to_owned());
             editor
         });
@@ -2484,7 +2482,7 @@ impl LoginView {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(color("--border-subtle"))
-                        .bg(color("--background-base-low"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                         .flex()
                         .items_center()
                         .justify_between()

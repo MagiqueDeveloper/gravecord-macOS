@@ -1206,7 +1206,7 @@ impl Root {
                     .rounded(px(4.))
                     .border_1()
                     .border_color(color("--background-base-lowest"))
-                    .bg(color("--background-base-lower"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                     .flex()
                     .items_center()
                     .justify_center()

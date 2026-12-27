@@ -1,15 +1,23 @@
 use super::{MAX_PROCESSES, Process};
 use core_foundation::{base::CFType, dictionary::CFDictionary, number::CFNumber, string::CFString};
 use core_graphics::{
+    display::CGDisplay,
     geometry::CGRect,
     window::{
         copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
         kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow,
+        kCGWindowListOptionOnScreenOnly,
     },
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use std::{collections::HashSet, ffi::c_void, mem::MaybeUninit, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::c_void,
+    mem::MaybeUninit,
+    path::Path,
+    time::Duration,
+};
 
 const PROC_PIDT_SHORTBSDINFO: i32 = 13;
 
@@ -34,13 +42,7 @@ struct ProcBsdShortInfo {
 const _: () = assert!(std::mem::size_of::<ProcBsdShortInfo>() == 64);
 
 unsafe extern "C" {
-    fn proc_pidinfo(
-        pid: i32,
-        flavor: i32,
-        arg: u64,
-        buffer: *mut c_void,
-        buffersize: i32,
-    ) -> i32;
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, buffersize: i32) -> i32;
 }
 
 fn parent_pid(pid: u32) -> u32 {
@@ -113,16 +115,21 @@ pub fn process_age(pid: u32) -> Option<Duration> {
 }
 
 /// Window owners and dimensions are available without screen recording access.
-fn windows() -> Vec<(u32, u64, u64)> {
-    let Some(windows) = copy_window_info(
-        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID,
-    ) else {
+fn windows(on_screen: bool) -> Vec<(u32, u64, CGRect, Option<String>)> {
+    let scope = if on_screen {
+        kCGWindowListOptionOnScreenOnly
+    } else {
+        kCGWindowListOptionAll
+    };
+    let Some(windows) =
+        copy_window_info(scope | kCGWindowListExcludeDesktopElements, kCGNullWindowID)
+    else {
         return Vec::new();
     };
     let owner = CFString::from_static_string("kCGWindowOwnerPID");
     let id = CFString::from_static_string("kCGWindowNumber");
     let layer = CFString::from_static_string("kCGWindowLayer");
+    let title = CFString::from_static_string("kCGWindowName");
     let bounds = CFString::from_static_string("kCGWindowBounds");
     windows
         .iter()
@@ -149,26 +156,55 @@ fn windows() -> Vec<(u32, u64, u64)> {
             if rect.size.width < 160.0 || rect.size.height < 90.0 {
                 return None;
             }
-            let area = (rect.size.width * rect.size.height) as u64;
             Some((
                 number(&owner)?.try_into().ok()?,
                 number(&id)?.try_into().ok()?,
-                area,
+                rect,
+                get(&title)
+                    .and_then(|name| name.downcast::<CFString>())
+                    .map(|name| name.to_string()),
             ))
         })
         .collect()
 }
 
-pub fn visible_window_pids() -> HashSet<u32> {
-    windows().into_iter().map(|(pid, _, _)| pid).collect()
+pub fn windowed_programs() -> (HashSet<u32>, HashMap<u32, String>) {
+    let mut pids = HashSet::new();
+    let mut titles = HashMap::new();
+    for (pid, _, _, title) in windows(false) {
+        pids.insert(pid);
+        // Quartz omits other apps' titles without screen recording access.
+        if let Some(title) = title.filter(|title| !title.is_empty()) {
+            titles.entry(pid).or_insert(title);
+        }
+    }
+    (pids, titles)
+}
+
+pub fn foreground_fills_screen() -> bool {
+    let Some(pid) = foreground_pid() else {
+        return false;
+    };
+    let Some((_, _, rect, _)) = windows(true).into_iter().find(|window| window.0 == pid) else {
+        return false;
+    };
+    CGDisplay::active_displays().is_ok_and(|displays| {
+        displays.into_iter().any(|id| {
+            let screen = CGDisplay::new(id).bounds();
+            screen.origin.x == rect.origin.x
+                && screen.origin.y == rect.origin.y
+                && screen.size.width == rect.size.width
+                && screen.size.height == rect.size.height
+        })
+    })
 }
 
 pub fn main_window(pid: u32) -> Option<u64> {
-    windows()
+    windows(false)
         .into_iter()
-        .filter(|&(owner, _, _)| owner == pid)
-        .max_by_key(|&(_, _, area)| area)
-        .map(|(_, id, _)| id)
+        .filter(|window| window.0 == pid)
+        .max_by_key(|(_, _, rect, _)| (rect.size.width * rect.size.height) as u64)
+        .map(|(_, id, _, _)| id)
 }
 
 pub fn window_pid(hwnd: u64) -> Option<u32> {
@@ -216,9 +252,4 @@ pub fn is_current_process_elevated() -> bool {
 /// Steam only reports running App IDs through Windows' registry on this platform, so nothing is found here.
 pub fn steam_running_app_ids() -> Vec<u32> {
     Vec::new()
-}
-
-/// Window titles need a native enumeration this module does not do, so the Steam title match never fires here.
-pub fn window_titles_by_pid() -> std::collections::HashMap<u32, String> {
-    std::collections::HashMap::new()
 }

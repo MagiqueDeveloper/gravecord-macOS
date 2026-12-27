@@ -30,7 +30,8 @@ use gpui::{
     AnyElement, Context, EntityId, IntoElement, ObjectFit, RenderImage, Window, div, img,
     prelude::*, px,
 };
-use image::{AnimationDecoder, Rgba, RgbaImage, imageops};
+use dc_media::scale::Filter;
+use image::{AnimationDecoder, RgbaImage};
 use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
@@ -125,6 +126,15 @@ impl Surface {
         }
     }
 
+    /// The Profile Effect tile of the profile editor (`ir` of module 927071): the thumbnail, and the animation from its
+    /// start while the pointer is over the tile.
+    pub fn editor_tile(width: f32, hovering: bool) -> Self {
+        Self {
+            shop_preview: false,
+            ..Self::shop_preview(width, hovering, false)
+        }
+    }
+
     /// Starts the preview animation immediately without the 500 ms profile intro pause.
     pub fn without_intro_delay(mut self) -> Self {
         self.delay_intro = false;
@@ -163,6 +173,22 @@ pub(super) fn mode(
     } else {
         Mode::Live
     }
+}
+
+/// The image a persistent effect rests on after its one pass in the DM sidebar: the still that an unfocused window
+/// shows as well. `staticFrameSrc` is only the fallback. For several products it is a leftover of the animation: the
+/// last sliver of the window light of "All Nighter", or an almost empty picture for "Spider-Man" and "Dark Roses".
+fn resting_src(effect: &ProfileEffect) -> Option<&str> {
+    if effect.animation_type != AnimationType::Persistent {
+        return None;
+    }
+    [
+        Some(effect.reduced_motion_src.as_str()),
+        effect.static_frame_src.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|src| !src.is_empty())
 }
 
 /// Whether a live profile effect should keep its clock (`live_since`), current `shown` frames, and decoded clips warm
@@ -391,20 +417,10 @@ pub(super) fn scale(image: RgbaImage, width: u32, height: u32) -> RgbaImage {
         return image;
     }
     let mut image = image;
-    for pixel in image.pixels_mut() {
-        let alpha = u32::from(pixel.0[3]);
-        for channel in &mut pixel.0[..3] {
-            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
-        }
-    }
-    let mut scaled = imageops::resize(&image, width, height, imageops::FilterType::CatmullRom);
-    for Rgba(pixel) in scaled.pixels_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha > 0 && alpha < 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
-        }
+    let clear = dc_media::scale::premultiply(&mut image);
+    let mut scaled = crate::pictures::resize(&image, width, height, Filter::CatmullRom);
+    if clear {
+        dc_media::scale::straighten(&mut scaled);
     }
     scaled
 }
@@ -459,18 +475,9 @@ fn decode_budgeted(bytes: &[u8], wanted: u32, budget: usize) -> Option<Clip> {
                 .push(render_image(scale(picture, width, height)));
             clip.ends_ms.push(0.);
         }
-    } else if bytes.starts_with(b"RIFF") {
-        let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
-        if decoder.has_animation() {
-            let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
-            for frame in decoder.into_frames() {
-                push_animated_frame(&mut clip, frame.ok()?, width, height);
-            }
-        } else {
-            let picture = image::DynamicImage::from_decoder(decoder).ok()?.to_rgba8();
-            clip.frames
-                .push(render_image(scale(picture, width, height)));
-            clip.ends_ms.push(0.);
+    } else if let Some(frames) = crate::pictures::webp_frames(bytes) {
+        for frame in frames {
+            push_animated_frame(&mut clip, frame.ok()?, width, height);
         }
     } else if bytes.starts_with(b"GIF8") {
         let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
@@ -478,7 +485,7 @@ fn decode_budgeted(bytes: &[u8], wanted: u32, budget: usize) -> Option<Clip> {
             push_animated_frame(&mut clip, frame.ok()?, width, height);
         }
     } else {
-        let picture = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let picture = crate::pictures::load(bytes)?.into_rgba8();
         clip.frames
             .push(render_image(scale(picture, width, height)));
         clip.ends_ms.push(0.);
@@ -951,13 +958,10 @@ impl Root {
                     dm.completed.extend(0..effect.layers.len());
                 }
                 if dm.completed.len() == effect.layers.len() && !reduced {
-                    // Only a persistent product with an explicit final
-                    // image leaves anything on the card after playback.
-                    wanted_mode = if effect.animation_type == AnimationType::Persistent
-                        && let Some(still) =
-                            effect.static_frame_src.as_ref().filter(|s| !s.is_empty())
-                    {
-                        effect.reduced_motion_src.clone_from(still);
+                    // Only a persistent product with a still image leaves
+                    // anything on the card after playback.
+                    wanted_mode = if let Some(still) = resting_src(&effect).map(str::to_owned) {
+                        effect.reduced_motion_src = still;
                         Mode::Still { thumbnail: false }
                     } else {
                         Mode::Hidden
@@ -1097,13 +1101,9 @@ impl Root {
             instance.stream_urls.clear();
             let resting = if single_pass
                 && wanted_mode == Mode::Live
-                && effect.animation_type == AnimationType::Persistent
-                && let Some(url) = effect
-                    .static_frame_src
-                    .as_ref()
-                    .filter(|url| !url.is_empty())
+                && let Some(url) = resting_src(&effect)
             {
-                let key = (url.clone(), pixel_width);
+                let key = (url.to_owned(), pixel_width);
                 instance.clips.push(key.clone());
                 cache.preload_resting_frame(key, &mut needs_art, &mut decode_jobs)
             } else {
@@ -1907,6 +1907,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
     fn clip(ends: &[f64], plays: u32) -> Clip {
         let frame = Arc::new(RenderImage::new(vec![image::Frame::new(RgbaImage::new(
@@ -2009,6 +2010,24 @@ mod tests {
             ..once
         };
         assert!(layer_needed(&looped, 1e9));
+    }
+
+    #[test]
+    fn a_finished_effect_rests_on_the_still_and_not_on_a_leftover_frame() {
+        let mut effect = ProfileEffect {
+            animation_type: AnimationType::Persistent,
+            reduced_motion_src: "still".into(),
+            static_frame_src: Some("leftover".into()),
+            ..ProfileEffect::default()
+        };
+        assert_eq!(resting_src(&effect), Some("still"));
+        effect.reduced_motion_src.clear();
+        assert_eq!(resting_src(&effect), Some("leftover"));
+        effect.static_frame_src = Some(String::new());
+        assert_eq!(resting_src(&effect), None);
+        effect.reduced_motion_src = "still".into();
+        effect.animation_type = AnimationType::Intermittent;
+        assert_eq!(resting_src(&effect), None);
     }
 
     #[test]

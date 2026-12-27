@@ -34,7 +34,7 @@ impl Plan {
     /// The app's updater runs setup with the folder alone (`--silent --launch --dir`), so an update must not move
     /// an install made with `--reg-key`, `--shortcut-name`, `--desktop` or `--no-register` onto the defaults: that
     /// would leave its desktop shortcut out of the record, or point the default Apps & features entry and Start
-    /// Menu shortcut at another install.
+    /// Menu shortcut at another install. A desktop shortcut that was deleted since stays deleted.
     pub fn keeping(dir: PathBuf, old: Option<&Manifest>, desktop_dir: Option<&Path>) -> Self {
         let mut plan = Self::new(dir);
         let Some(old) = old else {
@@ -50,7 +50,10 @@ impl Plan {
         if let Some(key) = old.reg_keys.first() {
             plan.reg_key = key.clone();
         }
-        plan.desktop_shortcut = old.shortcuts.iter().any(|link| on_desktop(link));
+        plan.desktop_shortcut = old
+            .shortcuts
+            .iter()
+            .any(|link| on_desktop(link) && !matches!(link.try_exists(), Ok(false)));
         // The Start Menu shortcut names the install; a record with only a desktop one still gives its name.
         let named = old
             .shortcuts
@@ -647,6 +650,7 @@ mod tests {
                 desktop.join("gravecord.lnk").to_str().unwrap(),
             ],
         );
+        std::fs::write(desktop.join("gravecord.lnk"), b"").unwrap();
         // Exactly what `updater::setup_args` passes.
         let args = options(&["--silent", "--launch", "--dir", r"C:\x\gravecord"]);
         let plan = Plan::silent(base.join("gravecord"), Some(&old), Some(&desktop), &args);
@@ -657,6 +661,14 @@ mod tests {
         );
         assert_eq!(plan.reg_key, "gravecord");
         assert_eq!(plan.shortcut_name, "gravecord");
+        // One that was deleted does not come back, unless it is asked for.
+        std::fs::remove_file(desktop.join("gravecord.lnk")).unwrap();
+        let plan = Plan::silent(base.join("gravecord"), Some(&old), Some(&desktop), &args);
+        assert!(plan.register && !plan.desktop_shortcut);
+        assert_eq!(plan.shortcut_name, "gravecord");
+        let asked = options(&["--silent", "--desktop", "--dir", r"C:\x\gravecord"]);
+        let plan = Plan::silent(base.join("gravecord"), Some(&old), Some(&desktop), &asked);
+        assert!(plan.desktop_shortcut);
         // Without one, none is added.
         let old = record(&["gravecord"], &[start.to_str().unwrap()]);
         let plan = Plan::silent(base.join("gravecord"), Some(&old), Some(&desktop), &args);
@@ -679,6 +691,7 @@ mod tests {
                     .unwrap(),
             ],
         );
+        std::fs::write(desktop.join("gravecord uptest.lnk"), b"").unwrap();
         let args = options(&["--silent", "--launch", "--dir", r"C:\x\uptest"]);
         let plan = Plan::silent(base.join("uptest"), Some(&old), Some(&desktop), &args);
         assert!(plan.register && plan.desktop_shortcut);

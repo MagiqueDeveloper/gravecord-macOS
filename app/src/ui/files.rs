@@ -3,7 +3,7 @@
 //! `design/dom/channel/after-upload.json`.
 
 use super::plaintext_extensions::PLAINTEXT;
-use super::tooltip::{Side, Tip};
+use super::tooltip::{Body, Side, Tip};
 use super::{Root, color, icon};
 use crate::parity::Parity;
 use dc_state::{Attachment, Message};
@@ -88,6 +88,10 @@ pub(super) fn wanted(message: &Message) -> Vec<(String, String)> {
 
 /// `--custom-plaintext-preview-collapsed-lines` is not reached by short files: they take their own lines.
 const COLLAPSED_LINES: usize = 6;
+/// The lines an opened card shows (`E=i?100:6` of module 383055).
+const OPENED_LINES: usize = 100;
+/// `max-height: 500px` of `.textContainer_BOOBu-`, which scrolls past it.
+const OPENED_HEIGHT: f32 = 500.;
 
 /// `em` of module 383055: the languages a text file is drawn as Markdown in.
 const MARKDOWN_LANGUAGES: [&str; 4] = ["markdown", "md", "mkd", "mkdown"];
@@ -151,16 +155,87 @@ impl Root {
         }
     }
 
+    /// `ep` of module 383055 (`expandCollapseSection_BOOBu-`, 8px before the name): an `md` `secondary` icon button,
+    /// 40px with a 20px chevron, that opens the file in its card and closes it again.
+    fn open_file_button(
+        &self,
+        id: dc_state::Id,
+        opened: bool,
+        lines: usize,
+        whole: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = dc_intl::t(if opened { "iTcuma" } else { "dcl9MQ" });
+        let lines = lines as f64;
+        let amount = if whole {
+            dc_intl::t!("Go5Vvs", lines = lines)
+        } else {
+            dc_intl::t!("yJcYan", lines = lines)
+        };
+        let button = div()
+            .id(SharedString::from(format!("file-open-{id}")))
+            .flex_none()
+            .size(px(40.))
+            .rounded(px(super::theme_radii().sm_or(8.)))
+            .border_1()
+            .border_color(color("--control-secondary-border-default"))
+            .bg(color("--control-secondary-background-default"))
+            .hover(|style| {
+                style
+                    .border_color(color("--control-secondary-border-hover"))
+                    .bg(color("--control-secondary-background-hover"))
+            })
+            .active(|style| {
+                style
+                    .border_color(color("--control-secondary-border-active"))
+                    .bg(color("--control-secondary-background-active"))
+            })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if this.file_opened.remove(&id).is_none() {
+                    this.file_opened.insert(id, gpui::ScrollHandle::new());
+                }
+                cx.notify();
+            }))
+            .child(icon(
+                if opened {
+                    "clips_chevron_up"
+                } else {
+                    "clips_chevron_down"
+                },
+                20.,
+                "--control-secondary-text-default",
+            ));
+        self.with_tip(
+            format!("file-open-{id}"),
+            Tip::body(Body::Text(format!("{label} ({amount})").into()), Side::Top),
+            button,
+            cx,
+        )
+        .flex_none()
+        .mr(px(8.))
+        .into_any_element()
+    }
+
     fn plaintext_card(&self, attachment: &Attachment, cx: &mut Context<Self>) -> AnyElement {
         let key = text_key(attachment);
         let text = self.texts.get(&key).cloned().unwrap_or_else(|| {
             self.want_text(&key, &attachment.url);
             String::new()
         });
-        let shown: Vec<&str> = super::file_text::lines(&text)
-            .into_iter()
-            .take(COLLAPSED_LINES)
-            .collect();
+        let opened = self.file_opened.get(&attachment.id).cloned();
+        let all = super::file_text::lines(&text);
+        let count = all.len();
+        let limit = if opened.is_some() {
+            OPENED_LINES
+        } else {
+            COLLAPSED_LINES
+        };
+        let shown: Vec<&str> = all.into_iter().take(limit).collect();
         let language = self.file_language.get(&attachment.id).cloned();
         let resolved_lang = file_language(language.as_deref(), &attachment.filename);
         let wrap = !self.file_unwrapped.contains(&attachment.id);
@@ -171,9 +246,11 @@ impl Root {
         );
         // `eE` collapsed: the whole file says nothing past its lines (the box clips them); a file read in part ends
         // in "..." and how much of it is left (`1+gGcK`), right after the text.
-        let notice = super::file_text::bytes_left_notice(
-            self.text_bytes_left.get(&key).copied().unwrap_or(0),
-        );
+        let bytes_left = self.text_bytes_left.get(&key).copied().unwrap_or(0);
+        let notice = super::file_text::bytes_left_notice(bytes_left);
+        // An opened whole file of more lines ends in a line of its own with how many are left (`DQnFp2`).
+        let lines_left = (opened.is_some() && bytes_left == 0 && count > limit)
+            .then(|| format!("... {}", dc_intl::t!("DQnFp2", lines = (count - limit) as f64)));
         let (for_language, for_expand, for_more) =
             (attachment.clone(), attachment.clone(), attachment.clone());
         // `.collapsedTextContainer_BOOBu-`: `max(lines * 16px, 100px) + 26px`.
@@ -187,7 +264,7 @@ impl Root {
             (!resolved_lang.is_empty()).then_some(resolved_lang.as_str()),
             &shown_text,
         );
-        let lines: Vec<AnyElement> = shown
+        let mut lines: Vec<AnyElement> = shown
             .iter()
             .enumerate()
             .map(|(index, line)| {
@@ -205,36 +282,85 @@ impl Root {
                 )
             })
             .collect();
+        if let Some(left) = lines_left.as_deref().filter(|_| !markdown) {
+            lines.push(line_style.line(
+                left,
+                &[],
+                None,
+                (
+                    attachment.id,
+                    crate::inline::FILE_PREVIEW_BLOCK_OFFSET + shown.len() as u32,
+                ),
+                self.selection.clone(),
+            ));
+        }
+        let body = if markdown {
+            self.markdown_preview(attachment, &shown_text, notice.clone().or(lines_left))
+        } else {
+            div()
+                .mt(px(8.))
+                .mx(px(8.))
+                .p(px(8.))
+                .overflow_hidden()
+                .children(lines)
+                .into_any_element()
+        };
+        // `v=i||E<x`: a file that fits in the collapsed lines has nothing to open.
+        let toggle = (opened.is_some() || count > COLLAPSED_LINES)
+            .then(|| self.open_file_button(attachment.id, opened.is_some(), count, bytes_left == 0, cx));
         div()
             .flex()
             .flex_col()
             .min_w(px(302.))
             .child(
                 div()
+                    .relative()
+                    .flex()
+                    .flex_col()
                     // The Markdown view is not clamped to the collapsed lines (`KQ` only without it).
-                    .when(!markdown, |code| code.h(px(height)))
+                    .when(!markdown && opened.is_none(), |code| code.h(px(height)))
+                    .when_some(opened.clone(), |code, scroll| {
+                        code.min_h(px(118.))
+                            .max_h(px(OPENED_HEIGHT))
+                            .on_scroll(super::scrollbar::keep_wheel(attachment.id, scroll))
+                    })
                     .overflow_hidden()
                     .rounded_t(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
-                    .when(markdown, |card| {
-                        card.child(self.markdown_preview(attachment, &shown_text, notice.clone()))
-                    })
-                    .when(!markdown, |card| {
-                        card.child(
-                            div()
-                                .mt(px(8.))
-                                .mx(px(8.))
-                                .p(px(8.))
-                                .overflow_hidden()
-                                .children(lines),
-                        )
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
+                    .map(|card| match opened {
+                        None => card.child(body),
+                        Some(scroll) => card
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("file-text-{}", attachment.id)))
+                                    // Its own limit, inside the card's borders: without one it is as tall as the text
+                                    // and has nothing to scroll.
+                                    .max_h(px(OPENED_HEIGHT - 2.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .child(body),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w(px(super::scrollbar::THIN.gutter))
+                                    .child(super::scrollbar::vertical(
+                                        scroll,
+                                        super::scrollbar::THIN,
+                                        false,
+                                        None,
+                                    )),
+                            ),
                     }),
             )
             .child(
                 div()
-                    .h(px(59.))
+                    .min_h(px(59.))
                     .p(px(12.))
                     .rounded_b(px(crate::ui::theme_radius(8.)))
                     .border_1()
@@ -243,6 +369,7 @@ impl Root {
                     .bg(color("--background-surface-high"))
                     .flex()
                     .items_center()
+                    .children(toggle)
                     .child(
                         div()
                             .min_w(px(0.))
@@ -460,7 +587,7 @@ impl Root {
             .rounded(px(crate::ui::theme_radius(5.)))
             .overflow_hidden()
             .flex()
-            .bg(color("--background-base-low"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
             .shadow(vec![gpui::BoxShadow {
                 color: color("--background-base-lower").into(),
                 offset: gpui::point(px(0.), px(0.)),
@@ -802,6 +929,80 @@ mod preview_tests {
                 let first_line = (77, crate::inline::FILE_PREVIEW_BLOCK_OFFSET);
                 assert!(root.selection.borrow().drawn_bounds(first_line).is_some(), "the card shows it");
             });
+        });
+    }
+
+    /// The chevron opens a longer file in its card, up to 100 lines, and closes it again.
+    #[test]
+    fn a_text_file_opens_in_its_card() {
+        with_file(|root, _, cx| {
+            let line = |index: u32| (77, crate::inline::FILE_PREVIEW_BLOCK_OFFSET + index);
+            let load = |root: &gpui::Entity<Root>, lines: usize, cx: &mut gpui::VisualTestContext| {
+                let text: Vec<String> = (0..lines).map(|line| format!("line {line}")).collect();
+                root.update(cx, |root, cx| {
+                    root.update(Update::Image { key: KEY.into(), bytes: text.join("\n").into_bytes() }, cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+            let button = |root: &gpui::Entity<Root>, cx: &mut gpui::VisualTestContext| {
+                root.read_with(cx, |root, _| root.tip_anchors.borrow().get("file-open-77").copied())
+            };
+            load(root, 6, cx);
+            assert!(button(root, cx).is_none(), "six lines fit");
+            load(root, 120, cx);
+            let at = button(root, cx).expect("a longer file has the chevron").center();
+            root.read_with(cx, |root, _| {
+                assert!(root.selection.borrow().drawn_bounds(line(6)).is_none());
+            });
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert!(root.file_opened.contains_key(&77));
+                let selection = root.selection.borrow();
+                assert!(selection.drawn_bounds(line(99)).is_some(), "a hundred lines");
+                assert!(selection.drawn_bounds(line(100)).is_some(), "and how many are left");
+                assert!(selection.drawn_bounds(line(101)).is_none());
+            });
+            // The wheel over the open text moves the text.
+            let scroll = root.read_with(cx, |root, _| root.file_opened[&77].clone());
+            assert!(scroll.max_offset().y > px(1000.), "{:?}", scroll.max_offset());
+            assert_eq!(scroll.bounds().size.height, px(super::OPENED_HEIGHT - 2.));
+            cx.simulate_event(gpui::ScrollEvent {
+                position: scroll.bounds().center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-100.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(scroll.offset().y < px(0.), "{:?}", scroll.offset());
+            // And only the text: back up, where the chat has something above it to show too.
+            let chat = root.read_with(cx, |root, _| root.list.clone());
+            assert!(chat.max_offset_for_scrollbar().y > px(100.));
+            let place = chat.scroll_px_offset_for_scrollbar();
+            assert!(place.y < px(-60.), "{place:?}");
+            let turn = |by: f32, cx: &mut gpui::VisualTestContext| {
+                cx.simulate_event(gpui::ScrollEvent {
+                    position: scroll.bounds().center(),
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(by))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            };
+            turn(60., cx);
+            assert_eq!(scroll.offset().y, px(-40.));
+            assert_eq!(chat.scroll_px_offset_for_scrollbar(), place);
+            // The rest of a turn that brought it to its start stays with it.
+            turn(60., cx);
+            turn(60., cx);
+            assert_eq!(scroll.offset().y, px(0.));
+            assert_eq!(chat.scroll_px_offset_for_scrollbar(), place);
+            std::thread::sleep(std::time::Duration::from_millis(550));
+            turn(60., cx);
+            assert_ne!(chat.scroll_px_offset_for_scrollbar(), place, "a new turn moves the chat");
+            let at = button(root, cx).unwrap().center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| assert!(root.file_opened.is_empty()));
         });
     }
 

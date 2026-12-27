@@ -79,9 +79,27 @@ pub(super) struct Entity_ {
     pub avatar: Option<(String, String)>,
 }
 
+/// Every top-level component drawn under a message: its own, then those of its link embeds.
+pub(super) fn drawn(message: &Message) -> impl Iterator<Item = &Component> {
+    message
+        .extra
+        .components
+        .iter()
+        .chain(message.embeds.iter().flat_map(embed_components))
+}
+
+/// The components a link embed is drawn from (`Auw.COMPONENTS` in module 679636), none for every other embed.
+pub(super) fn embed_components(embed: &dc_state::Embed) -> &[Component] {
+    if embed.kind == "components" {
+        &embed.components
+    } else {
+        &[]
+    }
+}
+
 pub(super) fn wanted(message: &Message, checkpoint_cards_enabled: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for component in &message.extra.components {
+    for component in drawn(message) {
         collect_wanted_in(message.id, component, false, checkpoint_cards_enabled, &mut out);
     }
     out
@@ -111,11 +129,11 @@ pub(super) fn premium_skus(message: &Message) -> Vec<Id> {
         }
     }
     let mut out = Vec::new();
-    for component in &message.extra.components {
+    for component in drawn(message) {
         walk(component, &mut out);
     }
     if let Some(copy) = message.forwarded_copy() {
-        for component in &copy.extra.components {
+        for component in drawn(&copy) {
             walk(component, &mut out);
         }
     }
@@ -464,11 +482,38 @@ impl Root {
         message: &Message,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let components = &message.extra.components;
+        let v2 = message.flags & model::FLAG_IS_COMPONENTS_V2 != 0;
+        self.component_list(message, &message.extra.components, v2, cx)
+    }
+
+    /// The body of a link embed made of components (`aG` in module 679636): the layout list of a message. Its links
+    /// work; a control that would call the app does not.
+    pub(super) fn embed_component_list(
+        &self,
+        message: &Message,
+        components: &[Component],
+        covered: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let was_inert = self
+            .components
+            .inert
+            .replace(covered || self.components.inert.get());
+        let list = self.component_list(message, components, true, cx);
+        self.components.inert.set(was_inert);
+        list
+    }
+
+    fn component_list(
+        &self,
+        message: &Message,
+        components: &[Component],
+        v2: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if components.is_empty() {
             return None;
         }
-        let v2 = message.flags & model::FLAG_IS_COMPONENTS_V2 != 0;
         let v2_max = V2_WIDTH.min(self.effective_content_width());
         let parts: Vec<AnyElement> = components
             .iter()
@@ -505,6 +550,10 @@ impl Root {
 
     /// How a component of this message draws: the pressed one loads, every other control waits.
     fn visual(&self, message: &Message, component: &Component) -> Visual {
+        // `shouldDisableInteractiveComponents` of a link embed.
+        if component.in_embed() && component.is_interactive() {
+            return Visual::Disabled;
+        }
         let Some(interaction) = self.stores.interactions.for_message(message.id) else {
             return Visual::Normal;
         };
@@ -1611,7 +1660,7 @@ impl Root {
                         .py(px(6.))
                         .rounded(px(crate::ui::theme_radius(3.)))
                         .max_w(px(230.))
-                        .bg(color("--background-base-low"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                         .text_color(color("--interactive-text-active"))
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -2249,6 +2298,27 @@ mod tests {
             .map(|(_, url)| url.as_str())
             .expect("gallery wanted");
         assert!(gallery.contains("width=440") && gallery.contains("height=205"), "{gallery}");
+    }
+
+    #[test]
+    fn the_pictures_of_a_component_link_embed_are_asked_for() {
+        let message = |kind: &str| {
+            Message::from_value(&json!({
+                "id": "9002", "channel_id": "7", "content": "https://example.com/someone",
+                "timestamp": "2026-12-24T00:00:00+00:00", "type": 0,
+                "author": {"id": "1", "username": "a"},
+                "embeds": [{"type": kind, "url": "https://example.com/someone", "components": [
+                    {"type": 17, "components": [{"type": 12, "items": [{"media": {
+                        "url": "https://example.com/banner.jpg",
+                        "proxy_url": "https://images-ext-1.discordapp.net/external/b/https/example.com/banner.jpg",
+                        "width": 1200, "height": 630}}]}]}]}],
+            }))
+            .unwrap()
+        };
+        let key = media_key(9002, "1000,0,0", 0);
+        let asked = |kind| wanted(&message(kind), true).iter().any(|(wanted, _)| *wanted == key);
+        assert!(asked("components"));
+        assert!(!asked("link"), "only a component embed is drawn from components");
     }
 }
 

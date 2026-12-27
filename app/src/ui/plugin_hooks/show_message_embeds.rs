@@ -81,7 +81,7 @@ impl Root {
                     }
                 }
                 self.data_revision += 1;
-                self.rebuild_rows();
+                self.rebuild_rows_in_place();
                 cx.notify();
             }
             MenuAction::Show => {
@@ -149,7 +149,7 @@ impl Root {
             });
         }
         self.data_revision += 1;
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
         cx.notify();
         true
     }

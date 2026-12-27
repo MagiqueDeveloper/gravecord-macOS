@@ -140,6 +140,11 @@ pub(in crate::ui) fn generation() -> usize {
     GENERATION.load(Ordering::Relaxed)
 }
 
+/// What [`overlay`] reads besides the name: changes with the colour theme and with every edit of the custom one.
+pub(in crate::ui) fn look() -> (usize, usize) {
+    (ACTIVE.load(Ordering::Relaxed), generation())
+}
+
 /// Width of the panel on the right of the preview modes.
 pub(in crate::ui) fn panel_width() -> f32 {
     if editing() {
@@ -156,10 +161,15 @@ fn cache_id() -> usize {
         .wrapping_add(GENERATION.load(Ordering::Relaxed).wrapping_mul(1000))
 }
 
-/// `--custom-background-gradient-opacity-mix-amount` of a custom theme: (30 + 0.7 * (100 - baseMix)) / 100.
+/// `--custom-background-gradient-opacity-mix-amount` of a custom theme: (30 + 0.7 * (100 - baseMix)) / 100. A preset
+/// has none, also while the custom theme shown before it is still held.
 fn custom_mix_amount() -> Option<f32> {
-    let custom = custom_params()?;
-    Some((30. + 0.7 * (100. - custom.base_mix)) / 100.)
+    mix_amount(ACTIVE.load(Ordering::Relaxed), custom_params().as_ref())
+}
+
+fn mix_amount(active: usize, held: Option<&Custom>) -> Option<f32> {
+    held.filter(|_| active == CUSTOM_ACTIVE)
+        .map(|custom| (30. + 0.7 * (100. - custom.base_mix)) / 100.)
 }
 
 pub(in crate::ui) fn active() -> Option<&'static Swatch> {
@@ -186,6 +196,7 @@ pub(in crate::ui) fn reset_for_login() {
     EDITING.store(false, Ordering::Relaxed);
     set_high_contrast(false);
     CUSTOM.with(|slot| *slot.borrow_mut() = None);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(in crate::ui) fn previewing() -> bool {
@@ -357,13 +368,13 @@ fn highest_opacity(light: bool, amount: f32) -> f32 {
 }
 
 /// A surface that repaints the gradient instead of lying over the surface behind it: the chat input
-/// (`--background-gradient-highest`: the window's gradient under the highest layer). It fills its parent, so the
-/// parent has to be positioned, and it is drawn first.
-pub(in crate::ui) fn cover(radius: f32) -> Option<AnyElement> {
+/// (`--background-gradient-highest`: the window's gradient under the highest layer). It fills its parent out to the
+/// outer edge of its `border`, so the parent has to be positioned, and it is drawn first.
+pub(in crate::ui) fn cover(radius: f32, border: f32) -> Option<AnyElement> {
     let amount = custom_mix_amount().unwrap_or(1.);
     cover_with(
         radius,
-        0.,
+        border,
         highest_opacity(true, amount),
         highest_opacity(false, amount),
     )
@@ -394,6 +405,40 @@ pub(in crate::ui) fn token_cover(name: &str, radius: f32) -> Option<AnyElement> 
     let light = is_light(swatch);
     let opacity = level(name, light)?;
     cover_with(radius, 0., opacity, opacity)
+}
+
+/// `background: var(--background-gradient-high, …)` (`.mainCard_BkGrJJ`): the gradient under its `high` layer, which
+/// is the opacity `level` gives `--background-base-lowest`. A gradient is an image, so the plain colours an element
+/// takes on hover or while open stay under it. `None` while no colour theme is on.
+pub(in crate::ui) fn high_cover(radius: f32) -> Option<AnyElement> {
+    token_cover("--background-base-lowest", radius)
+}
+
+/// The fill of a panel laid over the chat's own surface whose background is the chat's as well
+/// (`var(--background-gradient-chat, var(--background-base-lower))`, such as `.aside_HbUF2J`). The official repaints
+/// the window's gradient there, so the panel comes out the colour of the chat around it; the token's flat colour is a
+/// translucent layer that would darken that surface a second time. `None` under a colour theme: the chat's shows.
+pub(in crate::ui) fn over_chat_fill() -> Option<Rgba> {
+    active().is_none().then(|| color("--background-base-lower"))
+}
+
+/// The header bar of a page that already lies on the chat's surface, in place of [`header_bar_background`]'s
+/// translucent layer. It goes under the bar's 1px bottom border too, which is translucent. `None` while no colour
+/// theme is on.
+pub(in crate::ui) fn header_bar_cover() -> Option<AnyElement> {
+    active()?;
+    let opacity = header_bar_opacity(custom_mix_amount().unwrap_or(1.));
+    let cover = cover_with(0., 0., opacity, opacity)?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom(px(-1.))
+            .child(cover)
+            .into_any_element(),
+    )
 }
 
 /// What a page's 1px top border (`border-top: 1px solid var(--app-frame-border)`) lies on. The border alone is
@@ -524,8 +569,27 @@ pub(in crate::ui) fn surface_cover(radius: f32) -> Option<AnyElement> {
 /// A hovered member list card (`--background-gradient-higher` of `.custom-client-theme`, 419070): the window's gradient
 /// under a `0.325 + amount * 0.5 * 0.65` white (light) or `0.42 + amount * 0.4 * 0.7` black (dark) layer.
 pub(in crate::ui) fn surface_higher_cover(radius: f32) -> Option<AnyElement> {
+    bordered_higher_cover(radius, 0.)
+}
+
+/// The same under a border `border` px wide: the card of an attached file (`.upload_JyxBSo`, 331249).
+pub(in crate::ui) fn bordered_higher_cover(radius: f32, border: f32) -> Option<AnyElement> {
     let amount = custom_mix_amount().unwrap_or(1.);
-    cover_with(radius, 0., 0.325 + amount * 0.325, 0.42 + amount * 0.28)
+    cover_with(radius, border, 0.325 + amount * 0.325, 0.42 + amount * 0.28)
+}
+
+/// The bars stacked on the text area (`.custom-theme-background .stackedBars_2x8-Qn`): the window's gradient under the
+/// `lowest` layer in a dark theme (`0.54 + amount * 0.4 * 0.9`) and the `lower` one in a light theme
+/// (`0.48 + amount * 0.4 * 0.8`), with the top corners rounded.
+pub(in crate::ui) fn stacked_bar_cover(radius: f32) -> Option<AnyElement> {
+    let amount = custom_mix_amount().unwrap_or(1.);
+    let corners = gpui::Corners {
+        top_left: px(radius),
+        top_right: px(radius),
+        bottom_left: px(0.),
+        bottom_right: px(0.),
+    };
+    cover_corners(corners, 0., 0.48 + amount * 0.32, 0.54 + amount * 0.36)
 }
 
 /// How much of a surface covers the rows at `y` px down a fade that becomes the surface at `solid_at` px: the
@@ -607,6 +671,20 @@ fn cover_with(
     light_opacity: f32,
     dark_opacity: f32,
 ) -> Option<AnyElement> {
+    cover_corners(
+        gpui::Corners::all(px(radius)),
+        outset,
+        light_opacity,
+        dark_opacity,
+    )
+}
+
+fn cover_corners(
+    corners: gpui::Corners<gpui::Pixels>,
+    outset: f32,
+    light_opacity: f32,
+    dark_opacity: f32,
+) -> Option<AnyElement> {
     let swatch = active()?;
     let light = is_light(swatch);
     let opacity = if light { light_opacity } else { dark_opacity };
@@ -618,7 +696,6 @@ fn cover_with(
             },
             move |bounds, picture, window, _| {
                 let size = window.viewport_size();
-                let corners = gpui::Corners::all(px(radius));
                 let _ = window.paint_image(
                     bounds,
                     gpui::Bounds::new(gpui::point(px(0.), px(0.)), size),
@@ -1633,6 +1710,19 @@ mod tests {
         // Nothing mixed in leaves the colour as it was, and its alpha stays.
         let same = mix_oklab(rgba(0x12345680), rgba(0xffffffff), 0.);
         assert!((same.a - 128. / 255.).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_preset_takes_nothing_from_the_custom_theme_shown_before_it() {
+        let custom = Custom {
+            colors: vec![0x5348ca, 0x140730],
+            angle: 48.,
+            base_mix: 100.,
+            light: false,
+        };
+        assert_eq!(mix_amount(CUSTOM_ACTIVE, Some(&custom)), Some(0.3));
+        assert_eq!(mix_amount(13, Some(&custom)), None);
+        assert_eq!(mix_amount(CUSTOM_ACTIVE, None), None);
     }
 
     #[test]

@@ -4,8 +4,8 @@
 //! steps from the message being replied to or edited (a reply or edit started some other way counts too), and
 //! stepping past the newest cancels the reply or ends the edit. Messages that are deleted (MessageLogger keeps them),
 //! not replyable, ephemeral or not sent yet are passed over, and with `ignoreBlockedAndIgnored` those of blocked or
-//! ignored people too. A reply mentions by `shouldMention` (its "Follow NoReplyMention" choice mentions: that plugin
-//! is not built in, as the original does without it); the composer takes focus for a reply, the edit box for an
+//! ignored people too. A reply mentions by `shouldMention` (its "Follow NoReplyMention" choice mentions while that
+//! plugin is off); the composer takes focus for a reply, the edit box for an
 //! edit, and the list scrolls only when the message is out of view, without a flash. In a server channel where you
 //! cannot send messages the key does nothing. Not part of the pinned client.
 
@@ -19,7 +19,8 @@ const ID: &str = "QuickReply";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Settings {
-    mention: bool,
+    /// `None` follows NoReplyMention.
+    mention: Option<bool>,
     skip_hidden: bool,
 }
 
@@ -28,8 +29,12 @@ fn settings_of(state: &State) -> Option<Settings> {
         return None;
     }
     Some(Settings {
-        // `MentionOptions`: 0 is DISABLED, 1 ENABLED, 2 follows NoReplyMention (not built in, so it mentions).
-        mention: state.value(ID, "shouldMention").as_i64() != Some(0),
+        // `MentionOptions`: 0 is DISABLED, 1 ENABLED, 2 follows NoReplyMention.
+        mention: match state.value(ID, "shouldMention").as_i64() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
         skip_hidden: state.value(ID, "ignoreBlockedAndIgnored") == Value::Bool(true),
     })
 }
@@ -135,8 +140,10 @@ impl Root {
         if edit {
             self.begin_edit(message.id, &message.content, window, cx);
         } else {
-            self.begin_reply(message, window, cx);
-            self.reply_ping = settings.mention;
+            match settings.mention {
+                Some(mention) => self.begin_reply_with(message, mention, window, cx),
+                None => self.begin_reply(message, window, cx),
+            }
         }
         // `jumpIfOffScreen`: the row comes into view, without a flash, only when it is out of it.
         let row = self.rows.iter().position(
@@ -202,7 +209,7 @@ mod tests {
         assert_eq!(
             settings_of(&state),
             Some(Settings {
-                mention: true,
+                mention: None,
                 skip_hidden: true
             })
         );
@@ -211,11 +218,11 @@ mod tests {
         assert_eq!(
             settings_of(&state),
             Some(Settings {
-                mention: false,
+                mention: Some(false),
                 skip_hidden: false
             })
         );
         state.set_value(ID, "shouldMention", &json!(1));
-        assert!(settings_of(&state).unwrap().mention);
+        assert_eq!(settings_of(&state).unwrap().mention, Some(true));
     }
 }

@@ -368,7 +368,6 @@ impl Root {
             style.line_height = 18.;
             let mut editor = Editor::new(style, cx);
             editor.set_keeps_text(true);
-            editor.set_reports_all_edits(true);
             editor.set_scrolling_single_line();
             editor.set_placeholder(dc_intl::t("m1UwbP").to_owned());
             editor

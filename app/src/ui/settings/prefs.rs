@@ -36,6 +36,10 @@ pub(super) const LOCAL: &[(&str, bool)] = &[
     ("high_contrast_mode", false),
     ("sync_forced_colors", false),
     ("sync_reduced_motion", false),
+    // Not in the pinned client: whether a turn of the wheel glides or lands at once (`smooth_scroll.rs`).
+    (crate::ui::smooth_scroll::SETTING, false),
+    // Not in the pinned client: "Report game time to Discord" (`game_time.rs`).
+    (crate::ui::game_time::SETTING, false),
     ("role_style", true),
     ("official_message_style", true),
     ("enable_send_button_outside_experiment", false),
@@ -66,6 +70,10 @@ pub(in crate::ui) fn restore() -> HashMap<&'static str, Choice> {
     let mut choices = local_choices(&saved);
     let generic = storage::get(GENERIC_KEY).unwrap_or(Value::Null);
     choices.extend(generic_choices(&generic));
+    if storage::is_capture_run() {
+        // A capture reports no play time unless it turns the switch on itself.
+        choices.remove(crate::ui::game_time::SETTING);
+    }
     choices
 }
 
@@ -332,6 +340,9 @@ impl Root {
             if key == crate::window_frame::SYSTEM_TITLE_BAR {
                 crate::window_frame::set_system_title_bar(on);
             }
+            if key == crate::ui::game_time::SETTING {
+                self.sync_game_time();
+            }
             return true;
         }
         // Rows no other module handles keep their value on this machine, so they come back after a restart.
@@ -498,6 +509,18 @@ mod tests {
         assert_eq!(choices.get("os_minimize_to_tray"), Some(&Choice::On(false)));
         assert_eq!(choices.len(), 3);
         assert!(local_choices(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn the_game_time_switch_comes_back_after_a_restart_but_not_in_a_capture() {
+        let key = crate::ui::game_time::SETTING;
+        let choices = local_choices(&json!({key: true}));
+        assert_eq!(choices.get(key), Some(&Choice::On(true)));
+        assert!(!local_choices(&json!({})).contains_key(key));
+        if storage::is_capture_run() {
+            save_local(key, json!(true));
+            assert!(!restore().contains_key(key));
+        }
     }
 
     #[test]

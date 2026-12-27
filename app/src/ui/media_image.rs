@@ -490,6 +490,26 @@ fn wants_lossless_webp(url: &reqwest::Url) -> bool {
     path.ends_with(".png") || path.ends_with(".avif")
 }
 
+/// Where to ask for a picture again whose file `bytes` is an AVIF: one uploaded as `.gif` or `.png` comes from the media
+/// proxy as it is, which a browser shows and `image` cannot read. The proxy converts it as it does one named `.avif`.
+pub(crate) fn webp_of_avif(url: &str, bytes: &[u8]) -> Option<String> {
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(url).ok()?;
+    if !is_media_proxy_host(&url) || url.query_pairs().any(|(key, _)| key == "format") {
+        return None;
+    }
+    let animated = url.query_pairs().any(|(key, _)| key == "animated");
+    let mut query = url.query_pairs_mut();
+    if !animated {
+        query.append_pair("animated", "true");
+    }
+    query.append_pair("format", "webp");
+    drop(query);
+    Some(url.into())
+}
+
 /// The proxy address with exactly these pixel dimensions (the viewer asks for the original size).
 pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> String {
     let Ok(mut url) = reqwest::Url::parse(base) else {
@@ -579,6 +599,12 @@ impl Root {
         } else {
             true
         }
+    }
+
+    /// Whether `picture` arrived but is an animation that cannot be decoded.
+    pub(super) fn media_tile_broken(&self, picture: Option<&Image>, key: &str) -> bool {
+        picture.is_some_and(|picture| super::gif_tiles::animated(picture.bytes()))
+            && self.gif_tiles.borrow().is_broken(&format!("media-{key}"))
     }
 
     /// The picture of an attachment `size` points large in a box with `radius` corners; `cover` crops it to the box
@@ -976,9 +1002,11 @@ impl Root {
                 format: 1,
             }
         });
-        let failed = image.is_none() && attachment.is_image() && self.image_has_failed(&key);
+        let broken = self.media_tile_broken(image.as_deref(), &key);
+        let failed =
+            broken || image.is_none() && attachment.is_image() && self.image_has_failed(&key);
         let ready = self.media_tile_ready(image.as_deref(), &key, true);
-        let loading = !hidden && !ready && !self.image_has_failed(&key);
+        let loading = !hidden && !ready && !broken && !self.image_has_failed(&key);
         let radius = super::theme_radii().sm_or(8.);
         let placeholder = attachment.placeholder.as_deref();
         let layer = self.picture_loading(&key, loading, placeholder, [radius; 4], cx);
@@ -1906,6 +1934,20 @@ mod tests {
         attachment.content_type = Some("image/avif".to_owned());
         attachment.url = direct.to_owned();
         assert_eq!(attachment_url(&attachment, 400, 300), direct);
+    }
+
+    #[test]
+    fn an_avif_under_another_name_is_asked_for_as_webp() {
+        let avif = b"\0\0\0\x20ftypavis\0\0\0\0";
+        let gif = "https://media.discordapp.net/attachments/1/2/dance.gif?ex=a&is=b&hm=c&width=400&height=300";
+        assert_eq!(
+            webp_of_avif(gif, avif).as_deref(),
+            Some("https://media.discordapp.net/attachments/1/2/dance.gif?ex=a&is=b&hm=c&width=400&height=300&animated=true&format=webp")
+        );
+        assert_eq!(webp_of_avif(gif, b"GIF89a\x01\0\x01\0"), None);
+        // Asked for as WebP already, or from a host that does not convert.
+        assert_eq!(webp_of_avif(&format!("{gif}&format=webp"), avif), None);
+        assert_eq!(webp_of_avif("https://example.com/dance.gif", avif), None);
     }
 
     #[test]

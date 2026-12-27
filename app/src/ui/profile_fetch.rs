@@ -61,6 +61,23 @@ impl ProfileFetches {
         true
     }
 
+    /// The servers the reads of `user` under way ask about (`guild_id`), each once.
+    fn guilds_asked(&self, user: Id) -> Vec<Id> {
+        let mut guilds: Vec<Id> = self
+            .reads
+            .iter()
+            .filter(|(_, read)| read.user == user && read.in_flight)
+            .filter_map(|(route, _)| {
+                route
+                    .split(['?', '&'])
+                    .find_map(|part| part.strip_prefix("guild_id=")?.parse().ok())
+            })
+            .collect();
+        guilds.sort_unstable();
+        guilds.dedup();
+        guilds
+    }
+
     /// `USER_PROFILE_FETCH_SUCCESS` / `_FAILURE`: the reads of `user` under way have ended, with `status` (0 for a
     /// success).
     fn ended(&mut self, user: Id, status: u16, now_ms: u64) {
@@ -71,6 +88,21 @@ impl ProfileFetches {
                 read.status = status;
             }
         }
+    }
+}
+
+/// The server `body["guild_member"]` is a member of. Only a member with a profile of their own there names it
+/// (`guild_member_profile.guild_id`); else it is the server the read under way asks about, unless reads of two are.
+fn member_guild(asked: &[Id], body: &serde_json::Value) -> Option<Id> {
+    if !body["guild_member"].is_object() {
+        return None;
+    }
+    match body["guild_member_profile"]["guild_id"].as_str() {
+        Some(named) => named.parse().ok().filter(|named| asked.contains(named)),
+        None => match asked {
+            [guild] => Some(*guild),
+            _ => None,
+        },
     }
 }
 
@@ -87,7 +119,9 @@ impl Root {
         }
     }
 
-    /// A `profile:<user>` answer came in.
+    /// A `profile:<user>` answer came in. Module 803306 `eO` stores its `guild_member` for every read that names a
+    /// server (`GUILD_MEMBER_PROFILE_UPDATE`, 696451): the popout of a member nothing else has sent gets their
+    /// nickname, roles and colour from it, and so does every other place that shows them.
     pub(super) fn profile_answered(&mut self, key: &str, body: &serde_json::Value) {
         let Some(user) = key
             .strip_prefix("profile:")
@@ -100,7 +134,15 @@ impl Root {
         } else {
             0
         };
+        let asked = self.profile_fetches.guilds_asked(user);
         self.profile_fetches.ended(user, status, now_ms());
+        if let Some(guild) = member_guild(&asked, body)
+            && self.stores.guild(guild).is_some()
+        {
+            self.stores
+                .members
+                .apply_member(guild, &body["guild_member"], Some(&body["user"]));
+        }
         super::memory_trim::touch_profile_key(key);
     }
 }
@@ -122,6 +164,27 @@ mod tests {
         assert!(!reads.start(7, ROUTE, true, 5_000));
         assert!(!reads.start(7, ROUTE, true, 61_999));
         assert!(reads.start(7, ROUTE, true, 62_000));
+    }
+
+    #[test]
+    fn a_member_belongs_to_the_server_the_read_asked_about() {
+        let mut reads = ProfileFetches::default();
+        let route = |guild: Id| format!("/users/7/profile?type=popout&guild_id={guild}");
+        let plain = serde_json::json!({"guild_member": {"roles": []}, "guild_member_profile": null});
+        let named = serde_json::json!({
+            "guild_member": {"roles": []}, "guild_member_profile": {"guild_id": "9"}
+        });
+        assert!(reads.start(7, ROUTE, false, 1_000));
+        assert_eq!(member_guild(&reads.guilds_asked(7), &plain), None);
+        assert!(reads.start(7, &route(8), false, 1_000));
+        assert!(reads.start(3, &route(4), false, 1_000));
+        assert_eq!(member_guild(&reads.guilds_asked(7), &plain), Some(8));
+        // Two servers asked about at once: only an answer that names its server is taken.
+        assert!(reads.start(7, &route(9), false, 1_000));
+        assert_eq!(member_guild(&reads.guilds_asked(7), &plain), None);
+        assert_eq!(member_guild(&reads.guilds_asked(7), &named), Some(9));
+        reads.ended(7, 0, 2_000);
+        assert!(reads.guilds_asked(7).is_empty());
     }
 
     #[test]

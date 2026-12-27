@@ -197,23 +197,27 @@ fn count_row() -> gpui::Div {
         .line_height(px(19.2))
 }
 
-/// `CircleIcon`: a dot of radius 8 in 24 (online: filled with `--status-online`; total: a 4px ring of
-/// `--icon-status-offline`, in 24 too).
+/// `CircleIcon`: a dot of radius 8 in 24 (online: filled with `--status-online`; total: a ring 4 wide of
+/// `--icon-status-offline`, in 24 too). The ring is a picture, as a border is drawn in whole pixels: its 2.5 went to and
+/// fro between 2 and 3 while the tooltip springs open.
 fn dot(size: f32, filled: bool) -> AnyElement {
+    if !filled {
+        return svg()
+            .path("icons/plugin_member_total.svg")
+            .size(px(size))
+            .text_color(color("--icon-status-offline"))
+            .into_any_element();
+    }
     let diameter = size * 16. / 24.;
-    let inset = (size - diameter) / 2.;
-    let circle = div().size(px(diameter)).rounded_full();
-    let circle = if filled {
-        circle.bg(color("--status-online"))
-    } else {
-        circle
-            .border(px(size * 4. / 24.))
-            .border_color(color("--icon-status-offline"))
-    };
     div()
         .size(px(size))
-        .p(px(inset))
-        .child(circle)
+        .p(px((size - diameter) / 2.))
+        .child(
+            div()
+                .size(px(diameter))
+                .rounded_full()
+                .bg(color("--status-online")),
+        )
         .into_any_element()
 }
 

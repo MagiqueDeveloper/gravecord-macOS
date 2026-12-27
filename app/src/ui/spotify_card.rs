@@ -16,6 +16,7 @@ mod root_tests;
 mod view;
 
 pub(super) use links::{Link, fallback_links};
+pub(super) use view::{glyph, opaque, white};
 
 use super::{Root, regions};
 use crate::net::Request;
@@ -38,7 +39,7 @@ const MAX_CARDS: usize = 128;
 /// `Update::Fetched` key of a page, followed by `<kind>/<id>`.
 const PAGE_KEY: &str = "spotify-embed:";
 /// The card before its cover is in, and the card of a link without one: dark in both themes, as every card is.
-const NEUTRAL: [u8; 3] = [0x2c, 0x2c, 0x33];
+pub(super) const NEUTRAL: [u8; 3] = [0x2c, 0x2c, 0x33];
 /// The quieter text: white at this opacity.
 const QUIET: f32 = 0.72;
 
@@ -337,7 +338,7 @@ fn readable(rgb: [u8; 3]) -> [u8; 3] {
 }
 
 /// The colour a cover gives its card: its leading colour that is not a grey, else its leading one.
-fn cover_tint(bytes: &[u8]) -> Option<[u8; 3]> {
+pub(super) fn cover_tint(bytes: &[u8]) -> Option<[u8; 3]> {
     let picture = image::load_from_memory(bytes).ok()?;
     let palette = crate::palette::avatar_palette(picture.to_rgba8().as_raw());
     palette

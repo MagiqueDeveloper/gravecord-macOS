@@ -35,6 +35,8 @@ pub struct Prefs {
     pub(crate) input_generation: AtomicU64,
     /// Echo cancellation, Reduce Room Echo and Noise Suppression, read by the worker before every frame.
     pub processing: crate::process::ProcessingPrefs,
+    /// `bypassSystemInputProcessing`: open the microphone without the processing of Windows and its driver.
+    bypass_processing: AtomicBool,
     /// `qos`: mark the voice UDP packets high priority.
     qos: AtomicBool,
     /// `inputDetected` of the call's microphone: 0 unknown, 1 input, 2 silence.
@@ -51,25 +53,29 @@ pub struct Prefs {
 
 pub fn prefs() -> &'static Prefs {
     static PREFS: OnceLock<Prefs> = OnceLock::new();
-    PREFS.get_or_init(|| Prefs {
-        input: Mutex::new(None),
-        output: Mutex::new(None),
-        input_gain: AtomicU32::new(1.0f32.to_bits()),
-        output_gain: AtomicU32::new(1.0f32.to_bits()),
-        generation: AtomicU64::new(0),
-        input_generation: AtomicU64::new(0),
-        processing: crate::process::ProcessingPrefs::new(),
-        qos: AtomicBool::new(false),
-        input_detected: AtomicU8::new(0),
-        input_detected_this_connection: AtomicBool::new(false),
-        recording: Mutex::new(None),
-        recording_generation: AtomicU64::new(0),
-        recorder_alive: AtomicBool::new(false),
-        attenuation: Mutex::new((0, false, false)),
-    })
+    PREFS.get_or_init(Prefs::new)
 }
 
 impl Prefs {
+    fn new() -> Self {
+        Self {
+            input: Mutex::new(None),
+            output: Mutex::new(None),
+            input_gain: AtomicU32::new(1.0f32.to_bits()),
+            output_gain: AtomicU32::new(1.0f32.to_bits()),
+            generation: AtomicU64::new(0),
+            input_generation: AtomicU64::new(0),
+            processing: crate::process::ProcessingPrefs::new(),
+            bypass_processing: AtomicBool::new(true),
+            qos: AtomicBool::new(false),
+            input_detected: AtomicU8::new(0),
+            input_detected_this_connection: AtomicBool::new(false),
+            recording: Mutex::new(None),
+            recording_generation: AtomicU64::new(0),
+            recorder_alive: AtomicBool::new(false),
+            attenuation: Mutex::new((0, false, false)),
+        }
+    }
     pub fn input_device(&self) -> Option<String> {
         self.input.lock().ok().and_then(|device| device.clone())
     }
@@ -82,6 +88,17 @@ impl Prefs {
         }
         self.input_generation.fetch_add(1, Ordering::AcqRel);
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+    pub fn bypass_processing(&self) -> bool {
+        self.bypass_processing.load(Ordering::Acquire)
+    }
+    /// "Bypass System Audio Input Processing" (`setAudioInputBypassSystemProcessing`): an open microphone is opened
+    /// again when it changes. Windows only; elsewhere it does nothing.
+    pub fn set_bypass_processing(&self, on: bool) {
+        if self.bypass_processing.swap(on, Ordering::AcqRel) != on && cfg!(windows) {
+            self.input_generation.fetch_add(1, Ordering::AcqRel);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
     pub fn set_output_device(&self, device: Option<String>) {
         if let Ok(mut slot) = self.output.lock() {
@@ -271,6 +288,44 @@ pub(crate) fn pick(
     devices?.find(|device| device.to_string() == wanted)
 }
 
+/// Why a device was opened, for the log: the one picked in settings, the system's default, or the default because the
+/// picked one is not there.
+fn picked_as(wanted: Option<&str>, opened: &str) -> &'static str {
+    match wanted {
+        None => "default",
+        Some(name) if name == opened => "chosen",
+        Some(_) => "default, the chosen one is missing",
+    }
+}
+
+/// Writes down which kind of device a call opened (a Bluetooth headset, a built-in microphone) and why, without its
+/// name.
+fn report_opened(
+    what: &'static str,
+    wanted: Option<String>,
+    device: &cpal::Device,
+    rate: u32,
+    channels: usize,
+) {
+    let (kind, interface) = device
+        .description()
+        .map(|about| {
+            (
+                format!("{:?}", about.device_type()),
+                format!("{:?}", about.interface_type()),
+            )
+        })
+        .unwrap_or_default();
+    debug!(
+        rate,
+        channels,
+        picked = picked_as(wanted.as_deref(), &device.to_string()),
+        kind,
+        interface,
+        "{what}"
+    );
+}
+
 /// Frames buffered in each device ring: 160 ms.
 const RING: usize = 8;
 const RECOVERY_DELAY: Duration = Duration::from_millis(250);
@@ -292,6 +347,8 @@ pub(crate) struct Gate {
     playback_generation: AtomicU64,
     /// Active in-call Mic Test loopback; lets capture/playback run locally without remote transmission.
     loopback: AtomicBool,
+    /// Where the microphone's sound is copied to for the clips' voice command, also while muted.
+    command: Option<&'static crate::clip_command::Tap>,
 }
 impl Gate {
     fn capture(&self) -> bool {
@@ -336,7 +393,10 @@ impl Audio {
         capture: mpsc::SyncSender<Captured>,
         playout: Arc<CallPlayout>,
     ) -> Result<Self, &'static str> {
-        let gate = Arc::new(Gate::default());
+        let gate = Arc::new(Gate {
+            command: Some(&crate::clip_command::TAP),
+            ..Gate::default()
+        });
         let worker = gate.clone();
         prefs().store_input(None, false);
         let driver = PlaybackDriver::Call {
@@ -782,12 +842,7 @@ struct SendTally {
     open_output: f64,
     /// The loudest frame after the processors, as a peak.
     peak: f32,
-    fallbacks: u64,
     dropped: u64,
-    /// Frames the standard suppressor carried in DeepFilterNet's place (loading, falling behind, a quiet microphone).
-    standard: u64,
-    /// 10 ms hops DeepFilterNet ran per treatment `[Muted, Both, ErbOnly, Bypass]` at the last tally.
-    stage_hops: [u64; 4],
 }
 
 fn energy(frame: &Frame) -> f64 {
@@ -820,22 +875,7 @@ impl SendTally {
     }
 
     fn log(&mut self, suppressed: f64) {
-        let fallbacks = crate::process::DEEP_FALLBACKS.load(Ordering::Relaxed);
         let dropped = CAPTURE_DROPPED.load(Ordering::Relaxed);
-        let standard = crate::process::DEEP_STANDARD_FRAMES.load(Ordering::Relaxed);
-        let stage_hops: [u64; 4] = std::array::from_fn(|i| {
-            crate::process::DEEP_STAGE_HOPS[i].load(Ordering::Relaxed)
-        });
-        let stage_delta: [u64; 4] =
-            std::array::from_fn(|i| stage_hops[i].saturating_sub(self.stage_hops[i]));
-        let stage_total: u64 = stage_delta.iter().sum();
-        let stage_share = |count: u64| -> f32 {
-            if stage_total == 0 {
-                0.0
-            } else {
-                count as f32 / stage_total as f32
-            }
-        };
         if self.frames > 0 {
             let open_in = level_db(self.open_input, self.open);
             let open_out = level_db(self.open_output, self.open);
@@ -855,26 +895,13 @@ impl SendTally {
                 sent_peak = self.peak,
                 gate_open = self.open,
                 gate_closes = self.closes,
-                denoiser_late = fallbacks.saturating_sub(self.fallbacks),
-                denoiser_boost_db =
-                    f32::from_bits(crate::process::DEEP_BOOST.load(Ordering::Relaxed)),
-                denoiser_speech_db =
-                    f32::from_bits(crate::process::DEEP_SPEECH_LEVEL.load(Ordering::Relaxed)),
-                denoiser_standard_frames = standard.saturating_sub(self.standard),
-                denoiser_muted_share = stage_share(stage_delta[0]),
-                denoiser_both_share = stage_share(stage_delta[1]),
-                denoiser_erb_share = stage_share(stage_delta[2]),
-                denoiser_bypass_share = stage_share(stage_delta[3]),
                 capture_dropped = dropped.saturating_sub(self.dropped),
                 "voice microphone tally"
             );
         }
         *self = SendTally {
             was_open: self.was_open,
-            fallbacks,
             dropped,
-            standard,
-            stage_hops,
             ..SendTally::default()
         };
     }
@@ -904,19 +931,27 @@ pub(crate) fn process_frame_inner(
 ) -> bool {
     // A manual threshold is calibrated against the microphone. If it listens after noise
     // suppression, changing filters can close it on a quiet syllable at the very same input level.
-    let manual = (!processing.auto_threshold() && !processing.push_to_talk())
-        .then(|| voice.update(frame, processing));
-    processor.capture(frame, processing);
-    let (level, open) = manual.unwrap_or_else(|| voice.update(frame, processing));
+    let manual = (!processing.auto_threshold() && !processing.push_to_talk()).then_some(*frame);
+    let speech = processor.capture_gated(frame, processing);
+    let (level, open) = voice.update(manual.as_ref().unwrap_or(frame), processing, speech);
     if update_meter {
         processing.set_meter(level, open);
     }
     open
 }
 
+/// The open microphone; dropping it closes it.
+#[allow(dead_code, reason = "held for its drop")]
+enum InputStream {
+    Cpal(cpal::Stream),
+    /// Without the system's processing (`bypassSystemInputProcessing`).
+    #[cfg(windows)]
+    Raw(dc_winaudio::RawMicrophone),
+}
+
 struct Streams {
     host: cpal::Host,
-    input_stream: Option<cpal::Stream>,
+    input_stream: Option<InputStream>,
     output_stream: Option<cpal::Stream>,
     input: rtrb::Consumer<Frame>,
     output: Option<rtrb::Producer<Stereo>>,
@@ -952,10 +987,12 @@ fn open_output_for(
         .or_else(|| host.default_output_device())
         .ok_or("No default speaker is available")?;
     let config = output_config(&device)?;
-    debug!(
-        rate = config.sample_rate(),
-        channels = config.channels(),
-        "voice speaker opened"
+    report_opened(
+        "voice speaker opened",
+        prefs().output_device(),
+        &device,
+        config.sample_rate(),
+        config.channels().into(),
     );
     match driver {
         PlaybackDriver::Call {
@@ -1005,15 +1042,28 @@ impl Streams {
 fn open_input(
     host: &cpal::Host,
     gate: &Arc<Gate>,
-) -> Result<(cpal::Stream, rtrb::Consumer<Frame>), &'static str> {
-    let device = pick(host.input_devices().ok(), prefs().input_device())
+) -> Result<(InputStream, rtrb::Consumer<Frame>), &'static str> {
+    let chosen = pick(host.input_devices().ok(), prefs().input_device());
+    #[cfg(windows)]
+    let follow_default = chosen.is_none();
+    let device = chosen
         .or_else(|| host.default_input_device())
         .ok_or("No default microphone is available")?;
+    #[cfg(windows)]
+    if prefs().bypass_processing() {
+        match open_raw_input(&device, follow_default, gate) {
+            Ok(opened) => return Ok(opened),
+            // As Discord does, a device that refuses is opened with its processing on.
+            Err(error) => debug!("microphone keeps the system's processing: {error}"),
+        }
+    }
     let config = input_config(&device)?;
-    debug!(
-        rate = config.sample_rate(),
-        channels = config.channels(),
-        "voice microphone opened"
+    report_opened(
+        "voice microphone opened",
+        prefs().input_device(),
+        &device,
+        config.sample_rate(),
+        config.channels().into(),
     );
     let (ring, read) = rtrb::RingBuffer::new(RING);
     let capture = Capture::new(config.sample_rate(), ring);
@@ -1028,7 +1078,44 @@ fn open_input(
     stream
         .play()
         .map_err(|_| "Could not start microphone; check system microphone permission")?;
-    Ok((stream, read))
+    Ok((InputStream::Cpal(stream), read))
+}
+
+/// `device`, or with `follow_default` the default microphone and whichever replaces it, without the system's processing.
+#[cfg(windows)]
+fn open_raw_input(
+    device: &cpal::Device,
+    follow_default: bool,
+    gate: &Arc<Gate>,
+) -> Result<(InputStream, rtrb::Consumer<Frame>), String> {
+    let endpoint = if follow_default {
+        None
+    } else {
+        Some(device.id().map_err(|error| error.to_string())?.id().to_owned())
+    };
+    let (ring, read) = rtrb::RingBuffer::new(RING);
+    let mut capture = Capture::new(dc_winaudio::RAW_MICROPHONE_RATE, ring);
+    let (callback_gate, failure) = (gate.clone(), gate.clone());
+    let stream = dc_winaudio::RawMicrophone::open(
+        endpoint,
+        move |data, channels| {
+            thread_local! {
+                static INPUT_PRIO: dc_media::throttle::AudioPriority =
+                    dc_media::throttle::AudioPriority::acquire();
+            }
+            INPUT_PRIO.with(|_| {});
+            capture.process(data, channels, &callback_gate);
+        },
+        move || failure.input_failed.store(true, Ordering::Release),
+    )?;
+    report_opened(
+        "voice microphone opened without the system's processing",
+        prefs().input_device(),
+        device,
+        dc_winaudio::RAW_MICROPHONE_RATE,
+        stream.channels(),
+    );
+    Ok((InputStream::Raw(stream), read))
 }
 
 fn supported_format(format: cpal::SampleFormat) -> bool {
@@ -1196,6 +1283,7 @@ fn sanitize(sample: f32) -> f32 {
 /// Downmix to mono and resample linearly to 48 kHz 960-sample frames.
 // Serein: linear conversion is a fallback for devices lacking 48 kHz.
 struct Capture {
+    rate: u32,
     generation: u64,
     previous: Option<f32>,
     phase: f64,
@@ -1207,6 +1295,7 @@ struct Capture {
 impl Capture {
     fn new(rate: u32, output: rtrb::Producer<Frame>) -> Self {
         Self {
+            rate,
             generation: 0,
             previous: None,
             phase: 0.0,
@@ -1225,13 +1314,25 @@ impl Capture {
             self.generation = generation;
             self.reset();
         }
-        if !gate.capturing() || channels == 0 {
+        if channels == 0 {
             self.reset();
             return;
         }
-        for frame in data.chunks_exact(channels) {
+        let mono = data.chunks_exact(channels).map(|frame| {
             let sample = frame.iter().map(|v| v.to_sample::<f32>()).sum::<f32>() / channels as f32;
-            self.sample(sanitize(sample) * prefs().input_gain());
+            sanitize(sample) * prefs().input_gain()
+        });
+        if let Some(command) = gate.command
+            && !gate.stopped.load(Ordering::Acquire)
+        {
+            command.copy(self.rate, mono.clone());
+        }
+        if !gate.capturing() {
+            self.reset();
+            return;
+        }
+        for sample in mono {
+            self.sample(sample);
         }
     }
     fn reset(&mut self) {
@@ -1873,6 +1974,30 @@ mod tests {
         gate
     }
 
+    /// Turning the bypass on or off opens the microphone again; saving the same value (every commit of the page) does
+    /// not, or each slider step would cut the call's sound.
+    #[test]
+    fn the_bypass_reopens_the_microphone_only_when_it_changes() {
+        let prefs = Prefs::new();
+        let opened = || prefs.input_generation.load(Ordering::Acquire);
+        assert!(prefs.bypass_processing(), "on by default, as Discord's");
+        prefs.set_bypass_processing(true);
+        assert_eq!(opened(), 0);
+        prefs.set_bypass_processing(false);
+        assert!(!prefs.bypass_processing());
+        assert_eq!(opened(), u64::from(cfg!(windows)));
+    }
+
+    #[test]
+    fn the_log_tells_a_missing_device_from_the_default() {
+        assert_eq!(picked_as(None, "Mic"), "default");
+        assert_eq!(picked_as(Some("Mic"), "Mic"), "chosen");
+        assert_eq!(
+            picked_as(Some("Headset"), "Mic"),
+            "default, the chosen one is missing"
+        );
+    }
+
     #[test]
     fn capture_resamples_downmixes_and_respects_the_gate() {
         // 44.1 kHz stereo in: 882 input frames make one 960-sample 48 kHz frame.
@@ -1891,6 +2016,48 @@ mod tests {
         gate.muted.store(true, Ordering::Release);
         capture.process(&stereo, 2, &gate);
         assert!(read.pop().is_err(), "muted microphone produces nothing");
+    }
+
+    #[test]
+    fn a_muted_microphone_reaches_the_voice_command_and_never_the_call() {
+        let tap: &'static crate::clip_command::Tap =
+            Box::leak(Box::new(crate::clip_command::Tap::new()));
+        let (ring, mut call) = rtrb::RingBuffer::new(RING);
+        let mut capture = Capture::new(48_000, ring);
+        let gate = Gate {
+            command: Some(tap),
+            ..open_gate()
+        };
+        let (secret, open) = ([0.7f32; 2_400], [0.2f32; 2_400]);
+        gate.muted.store(true, Ordering::Release);
+        capture.process(&secret, 1, &gate);
+        let mut command = tap.connect(&Arc::default());
+        capture.process(&secret, 1, &gate);
+        assert_eq!(command.slots(), secret.len(), "heard on this computer");
+        assert!(call.pop().is_err(), "not sent");
+        while command.pop().is_ok() {}
+
+        // Unmuted, the call gets what is said from now on, and nothing from before.
+        gate.muted.store(false, Ordering::Release);
+        gate.capture_generation.fetch_add(1, Ordering::AcqRel);
+        capture.process(&open, 1, &gate);
+        let gain = prefs().input_gain();
+        for _ in 0..2 {
+            let frame = call.pop().expect("one frame");
+            assert!(frame.iter().all(|s| (s - 0.2 * gain).abs() < 1e-6));
+        }
+        assert_eq!(command.slots(), open.len());
+
+        // A closed microphone gives nothing to either.
+        gate.stopped.store(true, Ordering::Release);
+        capture.process(&secret, 1, &gate);
+        assert_eq!(command.slots(), open.len());
+        assert!(call.pop().is_err());
+    }
+
+    #[test]
+    fn only_the_call_and_the_clip_microphone_can_reach_the_voice_command() {
+        assert!(Gate::default().command.is_none());
     }
 
     #[test]

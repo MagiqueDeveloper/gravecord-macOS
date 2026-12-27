@@ -1412,7 +1412,7 @@ impl Root {
                             .py(px(14.))
                             .border_t_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-base-lower"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .rounded_b(px(12.))
                             .flex()
                             .items_center()

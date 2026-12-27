@@ -746,6 +746,11 @@ impl Root {
     /// The hooks follow the list: one per registered keybind, none in a harness run (nothing there may read the
     /// real keyboard) and none while a shortcut is being recorded.
     pub(in crate::ui) fn kb_sync_hooks(&mut self) {
+        // Set again each time: a new login has a new channel.
+        let updates = self.updates.clone();
+        dc_hotkey::portal::on_change(move || {
+            let _ = updates.send(Update::KeybindPortal);
+        });
         let overlay_active = self.overlay.shown.is_some();
         let wanted: Vec<(String, String, Vec<[u32; 3]>)> = if storage::is_capture_run()
             || self.settings_extra.kb.recording.is_some()
@@ -1460,6 +1465,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(16.))
+            .children(super::portal_notices::over_list())
             // `iK.w` with `type: "info"` and no close button.
             .child(
                 div()
@@ -1511,9 +1517,17 @@ impl Root {
             .chain(plugin_action())
             .find(|(value, ..)| *value == keybind.action)
             .map_or("", |(_, _, description)| dc_intl::tr(description));
+        let hook = self.settings_extra.kb.hooks.iter();
+        let hook = hook
+            .filter(|(hooked, ..)| *hooked == id)
+            .map(|(.., hook)| hook)
+            .next();
+        let notice = super::portal_notices::over_row(&keybind.shortcut, keybind.enabled, hook);
         div()
             .flex()
             .flex_col()
+            // `warning_pFuVlX`.
+            .children(notice.map(|notice| div().mb(px(12.)).child(notice)))
             .child(
                 div()
                     .flex()

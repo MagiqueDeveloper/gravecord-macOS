@@ -678,7 +678,8 @@ impl Root {
             .into_any_element()
     }
 
-    fn activity_guild_toggled(&mut self, guild: u64, on: bool) {
+    /// "Share my activity with this server" of one server.
+    pub(in crate::ui) fn activity_guild_toggled(&mut self, guild: u64, on: bool) {
         let list = with_guild(
             &self.stores.proto_ids(&ACTIVITY_RESTRICTED_GUILDS),
             guild,

@@ -101,7 +101,7 @@ impl Root {
                 .insert(user, super::friends::RELATIONSHIP_FRIEND);
         }
         self.stores.clear_relationship_request_flags(user);
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
     }
 
     /// An accept went through: the person is no stranger.

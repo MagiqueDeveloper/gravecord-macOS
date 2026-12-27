@@ -3,6 +3,7 @@
 //! Levels are `message_notifications`: 0 all, 1 mentions only, 2 nothing, 3 inherit (`NULL`).
 
 use crate::Id;
+use crate::fields::fields;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -65,16 +66,22 @@ impl GuildSettings {
             .into_iter()
             .flatten()
             .filter_map(|channel| {
+                fields!(channel =>
+                    id: b"channel_id",
+                    flags: b"flags",
+                    level: b"message_notifications",
+                    muted: b"muted",
+                    mute_config: b"mute_config",
+                    collapsed: b"collapsed",
+                );
                 Some((
-                    snowflake(&channel["channel_id"])?,
+                    snowflake(id)?,
                     Override {
-                        flags: channel["flags"].as_u64().unwrap_or(0),
-                        message_notifications: channel["message_notifications"]
-                            .as_u64()
-                            .unwrap_or(INHERIT),
-                        muted: channel["muted"].as_bool().unwrap_or(false),
-                        mute_end: end_time(&channel["mute_config"]),
-                        collapsed: channel["collapsed"].as_bool().unwrap_or(false),
+                        flags: flags.as_u64().unwrap_or(0),
+                        message_notifications: level.as_u64().unwrap_or(INHERIT),
+                        muted: muted.as_bool().unwrap_or(false),
+                        mute_end: end_time(mute_config),
+                        collapsed: collapsed.as_bool().unwrap_or(false),
                     },
                 ))
             })

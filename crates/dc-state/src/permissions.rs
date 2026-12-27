@@ -4,6 +4,7 @@
 //! the member) and the timeout mask. A member still pending the rules screening keeps only View Channel and Read
 //! Message History. In a guild that requires 2FA for moderation, an account without it loses the elevated bits.
 
+use crate::fields::fields;
 use crate::{Channel, Guild, Id, Thread};
 
 pub const CREATE_INSTANT_INVITE: u64 = 1 << 0;
@@ -99,11 +100,12 @@ pub struct Overwrite {
 impl Overwrite {
     pub(crate) fn list(value: &serde_json::Value) -> Vec<Self> {
         crate::exact(value.as_array().into_iter().flatten().filter_map(|entry| {
+            fields!(entry => id: b"id", kind: b"type", allow: b"allow", deny: b"deny");
             Some(Self {
-                id: crate::id(&entry["id"])?,
-                kind: entry["type"].as_u64().unwrap_or(0),
-                allow: bits(&entry["allow"]),
-                deny: bits(&entry["deny"]),
+                id: crate::id(id)?,
+                kind: kind.as_u64().unwrap_or(0),
+                allow: bits(allow),
+                deny: bits(deny),
             })
         }))
     }
@@ -127,65 +129,104 @@ fn elevated(guild: &Guild, me: Me, permissions: u64) -> u64 {
     }
 }
 
-/// `w` over a set of overwrites (none for the guild itself). While View Server As Role is on (`isViewingRoles`),
-/// module 488926 `G` skips the owner shortcut and the member store (696451 `getMember`) hands back the account with
-/// only the viewed roles; its pending flag, timeout and member overwrite stay the real ones.
-fn compute(guild: &Guild, overwrites: &[Overwrite], me: Me, now_ms: i64) -> u64 {
-    match guild.viewing_roles.as_deref() {
-        Some(roles) => compute_with(guild, overwrites, me, now_ms, roles, false),
-        None => compute_with(guild, overwrites, me, now_ms, &guild.my_roles, true),
-    }
+/// What the account holds in one guild before any channel: the part of `w` that is the same for every channel, worked
+/// out once for a walk over many of them.
+#[derive(Clone, Copy)]
+pub struct Rights<'a> {
+    guild: &'a Guild,
+    me: Me,
+    roles: &'a [Id],
+    /// The @everyone role and the account's roles together.
+    held: u64,
+    /// The owner: no overwrite, timeout or screening takes anything away.
+    owner: bool,
 }
 
-fn compute_with(
-    guild: &Guild,
-    overwrites: &[Overwrite],
-    me: Me,
-    now_ms: i64,
-    roles: &[Id],
-    owner_holds_all: bool,
-) -> u64 {
-    if owner_holds_all && guild.owner_id == Some(me.id) {
-        return elevated(guild, me, ALL);
-    }
-    let mut total = guild.role_permissions.get(&guild.id).copied().unwrap_or(0);
-    for role in roles {
-        total |= guild.role_permissions.get(role).copied().unwrap_or(0);
-    }
-    total = if total & ADMINISTRATOR != 0 {
-        ALL
-    } else {
-        // `U`: @everyone, the roles together, then the member.
-        if let Some(everyone) = overwrites
-            .iter()
-            .find(|entry| entry.kind == 0 && entry.id == guild.id)
-        {
-            total = (total & !everyone.deny) | everyone.allow;
+impl<'a> Rights<'a> {
+    /// While View Server As Role is on (`isViewingRoles`), module 488926 `G` skips the owner shortcut and the member
+    /// store (696451 `getMember`) hands back the account with only the viewed roles; its pending flag, timeout and
+    /// member overwrite stay the real ones.
+    pub fn of(guild: &'a Guild, me: Me) -> Self {
+        match guild.viewing_roles.as_deref() {
+            Some(roles) => Self::with(guild, me, roles, false),
+            None => Self::with(guild, me, &guild.my_roles, true),
         }
-        let (mut allow, mut deny) = (0, 0);
-        for entry in overwrites {
-            if entry.kind == 0 && roles.contains(&entry.id) {
-                allow |= entry.allow;
-                deny |= entry.deny;
+    }
+
+    fn with(guild: &'a Guild, me: Me, roles: &'a [Id], owner_holds_all: bool) -> Self {
+        let owner = owner_holds_all && guild.owner_id == Some(me.id);
+        let mut held = 0;
+        if !owner {
+            held = guild.role_permissions.get(&guild.id).copied().unwrap_or(0);
+            for role in roles {
+                held |= guild.role_permissions.get(role).copied().unwrap_or(0);
             }
         }
-        total = (total & !deny) | allow;
-        if let Some(member) = overwrites
-            .iter()
-            .find(|entry| entry.kind == 1 && entry.id == me.id)
-        {
-            total = (total & !member.deny) | member.allow;
+        Self {
+            guild,
+            me,
+            roles,
+            held,
+            owner,
         }
-        let timed_out = guild.my_timeout_until.is_some_and(|until| until > now_ms);
-        if timed_out && total & ADMINISTRATOR == 0 {
-            total &= TIMED_OUT;
-        }
-        total
-    };
-    if guild.my_pending {
-        total &= LURKER;
     }
-    elevated(guild, me, total)
+
+    /// `w` over a set of overwrites (none for the guild itself).
+    fn over(&self, overwrites: &[Overwrite]) -> u64 {
+        let Self { guild, me, .. } = *self;
+        if self.owner {
+            return elevated(guild, me, ALL);
+        }
+        let mut total = self.held;
+        if total & ADMINISTRATOR != 0 {
+            total = ALL;
+        } else {
+            // `U`: @everyone, the roles together, then the member.
+            let (mut everyone, mut member) = (None, None);
+            let (mut allow, mut deny) = (0, 0);
+            for entry in overwrites {
+                if entry.kind == 0 {
+                    if entry.id == guild.id && everyone.is_none() {
+                        everyone = Some(entry);
+                    }
+                    if self.roles.contains(&entry.id) {
+                        allow |= entry.allow;
+                        deny |= entry.deny;
+                    }
+                } else if entry.kind == 1 && entry.id == me.id && member.is_none() {
+                    member = Some(entry);
+                }
+            }
+            if let Some(everyone) = everyone {
+                total = (total & !everyone.deny) | everyone.allow;
+            }
+            total = (total & !deny) | allow;
+            if let Some(member) = member {
+                total = (total & !member.deny) | member.allow;
+            }
+            if total & ADMINISTRATOR == 0
+                && guild
+                    .my_timeout_until
+                    .is_some_and(|until| until > now_ms())
+            {
+                total &= TIMED_OUT;
+            }
+        }
+        if guild.my_pending {
+            total &= LURKER;
+        }
+        elevated(guild, me, total)
+    }
+
+    /// The account's permissions in one channel of the guild.
+    pub fn in_channel(&self, channel: &Channel) -> u64 {
+        self.over(&channel.overwrites)
+    }
+
+    /// `can(permission, channel)`.
+    pub fn can(&self, channel: &Channel, permission: u64) -> bool {
+        self.in_channel(channel) & permission == permission
+    }
 }
 
 fn now_ms() -> i64 {
@@ -194,12 +235,12 @@ fn now_ms() -> i64 {
 
 /// The current user's permissions in the guild, before any channel.
 pub fn guild_permissions(guild: &Guild, me: Me) -> u64 {
-    compute(guild, &[], me, now_ms())
+    Rights::of(guild, me).over(&[])
 }
 
 /// The current user's permissions in one channel of the guild.
 pub fn channel_permissions(guild: &Guild, channel: &Channel, me: Me) -> u64 {
-    compute(guild, &channel.overwrites, me, now_ms())
+    Rights::of(guild, me).in_channel(channel)
 }
 
 /// What another member may do in a channel: their roles' permissions with the channel's overwrites (`w` for any
@@ -280,7 +321,7 @@ pub fn can_any_in_guild(guild: &Guild, me: Me, permission: u64) -> bool {
 /// The account's real permissions in the guild, ignoring a View Server As Role preview (25742 `V`: `aH` with
 /// `forceRoles` set to the true member's roles, plus the owner).
 pub fn true_guild_permissions(guild: &Guild, me: Me) -> u64 {
-    compute_with(guild, &[], me, now_ms(), &guild.my_roles, true)
+    Rights::with(guild, me, &guild.my_roles, true).over(&[])
 }
 
 /// The roles permissions are computed with: the viewed ones during View Server As Role, else the account's.
@@ -449,7 +490,7 @@ pub fn chat_input(
 /// the timed-out banner takes the place of the whole chat form. Returns the timeout's end in Unix milliseconds.
 pub fn timeout_banner_until(guild: &Guild, me: Me, now_ms: i64) -> Option<i64> {
     let until = guild.my_timeout_until.filter(|until| *until > now_ms)?;
-    (compute(guild, &[], me, now_ms) & ADMINISTRATOR == 0).then_some(until)
+    (Rights::of(guild, me).over(&[]) & ADMINISTRATOR == 0).then_some(until)
 }
 
 /// 148719: a private channel. A voice or stage channel @everyone cannot connect to, or any channel whose @everyone
@@ -1213,5 +1254,146 @@ mod any_permission_tests {
         assert!(!can_in_channel(guild, channel, me, thread_mask));
         assert!(!can_any_in_guild(guild, me, MANAGE_GUILD | MANAGE_ROLES));
         assert!(!can_any_in_guild(guild, me, 0));
+    }
+}
+
+/// The computation as it was, channel by channel, against [`Rights`].
+#[cfg(test)]
+mod judge {
+    use super::*;
+
+    fn compute_with(
+        guild: &Guild,
+        overwrites: &[Overwrite],
+        me: Me,
+        now_ms: i64,
+        roles: &[Id],
+        owner_holds_all: bool,
+    ) -> u64 {
+        if owner_holds_all && guild.owner_id == Some(me.id) {
+            return elevated(guild, me, ALL);
+        }
+        let mut total = guild.role_permissions.get(&guild.id).copied().unwrap_or(0);
+        for role in roles {
+            total |= guild.role_permissions.get(role).copied().unwrap_or(0);
+        }
+        total = if total & ADMINISTRATOR != 0 {
+            ALL
+        } else {
+            if let Some(everyone) = overwrites
+                .iter()
+                .find(|entry| entry.kind == 0 && entry.id == guild.id)
+            {
+                total = (total & !everyone.deny) | everyone.allow;
+            }
+            let (mut allow, mut deny) = (0, 0);
+            for entry in overwrites {
+                if entry.kind == 0 && roles.contains(&entry.id) {
+                    allow |= entry.allow;
+                    deny |= entry.deny;
+                }
+            }
+            total = (total & !deny) | allow;
+            if let Some(member) = overwrites
+                .iter()
+                .find(|entry| entry.kind == 1 && entry.id == me.id)
+            {
+                total = (total & !member.deny) | member.allow;
+            }
+            let timed_out = guild.my_timeout_until.is_some_and(|until| until > now_ms);
+            if timed_out && total & ADMINISTRATOR == 0 {
+                total &= TIMED_OUT;
+            }
+            total
+        };
+        if guild.my_pending {
+            total &= LURKER;
+        }
+        elevated(guild, me, total)
+    }
+
+    fn compute(guild: &Guild, overwrites: &[Overwrite], me: Me, now_ms: i64) -> u64 {
+        match guild.viewing_roles.as_deref() {
+            Some(roles) => compute_with(guild, overwrites, me, now_ms, roles, false),
+            None => compute_with(guild, overwrites, me, now_ms, &guild.my_roles, true),
+        }
+    }
+
+    /// The bits of administrators, of moderators and of what a timeout keeps come up often.
+    fn bits(next: &mut impl FnMut(u64) -> u64) -> u64 {
+        match next(5) {
+            0 => 0,
+            1 => 1 << next(16),
+            2 => VIEW_CHANNEL | SEND_MESSAGES,
+            3 => ELEVATED & !ADMINISTRATOR,
+            _ => next(1 << 40) << 13,
+        }
+    }
+
+    /// `RIGHTS_SEED` and `RIGHTS_ROUNDS` run other and more servers.
+    #[test]
+    fn rights_worked_out_once_agree_with_each_channel_on_its_own() {
+        let setting = |name: &str| -> Option<u64> { std::env::var(name).ok()?.parse().ok() };
+        let mut state = setting("RIGHTS_SEED").unwrap_or(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % bound
+        };
+        let plain = Channel::from_value(&serde_json::json!({"id": "20", "type": 0, "name": "chat"}))
+            .expect("a channel");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..setting("RIGHTS_ROUNDS").unwrap_or(4000) {
+            let mut guild = Guild {
+                id: 1,
+                ..Guild::default()
+            };
+            // Few ids, so that overwrites of the account, of its roles and of @everyone meet and repeat.
+            for role in 1..=6 {
+                if next(4) > 0 {
+                    guild.role_permissions.insert(role, bits(&mut next));
+                }
+            }
+            guild.my_roles = (0..next(5)).map(|_| 1 + next(7)).collect();
+            if next(4) == 0 {
+                guild.viewing_roles = Some((0..next(3)).map(|_| 1 + next(7)).collect());
+            }
+            guild.owner_id = match next(10) {
+                0 => None,
+                1 => Some(5),
+                _ => Some(8),
+            };
+            guild.my_pending = next(5) == 0;
+            guild.mfa_level = next(2);
+            let now = now_ms();
+            guild.my_timeout_until = [None, Some(now - 60_000), Some(now + 600_000)][next(3) as usize];
+            let me = Me {
+                id: 5,
+                mfa_enabled: next(2) == 0,
+            };
+            let rights = Rights::of(&guild, me);
+            for _ in 0..6 {
+                let mut channel = plain.clone();
+                channel.overwrites = (0..next(7))
+                    .map(|_| Overwrite {
+                        id: 1 + next(7),
+                        kind: next(3),
+                        allow: bits(&mut next),
+                        deny: bits(&mut next),
+                    })
+                    .collect();
+                let one = compute(&guild, &channel.overwrites, me, now);
+                assert_eq!(rights.in_channel(&channel), one, "{guild:?} {channel:?}");
+                assert_eq!(channel_permissions(&guild, &channel, me), one);
+                seen.insert(one);
+            }
+            assert_eq!(guild_permissions(&guild, me), compute(&guild, &[], me, now));
+            assert_eq!(
+                true_guild_permissions(&guild, me),
+                compute_with(&guild, &[], me, now, &guild.my_roles, true)
+            );
+        }
+        assert!(seen.len() > 100, "{}", seen.len());
     }
 }

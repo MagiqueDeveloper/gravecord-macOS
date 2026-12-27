@@ -780,7 +780,7 @@ impl Root {
 /// `disableIntegration` (module 727419): the app leaves the server. A write, so inert mode refuses it.
 pub(super) fn remove_app_request(guild: Id, integration: &str) -> crate::net::Request {
     crate::net::Request::Rest {
-        key: None,
+        key: Some(super::saved::TELL_REFUSAL.to_owned()),
         method: reqwest::Method::DELETE,
         route: format!("/guilds/{guild}/integrations/{integration}"),
         body: None,

@@ -15,7 +15,8 @@
 //! - The notifications widget (`container_jlSvwJ`) and its toasts (`animationWrapper_yoCgi_`, module 376113).
 
 use super::Root;
-use super::overlay::{Footer, Rich, Toast, ToastAction, keycaps, onyx};
+use super::overlay::{CLIP_MARK, Footer, Rich, Toast, ToastAction, keycaps, onyx};
+use super::overlay_clip_mark as clip_mark;
 use dc_overlay::drag::{self, Container, Drag, Operation};
 use dc_overlay::layout::{self, Anchor, Widget};
 use dc_overlay::notify;
@@ -845,6 +846,10 @@ impl Root {
                 .rounded(px(2.))
                 .children(if let Some(name) = key.strip_prefix("icon:") {
                     Some(icon(name, 24., onyx("--text-default")).into_any_element())
+                } else if key == CLIP_MARK {
+                    let started = self.overlay.clip_marks.get(&id);
+                    let age = started.map_or(0., |started| self.overlay_now() - started);
+                    Some(clip_mark::clip_mark(age, onyx("--text-default"), rgba(TOAST)).into_any_element())
                 } else if let Some(image) = &game {
                     // Module 263577 `V` at size 40: at most 40 px wide and 40 px tall, contained, `--radius-xs`.
                     Some(
@@ -1682,9 +1687,10 @@ impl Root {
                 self.overlay.springs.remove(&(id, part));
             }
         }
-        self.overlay.toast_press.retain(|id, _| {
-            ids.contains(id) || self.overlay.leaving.iter().any(|(gone, _)| gone.id == *id)
-        });
+        let leaving = &self.overlay.leaving;
+        let drawn = |id: &u64| ids.contains(id) || leaving.iter().any(|(gone, _)| gone.id == *id);
+        self.overlay.toast_press.retain(|id, _| drawn(id));
+        self.overlay.clip_marks.retain(|id, _| drawn(id));
         for (((index, id, toast), slot), height) in listed.iter().zip(&laid.slots).zip(&heights) {
             // Not measured yet: laid out unseen at its own height until the probe reports it, taking no place.
             let pose = slot.map(|(place, top)| {
@@ -1694,6 +1700,13 @@ impl Root {
             });
             if pose.is_none() {
                 self.overlay.animating = true;
+            }
+            // The animation starts once the card is in front, not while it waits behind another.
+            if toast.icon.as_deref() == Some(CLIP_MARK)
+                && slot.is_some_and(|(place, _)| place == 0 || !locked)
+            {
+                let started = *self.overlay.clip_marks.entry(*id).or_insert(now);
+                self.overlay.animating |= clip_mark::playing(now - started);
             }
             let zone = *index == 0 && !toast.no_zone && !(!pinned && locked);
             let card = self.overlay_toast_card(*id, toast, pose, false, zone, cx);

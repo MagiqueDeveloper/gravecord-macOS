@@ -1,7 +1,7 @@
 //! Direct messages: the welcome at the start of the history (`container_w6h4R2`) and system messages
 //! (`container_bLMKT5`). Measured in `design/dom/dm/loreanxavier-darker-cozy.json`.
 
-use super::{Root, avatar_source, color, header_time, icon};
+use super::{Root, color, header_time, icon};
 use crate::parity::Parity;
 use dc_state::{Id, Message};
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
@@ -720,108 +720,19 @@ impl Root {
         LINES[(timestamp % LINES.len() as u64) as usize]
     }
 
-    /// THREAD_CREATED: "name started a thread: **thread**. See all **threads**." and the thread's card
-    /// (`container_g2fiji`): its name, the message count in the link colour, and the latest message.
+    /// THREAD_CREATED: "name started a thread: **thread**. See all **threads**." and the thread's box
+    /// (`thread_embed`).
     fn thread_created_line(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let thread_id = message.reference_channel_id;
-        let thread = thread_id.and_then(|thread| {
-            self.current_guild()?
-                .threads
-                .iter()
-                .find(|known| known.id == thread)
-                .cloned()
-        });
-        let latest = thread_id
-            .and_then(|thread| self.stores.messages.get(&thread))
-            .and_then(|list| list.last())
-            .cloned();
-        let count = thread
-            .as_ref()
-            .map(|thread| thread.message_count)
-            .unwrap_or(0)
-            .max(u64::from(latest.is_some()));
-        let guild = self.guild;
+        let thread = self.started_thread(message);
+        let id = message.reference_channel_id;
+        // `threadName`: the thread's name now, else the one it started with.
+        let name = thread.map_or_else(|| message.content.clone(), |thread| thread.name);
         let bold = |text: String| {
             div()
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
                 .child(text)
         };
-        let card =
-            thread_id.map(|thread| {
-                let avatar = latest.as_ref().and_then(|message| {
-                    self.images.get(&avatar_source(&message.author).0).cloned()
-                });
-                div()
-                    .id(SharedString::from(format!("thread-card-{thread}")))
-                    .mt(px(4.))
-                    .w(px(322.))
-                    .p(px(8.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-higher"))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(guild) = guild {
-                            this.select(guild, Some(thread));
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(600.))
-                            .child(
-                                div()
-                                    .text_color(color("--text-strong"))
-                                    .child(message.content.clone()),
-                            )
-                            .child(div().text_color(color("--text-link")).child(if count == 1 {
-                                dc_intl::t!("rfAXDV", count = 1)
-                            } else {
-                                dc_intl::t!("rfAXDV", count = count)
-                            })),
-                    )
-                    .children(latest.map(|latest| {
-                        div()
-                            .mt(px(2.))
-                            .flex()
-                            .items_center()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .child(div().size(px(16.)).children(
-                                avatar.map(|image| img(image).size(px(16.)).rounded_full()),
-                            ))
-                            .child(
-                                div()
-                                    .ml(px(8.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(latest.author.display_name().to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .ml(px(4.))
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_color(color("--text-default"))
-                                    .child(latest.content.clone()),
-                            )
-                            .child(div().ml(px(8.)).text_color(color("--text-muted")).child(
-                                super::threads::short_ago(
-                                    chrono::Utc::now().timestamp_millis()
-                                        - latest.timestamp.timestamp_millis(),
-                                ),
-                            ))
-                    }))
-            });
         div()
             .flex()
             .flex_col()
@@ -843,7 +754,21 @@ impl Root {
                         &[("actorName", "".into()), ("threadName", "".into())],
                         0,
                     )))
-                    .child(bold(message.content.clone()))
+                    .child(
+                        bold(name)
+                            .id(SharedString::from(format!("thread-created-link-{}", message.id)))
+                            .cursor_pointer()
+                            .hover(|this| this.underline())
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    if let Some(id) = id {
+                                        cx.stop_propagation();
+                                        let shift = event.modifiers().shift;
+                                        this.open_started_thread(id, shift, window, cx);
+                                    }
+                                },
+                            )),
+                    )
                     .child(spaced(&super::message_part(
                         "cZ9Uf2",
                         &[("actorName", "".into()), ("threadName", "".into())],
@@ -873,7 +798,7 @@ impl Root {
                             .child(header_time(message.local_time(), chrono::Local::now())),
                     ),
             )
-            .children(card)
+            .children(self.thread_embed(message, false, cx))
             .into_any_element()
     }
 
@@ -1011,6 +936,7 @@ impl Root {
                             })
                             .when(message.kind == USER_JOIN, |this| this.child(self.join_arrow())),
                     )
+                    .children(self.thread_spine(message))
                     .when(message.kind == CHANNEL_PINNED_MESSAGE, |this| {
                         this.child(self.pin_notice(message, cx))
                     })

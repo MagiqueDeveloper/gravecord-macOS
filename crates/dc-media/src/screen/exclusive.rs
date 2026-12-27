@@ -37,6 +37,8 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(500);
 /// Black samples in a row, taken while the window owns its monitor, that show the current method cannot see it.
 const BLACK_SAMPLES: u32 = 2;
+/// A game that owns its monitor presents all the time: a method without one picture for this long cannot see it.
+const SILENT: Duration = Duration::from_secs(3);
 /// How long a new duplication may stay without a picture presented after it started.
 const FIRST_PICTURE: Duration = Duration::from_secs(2);
 /// A duplication that ends sooner than this counts as failed and delays the next one.
@@ -175,13 +177,18 @@ pub(crate) fn check(state: &WindowState) -> Gate {
     }
 }
 
-/// Reads the window's state and [`check`]s it.
-pub(crate) fn window_gate(handle: u64, identity: WindowIdentity) -> Gate {
+/// Reads the window's state and [`check`]s it. In a `recording`, which nobody else sees, the performance overlays and
+/// such that the mouse passes through may show; in a stream they may not.
+pub(crate) fn window_gate(handle: u64, identity: WindowIdentity, recording: bool) -> Gate {
     #[cfg(test)]
     if let Some(gate) = simulated_gate(handle) {
         return gate;
     }
-    check(&read_window(handle, identity))
+    let mut state = read_window(handle, identity);
+    if recording && state.above == Above::ClickThrough {
+        state.above = Above::Clear;
+    }
+    check(&state)
 }
 
 fn read_window(handle: u64, identity: WindowIdentity) -> WindowState {
@@ -224,7 +231,8 @@ fn exclusive_fullscreen() -> bool {
 }
 
 /// Looks from the top of the Z-order down to `target` for visible windows on `screen`. Walking the order itself also
-/// passes the shell's own windows (notifications, volume), and only counts once `target` was reached.
+/// passes the shell's own windows (notifications, volume), and only counts once `target` was reached. A window that is
+/// left out of captures, as the game overlay is meanwhile, cannot show in the pictures.
 fn above(target: HWND, screen: ScreenRect) -> Above {
     let mut found = Above::Clear;
     // SAFETY: read-only Z-order and window queries; a handle that closed meanwhile ends the walk before `target`.
@@ -240,6 +248,7 @@ fn above(target: HWND, screen: ScreenRect) -> Above {
             if IsWindowVisible(hwnd).as_bool()
                 && !IsIconic(hwnd).as_bool()
                 && !gdi::is_window_cloaked(hwnd)
+                && !gdi::window_excluded_from_capture(hwnd)
             {
                 let Some(rect) = gdi::window_extended_rect(hwnd) else {
                     return Above::Unknown;
@@ -441,6 +450,16 @@ impl ExclusiveWatch {
             FrameClass::Real => 0,
             FrameClass::Black | FrameClass::BlackWithCursor => self.black.saturating_add(1),
         };
+    }
+
+    /// The current method has delivered nothing for `silent`.
+    pub(crate) fn record_silence(&mut self, now: Instant, silent: Duration) {
+        let owned = self
+            .owned_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        if owned.min(silent) >= SILENT {
+            self.black = BLACK_SAMPLES;
+        }
     }
 
     /// Looks at the share at `now`. `gate` reads the window, and `ended` says why the running duplication ended.
@@ -743,7 +762,9 @@ mod tests {
 
     #[test]
     fn windows_above_the_shared_one_are_found_in_the_z_order() {
-        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WS_EX_NOACTIVATE};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WS_EX_NOACTIVATE,
+        };
         let _lock = gdi::gdi_test_lock();
         gdi::tests::on_hidden_desktop(|| {
             let window = |x, ex_style: WINDOW_EX_STYLE| gdi::tests::TestWindowSpec {
@@ -771,6 +792,10 @@ mod tests {
             assert_eq!(above(host.hwnds[2], area(400)), Above::Covered);
             assert_eq!(above(host.hwnds[1], area(60)), Above::Clear);
             assert_eq!(above(host.hwnds[0], area(40)), Above::ClickThrough);
+            // Left out of captures, it cannot show in the monitor's pictures.
+            // SAFETY: an affinity change on a window of this process.
+            unsafe { SetWindowDisplayAffinity(host.hwnds[1], WDA_EXCLUDEFROMCAPTURE) }.unwrap();
+            assert_eq!(above(host.hwnds[0], area(40)), Above::Clear);
             assert_eq!(
                 above(HWND(std::ptr::null_mut()), area(5_000)),
                 Above::Unknown
@@ -778,7 +803,7 @@ mod tests {
 
             // The real reading of a window nobody sees never allows its monitor.
             let identity = gdi::window_identity(host.hwnds[3]).expect("identity");
-            assert!(window_gate(host.hwnds[3].0 as usize as u64, identity).is_err());
+            assert!(window_gate(host.hwnds[3].0 as usize as u64, identity, true).is_err());
         });
     }
 
@@ -984,6 +1009,28 @@ mod tests {
         // Back in the game: known to be black, so only the settle time passes.
         share.steps(700, Ok(OWNED), FrameClass::Black);
         assert_eq!(share.method, Method::ExclusiveWindow);
+    }
+
+    #[test]
+    fn a_method_without_any_picture_of_an_exclusive_game_is_left_too() {
+        let mut watch = ExclusiveWatch::new(SourceId::Window(1));
+        let start = Instant::now();
+        let mut look = |at: u64, gate: Gate, silent: u64| {
+            let now = start + Duration::from_millis(at);
+            watch.record_silence(now, Duration::from_millis(silent));
+            watch.poll(now, Method::GraphicsCapture, || gate, None)
+        };
+        // A still window that does not own the monitor may stay silent for good.
+        assert_eq!(look(0, Err(Blocked::NotExclusive), 60_000), None);
+        // The silence counts from when the monitor is owned.
+        assert_eq!(look(1_000, Ok(OWNED), 61_000), None);
+        assert_eq!(look(3_900, Ok(OWNED), 63_900), None);
+        // One picture meanwhile: it is seen.
+        assert_eq!(look(4_100, Ok(OWNED), 100), None);
+        assert_eq!(
+            look(7_000, Ok(OWNED), 3_000).map(|switch| switch.to),
+            Some(Method::ExclusiveWindow)
+        );
     }
 
     #[test]

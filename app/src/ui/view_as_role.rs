@@ -360,7 +360,7 @@ impl Root {
         if hidden && let Some(landing) = landing_channel(known, me) {
             self.select(guild, Some(landing));
         } else {
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
         }
     }
 
@@ -403,7 +403,7 @@ impl Root {
         self.view_as_role.on_onboarding_channel = false;
         if self.stores.stop_impersonating(guild) {
             self.data_revision += 1;
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
             // `IMPERSONATE_STOP`, the same check.
             self.sync_vad_permission();
         }
@@ -698,7 +698,7 @@ impl Root {
                         .px(px(8.))
                         .py(px(6.))
                         .rounded(px(4.))
-                        .bg(color("--background-base-lowest"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .flex()

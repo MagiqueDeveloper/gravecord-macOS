@@ -722,6 +722,9 @@ fn select_mp4_video<'a>(moov: &'a [u8]) -> Result<SelectedMp4Video<'a>, Containe
     })
 }
 
+/// The most samples of one track indexed: over two hours of video at 60 frames a second, at 48 bytes a sample.
+const MAX_SAMPLES: usize = 500_000;
+
 /// Where a fragment scan puts the samples of its track, in file order.
 pub(crate) trait FragmentSamples {
     fn count(&self) -> usize;
@@ -1080,7 +1083,7 @@ impl Fmp4Stream {
                     if let Ok(offset) = usize::try_from(sample_pos)
                         && offset.checked_add(size).is_some_and(|end| end <= file_limit)
                         && ours
-                        && track.count() + pending.len() < 200_000
+                        && track.count() + pending.len() < MAX_SAMPLES
                     {
                         let is_sync = if flags == 0 {
                             idx == 0
@@ -1187,7 +1190,7 @@ fn mp4_samples(stbl: &[u8], file_len: usize) -> Option<Vec<(usize, usize)>> {
     let stsz = child(stbl, b"stsz")?;
     let fixed = be32(stsz.get(4..)?)? as usize;
     let count = be32(stsz.get(8..)?)? as usize;
-    if count > file_len || count > 200_000 {
+    if count > file_len || count > MAX_SAMPLES {
         return None;
     }
     let sizes: Vec<usize> = (0..count)
@@ -1888,7 +1891,7 @@ impl WebmStream {
                         // Laced frames share one timestamp, and a stream must open on a keyframe: both are left to
                         // the complete reader.
                         if block.frames.len() != 1
-                            || track.samples.len() >= 200_000
+                            || track.samples.len() >= MAX_SAMPLES
                             || (self.base.is_none() && !sync)
                         {
                             return self.whole();
@@ -2073,7 +2076,7 @@ fn parse_ebml_track<'a>(file: &'a [u8]) -> Result<VideoTrack<'a>, ContainerError
                     });
                 }
             }
-            if raw_blocks.len() > 200_000 {
+            if raw_blocks.len() > MAX_SAMPLES {
                 break;
             }
         }

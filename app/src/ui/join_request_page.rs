@@ -113,7 +113,6 @@ impl Root {
             style.line_height = 21.;
             let mut ed = Editor::new(style, cx);
             ed.set_keeps_text(true);
-            ed.set_reports_all_edits(true);
             ed.set_enter_inserts_newline(true);
             ed.set_max_utf16(REJECT_REASON_MAX);
             if !initial.is_empty() {
@@ -780,7 +779,7 @@ impl Root {
                 div()
                     .size(px(48.))
                     .rounded_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_center()

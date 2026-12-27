@@ -539,14 +539,18 @@ impl Cache {
             return;
         }
         let pass = self.pass;
+        // A region the last frame painted again from the one before drew no clip, but shows those it had.
+        let reused = super::regions::reused_views_this_frame();
         // (tier, distance ahead of the playhead, clip, frame or `None` for a whole decoded clip, bytes)
         let mut units: Vec<Unit> = Vec::new();
         for (key, clip) in &self.clips {
-            if clip.pass == pass && clip.play == Some(Play::Hold) {
+            let shown =
+                clip.pass == pass || clip.view.is_some_and(|view| reused.contains(&view));
+            if shown && clip.play == Some(Play::Hold) {
                 // Only the displayed frame remains. Dropping it would flash the still.
                 continue;
             }
-            let tier = if clip.pass != pass {
+            let tier = if !shown {
                 0
             } else if clip.play != Some(Play::Run) {
                 1
@@ -1616,6 +1620,41 @@ mod tests {
         }
         assert_eq!(cache.retired.len() as u64, cache.evicted);
         assert!(cache.evicted > 0);
+    }
+
+    /// The chat is painted again from its last frame while something else moves: its stickers show, and a job that
+    /// finishes then must not take their frames.
+    #[test]
+    fn a_sticker_in_a_region_painted_again_keeps_the_frame_it_shows() {
+        let chat = EntityId::from(7u64);
+        let mut cache = Cache {
+            pass: 5,
+            ..Cache::default()
+        };
+        for (id, raster) in [(1, false), (2, true)] {
+            let mut clip = Clip {
+                timeline: Some(Timeline::Uniform {
+                    frames: 40,
+                    frame_ms: 16.,
+                }),
+                pass: 4,
+                play: Some(Play::Run),
+                raster,
+                view: Some(chat),
+                ..Clip::default()
+            };
+            for index in 0..6 {
+                clip.frames.insert(index, frame(512));
+            }
+            cache.clips.insert((id, 512), clip);
+        }
+        crate::ui::regions::place_for_tests(&[chat]);
+        cache.enforce_budget();
+        assert!(cache.clips[&(1, 512)].frames.contains_key(&0));
+        assert_eq!(cache.clips[&(2, 512)].frames.len(), 6);
+        crate::ui::regions::place_for_tests(&[]);
+        cache.enforce_budget();
+        assert!(cache.total_bytes() <= TOTAL_BUDGET);
     }
 
     #[test]

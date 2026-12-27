@@ -1144,21 +1144,11 @@ impl Root {
         keep
     }
 
-    /// Open channels plus thread starter references and open thread-browser threads whose latest messages are visible.
+    /// Open channels plus open thread-browser threads whose latest messages are visible.
     pub(super) fn pinned_channel_set(&self) -> std::collections::HashSet<dc_state::Id> {
         let mut shown = self.open_channel_set();
-        // A shown channel's "started a thread" cards and the thread browser's cards show their threads' latest
-        // message, which is not fetched again while they stay open.
-        let referenced: Vec<dc_state::Id> = shown
-            .iter()
-            .filter_map(|channel| self.stores.messages.get(channel))
-            .flat_map(|messages| {
-                messages
-                    .iter()
-                    .filter_map(|message| message.reference_channel_id)
-            })
-            .collect();
-        shown.extend(referenced);
+        // The thread browser's cards show their threads' latest message, which is not fetched again while it stays
+        // open.
         if (self.thread_browser.is_some() || self.thread_modal)
             && let Some(guild) = self.current_guild()
         {
