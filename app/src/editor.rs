@@ -22,6 +22,8 @@ mod format;
 #[path = "editor_rich.rs"]
 mod rich;
 use rich::Line;
+#[cfg(target_os = "macos")]
+pub(crate) use rich::check_rtl_carets;
 pub use rich::{AtomLook, Pill};
 
 /// Windows documents WM_IME_CHAR as WM_CHAR for Unicode windows. Passing

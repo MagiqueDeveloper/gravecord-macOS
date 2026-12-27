@@ -387,6 +387,8 @@ impl Shell {
     fn show_login(&mut self, offline: bool, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         self.credential_load.take();
+        // The reused window may still name a private conversation in the Window menu.
+        window.set_window_title(crate::branding::PRODUCT_NAME);
         crate::ui::enter_login_theme();
         let login = self.new_login(offline, cx);
         login.update(cx, |login, cx| login.focus_first(window, cx));
@@ -764,6 +766,32 @@ fn quits_from_any_screen(update: &Update) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn login_clears_the_previous_conversation_title(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cx = cx.add_empty_window();
+        let _shell = cx.update(|window, cx| {
+            window.set_window_title("Private conversation - gravecord");
+            cx.new(|cx| {
+                Shell::new(
+                    runtime.handle().clone(),
+                    Start::Preview("login".into()),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+        });
+        assert_eq!(
+            cx.window_title().as_deref(),
+            Some(crate::branding::PRODUCT_NAME)
+        );
+    }
 
     #[test]
     fn ctrl_q_alone_quits() {

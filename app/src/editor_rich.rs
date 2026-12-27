@@ -18,7 +18,7 @@ use super::{EditorStyle, TokenSpan};
 use crate::bidi::Bidi;
 use crate::inline::shape_runs;
 use gpui::{
-    App, Bounds, Corners, Hsla, Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun,
+    App, Bounds, Corners, Hsla, LineLayout, Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun,
     TransformationMatrix, Window, WrappedLine, fill, point, px, size,
 };
 use std::ops::Range;
@@ -189,11 +189,24 @@ struct Piece {
     body: Body,
 }
 
+/// Match GPUI's LineLayout::has_rtl_run. CoreText returns glyphs in visual order even when
+/// the direction flag is unset. GPUI has already reversed caret positions for those runs.
+fn needs_mirroring(shaped: &LineLayout, right_to_left: bool) -> bool {
+    right_to_left
+        && !shaped.runs.iter().any(|run| {
+            run.rtl
+                || matches!(
+                    (run.glyphs.first(), run.glyphs.last()),
+                    (Some(first), Some(last)) if first.index > last.index
+                )
+        })
+}
+
 /// The x of offset `at` in `shaped`. Text that runs right to left but was shaped left to right (a space, or a box)
 /// is counted from its other end.
-fn text_x(shaped: &ShapedLine, right_to_left: bool, at: usize) -> Pixels {
+fn text_x(shaped: &LineLayout, right_to_left: bool, at: usize) -> Pixels {
     let x = shaped.x_for_index(at);
-    if right_to_left && !shaped.runs.iter().any(|run| run.rtl) {
+    if needs_mirroring(shaped, right_to_left) {
         shaped.width - x
     } else {
         x
@@ -201,12 +214,24 @@ fn text_x(shaped: &ShapedLine, right_to_left: bool, at: usize) -> Pixels {
 }
 
 /// The offset nearest to `x`, read as [`text_x`] reads it.
-fn text_index(shaped: &ShapedLine, right_to_left: bool, x: Pixels) -> usize {
-    if right_to_left && !shaped.runs.iter().any(|run| run.rtl) {
+fn text_index(shaped: &LineLayout, right_to_left: bool, x: Pixels) -> usize {
+    if needs_mirroring(shaped, right_to_left) {
         shaped.closest_index_for_x((shaped.width - x).max(px(0.)))
     } else {
         shaped.closest_index_for_x(x.max(px(0.)))
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn check_rtl_carets(shaped: &LineLayout, text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        text_x(shaped, true, 0) == shaped.width
+            && text_x(shaped, true, text.len()) == px(0.)
+            && text_index(shaped, true, shaped.width) == 0
+            && text_index(shaped, true, px(0.)) == text.len(),
+        "incorrect native caret or hit testing at the edges of {text:?}"
+    );
+    Ok(())
 }
 
 /// The paragraph as its direction is read: a void counts as a character without one, whatever its raw text says.

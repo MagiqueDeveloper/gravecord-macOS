@@ -9941,12 +9941,13 @@ impl Root {
         if self.autocomplete_key(keys, window, cx) {
             return true;
         }
-        // Ctrl+V in the form of a new forum post: pictures and files join the post.
-        if keys.key == "v"
-            && keys.modifiers.control
+        // A plain paste in either composer can attach pictures and files.
+        let paste = keys.key == "v"
+            && is_secondary_mod(keys.modifiers, cx)
             && !keys.modifiers.alt
             && !keys.modifiers.shift
-            && !is_held
+            && !is_held;
+        if paste
             && let Some(field) = self.focused_post_field(window, cx)
             && let Some(item) = cx.read_from_clipboard()
             && self.paste_into_post(&field, &item, cx)
@@ -9964,11 +9965,7 @@ impl Root {
             return true;
         }
         // Pasting a picture or file attaches it. The field handles plain text.
-        if keys.key == "v"
-            && is_secondary_mod(keys.modifiers, cx)
-            && !keys.modifiers.alt
-            && !keys.modifiers.shift
-            && !is_held
+        if paste
             && let Some(item) = cx.read_from_clipboard()
             && self.paste_clipboard_item(&item, cx)
         {

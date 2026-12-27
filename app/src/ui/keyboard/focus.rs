@@ -52,14 +52,14 @@ pub(super) fn starts_typing(keystroke: &Keystroke) -> bool {
 }
 
 /// The keys a browser pastes on.
-fn is_paste(keystroke: &Keystroke) -> bool {
+fn is_paste(keystroke: &Keystroke, is_mac: bool) -> bool {
     let held = &keystroke.modifiers;
-    if held.alt || held.platform || held.function {
+    if held.alt || held.function {
         return false;
     }
     match keystroke.key.as_str() {
-        "v" => held.control,
-        "insert" => held.shift && !held.control,
+        "v" => crate::ui::is_secondary_mod_for(is_mac, *held),
+        "insert" => held.shift && !held.control && !held.platform,
         _ => false,
     }
 }
@@ -1292,7 +1292,7 @@ impl Root {
     }
 
     /// A paste with no field focused goes to the composer (`GLOBAL_CLIPBOARD_PASTE`, modules 596339 and 84046).
-    /// As in the focused composer, only a plain Ctrl+V attaches pictures and files.
+    /// As in the focused composer, only a plain Command-V or Ctrl-V attaches pictures and files.
     fn paste_to_composer(
         &mut self,
         keystroke: &Keystroke,
@@ -1626,7 +1626,7 @@ impl Root {
                 }
                 false
             }
-            Route::Pass if !event.is_held && is_paste(keystroke) => {
+            Route::Pass if !event.is_held && is_paste(keystroke, cx.platform_info().is_mac()) => {
                 self.paste_to_composer(keystroke, window, cx)
             }
             Route::Typing | Route::Input | Route::Pass => false,
@@ -1694,6 +1694,24 @@ mod tests {
 
     fn stroke(source: &'static str) -> Keystroke {
         Keystroke::parse(source).unwrap()
+    }
+
+    #[test]
+    fn paste_uses_the_platform_modifier_or_shift_insert() {
+        for mac in [true, false] {
+            assert_eq!(is_paste(&stroke("cmd-v"), mac), mac);
+            assert_eq!(is_paste(&stroke("ctrl-v"), mac), !mac);
+            assert!(is_paste(&stroke("shift-insert"), mac));
+            for keys in [
+                "v",
+                "alt-v",
+                "ctrl-cmd-v",
+                "cmd-shift-insert",
+                "ctrl-shift-insert",
+            ] {
+                assert!(!is_paste(&stroke(keys), mac), "{keys}");
+            }
+        }
     }
 
     #[test]
@@ -2625,7 +2643,12 @@ mod root_tests {
         });
         cx.run_until_parked();
         cx.write_to_clipboard(ClipboardItem::new_string("copied".to_owned()));
-        for keys in ["ctrl-v", "shift-insert"] {
+        let paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
+        for keys in [paste, "shift-insert"] {
             root.update(cx, |root, cx| {
                 root.composer.update(cx, |composer, _| composer.set_text(""));
             });

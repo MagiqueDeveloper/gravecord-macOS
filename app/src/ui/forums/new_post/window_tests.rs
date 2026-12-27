@@ -173,7 +173,19 @@ fn a_paste_joins_the_post_and_no_composer() {
         assert_eq!(focused.as_ref(), Some(&title));
         root.update(cx, |root, cx| {
             assert!(!root.paste_into_post(&title, &copied(&[&notes]), cx));
-            assert!(root.paste_into_post(&title, &both, cx));
+        });
+        cx.write_to_clipboard(copied(&[&cat, &dog]));
+        let keys = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
+        let paste = gpui::Keystroke::parse(keys).unwrap();
+        cx.update(|window, cx| {
+            root.update(cx, |root, cx| {
+                assert!(!root.composer_key(&paste, true, window, cx));
+                assert!(root.composer_key(&paste, false, window, cx));
+            });
         });
         assert_eq!(names(root, cx).len(), 1);
         root.update(cx, |root, cx| {

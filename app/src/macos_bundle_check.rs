@@ -33,6 +33,14 @@ fn check() -> Result<()> {
 
     let renderer = gpui_platform::current_platform(true).text_system();
     let font_id = renderer.font_id(&font("Helvetica"))?;
+    for text in ["שלום", "عربي", "א"] {
+        let run = gpui::FontRun {
+            len: text.len(),
+            font_id,
+        };
+        let line = renderer.layout_line(text, px(16.), &[run]);
+        crate::editor::check_rtl_carets(&line, text)?;
+    }
     let glyph_id = renderer
         .glyph_for_char(font_id, 'A')
         .context("Helvetica A has no glyph")?;
