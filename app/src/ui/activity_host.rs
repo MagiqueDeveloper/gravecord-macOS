@@ -754,9 +754,16 @@ impl Root {
             })
             .collect();
 
+        // The guild keeps the hub's private channel outside its normal channel list.
+        let activity_channel = guild.and_then(|g| {
+            g.channels
+                .iter()
+                .chain(g.guild_space_channel.as_deref())
+                .find(|ch| Some(ch.id) == channel_id)
+        });
         let channel = channel_id.and_then(|cid| {
             if let Some(g) = guild {
-                if let Some(ch) = g.channels.iter().find(|c| c.id == cid) {
+                if let Some(ch) = activity_channel {
                     return Some(json!({
                         "id": ch.id.to_string(),
                         "guild_id": g.id.to_string(),
@@ -836,7 +843,7 @@ impl Root {
         let channel_permissions = match (guild, self.stores.me()) {
             (Some(g), Some(me_perms)) => {
                 let perm_ch = channel_id.and_then(|cid| {
-                    g.channels.iter().find(|c| c.id == cid).or_else(|| {
+                    activity_channel.or_else(|| {
                         g.threads
                             .iter()
                             .find(|t| t.id == cid)
@@ -953,7 +960,9 @@ impl Root {
         self.activities.stage_minimized = false;
         self.activities.text_stage_minimized = false;
         self.activities.pip_hidden = false;
-        if channel == 0 {
+        // Hub activities belong to their widget. Selecting the private channel unmounts it,
+        // and a late launch response must not navigate back after the user has left.
+        if channel == 0 || self.is_server_hub_channel(guild, channel) {
             cx.notify();
             return;
         }
@@ -1074,10 +1083,12 @@ impl Root {
             .is_some_and(|running| running.channel == 0)
             && !self.activities.text_stage_minimized
             && !self.activities.pip_hidden;
+        let hub_clip = self.server_hub_clip();
         let stage_seen = std::mem::take(&mut self.activities.stage_seen)
             && (!cfg!(target_os = "macos")
                 || self.vv.fullscreen
                 || frame_stage_open
+                || hub_clip.is_some()
                 || self.activities.expanded_in(self.channel));
         self.activities.pip = self.activities.running.is_some() && !stage_seen;
         let Some((launch_id, url)) = wanted else {
@@ -1118,7 +1129,7 @@ impl Root {
         }
         .map(|bounds| {
             let whole = Placement::whole(Area::logical(bounds, scale));
-            match self.server_hub_clip().filter(|_| !pip) {
+            match hub_clip.filter(|_| !pip) {
                 Some(clip) => Placement {
                     shown: super::web_frames::placement_of(clip, clip, scale).shown,
                     ..whole

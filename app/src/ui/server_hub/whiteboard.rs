@@ -43,6 +43,16 @@ fn authorized(tokens: &Value, application: Option<&Value>) -> Option<bool> {
 }
 
 impl Root {
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn is_server_hub_channel(&self, guild: Id, channel: Id) -> bool {
+        self.server_hub_activity_target(WHITEBOARD) == Some((guild, channel))
+            || self
+                .stores
+                .guild(guild)
+                .and_then(|guild| guild.guild_space_channel.as_deref())
+                .is_some_and(|hub| hub.id == channel)
+    }
+
     fn hub_whiteboard_authorized(&self) -> Option<bool> {
         authorized(
             self.fetched.get(&tokens_key(WHITEBOARD))?,
@@ -77,7 +87,7 @@ impl Root {
             .server_hub
             .view
             .as_ref()
-            .filter(|_| app == WHITEBOARD)?;
+            .filter(|view| app == WHITEBOARD && self.guild_space_open && self.guild == Some(view.guild))?;
         Some((view.guild, view.channel?))
     }
 
@@ -103,7 +113,7 @@ impl Root {
             return;
         };
         if self.hub_whiteboard_runs(channel) {
-            self.activities.stage_seen = true;
+            self.activities.stage_seen = self.hub_whiteboard_allowed(guild, channel);
             return;
         }
         self.request_presence_apps_batch(&[WHITEBOARD.to_owned()]);

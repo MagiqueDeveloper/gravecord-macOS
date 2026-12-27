@@ -527,8 +527,15 @@ impl Root {
 
     /// A card was chosen: the checks, then the join or the start.
     pub(super) fn launch_activity(&mut self, app: &str, cx: &mut Context<Self>) {
+        // A whiteboard running elsewhere cannot take the place of the hub's own instance.
+        let already_running = self.activities.running.as_ref().filter(|running| {
+            running.application_id == app
+                && self
+                    .server_hub_activity_target(app)
+                    .is_none_or(|(_, channel)| running.channel == channel)
+        });
         #[cfg(target_os = "macos")]
-        if let Some(running) = self.activities.running.as_ref().filter(|r| r.application_id == app) {
+        if let Some(running) = already_running {
             let (guild, channel) = (running.guild, running.channel);
             self.close_activity_shelf(cx);
             self.open_activity_stage(guild, channel, cx);
@@ -551,7 +558,7 @@ impl Root {
             return;
         }
         if let Some(running) = &self.activities.running {
-            if running.application_id == app {
+            if already_running.is_some() {
                 return;
             }
             self.activities.dialog = Some(Dialog::Leave {
@@ -876,6 +883,14 @@ impl Root {
                     frame_id: frame_id(),
                     started: std::time::Instant::now(),
                 });
+                // The gateway can confirm a join after the widget has already unmounted.
+                #[cfg(target_os = "macos")]
+                if self.is_server_hub_channel(guild, channel)
+                    && self.server_hub_activity_target(&app) != Some((guild, channel))
+                {
+                    self.leave_activity(cx);
+                    return;
+                }
                 let _ = self.requests.send(Request::Rest {
                     key: Some(format!("{ACTIVITY_PREFIX}ticket:{app}")),
                     method: reqwest::Method::POST,

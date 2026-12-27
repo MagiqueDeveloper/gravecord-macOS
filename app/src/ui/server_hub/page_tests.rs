@@ -110,6 +110,65 @@ fn the_row_opens_the_page_and_a_channel_leaves_it() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn the_whiteboard_stays_inside_the_hub_and_leaves_with_it() {
+    use super::whiteboard::WHITEBOARD;
+    use crate::ui::live_activity::tokens_key;
+
+    run(|root, _, cx| {
+        case(root, cx, "admin");
+        root.update(cx, |root, cx| {
+            root.stores.session_id = Some("session".into());
+            root.fetched.insert(
+                tokens_key(WHITEBOARD),
+                json!([{
+                    "id": "1", "application": {"id": WHITEBOARD}, "scopes": ["identify"]
+                }]),
+            );
+            cx.notify();
+        });
+        drawn(root, cx);
+        let joined = json!({"guild_id": GUILD.to_string(), "instance": {
+            "application_id": WHITEBOARD, "launch_id": "launch", "composite_instance_id": "instance",
+            "location": {"id": "location", "kind": "gc", "channel_id": HUB.to_string(), "guild_id": GUILD.to_string()},
+            "participants": [{"user_id": ME.to_string(), "session_id": "session"}]
+        }});
+        root.update(cx, |root, cx| {
+            assert!(root.activities.is_launching());
+            root.activity_fetched(
+                &format!("activity:interaction:{WHITEBOARD}"),
+                &json!({"ok": true}),
+                cx,
+            );
+            assert!(root.guild_space_open);
+            assert_eq!(root.channel, None);
+            root.activity_instance_update(&joined, cx);
+        });
+        drawn(root, cx);
+        let clip = root.update(cx, |root, _| {
+            assert!(!root.activities.pip);
+            root.server_hub_clip().expect("the hub owns the stage")
+        });
+        assert!(clip.size.height > px(0.));
+        case(root, cx, "bottom");
+        drawn(root, cx);
+        root.update(cx, |root, _| {
+            assert_eq!(root.server_hub_clip(), Some(clip));
+            assert!(!root.activities.pip);
+            root.select(GUILD, Some(GENERAL));
+        });
+        drawn(root, cx);
+        root.update(cx, |root, cx| {
+            assert!(root.activities.running.is_none());
+            assert!(root.server_hub_clip().is_none());
+            root.activity_instance_update(&joined, cx);
+            assert!(root.activities.running.is_none());
+            assert_eq!(root.channel, Some(GENERAL));
+        });
+    });
+}
+
+#[test]
 fn a_draft_shows_its_row_to_managers_only() {
     run(|root, _, cx| {
         server(root, cx, 2, false);

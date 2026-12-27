@@ -18,7 +18,7 @@ mod demo;
 mod menu;
 mod play;
 mod preview;
-#[cfg(all(test, windows, feature = "capture"))]
+#[cfg(all(test, any(windows, target_os = "macos"), feature = "capture"))]
 mod root_tests;
 mod session;
 mod view;

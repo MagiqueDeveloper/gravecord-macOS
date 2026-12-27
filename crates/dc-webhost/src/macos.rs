@@ -13,7 +13,8 @@ use objc2::{
     rc::{Retained, Weak},
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView,
+    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSImage, NSView,
 };
 use objc2_foundation::{
     NSDictionary, NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
@@ -82,7 +83,63 @@ impl Drop for ClipView {
     }
 }
 
+/// A click in a YouTube iframe moves the first responder into WebKit. Handle Escape locally
+/// in that view, so the page cannot synthesize it and the next keystroke goes back to GPUI.
+struct PlayerEscape(Retained<objc2::runtime::AnyObject>);
+
+impl PlayerEscape {
+    fn install(
+        clip: &NSView,
+        parent: &NSView,
+        sender: std::sync::mpsc::Sender<HostEvent>,
+    ) -> Option<Self> {
+        let clip = Weak::new(clip);
+        let parent = Weak::new(parent);
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
+            // SAFETY: AppKit supplies a live key-down event for the duration of the callback.
+            let key = unsafe { event.as_ref() };
+            const ESCAPE: u16 = 0x35;
+            if key.keyCode() == ESCAPE
+                && !key.modifierFlags().intersects(
+                    NSEventModifierFlags::Control
+                        | NSEventModifierFlags::Option
+                        | NSEventModifierFlags::Command,
+                )
+                && let (Some(clip), Some(parent)) = (clip.load(), parent.load())
+                && let Some(window) = clip.window()
+                && window.windowNumber() == key.windowNumber()
+                && owns_focus(&clip, &window)
+            {
+                window.makeFirstResponder(Some(&parent));
+                let _ = sender.send(HostEvent::Escape);
+                return std::ptr::null_mut();
+            }
+            event.as_ptr()
+        });
+        // SAFETY: the handler returns the original event or null. AppKit copies the block.
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
+        }
+        .map(Self)
+    }
+}
+
+impl Drop for PlayerEscape {
+    fn drop(&mut self) {
+        // SAFETY: this token belongs to the local monitor installed above, removed exactly once.
+        unsafe { NSEvent::removeMonitor(&self.0) };
+    }
+}
+
+fn owns_focus(clip: &NSView, window: &objc2_app_kit::NSWindow) -> bool {
+    window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .is_some_and(|view| view.isDescendantOf(clip))
+}
+
 struct Surface {
+    _player_escape: Option<PlayerEscape>,
     view: WebView,
     clip: ClipView,
     parent: Weak<NSView>,
@@ -169,6 +226,12 @@ pub(super) fn start(
         builder = builder.with_background_color((r, g, b, 255));
     }
     let mut local_page = None;
+    let player_escape = match &page {
+        Page::Framed {
+            script: Some(_), ..
+        } => PlayerEscape::install(&clip.0, parent, sender.clone()),
+        _ => None,
+    };
     let is_relay = matches!(&page, Page::ActivityRelay { .. });
     let draws_covered = matches!(
         &page,
@@ -268,6 +331,7 @@ pub(super) fn start(
         surfaces.insert(
             id,
             Surface {
+                _player_escape: player_escape,
                 view,
                 clip,
                 parent: Weak::new(parent),
@@ -322,11 +386,7 @@ impl Surface {
         };
         // WebKit can install an internal NSView as the first responder. Return it to the app's view
         // before AppKit falls back to the NSWindow when the webview is hidden or removed.
-        if window
-            .firstResponder()
-            .and_then(|responder| responder.downcast::<NSView>().ok())
-            .is_some_and(|view| view.isDescendantOf(clip))
-        {
+        if owns_focus(clip, &window) {
             window.makeFirstResponder(Some(&parent));
         }
     }

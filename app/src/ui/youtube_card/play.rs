@@ -85,7 +85,7 @@ impl Root {
         tint: [u8; 3],
         cx: &mut Context<Self>,
     ) {
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "macos")) {
             self.follow_link(&video.page, &video.page, cx);
             return;
         }
