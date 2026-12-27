@@ -2508,7 +2508,12 @@ impl Root {
         let Some(pending) = self.slash.pending.as_mut() else {
             return;
         };
-        if let Some(cur_name) = pending.focused.take() {
+        // A trailing attachment is a card, not editable text. Backspace removes
+        // it directly instead of copying its filename into the composer.
+        let remove = pending.focused.take().or_else(|| {
+            pending.order.last().filter(|name| pending.file(name).is_some()).cloned()
+        });
+        if let Some(cur_name) = remove {
             pending.files.retain(|(name, _)| name != &cur_name);
             pending.opened_files.retain(|name| name != &cur_name);
             pending.clear_filled(&cur_name);

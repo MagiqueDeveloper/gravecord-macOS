@@ -2597,16 +2597,21 @@ mod root_tests {
         });
         cx.run_until_parked();
         focus_window(&root, cx);
-        cx.simulate_keystrokes("h i ctrl-a");
+        let (select, underline) = if cfg!(target_os = "macos") {
+            ("h i cmd-a", "cmd-u")
+        } else {
+            ("h i ctrl-a", "ctrl-u")
+        };
+        cx.simulate_keystrokes(select);
         let members = root.read_with(cx, |root, _| root.show_members);
-        cx.simulate_keystrokes("ctrl-u");
+        cx.simulate_keystrokes(underline);
         assert_eq!(composer_text(&root, cx), "__hi__");
         assert_eq!(root.read_with(cx, |root, _| root.show_members), members);
         root.update(cx, |root, cx| {
             root.composer.update(cx, |composer, _| composer.set_text(""));
         });
         assert!(composer_focused(&root, cx), "{}", state(&root, cx));
-        cx.simulate_keystrokes("ctrl-u");
+        cx.simulate_keystrokes(underline);
         assert_eq!(composer_text(&root, cx), "");
         assert_ne!(root.read_with(cx, |root, _| root.show_members), members);
     }

@@ -364,7 +364,7 @@ mod chat_tests {
             let drawn = LOADING.with_borrow(|all| all.keys().next().cloned().unwrap());
             root.update(cx, |root, cx| {
                 let (key, failure) = (drawn.clone(), Failure::Permanent);
-                root.update(Update::ImageFailed { key, failure }, cx);
+                root.update(Update::ImageFailed { key, failure, source: None }, cx);
                 cx.notify();
             });
             cx.run_until_parked();

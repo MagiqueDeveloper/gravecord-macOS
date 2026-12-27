@@ -918,7 +918,7 @@ mod preview_tests {
             assert_eq!(asked(queue), 1);
             root.update(cx, |root, cx| {
                 let bytes = b"{\n  \"plugins\": {}\n}".to_vec();
-                root.update(Update::Image { key: KEY.into(), bytes }, cx);
+                root.update(Update::Image { key: KEY.into(), bytes, source: None }, cx);
                 root.request_images();
                 cx.notify();
             });
@@ -940,7 +940,7 @@ mod preview_tests {
             let load = |root: &gpui::Entity<Root>, lines: usize, cx: &mut gpui::VisualTestContext| {
                 let text: Vec<String> = (0..lines).map(|line| format!("line {line}")).collect();
                 root.update(cx, |root, cx| {
-                    root.update(Update::Image { key: KEY.into(), bytes: text.join("\n").into_bytes() }, cx);
+                    root.update(Update::Image { key: KEY.into(), bytes: text.join("\n").into_bytes(), source: None }, cx);
                     cx.notify();
                 });
                 cx.run_until_parked();
@@ -1018,7 +1018,7 @@ mod preview_tests {
                     retries.resend(KEY).unwrap();
                 }
                 let failure = Failure::Transient;
-                root.update(Update::ImageFailed { key: KEY.into(), failure }, cx);
+                root.update(Update::ImageFailed { key: KEY.into(), failure, source: None }, cx);
                 assert!(root.image_has_failed(KEY));
                 cx.notify();
             });

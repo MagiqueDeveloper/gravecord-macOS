@@ -917,6 +917,7 @@ mod picture_tests {
                             Update::Image {
                                 key: key.to_owned(),
                                 bytes,
+                                source: None,
                             },
                             cx,
                         );
