@@ -38,7 +38,6 @@ pub(super) const KEYBIND: &str = "voice_push_to_talk_keybind_setting";
 pub(super) const RELEASE_DELAY: &str = "voice_push_to_talk_release_delay_setting";
 pub(super) const AGC: &str = "voice_automatic_gain_control_setting";
 pub(super) const ADVANCED: &str = "advanced_voice_activity_processing_setting";
-const BYPASS: &str = "voice_bypass_system_input_processing_setting";
 const INPUT_SELECT: &str = "voice_microphone_input_select";
 const OUTPUT_SELECT: &str = "voice_speakers_output_select";
 pub(super) const INPUT_VOLUME: &str = "voice_input_volume_setting";
@@ -422,6 +421,11 @@ fn push(effective: &Effective) {
 /// it on (`e7`).
 fn bypasses(profile: Profile, switch: bool) -> bool {
     profile != Profile::Custom || switch
+}
+
+/// Only the Windows input backend can open a raw microphone stream.
+pub(super) fn row_supported(key: &str) -> bool {
+    key != extra::BYPASS_INPUT || cfg!(windows)
 }
 
 /// `Number.prototype.toFixed`: the sign kept apart and halves rounded away from zero.
@@ -1385,8 +1389,13 @@ impl Root {
     /// Each row's `usePredicate`: the processing controls only under Custom (`isInputProfileCustom()`), Push to Talk
     /// except under Studio, its keybind and delay only while the mode is push to talk.
     pub(super) fn voice_row_shown(&self, key: &str) -> bool {
+        if !row_supported(key) {
+            return false;
+        }
         match key {
-            SENSITIVITY | NOISE | ECHO | AGC | ADVANCED | BYPASS => self.voice_custom_profile(),
+            SENSITIVITY | NOISE | ECHO | AGC | ADVANCED | extra::BYPASS_INPUT => {
+                self.voice_custom_profile()
+            }
             key if key == super::render::ROOM_ECHO_KEY => self.voice_custom_profile(),
             PUSH_TO_TALK => self.voice.stored.profile != Profile::Studio,
             KEYBIND | RELEASE_DELAY => self.voice.stored.effective().push_to_talk,

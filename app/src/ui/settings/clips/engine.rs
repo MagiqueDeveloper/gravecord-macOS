@@ -75,6 +75,12 @@ impl Silence {
                 "You are not streaming. Turn on \"Record clips without streaming\" in Settings, Clips to clip any game."
                     .to_owned(),
             ),
+            #[cfg(target_os = "macos")]
+            Silence::NoGame => (
+                nothing,
+                "No game detected. Open your game, then choose “Add it!” in Settings → Registered Games.".to_owned(),
+            ),
+            #[cfg(not(target_os = "macos"))]
             Silence::NoGame => (
                 nothing,
                 format!("There is no game in front. Press {keys} while you are in the game."),
@@ -1790,6 +1796,9 @@ mod tests {
         let (title, body) = Silence::NowRecordingUnknown(name()).text("ALT+F10");
         assert_eq!(title, "Recording Outlast from now on");
         assert!(body.contains("ALT+F10"));
+        let (_, body) = Silence::NoGame.text("ALT+F10");
+        assert_eq!(body.contains("Registered Games"), cfg!(target_os = "macos"));
+        assert_eq!(body.contains("ALT+F10"), !cfg!(target_os = "macos"));
     }
 
     #[test]

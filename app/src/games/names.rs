@@ -48,7 +48,10 @@ fn says_nothing(stem: &str) -> bool {
 
 /// Programs that are never the game being played, even when they fill the screen: browsers, players, editors, tools
 /// that show another screen.
-pub fn is_everyday_program(exe_name: &str) -> bool {
+pub fn is_everyday_program(exe_path: &str) -> bool {
+    // Candidates carry normalized paths. Electron, for instance, can be either an editor or a game.
+    let program = dc_detect::matcher::macos_app_bundle_path(exe_path).unwrap_or(exe_path);
+    let exe_name = program.rsplit('/').next().unwrap_or(program);
     super::is_non_game_window_host(exe_name)
         || matches!(
             exe_name,
@@ -100,6 +103,48 @@ pub fn is_everyday_program(exe_name: &str) -> bool {
                 | "goland64.exe"
                 | "datagrip64.exe"
                 | "studio64.exe"
+                | "vlc.app"
+                | "mpv.app"
+                | "iina.app"
+                | "quicktime player.app"
+                | "plex.app"
+                | "stremio.app"
+                | "spotify.app"
+                | "music.app"
+                | "tv.app"
+                | "keynote.app"
+                | "preview.app"
+                | "microsoft powerpoint.app"
+                | "microsoft word.app"
+                | "microsoft excel.app"
+                | "blender.app"
+                | "obs.app"
+                | "parsec.app"
+                | "moonlight.app"
+                | "anydesk.app"
+                | "teamviewer.app"
+                | "terminal.app"
+                | "iterm.app"
+                | "ghostty.app"
+                | "wezterm.app"
+                | "alacritty.app"
+                | "visual studio code.app"
+                | "visual studio code - insiders.app"
+                | "cursor.app"
+                | "windsurf.app"
+                | "zed.app"
+                | "xcode.app"
+                | "sublime text.app"
+                | "intellij idea.app"
+                | "pycharm.app"
+                | "webstorm.app"
+                | "clion.app"
+                | "rider.app"
+                | "rustrover.app"
+                | "phpstorm.app"
+                | "goland.app"
+                | "datagrip.app"
+                | "android studio.app"
         )
 }
 
@@ -187,7 +232,7 @@ pub fn adopt_rich_presence(
         let Some((id, name)) = candidate
             .pid
             .and_then(|pid| named.get(&pid))
-            .filter(|_| !is_everyday_program(candidate.exe_name()))
+            .filter(|_| !is_everyday_program(&candidate.exe_path))
         else {
             return true;
         };

@@ -110,6 +110,9 @@ fn terms_of(key: &str) -> &'static [&'static str] {
 }
 
 pub(super) fn node_matches(node: &Node, query: &str) -> bool {
+    if !super::voice::row_supported(node.key()) {
+        return false;
+    }
     let mut titles: Vec<&str> = Vec::new();
     let children: &[Node] = match node {
         Node::Category {
@@ -251,6 +254,16 @@ mod tests {
                 "Game Overlay",
             ]
         );
+    }
+
+    #[test]
+    fn voice_search_only_offers_supported_input_processing() {
+        let matches = |query| page_matches(Page::VoiceVideo, "Voice & Video", query);
+        assert_eq!(
+            matches("bypass system audio input processing"),
+            cfg!(windows)
+        );
+        assert!(matches("advanced voice activity"));
     }
 
     #[test]

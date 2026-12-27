@@ -683,7 +683,7 @@ fn ends_with_name(path: &str, name: &str) -> bool {
 /// Extracts the enclosing macOS `.app` bundle path from a normalized executable path inside
 /// `<bundle>.app/contents/macos/<binary>` (e.g. `"/applications/obs.app/contents/macos/obs"` ->
 /// `Some("/applications/obs.app")`).
-fn macos_app_bundle_path(path: &str) -> Option<&str> {
+pub fn macos_app_bundle_path(path: &str) -> Option<&str> {
     let idx = path.rfind(".app/contents/macos/")?;
     Some(&path[..idx + ".app".len()])
 }

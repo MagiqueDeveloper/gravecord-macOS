@@ -126,7 +126,7 @@ fn suggestion(
         candidates
             .iter()
             .find(|game| pid.is_some() && game.pid == pid)
-            .filter(|game| !games::names::is_everyday_program(game.exe_name()))
+            .filter(|game| !games::names::is_everyday_program(&game.exe_path))
             .cloned()
     };
     running(filling_screen).or_else(|| running(previous.and_then(|game| game.pid)))
@@ -1527,6 +1527,35 @@ fn activity_for(store: &RunningGames, show: bool, status: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_suggestions_distinguish_mac_bundles_using_the_same_runtime() {
+        let candidate = |app: &str, binary: &str| Game {
+            exe_path: dc_detect::normalize_path(&format!(
+                "/Applications/{app}.app/Contents/MacOS/{binary}"
+            )),
+            pid: Some(1),
+            ..Game::default()
+        };
+        for (app, exe) in [
+            ("Google Chrome", "Google Chrome"),
+            ("VLC", "VLC"),
+            ("Visual Studio Code", "Electron"),
+            ("Steam", "steam_osx"),
+            ("Gravecord", "gravecord"),
+        ] {
+            assert!(
+                suggestion(None, &[candidate(app, exe)], Some(1)).is_none(),
+                "{app}"
+            );
+        }
+        for game in [
+            candidate("Chess Quest", "Electron"),
+            candidate("Stardew Valley", "StardewValley"),
+        ] {
+            assert!(suggestion(None, &[game], Some(1)).is_some());
+        }
+    }
 
     #[test]
     fn a_program_that_filled_the_screen_is_asked_about_while_it_runs() {

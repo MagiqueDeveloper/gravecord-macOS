@@ -1,5 +1,7 @@
 use super::{MAX_PROCESSES, Process};
-use core_foundation::{base::CFType, dictionary::CFDictionary, number::CFNumber, string::CFString};
+use core_foundation::{
+    base::CFType, boolean::CFBoolean, dictionary::CFDictionary, number::CFNumber, string::CFString,
+};
 use core_graphics::{
     display::CGDisplay,
     geometry::CGRect,
@@ -114,8 +116,16 @@ pub fn process_age(pid: u32) -> Option<Duration> {
     })
 }
 
+struct WindowInfo {
+    pid: u32,
+    id: u64,
+    rect: CGRect,
+    title: Option<String>,
+    on_screen: bool,
+}
+
 /// Window owners and dimensions are available without screen recording access.
-fn windows(on_screen: bool) -> Vec<(u32, u64, CGRect, Option<String>)> {
+fn windows(on_screen: bool) -> Vec<WindowInfo> {
     let scope = if on_screen {
         kCGWindowListOptionOnScreenOnly
     } else {
@@ -131,6 +141,7 @@ fn windows(on_screen: bool) -> Vec<(u32, u64, CGRect, Option<String>)> {
     let layer = CFString::from_static_string("kCGWindowLayer");
     let title = CFString::from_static_string("kCGWindowName");
     let bounds = CFString::from_static_string("kCGWindowBounds");
+    let visible = CFString::from_static_string("kCGWindowIsOnscreen");
     windows
         .iter()
         .take(MAX_PROCESSES)
@@ -156,14 +167,19 @@ fn windows(on_screen: bool) -> Vec<(u32, u64, CGRect, Option<String>)> {
             if rect.size.width < 160.0 || rect.size.height < 90.0 {
                 return None;
             }
-            Some((
-                number(&owner)?.try_into().ok()?,
-                number(&id)?.try_into().ok()?,
+            Some(WindowInfo {
+                pid: number(&owner)?.try_into().ok()?,
+                id: number(&id)?.try_into().ok()?,
                 rect,
-                get(&title)
+                title: get(&title)
                     .and_then(|name| name.downcast::<CFString>())
                     .map(|name| name.to_string()),
-            ))
+                // Quartz may omit this key for minimized windows and other Spaces.
+                on_screen: on_screen
+                    || get(&visible)
+                        .and_then(|value| value.downcast::<CFBoolean>())
+                        .is_some_and(bool::from),
+            })
         })
         .collect()
 }
@@ -171,7 +187,7 @@ fn windows(on_screen: bool) -> Vec<(u32, u64, CGRect, Option<String>)> {
 pub fn windowed_programs() -> (HashSet<u32>, HashMap<u32, String>) {
     let mut pids = HashSet::new();
     let mut titles = HashMap::new();
-    for (pid, _, _, title) in windows(false) {
+    for WindowInfo { pid, title, .. } in windows(false) {
         pids.insert(pid);
         // Quartz omits other apps' titles without screen recording access.
         if let Some(title) = title.filter(|title| !title.is_empty()) {
@@ -185,7 +201,8 @@ pub fn foreground_fills_screen() -> bool {
     let Some(pid) = foreground_pid() else {
         return false;
     };
-    let Some((_, _, rect, _)) = windows(true).into_iter().find(|window| window.0 == pid) else {
+    let Some(WindowInfo { rect, .. }) = windows(true).into_iter().find(|window| window.pid == pid)
+    else {
         return false;
     };
     CGDisplay::active_displays().is_ok_and(|displays| {
@@ -200,11 +217,18 @@ pub fn foreground_fills_screen() -> bool {
 }
 
 pub fn main_window(pid: u32) -> Option<u64> {
-    windows(false)
-        .into_iter()
-        .filter(|window| window.0 == pid)
-        .max_by_key(|(_, _, rect, _)| (rect.size.width * rect.size.height) as u64)
-        .map(|(_, id, _, _)| id)
+    capture_window(pid, &windows(false))
+}
+
+fn capture_window(pid: u32, windows: &[WindowInfo]) -> Option<u64> {
+    windows
+        .iter()
+        .filter(|window| window.pid == pid)
+        .max_by_key(|window| {
+            let size = window.rect.size;
+            (window.on_screen, (size.width * size.height) as u64)
+        })
+        .map(|window| window.id)
 }
 
 pub fn window_pid(hwnd: u64) -> Option<u32> {
@@ -252,4 +276,33 @@ pub fn is_current_process_elevated() -> bool {
 /// Steam only reports running App IDs through Windows' registry on this platform, so nothing is found here.
 pub fn steam_running_app_ids() -> Vec<u32> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_graphics::geometry::{CGPoint, CGSize};
+
+    #[test]
+    fn capture_prefers_the_largest_visible_game_window_even_without_titles() {
+        let window = |pid, id, on_screen, width| WindowInfo {
+            pid,
+            id,
+            on_screen,
+            rect: CGRect::new(&CGPoint::new(0., 0.), &CGSize::new(width, 720.)),
+            title: None,
+        };
+        let mut windows = [
+            window(1, 10, false, 1920.),
+            window(1, 11, true, 1280.),
+            window(1, 12, true, 640.),
+            window(2, 20, true, 2560.),
+        ];
+        assert_eq!(capture_window(1, &windows), Some(11));
+        windows[1].on_screen = false;
+        assert_eq!(capture_window(1, &windows), Some(12));
+        windows[2].on_screen = false;
+        assert_eq!(capture_window(1, &windows), Some(10));
+        assert_eq!(capture_window(3, &windows), None);
+    }
 }
