@@ -3894,6 +3894,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "block2 0.6.2",
  "chrono",
  "crc32fast",
  "dc-auth",
@@ -3916,6 +3917,7 @@ dependencies = [
  "dc-voice",
  "dc-webauthn",
  "dc-webhost",
+ "dispatch2",
  "ed25519-dalek",
  "embed-resource",
  "flate2",
@@ -3934,6 +3936,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "openh264",
  "percent-encoding",
  "png 0.18.1",

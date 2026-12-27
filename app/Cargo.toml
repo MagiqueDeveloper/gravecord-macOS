@@ -100,7 +100,10 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Wdk_Sys
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI uses a no-op text system on macOS without this feature.
 gpui_platform = { path = "../vendor/zed/crates/gpui_platform", features = ["font-kit"] }
+block2 = "0.6.2"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6"
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "UNUserNotificationCenter", "block2"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAlert", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSControl", "NSDockTile", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSScreen", "NSSpellChecker", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColorSpace", "CGContext", "CGImage"] }

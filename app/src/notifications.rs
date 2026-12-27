@@ -308,6 +308,10 @@ impl Runtime {
     pub fn badge(&mut self, count: i64) {
         let set = crate::branding::selected();
         if self.badge == Some((count, set)) {
+            #[cfg(target_os = "macos")]
+            if !self.capture {
+                macos::restore_missing_badge(count);
+            }
             return;
         }
         if self.capture {
