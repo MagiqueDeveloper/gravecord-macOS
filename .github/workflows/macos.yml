@@ -30,15 +30,27 @@ jobs:
           git -C vendor/zed checkout --detach FETCH_HEAD
           git -C vendor/zed apply ../../patches/gpui.patch
       - name: Test macOS platform crates
-        run: cargo test --locked -p dc-auth -p dc-detect -p dc-hotkey -p dc-media -p dc-webhost
+        run: cargo test --locked -p dc-auth -p dc-detect -p dc-hotkey -p dc-media -p dc-webhost -p dc-release -p xtask
+      - name: Test macOS updater recovery
+        run: |
+          xcrun swiftc xtask/macos/updater/Update.swift xtask/macos/updater/tests/main.swift -o "$RUNNER_TEMP/gravecord-updater-tests"
+          "$RUNNER_TEMP/gravecord-updater-tests"
       - name: Test macOS app behavior
         run: >-
           cargo test --locked -p gravecord --
           app_bundle_loads_its_own_resources
+          updater:: ui::settings::tester:: ui::update_button:: ui::update_splash::
+          deep_link::tests:: relaunch::tests:: gravecord_memory_refresh_stops_when_page_closes_or_hides
           clips_capture::tests::settings_follow_the_page
           ui::media_image::tests::loaded_reactions_prefetch_custom_and_unicode_emoji
-      - name: Package arm64 app
-        run: cargo xtask package-macos
+      # The macOS packager generates a matching public key in the runner's checkout.
+      # Only these test packages may use a disposable key and a dirty tree.
+      - name: Package arm64 test app with a temporary key
+        env:
+          GRAVECORD_RELEASE_KEYS: ${{ runner.temp }}/gravecord-test-keys
+        run: |
+          trap 'rm -rf "$GRAVECORD_RELEASE_KEYS"' EXIT
+          cargo xtask package-macos --allow-dirty
       - name: Check packaged resources and text rendering
         run: |
           "$GRAVECORD_DIST_DIR/macos/release-aarch64/gravecord.app/Contents/MacOS/gravecord" --check-macos-bundle
