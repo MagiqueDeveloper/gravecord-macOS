@@ -88,7 +88,7 @@ fn pager(id: &'static str, page: usize, pages: usize, cx: &mut Context<Root>) ->
             nav = nav.child(subtle(format!("{} / {pages}", page + 1)).text_size(px(13.)));
         }
         let symbol = if label == "Next" {
-            "chevron_right_20"
+            "plugin_chevron_right"
         } else {
             "chevron_small_left"
         };

@@ -1592,6 +1592,11 @@ pub async fn run(
                 let state = root.read_with(cx, |root, _| root.activity_state_line());
                 let _ = writeln!(output, "activity: {state}");
             }
+            ["activity", "demo", rest @ ..] => {
+                let which = rest.join(" ");
+                let line = root.update(cx, |root, cx| root.script_activity_demo(&which, cx));
+                let _ = writeln!(output, "activity demo: {line}");
+            }
             ["activity", "failed", code @ ..] => {
                 let code = code.first().and_then(|code| code.parse().ok());
                 let line = root.update(cx, |root, cx| {

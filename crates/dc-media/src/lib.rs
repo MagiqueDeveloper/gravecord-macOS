@@ -11,6 +11,7 @@
 // have no caller where those paths are not built.
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+pub mod aac;
 pub mod av1_obu;
 pub mod background;
 pub mod boxes;

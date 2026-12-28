@@ -1243,6 +1243,12 @@ impl Root {
         }
         if effects.scroll_to_present {
             self.list.scroll_to_end();
+            // The message box takes the keys again, unless another field has them.
+            if self.composer_reachable()
+                && !window.focused(cx).is_some_and(|handle| is_field(&handle))
+            {
+                self.focus_composer(window, cx);
+            }
         }
         if effects.close_voice_chat
             && let Some(call) = self.call.as_ref()
@@ -2606,6 +2612,54 @@ mod root_tests {
         assert_eq!(composer_text(&root, cx), "");
     }
 
+    /// Escape in the message box takes the files waiting there away first; with nothing focused it goes back to the
+    /// message box and leaves them.
+    fn escape_clears_the_files_or_returns_to_the_message_box_in(cx: &mut gpui::TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.select(GUILD, Some(CHAT));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        root.update(cx, |root, cx| {
+            root.pending_files = ["a.txt", "b.txt"]
+                .map(|name| crate::ui::uploads::Pending::new(name.into()).unwrap())
+                .into();
+            cx.notify();
+        });
+        focus_window(&root, cx);
+        cx.simulate_keystrokes("escape");
+        assert!(composer_focused(&root, cx), "{}", state(&root, cx));
+        assert_eq!(root.read_with(cx, |root, _| root.pending_files.len()), 2);
+        cx.simulate_keystrokes("escape");
+        assert!(composer_focused(&root, cx), "{}", state(&root, cx));
+        assert!(root.read_with(cx, |root, _| root.pending_files.is_empty()));
+    }
+
+    /// Escape typed in the message box reaches the page: it cancels the reply and keeps the text and the focus.
+    fn escape_in_the_message_box_cancels_the_reply_in(cx: &mut gpui::TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.select(GUILD, Some(CHAT));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        root.update_in(cx, |root, window, cx| {
+            let page = json!([{"id": "900", "channel_id": CHAT.to_string(), "type": 0, "content": "hi",
+                "timestamp": "2026-11-18T01:00:00+00:00", "author": {"id": "5", "username": "ada"}}]);
+            root.stores.load_messages(CHAT, &page);
+            let message = root.stores.messages[&CHAT][0].clone();
+            root.begin_reply_with(message, true, window, cx);
+            root.composer.update(cx, |composer, cx| composer.insert("hey", cx));
+        });
+        cx.run_until_parked();
+        assert!(composer_focused(&root, cx), "{}", state(&root, cx));
+        cx.simulate_keystrokes("escape");
+        assert!(root.read_with(cx, |root, _| root.replying.is_none()));
+        assert!(composer_focused(&root, cx), "{}", state(&root, cx));
+        assert_eq!(root.read_with(cx, |root, cx| root.composer.read(cx).text().to_owned()), "hey");
+    }
+
     /// Ctrl+U underlines the text of a message box; an empty one leaves it to the member list.
     fn formatting_keys_come_before_the_shortcuts_in(cx: &mut gpui::TestAppContext) {
         let (root, _queue, cx) = root(cx);
@@ -3675,6 +3729,16 @@ mod root_tests {
     #[test]
     fn typing_with_nothing_focused_types_in_the_message_box() {
         with_window(typing_with_nothing_focused_types_in_the_message_box_in);
+    }
+
+    #[test]
+    fn escape_clears_the_files_or_returns_to_the_message_box() {
+        with_window(escape_clears_the_files_or_returns_to_the_message_box_in);
+    }
+
+    #[test]
+    fn escape_in_the_message_box_cancels_the_reply() {
+        with_window(escape_in_the_message_box_cancels_the_reply_in);
     }
 
     #[test]

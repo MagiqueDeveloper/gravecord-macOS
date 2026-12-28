@@ -11,7 +11,7 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::hides_on_close;
+pub use linux::{hides_on_close, session_ends};
 
 /// Whether this platform has a tray icon. Without one the window is never hidden to it: closing the main window quits
 /// and `--start-minimized` opens the window as usual. On Linux the icon also needs a tray to show it

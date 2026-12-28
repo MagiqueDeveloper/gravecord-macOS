@@ -80,8 +80,11 @@ const MAX_SKIPPED_IN_A_ROW: u32 = 4;
 /// on). It starts again from the last keyframe before the playhead and hands over nothing on the way: every fifth
 /// frame of the way would play the missed part in fast motion.
 const CATCH_UP_SECS: f64 = 0.5;
-/// How long the last picture stays up for that. A machine too slow to get there sees the way after all.
+/// How long the last picture stays up for that whatever the decoder's speed ([`closes_in`]).
 const CATCH_UP_GIVE_UP: Duration = Duration::from_secs(2);
+/// A decoder on its way that gets on at least this many times as fast as the video plays is let finish: shown, that
+/// way would be fast motion. A slower one hardly gains on the playhead, and its pictures look like the video.
+const CATCH_UP_SPEED: f64 = 2.0;
 /// How often a decoder on its way to the playhead looks for a newer keyframe to go on from.
 const CATCH_UP_JUMP_EVERY: Duration = Duration::from_millis(250);
 
@@ -98,6 +101,21 @@ impl Playhead {
     fn now(&self) -> f64 {
         self.secs + self.at.elapsed().as_secs_f64().min(CATCH_UP_SECS) * self.rate
     }
+}
+
+/// A decoder on its way to the playhead.
+struct CatchUp {
+    since: Instant,
+    /// The time in the video it started from: the last picture before it fell behind, or the keyframe it jumped to.
+    from: f64,
+    /// When it last looked for a keyframe to jump to.
+    checked: Option<Instant>,
+}
+
+/// Whether the last picture stays up while the decoder catches up: it has been at it for `elapsed` and got `gained`
+/// seconds of the video further, which plays at `rate`.
+fn closes_in(elapsed: Duration, gained: f64, rate: f64) -> bool {
+    elapsed < CATCH_UP_GIVE_UP || gained >= elapsed.as_secs_f64() * rate * CATCH_UP_SPEED
 }
 
 /// The clock the picture follows while the sound plays, as a browser's media element follows its audio output: the
@@ -2607,7 +2625,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         extra_data: track.extra_data(),
     };
     let mut colour = dc_media::Colour::default();
-    update_h264_colour(config.codec, &config.extra_data, &mut colour);
+    update_colour(config.codec, &config.extra_data, &mut colour);
     let adapter_luid = sync
         .shared
         .lock()
@@ -2685,9 +2703,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
     // forward past it, within the same keyframe's reach, goes on decoding from here instead of starting over.
     let mut last_out_100ns: Option<i64> = None;
     let mut skipped_in_a_row = 0u32;
-    // Since when the decoder has been on its way to the playhead, and when it last looked for a keyframe to jump to.
-    let mut behind_since: Option<Instant> = None;
-    let mut jump_checked: Option<Instant> = None;
+    let mut catch_up: Option<CatchUp> = None;
 
     loop {
         let (seek_req, seek_gen, ring_len, eof_done, shutdown, playhead) = {
@@ -2732,6 +2748,13 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             return;
         }
         let active_gen = seek_gen;
+        // Where the playhead is, when the decoder was left behind it.
+        let left_behind = playhead
+            .filter(|_| seek_req.is_none() && !eof_done && ring_len < RING_CAPACITY)
+            .map(|playhead| playhead.now())
+            .filter(|now| {
+                last_out_100ns.is_some_and(|last| now - last as f64 / 10_000_000.0 > CATCH_UP_SECS)
+            });
         if let Some(stream) = growing_stream.as_mut() {
             let need_frame = seek_req.is_some() || (!eof_done && ring_len < RING_CAPACITY);
             let scanned = if need_frame {
@@ -2740,8 +2763,15 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     waited.set(true);
                     waiting_cancel(&sync, active_gen)
                 };
-                let scanned =
-                    read_stream(&source, stream, &mut track, decode_idx, seek_req, &cancel);
+                // Left behind, the keyframe before the playhead is wanted: everything that is in is indexed up to
+                // there, without waiting for more.
+                let ahead = left_behind.map(|now| {
+                    read_stream(&source, stream, &mut track, decode_idx, Some(now), &|| true)
+                });
+                let scanned = match ahead {
+                    Some(Ok(done)) => Ok(done),
+                    _ => read_stream(&source, stream, &mut track, decode_idx, seek_req, &cancel),
+                };
                 if waited.get() {
                     done_waiting(&sync);
                 }
@@ -2884,8 +2914,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         let lookup_duration = |pts| timing.frame_duration(pts);
 
         if let Some(target_secs) = seek_req {
-            behind_since = None;
-            jump_checked = None;
+            catch_up = None;
             let target_100ns = (target_secs * 10_000_000.0).round() as i64;
             let key_idx = track.keyframe_before(target_100ns);
             if whole.is_none()
@@ -2932,7 +2961,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     match read_unit(&track, sample.index, active_gen) {
                         Ok(au) => {
                             if sample.is_sync {
-                                update_h264_colour(track.codec(), &au, &mut colour);
+                                update_colour(track.codec(), &au, &mut colour);
                             }
                             decoder.decode(&au, sample.pts_100ns, sample.is_sync)
                         }
@@ -3054,15 +3083,26 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             continue;
         }
 
-        if let Some(now) = playhead.map(|playhead| playhead.now())
+        if let Some(now) = left_behind
             && let Some(last) = last_out_100ns
-            && now - (last as f64) / 10_000_000.0 > CATCH_UP_SECS
         {
-            behind_since.get_or_insert_with(Instant::now);
-            if jump_checked.is_none_or(|at| at.elapsed() >= CATCH_UP_JUMP_EVERY) {
-                jump_checked = Some(Instant::now());
+            let way = catch_up.get_or_insert_with(|| CatchUp {
+                since: Instant::now(),
+                from: last as f64 / 10_000_000.0,
+                checked: None,
+            });
+            if way.checked.is_none_or(|at| at.elapsed() >= CATCH_UP_JUMP_EVERY) {
+                way.checked = Some(Instant::now());
                 let key_idx = track.keyframe_before((now * 10_000_000.0) as i64);
                 if key_idx > decode_idx {
+                    if whole.is_none()
+                        && growing_stream.is_none()
+                        && let Some((offset, _)) = track.sample_location(key_idx)
+                    {
+                        source.prioritize(offset);
+                    }
+                    way.since = Instant::now();
+                    way.from = samples[key_idx].pts_100ns as f64 / 10_000_000.0;
                     if let Err(error) = decoder.flush() {
                         warn!("VOD flush failed on {key}: {error}");
                     }
@@ -3078,7 +3118,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             match read_unit(&track, sample.index, active_gen) {
                 Ok(au) => {
                     if sample.is_sync {
-                        update_h264_colour(track.codec(), &au, &mut colour);
+                        update_colour(track.codec(), &au, &mut colour);
                     }
                     decoder.decode(&au, sample.pts_100ns, sample.is_sync)
                 }
@@ -3127,7 +3167,11 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             .and_then(|shared| shared.late_before);
         let mut converted = Vec::with_capacity(frames.len());
         let mut late = 0u64;
-        let catching_up = behind_since.is_some_and(|since| since.elapsed() < CATCH_UP_GIVE_UP);
+        let catching_up = catch_up.as_ref().is_some_and(|way| {
+            let at = last_out_100ns.map_or(way.from, |last| last as f64 / 10_000_000.0);
+            let rate = late_before.map_or(1.0, |playhead| playhead.rate);
+            closes_in(way.since.elapsed(), at - way.from, rate)
+        });
         let late_before = late_before.map(|playhead| {
             if catching_up {
                 playhead.now()
@@ -3154,8 +3198,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                 continue;
             }
             if !is_late {
-                behind_since = None;
-                jump_checked = None;
+                catch_up = None;
             }
             skipped_in_a_row = 0;
             if let Some(frame_visual) = picture_to_vod_frame(picture, transform, &sync, colour) {
@@ -3213,14 +3256,24 @@ fn resumes_toward(
         && last_out_100ns.is_some_and(|last| last < target_100ns)
 }
 
-fn update_h264_colour(codec: VideoCodec, data: &[u8], colour: &mut dc_media::Colour) {
-    if codec != VideoCodec::H264 || data.is_empty() {
-        return;
-    }
-    if let Some(sps) =
-        dc_media::h264::nals(data).find(|nal| nal[0] & 31 == dc_media::h264::NAL_SPS)
-    {
-        *colour = dc_media::Colour::from_signal(dc_media::h264::video_signal(sps));
+fn update_colour(codec: VideoCodec, data: &[u8], colour: &mut dc_media::Colour) {
+    use dc_media::{h264, hevc};
+    let mut nals = h264::nals(data);
+    match codec {
+        VideoCodec::H264 => {
+            if let Some(sps) = nals.find(|nal| nal[0] & 31 == h264::NAL_SPS) {
+                *colour = dc_media::Colour::from_signal(h264::video_signal(sps));
+            }
+        }
+        VideoCodec::Hevc if cfg!(windows) => {
+            if let Some(sps) = nals.find(|nal| hevc::nal_type(nal) == Some(hevc::NAL_SPS)) {
+                // PQ (16) and HLG (18) pictures arrive tone-mapped, in the default colour.
+                let signal =
+                    hevc::video_signal(sps).filter(|s| !matches!(s.transfer, Some(16 | 18)));
+                *colour = dc_media::Colour::from_signal(signal);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3409,6 +3462,33 @@ pub(crate) fn synthetic_mp4(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn hevc_pictures_are_drawn_in_the_colour_of_their_stream() {
+        // 1280x720 sequences, each behind a start code: Main with BT.709, and Main 10 with BT.2020 and PQ.
+        let bt709 = [
+            0x00, 0x00, 0x01, //
+            0x42, 0x01, 0x01, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x5d, 0xa0, 0x02, 0x80, 0x80, 0x2d, 0x16, 0x51, 0x5e, 0xa4, 0x49,
+            0xae, 0x6a, 0x02, 0x02, 0x02, 0x00, 0x40,
+        ];
+        let pq = [
+            0x00, 0x00, 0x01, //
+            0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x5d, 0xa0, 0x02, 0x80, 0x80, 0x2d, 0x13, 0x65, 0x15, 0xea, 0x44,
+            0x9a, 0xe6, 0xa1, 0x22, 0x01, 0x20, 0x04,
+        ];
+        let mut colour = dc_media::Colour::default();
+        update_colour(VideoCodec::Hevc, &bt709, &mut colour);
+        assert!(colour.bt709 && !colour.full_range);
+        // An access unit without a sequence changes nothing.
+        update_colour(VideoCodec::Hevc, &[0, 0, 1, 0x26, 1, 0x80], &mut colour);
+        assert!(colour.bt709);
+        // Tone-mapped pictures come in the default colour.
+        update_colour(VideoCodec::Hevc, &pq, &mut colour);
+        assert_eq!(colour, dc_media::Colour::default());
+    }
 
     /// The sound engine's playhead as the player reads it: the speaker callback takes 10 ms blocks, the engine's loop
     /// publishes every 5 ms, and the sound card's crystal runs `skew` fast against the wall clock.
@@ -3878,6 +3958,89 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(new_pictures >= 8, "plays on: {new_pictures}");
+    }
+
+    #[test]
+    fn a_decoder_faster_than_the_video_finishes_its_way_unseen_however_long_it_takes() {
+        let secs = Duration::from_secs;
+        assert!(closes_in(secs(1), 0.0, 1.0), "the first moments");
+        assert!(closes_in(secs(4), 20.0, 1.0), "five times as fast");
+        assert!(!closes_in(secs(4), 5.0, 1.0), "hardly faster than the video");
+        assert!(!closes_in(secs(4), 12.0, 2.0), "the video plays at twice the speed");
+    }
+
+    /// The pictures shown after `away` without a tick, each as seconds behind the playhead, and how long the first
+    /// one took.
+    fn pictures_after(player: &mut VodPlayer, away: Duration, watch: Duration) -> (Vec<f64>, f64) {
+        std::thread::sleep(away);
+        // What was in the ring already is shown by the first tick.
+        player.tick();
+        let back = Instant::now();
+        let mut shown = player.current_frame.as_ref().map(|frame| frame.pts_secs);
+        let (mut behind, mut first) = (Vec::new(), f64::NAN);
+        while back.elapsed() < watch {
+            let tick = player.tick();
+            let pts = player.current_frame.as_ref().map(|frame| frame.pts_secs);
+            if pts != shown {
+                shown = pts;
+                if behind.is_empty() {
+                    first = back.elapsed().as_secs_f64();
+                }
+                behind.push(tick.position - pts.unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (behind, first)
+    }
+
+    /// A video indexed as it plays has no keyframe known near the playhead when the window comes back: nothing looked
+    /// at the file while it was covered.
+    #[test]
+    fn a_video_indexed_as_it_plays_goes_on_at_the_playhead_too() {
+        voice_player::set_silent(true);
+        let file = include_bytes!("../../tests/fixtures/long_sound_fragmented.mp4").to_vec();
+        let (url, _) = crate::video_source::tests::serve(file, |_, _| (206, "a", usize::MAX));
+        let mut player = VodPlayer::new("video:test-left-behind-fragments", url, None);
+        player.test_engine = Some(Arc::new(voice_player::Engine::start(true)));
+        player.start_load();
+        wait_ready(&mut player);
+        player.play(1.0, false);
+        crate::sound_file::tests::until("playback", || player.tick().position > 0.3);
+        let (behind, _) = pictures_after(&mut player, Duration::from_secs(5), Duration::from_secs(1));
+        assert!(!behind.is_empty(), "plays on");
+        let frame = player.current_frame.as_ref().unwrap().duration_secs;
+        assert!(behind.iter().all(|late| *late < frame + 0.3), "{behind:?}");
+        let _ = player.take_all_images();
+    }
+
+    /// Prints how long the last picture stays up after a video with sound was left for a while, and how far behind the
+    /// playhead the pictures after it are. `GRAVECORD_CATCH_UP` names the files (`;` between them), of 45 s or more.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_video_that_was_left_takes_to_catch_up() {
+        voice_player::set_silent(true);
+        for file in std::env::var("GRAVECORD_CATCH_UP").expect("the files").split(';') {
+            let bytes = std::fs::read(file).unwrap();
+            let mut player =
+                VodPlayer::new(format!("video:test-{file}"), "https://example.invalid/v.mp4", Some(Arc::new(bytes)));
+            player.test_engine = Some(Arc::new(voice_player::Engine::start(true)));
+            player.start_load();
+            wait_ready(&mut player);
+            player.play(1.0, false);
+            crate::sound_file::tests::until("playback", || player.tick().position > 0.3);
+            let left = player.tick().position;
+            let (behind, first) =
+                pictures_after(&mut player, Duration::from_secs(20), Duration::from_secs(15));
+            let late = behind.iter().filter(|late| **late > 0.5).count();
+            let worst = behind.iter().copied().fold(0., f64::max);
+            println!(
+                "{file}: left at {left:.1} s, now at {:.1} s; first picture after {first:.2} s, {} pictures, \
+                 {late} of them more than half a second behind, worst {worst:.2} s",
+                player.tick().position,
+                behind.len()
+            );
+            let _ = player.take_all_images();
+        }
     }
 
     #[test]

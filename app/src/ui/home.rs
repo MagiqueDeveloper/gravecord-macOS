@@ -378,7 +378,7 @@ impl Root {
             Some(picture) => {
                 let source = RailIconSource(picture);
                 img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                    window.use_asset::<RailIcon>(&source, cx).flatten().map(Ok)
+                    super::asset_pictures::asset_picture::<RailIcon>(&source, window, cx)
                 })
                 .size(px(40.))
                 .rounded(px(rail_icon_radius))

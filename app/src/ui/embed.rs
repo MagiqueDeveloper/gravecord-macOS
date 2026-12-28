@@ -4,7 +4,6 @@
 //! `design/dom/channel/text-darker-cozy.json` (a GitHub article embed).
 
 use super::embed_layout::{self, Media};
-use super::media_image::opaque_spoiler_background;
 use super::tooltip::{Side, Tip};
 use super::{Root, color, hsla, icon, rgba};
 use crate::parity::Parity;
@@ -1195,10 +1194,8 @@ impl Root {
             .absolute()
             .inset_0()
             .rounded(px(radius))
-            .when(cfg!(target_os = "macos"), |this| {
-                this.bg(opaque_spoiler_background())
-            })
-            .when(!cfg!(target_os = "macos"), |this| this.backdrop_blur(px(44.)))
+            .backdrop_blur(px(44.))
+            .bg(super::media_image::cover_color(rgba(0), super::media_image::BLURS))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -1239,10 +1236,11 @@ impl Root {
             .absolute()
             .inset_0()
             .rounded(px(radius))
-            .when(cfg!(target_os = "macos"), |this| this.bg(rgba(0x000000ff)))
-            .when(!cfg!(target_os = "macos"), |this| {
-                this.backdrop_blur(px(44.)).bg(rgba(0x000000eb))
-            })
+            .backdrop_blur(px(44.))
+            .bg(super::media_image::cover_color(
+                rgba(0x000000eb),
+                super::media_image::BLURS,
+            ))
             .flex()
             .flex_col()
             .items_center()

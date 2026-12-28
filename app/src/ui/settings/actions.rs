@@ -146,6 +146,8 @@ pub(in crate::ui) struct State {
     pub boost_faq: Option<usize>,
     /// Where the Account page was scrolled when a nested panel opened, so Back returns there.
     pub nested_return: Option<gpui::Point<gpui::Pixels>>,
+    /// The violations under Account Standing (`violations.rs`).
+    pub violations: super::violations::State,
     pub notif: super::notifications_page::State,
     /// The System page's keybinds (`keybinds.rs`).
     pub kb: super::keybinds::State,

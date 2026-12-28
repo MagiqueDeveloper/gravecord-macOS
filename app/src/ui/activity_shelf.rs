@@ -318,15 +318,26 @@ pub(crate) fn remember_activity(app_id: &str) {
 }
 
 impl Root {
+    /// The server whose shelf a call offers: its own, none for a direct or group call. Without a call, the open one.
+    fn call_shelf_guild(&self) -> Option<u64> {
+        match &self.call {
+            Some(call) => Some(call.guild).filter(|guild| *guild != 0),
+            None => self.guild,
+        }
+    }
+
+    /// A card of the call bar's own shelf: the activity goes to the call, whatever channel is open.
+    fn launch_activity_from_call(&mut self, app: &str, cx: &mut Context<Self>) {
+        match self.call.as_ref().map(|call| (call.guild, call.channel)) {
+            Some((guild, channel)) => self.launch_activity_at(guild, channel, app, cx),
+            None => self.launch_activity(app, cx),
+        }
+    }
+
     /// Opens the shelf for the call's guild (the Start An Activity button, the Apps tile, Choose Activity).
     pub(super) fn open_activity_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!("activity shelf opened");
-        let guild = self
-            .call
-            .as_ref()
-            .map(|call| call.guild)
-            .filter(|guild| *guild != 0)
-            .or(self.guild);
+        let guild = self.call_shelf_guild();
         let key = shelf_key(guild);
         // The launcher asks again on every open.
         self.fetched.remove(&key);
@@ -818,12 +829,7 @@ impl Root {
         })
         .detach();
         if inside && !self.vv.activity_mini {
-            let guild = self
-                .call
-                .as_ref()
-                .map(|call| call.guild)
-                .filter(|guild| *guild != 0)
-                .or(self.guild);
+            let guild = self.call_shelf_guild();
             let key = shelf_key(guild);
             if !self.fetched.contains_key(&key) && self.requested.insert(key.clone()) {
                 let route = match guild {
@@ -864,12 +870,7 @@ impl Root {
         if !self.vv.activity_mini || self.activity_shelf.is_some() {
             return None;
         }
-        let guild = self
-            .call
-            .as_ref()
-            .map(|call| call.guild)
-            .filter(|guild| *guild != 0)
-            .or(self.guild);
+        let guild = self.call_shelf_guild();
         let key = shelf_key(guild);
         let cards: Vec<ShelfCard> = match self.fetched.get(&key).map(Shelf::from_body) {
             Some(Shelf::Cards(list)) => list.iter().take(MINI_SHELF_MAX_CARDS).cloned().collect(),
@@ -986,7 +987,7 @@ impl Root {
                             if is_running {
                                 this.leave_activity_by_hand(cx);
                             } else {
-                                this.launch_activity(&app_id, cx);
+                                this.launch_activity_from_call(&app_id, cx);
                             }
                         }))
                 }))
@@ -1033,7 +1034,7 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.vv.activity_mini = false;
-                        this.launch_activity(&app_id, cx);
+                        this.launch_activity_from_call(&app_id, cx);
                     }))
                     .into_any_element()
             });

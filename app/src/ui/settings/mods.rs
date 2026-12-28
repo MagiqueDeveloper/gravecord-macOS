@@ -1289,12 +1289,7 @@ impl Root {
         let toggle = render::plugin_switch(
             SharedString::from(format!("plugin-switch-{id}")),
             enabled,
-            move |this, on| {
-                plugins::update(|state| state.set_enabled(id, on));
-                if matches!(id, "NoPendingCount" | "NoSystemBadge") {
-                    this.refresh_notification_badge();
-                }
-            },
+            move |this, on| this.switch_plugin(id, on),
             cx,
         )
         // Its own switch does nothing while the one over all plugins is off.
@@ -1692,7 +1687,11 @@ impl Root {
         for (row_index, entry) in rows.iter().enumerate() {
             let is_trailing_empty =
                 trailing_empty && row_index >= stored_len && list_row_empty(fields, entry);
-            let row_title = list_row_title(fields, object_key, entry, row_index, is_trailing_empty);
+            let row_title = self
+                .plugin_list_row_title(id, key, entry, is_trailing_empty)
+                .unwrap_or_else(|| {
+                    list_row_title(fields, object_key, entry, row_index, is_trailing_empty)
+                });
             let mut card = div()
                 .p(px(12.))
                 .rounded(px(8.))
@@ -2148,6 +2147,17 @@ impl Root {
         self.plugins_remeasure_card(def.id);
     }
 
+    /// Turns one plugin on or off, with what has to follow at once.
+    pub(in crate::ui) fn switch_plugin(&mut self, id: &str, on: bool) {
+        plugins::update(|state| state.set_enabled(id, on));
+        match id {
+            "NoPendingCount" | "NoSystemBadge" => self.refresh_notification_badge(),
+            // Its bar stands in the place of the app's own tabs and hides with them.
+            "ChannelTabs" if on => self.show_tabs_for_plugin(),
+            _ => {}
+        }
+    }
+
     /// The harness's `plugin` step: `state`, `master on|off`, `on <id>`, `off <id>`, `set <id> <key> <json>`,
     /// `import <path>`, `fold <id>`.
     #[cfg(feature = "capture")]
@@ -2160,7 +2170,7 @@ impl Root {
             }
             [switch @ ("on" | "off"), id] => match plugins::def(id) {
                 Some(def) => {
-                    plugins::update(|state| state.set_enabled(def.id, *switch == "on"));
+                    self.switch_plugin(def.id, *switch == "on");
                     format!("{} {switch}", def.id)
                 }
                 None => format!("no plugin {id}"),
@@ -2464,6 +2474,10 @@ mod tests {
 
     #[test]
     fn the_search_reads_names_descriptions_authors_tags_and_settings() {
+        let local = plugins::def("HideUserPresence").unwrap();
+        assert!(matches(local, "hide user presence"));
+        assert!(matches(local, "HideUserPresence"));
+        assert!(matches(local, "hidden users"));
         let def = plugins::def("MessageClickActions").unwrap();
         assert!(matches(def, ""));
         assert!(matches(def, "messageclick"));

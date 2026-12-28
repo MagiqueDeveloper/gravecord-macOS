@@ -15,6 +15,7 @@ use gpui::{
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the colour being picked is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,10 +374,28 @@ impl Root {
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(hex))
                         .when(!role, |this| {
                             this.child(
-                                svg()
-                                    .path("icons/profile_editor_eyedropper.svg")
-                                    .size(px(16.))
-                                    .text_color(color("--icon-default")),
+                                div()
+                                    .id("profile-editor-colour-eyedropper")
+                                    .size(px(24.))
+                                    .mr(px(-4.))
+                                    .rounded(px(crate::ui::theme_radius(4.)))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color("--interactive-background-hover")))
+                                    .child(
+                                        svg()
+                                            .path("icons/profile_editor_eyedropper.svg")
+                                            .size(px(16.))
+                                            .text_color(color("--icon-default")),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_screen_colour(cx, |this, rgb, cx| {
+                                            this.profile_editor_set_colour(rgb, true, cx);
+                                        });
+                                    })),
                             )
                         }),
                 )
@@ -422,6 +441,41 @@ impl Root {
         state.value = v;
         let rgb = state.rgb();
         self.profile_editor_colour_applied(rgb, commit, cx);
+    }
+
+    /// The eyedropper (the browser's `EyeDropper` in the official client): a colour from anywhere on the screen.
+    pub(in crate::ui) fn pick_screen_colour(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: fn(&mut Self, u32, &mut Context<Self>),
+    ) {
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        if OPEN.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let picked = cx.background_executor().spawn(async move {
+            let picked = dc_media::screen::pick_colour();
+            OPEN.store(false, Ordering::Release);
+            picked
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |this, cx| match picked {
+                Ok(Some([red, green, blue])) => {
+                    then(this, u32::from_be_bytes([0, red, green, blue]), cx);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!("eyedropper: {error}");
+                    this.upload_error = Some(crate::ui::upload_error::UploadError::Plain {
+                        title: dc_intl::t("0egKg3"),
+                        help: "This screen's colors can't be read here.".to_owned(),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// A colour chosen by hex or a swatch. `sync` writes it back into the hex field (a typed value is already

@@ -263,6 +263,17 @@ impl Stops {
             .id
     }
 
+    /// How many stops the group `name` holds.
+    #[cfg(all(test, feature = "capture"))]
+    pub(in crate::ui) fn count(&self, name: &str) -> usize {
+        self.groups
+            .borrow()
+            .iter()
+            .filter(|group| group.name == name)
+            .map(|group| group.items.len())
+            .sum()
+    }
+
     /// The group name and key of the focused stop, for the harness.
     #[cfg(feature = "capture")]
     pub(super) fn describe(&self, focused: &FocusHandle) -> Option<String> {

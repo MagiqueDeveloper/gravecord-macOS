@@ -265,6 +265,86 @@ impl Root {
         has_rows && self.tip_anchors.borrow().contains_key(menu.anchor)
     }
 
+    /// The server whose profile of `user` the open full profile can be switched to or from (957383 `na`): the profile
+    /// was opened there and `user` has a profile of their own in it.
+    fn switchable_profile_guild(&self, user: Id) -> Option<Id> {
+        let guild = self
+            .full_profile
+            .as_ref()
+            .filter(|open| open.user == user)?
+            .origin_guild?;
+        (!self.own_profile_edits_in_place(user) && self.user_has_guild_profile(user, guild))
+            .then_some(guild)
+    }
+
+    pub(super) fn view_profile_offered(&self, user: Id) -> bool {
+        self.switchable_profile_guild(user).is_some()
+    }
+
+    /// View Main Profile (`GISTta`) while the server's profile is shown, else View Per-server Profile (`DisZzB`), over
+    /// "AKA {displayName}" (`mn/nW2`). The first row of a person's and of a bot's full profile menu.
+    pub(super) fn view_profile_item(&self, user: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let origin = self.switchable_profile_guild(user)?;
+        let global = self
+            .stores
+            .users
+            .get(&user)
+            .map(|known| known.display_name().to_owned())
+            .unwrap_or_default();
+        let viewing_server = self
+            .full_profile
+            .as_ref()
+            .is_some_and(|open| open.guild.is_some());
+        let (row_id, title, name, next_guild) = if viewing_server {
+            ("view-main-profile", dc_intl::t("GISTta"), global, None)
+        } else {
+            let nick = self
+                .stores
+                .members
+                .get(origin, user)
+                .and_then(|member| member.nick.clone());
+            (
+                "view-server-profile",
+                dc_intl::t("DisZzB"),
+                nick.unwrap_or(global),
+                Some(origin),
+            )
+        };
+        let subtext = dc_intl::format("mn/nW2", &[("displayName", name.into())]);
+        Some(
+            div()
+                .id(row_id)
+                .min_h(px(34.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(crate::ui::theme_radius(4.)))
+                .cursor_pointer()
+                .hover(|style| style.bg(color("--interactive-background-hover")))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-strong"))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(color("--text-muted"))
+                        .child(subtext),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.profile_menu = None;
+                    this.switch_full_profile_guild(next_guild, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The overflow menu, or the friend button's menu, beside the button that opened it.
     pub(super) fn profile_menu_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.profile_menu.as_ref()?;
@@ -336,8 +416,8 @@ impl Root {
                 };
                 (menu.anchor, row.into_iter().collect())
             }
-            // Module 35241 (`non-user-bot-profile-overflow-menu`): a non-user bot's "..." holds only Copy User ID
-            // (`/AXYnE`, module 50268), which the button is not drawn without.
+            // Module 603131 (`non-user-bot-profile-overflow-menu`): a non-user bot's "..." holds the profile switch and
+            // Copy User ID (`/AXYnE`, module 50268); the button is not drawn without one of them.
             Which::Overflow
                 if self
                     .stores
@@ -359,92 +439,17 @@ impl Root {
                         cx.notify();
                     }))
                     .into_any_element();
-                (menu.anchor, vec![row])
+                (
+                    menu.anchor,
+                    self.view_profile_item(user, cx)
+                        .into_iter()
+                        .chain(self.developer_mode().then_some(row))
+                        .collect(),
+                )
             }
             Which::Overflow => {
                 let mut first: Vec<AnyElement> = Vec::new();
-                // Module 722868 (`useViewUserProfileModalItem`): when full profile is open from a server and the user
-                // has a guild profile (and isn't own WYSIWYG editing), offer View Main Profile / View Per-server Profile
-                // with `mn/nW2` ("AKA {displayName}") subtext.
-                if let Some(open) = self.full_profile.as_ref().filter(|fp| fp.user == user)
-                    && let Some(origin_guild) = open.origin_guild
-                    && !self.own_profile_edits_in_place(user)
-                    && self.user_has_guild_profile(user, origin_guild)
-                {
-                    let viewing_server = open.guild.is_some();
-                    let (row_id, title, aka_name, next_guild) = if viewing_server {
-                        let global = self
-                            .stores
-                            .users
-                            .get(&user)
-                            .map(|u| u.display_name().to_owned())
-                            .unwrap_or_default();
-                        (
-                            "view-main-profile",
-                            dc_intl::t("GISTta").to_owned(),
-                            global,
-                            None,
-                        )
-                    } else {
-                        let server_name = self
-                            .stores
-                            .members
-                            .get(origin_guild, user)
-                            .and_then(|m| m.nick.clone())
-                            .or_else(|| {
-                                self.stores
-                                    .users
-                                    .get(&user)
-                                    .map(|u| u.display_name().to_owned())
-                            })
-                            .unwrap_or_default();
-                        (
-                            "view-server-profile",
-                            dc_intl::t("DisZzB").to_owned(),
-                            server_name,
-                            Some(origin_guild),
-                        )
-                    };
-                    let subtext = dc_intl::format(
-                        "mn/nW2",
-                        &[(
-                            "displayName",
-                            dc_intl::Arg::Str(std::borrow::Cow::Owned(aka_name)),
-                        )],
-                    );
-                    first.push(
-                        div()
-                            .id(row_id)
-                            .min_h(px(34.))
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(crate::ui::theme_radius(4.)))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color("--interactive-background-hover")))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .text_color(color("--text-muted"))
-                                    .child(subtext),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.profile_menu = None;
-                                this.switch_full_profile_guild(next_guild, cx);
-                            }))
-                            .into_any_element(),
-                    );
-                }
+                first.extend(self.view_profile_item(user, cx));
                 first.push(
                     self.profile_row(
                         "share-profile",

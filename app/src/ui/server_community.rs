@@ -850,18 +850,23 @@ impl Root {
                 _ => {
                     let text = "By setting your server as a Community Server, you agree that your server complies with our Community Server Guidelines. Learn more about Community Servers.";
                     let accepted = wizard.accepted;
+                    let [guidelines, servers] = ["Community Server Guidelines", "Community Servers"]
+                        .map(|link| {
+                            let at = text.rfind(link).unwrap_or_default();
+                            at..at + link.len()
+                        });
                     let links = gpui::InteractiveText::new(
                         "community-guidelines",
                         gpui::StyledText::new(text).with_highlights([
                             (
-                                92..119,
+                                guidelines.clone(),
                                 gpui::HighlightStyle {
                                     color: Some(color("--text-link").into()),
                                     ..Default::default()
                                 },
                             ),
                             (
-                                136..153,
+                                servers.clone(),
                                 gpui::HighlightStyle {
                                     color: Some(color("--text-link").into()),
                                     ..Default::default()
@@ -869,7 +874,7 @@ impl Root {
                             ),
                         ]),
                     )
-                    .on_click(vec![92..119, 136..153], |at, _, cx| {
+                    .on_click(vec![guidelines, servers], |at, _, cx| {
                         cx.open_url(if at == 0 {
                             GUIDELINES_ARTICLE
                         } else {

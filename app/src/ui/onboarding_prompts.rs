@@ -986,6 +986,7 @@ impl Root {
                 div()
                     .flex()
                     .flex_grow(1.)
+                    .min_w(px(0.))
                     .items_center()
                     .px(px(16.))
                     .py(px(12.))
@@ -998,6 +999,8 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .gap(px(4.))

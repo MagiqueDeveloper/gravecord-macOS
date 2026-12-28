@@ -1,5 +1,5 @@
 //! Ghosted (`src/equicordplugins/ghosted/index.tsx`, GPL-3.0-or-later):
-//! DM ghost detection rules (channels where your last message went unanswered past filters/timeouts).
+//! DM ghost detection rules (channels whose last message is one you have not answered, past the filters).
 
 use std::collections::HashSet;
 
@@ -8,7 +8,6 @@ pub(crate) struct DmCandidate {
     pub channel_id: u64,
     pub is_group: bool,
     pub recipient_is_bot: bool,
-    pub last_message_from_me: bool,
     pub last_message_from_other: bool,
     pub has_last_message: bool,
     pub last_message_at_ms: i64,
@@ -51,7 +50,8 @@ pub(crate) fn is_dm_ghosted(dm: &DmCandidate, rules: &Rules<'_>) -> bool {
     if dm.recipient_is_bot && rules.ignore_bots {
         return false;
     }
-    if !dm.has_last_message || !dm.last_message_from_me || dm.last_message_from_other {
+    // The ghost stands for a message you have not answered, not for one of yours.
+    if !dm.has_last_message || !dm.last_message_from_other {
         return false;
     }
     if rules.max_inactive_ms > 0
@@ -77,8 +77,7 @@ mod tests {
             channel_id: 1,
             is_group: false,
             recipient_is_bot: false,
-            last_message_from_me: true,
-            last_message_from_other: false,
+            last_message_from_other: true,
             has_last_message: true,
             last_message_at_ms: 10_000,
         };
@@ -122,7 +121,7 @@ mod tests {
         ));
         assert!(!is_dm_ghosted(
             &DmCandidate {
-                last_message_from_me: false,
+                last_message_from_other: false,
                 ..base.clone()
             },
             &rules

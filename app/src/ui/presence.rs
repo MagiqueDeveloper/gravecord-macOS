@@ -81,6 +81,15 @@ pub(super) fn truncated(text: impl IntoElement) -> gpui::Div {
     div().min_w(px(0.)).truncate().child(text)
 }
 
+/// `text` as `white-space: nowrap` shows it: a line break is a space. gpui breaks the line there even in a nowrap text.
+fn one_line(text: &str) -> String {
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `subText_J1Adu_` (module 56606) under a list row's name: `margin-top: -2px; overflow: hidden; text-overflow:
 /// ellipsis; white-space: nowrap`, cut at the width of the name column (the member list and DM rows).
 pub(super) fn sub_text() -> gpui::Div {
@@ -168,6 +177,19 @@ impl Root {
         }
     }
 
+    /// Re-evaluate after a plugin import, a master switch change or a replaced store.
+    pub(super) fn sync_presence_plugin(&mut self) {
+        let hidden = super::plugin_hooks::hide_user_presence::selection();
+        if self.stores.presence.set_hidden_users(hidden) {
+            self.member_window.seen = None;
+            self.member_window.due = None;
+        }
+    }
+
+    pub(super) fn shows_presence(&self, user: Id) -> bool {
+        self.stores.presence.shows(user)
+    }
+
     pub(super) fn presence_line(
         &self,
         user: &User,
@@ -186,7 +208,10 @@ impl Root {
     /// Whether `presence_line` has a line for this person, without building it (the member list needs the row's
     /// height, which depends on it). The conditions are those `presence_line_with` returns `None` on.
     pub(super) fn has_presence_line(&self, user: &User, guild: Option<Id>) -> bool {
-        if self.is_blocked(user.id) || self.stores.is_ignored(user.id) {
+        if !self.shows_presence(user.id)
+            || self.is_blocked(user.id)
+            || self.stores.is_ignored(user.id)
+        {
             return false;
         }
         let voice = self.voice_activity(user.id, guild);
@@ -219,6 +244,9 @@ impl Root {
     /// - in a guild (`Some(guild)`): "In voice" (`msxteM`) or "In a stage" (`QygGCN`);
     /// - outside a guild (`None`, DM list and Friends list): "In a call" (`9FaEzi`) when in an active DM/group call.
     pub(super) fn voice_activity(&self, user: Id, guild: Option<Id>) -> Option<VoiceStatus> {
+        if !self.shows_presence(user) {
+            return None;
+        }
         let Some(guild) = guild else {
             let state = self
                 .stores
@@ -318,7 +346,10 @@ impl Root {
         voice_override: Option<VoiceStatus>,
         sharing_override: bool,
     ) -> Option<AnyElement> {
-        if self.is_blocked(user.id) || self.stores.is_ignored(user.id) {
+        if !self.shows_presence(user.id)
+            || self.is_blocked(user.id)
+            || self.stores.is_ignored(user.id)
+        {
             return None;
         }
         let presence = self
@@ -395,7 +426,7 @@ impl Root {
                     super::plugin_hooks::show_song_name::override_activity_text(activity)
                         .or_else(|| activity_text(activity))
             {
-                row = row.child(truncated(text));
+                row = row.child(truncated(one_line(&text)));
                 has_content = true;
             }
         }
@@ -451,7 +482,7 @@ impl Root {
                 has_content = true;
             }
             if let Some(text) = custom_text {
-                row = row.child(truncated(text.to_owned()));
+                row = row.child(truncated(one_line(text)));
                 has_content = true;
             }
         }
@@ -557,6 +588,12 @@ mod tests {
             missing.is_empty(),
             "text_ellipsis without whitespace_nowrap, truncate or line_clamp: {missing:?}"
         );
+    }
+
+    #[test]
+    fn a_status_of_several_lines_reads_as_one() {
+        assert_eq!(super::one_line("one line"), "one line");
+        assert_eq!(super::one_line("first\nsecond \r\n\n third\n"), "first second third");
     }
 
     #[test]

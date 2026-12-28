@@ -9,6 +9,7 @@ use super::tooltip::{Body, Side, Tip};
 use super::{Root, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
+use dc_state::Id;
 use dc_webhost::sdk::{self, Action, Ask, Bridge};
 use dc_webhost::{Area, HostEvent, Placement, WebHost};
 use gpui::{AnyElement, Context, FontWeight, Task, Window, deferred, div, img, prelude::*, px};
@@ -233,6 +234,63 @@ pub(super) fn elapsed_text(seconds: u64) -> String {
     dc_intl::format("M9Fexd", &[("duration", duration.into())])
 }
 
+/// The applications whose page fills the stage instead of a 16:9 box (`xW` of module 487887, read by module 216418).
+const LEGACY_RESPONSIVE: [&str; 11] = [
+    "1037680572660727838",
+    "235088799074484224",
+    "1007373802981822582",
+    "1067803140071620628",
+    "1194351737264406548",
+    "1245041113882955918",
+    "1245040907732910201",
+    "1245040436427489471",
+    "1208090049871351890",
+    "1235205910863806484",
+    "1227719606223765687",
+];
+
+/// Where the focused activity is in a call area, and where the Hide Members pill under it starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct StageBox {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub toggle_top: Option<f32>,
+}
+
+/// Module 699707 for an `ACTIVITY` participant: without the member strip the stage keeps 120px clear above and under
+/// it (72 + 48), 80px in an area of at most 384px (which has neither strip nor pill). With the strip it keeps 140px
+/// (72 + 68) and sits 60px up, 8px over the strip. It is 16:9, or (`fills`) as wide as the area. The pill starts 8px
+/// under it, 16px with the strip.
+pub(super) fn activity_stage_box(width: f32, height: f32, strip: bool, fills: bool) -> StageBox {
+    let tall = height > 384.;
+    let (top, bottom) = if strip {
+        (80., height - 200.)
+    } else if tall {
+        (120., height - 120.)
+    } else {
+        (80., height - 80.)
+    };
+    let room = (bottom - top).max(1.);
+    let wide = room * 16. / 9.;
+    let (stage_width, stage_height) = if fills {
+        (width, room)
+    } else if wide <= width {
+        (wide, room.floor())
+    } else {
+        (width, (width * 9. / 16.).floor().max(1.))
+    };
+    let stage_top = top + ((room - stage_height) / 2.).max(0.);
+    StageBox {
+        left: ((width - stage_width) / 2.).max(0.),
+        top: stage_top,
+        width: stage_width,
+        height: stage_height,
+        toggle_top: tall.then_some(stage_top + stage_height + if strip { 16. } else { 8. }),
+    }
+}
+
 impl Root {
     fn activity_stage_slot(&self) -> AnyElement {
         div()
@@ -242,6 +300,74 @@ impl Root {
             // Where the page's view sits, tested for layers drawn over it (`web_frames.rs`).
             .child(self.web_frames.probe_stage(STAGE_ANCHOR.to_owned()))
             .into_any_element()
+    }
+
+    /// The name of the activity this session has open.
+    pub(super) fn running_activity_name(&self) -> Option<String> {
+        let running = self.activities.running.as_ref()?;
+        Some(if running.name.is_empty() {
+            self.activities
+                .names
+                .get(&running.application_id)
+                .cloned()
+                .unwrap_or_else(|| dc_intl::tr("Activity").to_owned())
+        } else {
+            running.name.clone()
+        })
+    }
+
+    /// Whether the activity this session has open runs in `channel` and is the selected participant of its call.
+    pub(super) fn activity_focused_in(&self, channel: Id) -> bool {
+        self.vv.focus.on_activity()
+            && self
+                .activities
+                .running
+                .as_ref()
+                .is_some_and(|running| running.channel == channel)
+    }
+
+    /// Module 216418: whether the open activity's page fills the stage's width (`legacy_responsive_aspect_ratio` of its
+    /// `embedded_activity_config`, or one of the applications named in 487887).
+    pub(super) fn activity_fills_stage(&self) -> bool {
+        let Some(running) = self.activities.running.as_ref() else {
+            return false;
+        };
+        let app = running.application_id.as_str();
+        let guild = Some(running.guild).filter(|guild| *guild != 0);
+        LEGACY_RESPONSIVE.contains(&app)
+            || self
+                .fetched
+                .get(&super::activity_shelf::shelf_key(guild))
+                .and_then(|body| body["activities"].as_array())
+                .is_some_and(|configs| {
+                    configs.iter().any(|config| {
+                        config["application_id"].as_str() == Some(app)
+                            && config["legacy_responsive_aspect_ratio"].as_bool() == Some(true)
+                    })
+                })
+    }
+
+    /// Goes to the channel of the open activity and selects it (module 748975).
+    pub(super) fn show_running_activity(&mut self, cx: &mut Context<Self>) {
+        let Some((guild, channel)) = self
+            .activities
+            .running
+            .as_ref()
+            .map(|running| (running.guild, running.channel))
+        else {
+            return;
+        };
+        self.open_activity_stage(guild, channel, cx);
+    }
+
+    /// Whether `channel` is a voice channel of `guild`.
+    pub(super) fn is_guild_voice(&self, guild: Id, channel: Id) -> bool {
+        self.stores.guild(guild).is_some_and(|known| {
+            known
+                .channels
+                .iter()
+                .any(|found| found.id == channel && found.kind == dc_state::ChannelKind::Voice)
+        })
     }
 
     /// `panel_8eCwJY activityPanel`: the visible game first, otherwise the embedded activity and Leave. It sits
@@ -518,23 +644,7 @@ impl Root {
                 "maximize",
                 "--interactive-icon-default",
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.activities.text_stage_minimized = false;
-                #[cfg(target_os = "macos")]
-                this.open_activity_stage(target_guild, target_channel, cx);
-                #[cfg(not(target_os = "macos"))]
-                {
-                    this.activities.pip = false;
-                    this.activities.pip_hidden = false;
-                    if target_guild != 0 {
-                        this.guild = Some(target_guild);
-                    }
-                    if target_channel != 0 {
-                        this.channel = Some(target_channel);
-                    }
-                    cx.notify();
-                }
-            })),
+            .on_click(cx.listener(|this, _, _, cx| this.show_running_activity(cx))),
             cx,
         );
         let hide_btn = self.with_tip(
@@ -955,27 +1065,28 @@ impl Root {
         ))
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn open_activity_stage(&mut self, guild: u64, channel: u64, cx: &mut Context<Self>) {
+    pub(super) fn open_activity_stage(&mut self, guild: Id, channel: Id, cx: &mut Context<Self>) {
         self.activities.stage_minimized = false;
         self.activities.text_stage_minimized = false;
         self.activities.pip_hidden = false;
-        // Hub activities belong to their widget. Selecting the private channel unmounts it,
-        // and a late launch response must not navigate back after the user has left.
-        if channel == 0 || self.is_server_hub_channel(guild, channel) {
+        self.vv.focus.activity();
+        // Selecting a hub's private channel would unmount its whiteboard.
+        #[cfg(target_os = "macos")]
+        if self.is_server_hub_channel(guild, channel) {
+            cx.notify();
+            return;
+        }
+        if channel == 0 {
             cx.notify();
             return;
         }
         if guild == 0 {
             self.select_home(Some(channel));
-        } else if self.stores.guild(guild).is_some_and(|guild| {
-            guild.channels.iter().any(|known| {
-                known.id == channel && known.kind == dc_state::ChannelKind::Voice
-            })
-        }) {
+        } else if self.is_guild_voice(guild, channel) {
             self.open_voice_view(guild, channel, cx);
         } else {
             self.select(guild, Some(channel));
+            #[cfg(target_os = "macos")]
             self.request_images();
         }
         cx.notify();
@@ -984,6 +1095,7 @@ impl Root {
     pub(super) fn activity_text_stage_open(&self) -> bool {
         cfg!(target_os = "macos")
             && self.activities.expanded_in(self.channel)
+            && !self.call.as_ref().is_some_and(|call| Some(call.channel) == self.channel)
             && !self.voice_view_open()
     }
 
@@ -1824,33 +1936,80 @@ impl Root {
             .or_else(|| self.stores.guilds.first().map(|g| g.id))
             .unwrap_or(1);
         let cid = self.channel.unwrap_or(1);
-        self.activities.running = Some(super::activity_launch::Running {
-            application_id: "880218394199220334".to_owned(),
-            name: "Watch Together".to_owned(),
-            launch_id: "capture-launch".to_owned(),
-            location_id: "capture-loc".to_owned(),
-            channel: cid,
-            guild: gid,
-            instance: super::activity_launch::Instance {
-                application_id: "880218394199220334".to_owned(),
-                launch_id: "capture-launch".to_owned(),
-                composite_instance_id: "capture-comp".to_owned(),
-                location_id: "capture-loc".to_owned(),
-                channel_id: Some(cid.to_string()),
-                guild_id: Some(gid.to_string()),
-                participants: Vec::new(),
-            },
-            ticket: None,
-            url: None,
-            frame_id: "capture-frame".to_owned(),
-            started: std::time::Instant::now(),
-        });
+        self.activities.running = Some(capture_activity(gid, cid, Vec::new()));
         self.activities.pip = true;
         self.activities.pip_hidden = false;
         self.activities.pip_muted = arg.eq_ignore_ascii_case("muted");
         self.activities.pip_controls_pinned = true;
         cx.notify();
         format!("activity-pip: open muted={}", self.activities.pip_muted)
+    }
+
+    /// `activity demo [others|off]`: a made-up activity in the call a `dmcall`, `callsim` or `ch call` step shows, with
+    /// this session in it, or only the others. Nothing is sent, and without a url no page is opened.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_activity_demo(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
+        self.activities.running = None;
+        self.activities.instances.clear();
+        cx.notify();
+        let Some((guild, channel)) = self.call.as_ref().map(|call| (call.guild, call.channel))
+        else {
+            return "no call".to_owned();
+        };
+        if arg == "off" {
+            return "off".to_owned();
+        }
+        let me = self.stores.current_user.as_ref().map(|user| user.id);
+        let people = self
+            .stores
+            .voice_members(guild, channel)
+            .into_iter()
+            .filter(|state| arg != "others" || Some(state.user_id) != me)
+            .map(|state| super::activity_launch::Participant {
+                user_id: state.user_id.to_string(),
+                session_id: state.session_id.clone(),
+            })
+            .collect();
+        let running = capture_activity(guild, channel, people);
+        self.activities
+            .names
+            .insert(running.application_id.clone(), running.name.clone());
+        self.activities.instances.push(running.instance.clone());
+        if arg != "others" {
+            self.vv.focus.activity();
+            self.activities.running = Some(running);
+        }
+        format!("{} instance(s)", self.activities.instances.len())
+    }
+}
+
+/// The activity the capture steps show. It has no url, so no page is made for it.
+#[cfg(feature = "capture")]
+fn capture_activity(
+    guild: Id,
+    channel: Id,
+    participants: Vec<super::activity_launch::Participant>,
+) -> super::activity_launch::Running {
+    super::activity_launch::Running {
+        application_id: "880218394199220334".to_owned(),
+        name: "Watch Together".to_owned(),
+        launch_id: "capture-launch".to_owned(),
+        location_id: "capture-loc".to_owned(),
+        channel,
+        guild,
+        instance: super::activity_launch::Instance {
+            application_id: "880218394199220334".to_owned(),
+            launch_id: "capture-launch".to_owned(),
+            composite_instance_id: "capture-comp".to_owned(),
+            location_id: "capture-loc".to_owned(),
+            channel_id: Some(channel.to_string()),
+            guild_id: (guild != 0).then(|| guild.to_string()),
+            participants,
+        },
+        ticket: None,
+        url: None,
+        frame_id: "capture-frame".to_owned(),
+        started: std::time::Instant::now(),
     }
 }
 
@@ -1973,10 +2132,11 @@ impl Root {
             .as_ref()
             .is_some_and(|call| call.channel == running.channel);
         let in_voice_stage = in_running_call
+            && self.vv.focus.on_activity()
+            && !self.call_popped_out()
             && (self.vv.fullscreen
                 || (self.channel == Some(running.channel)
-                    && self.voice_view_open()
-                    && !self.call_popped_out()));
+                    && (running.guild == 0 || self.voice_view_open())));
         let in_text_stage = !in_running_call
             && self.channel == Some(running.channel)
             && !self.activities.text_stage_minimized;
@@ -2366,8 +2526,8 @@ impl Root {
         )
     }
 
-    /// Module 12830 (`VoiceChannelAppSurface`, CSS `649914`): renders the 16:9 embedded app stage
-    /// over `--black` with all 7 lifecycle states (`Launched`, `RenderingElsewhere`, `NoApplication`,
+    /// Module 12830 (`VoiceChannelAppSurface`, CSS `649914`): renders the embedded app stage over its whole parent,
+    /// over `--black`, with all 7 lifecycle states (`Launched`, `RenderingElsewhere`, `NoApplication`,
     /// `DoesNotSupportSurface`, `Error`, `AwaitingLaunch`/`Loading`).
     pub(super) fn render_voice_channel_app_surface(
         &self,
@@ -2411,12 +2571,7 @@ impl Root {
             }
         };
         div()
-            .absolute()
-            .left(px(8.))
-            .right(px(8.))
-            .top(px(56.))
-            .bottom(px(96.))
-            .rounded(px(8.))
+            .size_full()
             .bg(color("--black"))
             .overflow_hidden()
             .flex()
@@ -2748,6 +2903,24 @@ mod tests {
     }
 
     #[test]
+    fn the_activity_stage_keeps_the_room_of_module_699707() {
+        use super::activity_stage_box;
+        let bare = activity_stage_box(1000., 600., false, false);
+        assert_eq!((bare.top, bare.height, bare.width), (120., 360., 640.));
+        assert_eq!((bare.left, bare.toggle_top), (180., Some(488.)));
+        let with_people = activity_stage_box(1000., 600., true, false);
+        assert_eq!((with_people.top, with_people.height), (80., 320.));
+        assert_eq!(with_people.toggle_top, Some(416.));
+        let small = activity_stage_box(1000., 300., false, false);
+        assert_eq!((small.top, small.height, small.toggle_top), (80., 140., None));
+        // A responsive page takes the whole width; no stage is wider than the area.
+        let wide = activity_stage_box(1000., 600., false, true);
+        assert_eq!((wide.left, wide.width, wide.height), (0., 1000., 360.));
+        let narrow = activity_stage_box(320., 600., false, false);
+        assert_eq!((narrow.width, narrow.height, narrow.top), (320., 180., 210.));
+    }
+
+    #[test]
     fn heartbeat_delay_is_a_minute_or_the_time_left_plus_a_second() {
         use super::super::quests::heartbeat_delay_ms;
         assert_eq!(heartbeat_delay_ms(900., 0.), 60_000);
@@ -2755,5 +2928,156 @@ mod tests {
         assert_eq!(heartbeat_delay_ms(900., 870.5), 30_500);
         assert_eq!(heartbeat_delay_ms(900., 900.), 1_000);
         assert_eq!(heartbeat_delay_ms(900., 950.), 1_000);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod call_tests {
+    use super::super::Root;
+    use dc_state::Id;
+    use gpui::{Entity, TestAppContext, VisualContext as _, VisualTestContext, px, size};
+    use serde_json::json;
+
+    const ME: Id = 1;
+    const DM: Id = 600;
+    const GROUP: Id = 601;
+    const VOICE: Id = 502;
+
+    fn root(app: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "session_id": "s1",
+                    "user": {"id": "1", "username": "me"},
+                    "users": [{"id": "2", "username": "two"}, {"id": "3", "username": "three"}],
+                    "private_channels": [
+                        {"id": "600", "type": 1, "recipient_ids": ["2"]},
+                        {"id": "601", "type": 3, "name": "group", "recipient_ids": ["2", "3"]}
+                    ],
+                    "guilds": [{
+                        "id": "500", "name": "Guild", "owner_id": "1",
+                        "channels": [
+                            {"id": "501", "type": 0, "name": "general", "position": 0},
+                            {"id": "502", "type": 2, "name": "voice", "position": 1}
+                        ],
+                        "roles": [
+                            {"id": "500", "name": "@everyone", "position": 0, "permissions": "0"}
+                        ],
+                        "members": [{"user": {"id": "1", "username": "me"}, "roles": []}]
+                    }]
+                }),
+            );
+            root.ready = true;
+            cx.notify();
+        });
+        let window = cx.window_handle();
+        cx.simulate_window_resize(window, size(px(1400.), px(1200.)));
+        (root, cx)
+    }
+
+    /// This account and user 2 in the call of `channel`, without video.
+    fn enter(root: &mut Root, guild: Id, channel: Id, cx: &mut gpui::Context<Root>) {
+        for (user, session) in [(ME, "s1"), (2, "s2")] {
+            let mut state = json!({
+                "channel_id": channel.to_string(),
+                "user_id": user.to_string(),
+                "session_id": session,
+            });
+            if guild != 0 {
+                state["guild_id"] = json!(guild.to_string());
+            }
+            root.stores.dispatch("VOICE_STATE_UPDATE", &state);
+        }
+        if guild == 0 {
+            root.select_home(Some(channel));
+            root.fake_dm_call(channel, cx);
+        } else {
+            root.fake_guild_call(guild, channel);
+            root.open_voice_view(guild, channel, cx);
+        }
+    }
+
+    fn stage(cx: &mut VisualTestContext, root: &Entity<Root>) -> Option<[f32; 4]> {
+        use super::super::motion;
+        cx.run_until_parked();
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        // The call area's height has a transition of its own: a second later it has ended.
+        motion::freeze(Some(motion::now() + 1000.));
+        crate::parity::clear();
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        crate::parity::snapshot()
+            .into_iter()
+            .find(|(name, _)| name == "call-activity-stage")
+            .map(|(_, bounds)| bounds)
+    }
+
+    /// The window's element tree is deep: an unoptimized build needs more stack than a test thread has.
+    fn with_stack(test: fn()) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(test)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn the_red_button_leaves_the_selected_activity_then_the_call() {
+        use super::super::voice_view::EndButton;
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = root(&mut app);
+            root.update(cx, |root, cx| {
+                enter(root, 0, DM, cx);
+                assert_eq!(root.end_button(DM, false), EndButton::Call);
+                root.script_activity_demo("others", cx);
+                assert_eq!(root.end_button(DM, false), EndButton::Call);
+                root.script_activity_demo("", cx);
+                assert_eq!(root.end_button(DM, false), EndButton::Activity);
+                // Another participant is selected: the button is the call's, or the watched stream's.
+                root.vv.focus.grid();
+                assert_eq!(root.end_button(DM, false), EndButton::Call);
+                assert_eq!(root.end_button(DM, true), EndButton::Stream);
+                root.show_running_activity(cx);
+                root.leave_activity(cx);
+                assert_eq!(root.end_button(DM, false), EndButton::Call);
+            });
+        });
+    }
+
+    #[test]
+    fn a_running_activity_is_on_the_stage_of_its_call() {
+        with_stack(|| {
+            for (guild, channel) in [(0, DM), (0, GROUP), (500, VOICE)] {
+                let mut app = TestAppContext::single();
+                let (root, cx) = root(&mut app);
+                root.update(cx, |root, cx| enter(root, guild, channel, cx));
+                assert_eq!(stage(cx, &root), None, "{channel}: no activity yet");
+                root.update(cx, |root, cx| root.script_activity_demo("", cx));
+                let [left, _, width, height] =
+                    stage(cx, &root).unwrap_or_else(|| panic!("{channel}: no stage"));
+                assert!(width > 300. && height > 100., "{channel}: {width}x{height}");
+                root.read_with(cx, |root, _| {
+                    // A group's member list is under the call area, not beside it.
+                    assert_eq!(root.group_members_shown(), channel == GROUP);
+                    let middle = (root.combined_sidebar_width() + root.viewport.0) / 2.;
+                    let off = left + width / 2. - middle;
+                    assert!(off.abs() < 1., "{channel}: {off}px off the middle");
+                    assert!(!root.activities.pip, "{channel}: picture-in-picture");
+                });
+                // On another page the activity is the floating window; opening it goes back to its call.
+                root.update(cx, |root, _| root.select(500, Some(501)));
+                assert_eq!(stage(cx, &root), None, "{channel}: elsewhere");
+                assert!(root.read_with(cx, |root, _| root.activities.pip));
+                root.update(cx, |root, cx| root.show_running_activity(cx));
+                assert!(stage(cx, &root).is_some(), "{channel}: opened again");
+            }
+        });
     }
 }

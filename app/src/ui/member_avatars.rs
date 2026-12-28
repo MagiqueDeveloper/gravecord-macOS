@@ -1322,6 +1322,43 @@ impl Root {
         )
     }
 
+    /// The 32px avatar of someone who types in the open conversation: the dots grow out of the status dot.
+    pub(super) fn typing_member_avatar(
+        &self,
+        user: &User,
+        status: &str,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .relative()
+            .flex_none()
+            .size(px(32.))
+            .child(self.decorated_avatar_custom(
+                user,
+                AvatarOptions {
+                    guild: self.guild,
+                    status,
+                    size: Size::Member,
+                    probe: false,
+                    hovered,
+                    only_animate_decoration_on_hover: true,
+                    typing: true,
+                    avatar_override: None,
+                    decoration_override: None,
+                    speaking_ring: None,
+                    tile_scope: "member",
+                },
+                cx,
+            ))
+            .child(super::typing_avatar::typing_pill_overlay(
+                status,
+                32.,
+                super::motion::key(&("member-row-avatar", user.id)),
+                super::typing_avatar::css_dots(&self.stores.experiments),
+            ))
+    }
+
     pub(super) fn member_avatar_small(
         &self,
         user: &User,

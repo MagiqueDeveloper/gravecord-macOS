@@ -319,7 +319,11 @@ impl Root {
             }
             _ => {
                 with(|state| state.open_after_sign_in = false);
-                let why = body["body"].as_str().unwrap_or("Request not OK").to_owned();
+                let why = match (body["body"].as_str(), body["status"].as_u64()) {
+                    (Some(why), _) if !why.trim().is_empty() => why.to_owned(),
+                    (_, Some(status)) if status != 0 => format!("Decor answered {status}"),
+                    _ => "Decor could not be reached".to_owned(),
+                };
                 self.put_app_toast(format!("Failed to authorize: {why}"), false, cx);
             }
         }

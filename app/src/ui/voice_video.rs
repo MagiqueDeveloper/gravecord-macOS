@@ -651,6 +651,10 @@ fn edges(bounds: gpui::Bounds<gpui::Pixels>) -> (f32, f32, f32, f32) {
 }
 
 impl Video {
+    pub(super) fn sends_or_watches_a_stream(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
     /// The owners of the streams this client sends or watches (plus any recently ended server-side).
     pub(super) fn held_owners(&self) -> Vec<u64> {
         let mut owners: Vec<u64> = self.streams.keys().map(|key| key.owner()).collect();

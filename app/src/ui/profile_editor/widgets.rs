@@ -2949,7 +2949,14 @@ impl Root {
         let body = div()
             .flex()
             .flex_col()
-            .children(preview.map(|card| div().mx(px(-2.)).child(card)))
+            // `disableInteraction`: a picture of the card, its games and tags take no press.
+            .children(preview.map(|card| {
+                div()
+                    .relative()
+                    .mx(px(-2.))
+                    .child(card)
+                    .child(div().absolute().inset_0().occlude())
+            }))
             .child(
                 div()
                     .pt(px(24.))

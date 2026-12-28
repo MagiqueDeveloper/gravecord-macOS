@@ -644,10 +644,7 @@ impl Root {
                     placeholder: guild.home_header.is_none(),
                 };
                 img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                    window
-                        .use_asset::<BannerImage>(&source, cx)
-                        .flatten()
-                        .map(Ok)
+                    super::asset_pictures::asset_picture::<BannerImage>(&source, window, cx)
                 })
                 .w(px(art_width))
                 .h(px(art_height))

@@ -574,15 +574,22 @@ pub(crate) fn harness_occlude(occluded: bool, cx: &mut App) {
     }
 }
 
+/// Marks `window` as completely covered or not. Only the main window is ever covered: a mark on another one (the
+/// in-game overlay above all) would stop its drawing with nothing to start it again.
+fn mark_occluded(window: &Window, occluded: bool) {
+    let main = window.window_handle().window_id().as_u64() == MAIN_WINDOW_ID.get();
+    if !crate::storage::is_capture_run() {
+        window.set_occluded(occluded && main);
+    }
+}
+
 /// Clears occlusion state and cancels any background poll when the main window regains focus.
 /// Returns `true` if the window was previously occluded so the caller can trigger a resume redraw.
 pub(crate) fn on_window_focused(window: &Window) -> bool {
     stop_occlusion_poll();
     let was_occluded = OCCLUDED.replace(false);
     super::motion::set_window_visible(effective_shown());
-    if !crate::storage::is_capture_run() {
-        window.set_occluded(false);
-    }
+    mark_occluded(window, false);
     was_occluded
 }
 
@@ -595,9 +602,7 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &
         stop_occlusion_poll();
         let was_occluded = OCCLUDED.replace(false);
         super::motion::set_window_visible(effective_shown());
-        if !crate::storage::is_capture_run() {
-            window.set_occluded(false);
-        }
+        mark_occluded(window, false);
         return was_occluded && SHOWN.get();
     }
     let occluded = probe_main_window_occluded();
@@ -606,9 +611,7 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &
         tracing::debug!(occluded, "main window occlusion changed");
     }
     super::motion::set_window_visible(effective_shown());
-    if !crate::storage::is_capture_run() {
-        window.set_occluded(occluded);
-    }
+    mark_occluded(window, occluded);
     let poll_gen = OCCLUSION_POLL_GEN.get().wrapping_add(1);
     OCCLUSION_POLL_GEN.set(poll_gen);
     #[cfg(windows)]
@@ -782,8 +785,10 @@ pub(super) fn should_notify_on_visibility(was_shown: bool, visibility: WindowVis
 
 /// Releases on the main window's events: when no window of the client is focused any more, when the main window is
 /// hidden and again when it stays hidden.
-pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window) {
+pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window, cx: &mut App) {
     MAIN_WINDOW_ID.set(window.window_handle().window_id().as_u64());
+    // The in-game overlay and the popped-out call draw the same view: what it defers belongs to this window still.
+    cx.set_home_window(root.entity_id(), window.window_handle().window_id());
     #[cfg(windows)]
     MAIN_HWND.set(hwnd_of(window));
     SHOWN.set(window.visibility() != WindowVisibility::Hidden);
@@ -802,9 +807,7 @@ pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window) {
                 stop_occlusion_poll();
                 OCCLUDED.set(false);
                 super::motion::set_window_visible(false);
-                if !crate::storage::is_capture_run() {
-                    window.set_occluded(false);
-                }
+                mark_occluded(window, false);
                 false
             } else if main_in_background(cx) {
                 on_window_unfocused(root.downgrade(), window, cx)
@@ -1072,6 +1075,7 @@ impl Root {
 
     /// Shortens an active hidden-purge timer to [`HIDDEN_PURGE_GAME_AFTER`] when a game launches while hidden.
     pub(crate) fn on_game_mode_changed(&mut self, playing: bool, cx: &mut Context<Self>) {
+        crate::updater::set_game_running(playing);
         if !playing || SHOWN.get() || !enabled() {
             return;
         }
@@ -1578,6 +1582,48 @@ mod focus_tests {
         cx.run_until_parked();
         assert!(!look(Some(false), cx).1, "the app's own window");
         assert!(!super::page_in_front());
+    }
+
+    /// The overlay draws the main view too. What the view defers, as the look at whether another window covers it once
+    /// the focus is gone, still runs in the main window: the overlay would be taken for the covered one and stop.
+    #[gpui::test]
+    fn what_the_view_defers_runs_in_the_main_window_after_the_overlay_drew_it(
+        cx: &mut TestAppContext,
+    ) {
+        use super::Root;
+        use std::cell::Cell;
+        struct Shows(gpui::Entity<Root>);
+        impl Render for Shows {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |_, _| ());
+                div()
+            }
+        }
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let root = cx.new(|cx| Root::new(requests, updates, cx));
+        let shown = root.clone();
+        let main = cx.add_window(|_, _| Shows(shown));
+        main.update(cx, |_, window, cx| super::watch_window(&root, window, cx))
+            .unwrap();
+        let shown = root.clone();
+        let overlay = cx.add_window(|_, _| Shows(shown));
+        cx.run_until_parked();
+        overlay.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+
+        let ran_in = std::rc::Rc::new(Cell::new(None));
+        let seen = ran_in.clone();
+        main.update(cx, |_, window, cx| {
+            root.update(cx, |_, cx| {
+                cx.defer_in(window, move |_, window, _| {
+                    seen.set(Some(window.window_handle().window_id()));
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(ran_in.get(), Some(main.window_id()));
     }
 
     /// Unlocking the overlay hands it the keyboard while the game still covers the main window: the occlusion poll

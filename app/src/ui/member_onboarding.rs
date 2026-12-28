@@ -420,7 +420,7 @@ fn onboarding_backdrop(splash: Option<Arc<gpui::Image>>) -> AnyElement {
             .h(px(1000.))
             .child(
                 img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                    window.use_asset::<FallbackArt>(&(), cx).flatten().map(Ok)
+                    super::asset_pictures::asset_picture::<FallbackArt>(&(), window, cx)
                 })
                 .size_full()
                 .object_fit(ObjectFit::Fill),

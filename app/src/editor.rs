@@ -1509,6 +1509,12 @@ impl Editor {
             cx.notify();
             return;
         }
+        // A message box has no use for Escape: it goes on to the page (cancel the reply, mark as read, close a panel).
+        if stroke.key == "escape" && self.undoable_send {
+            cx.emit(EditorEvent::Cancel);
+            cx.propagate();
+            return;
+        }
         let before = self.buffer.text().to_owned();
         let enter_inserts_newline = self.enter_inserts_newline;
         let masked = self.masked;

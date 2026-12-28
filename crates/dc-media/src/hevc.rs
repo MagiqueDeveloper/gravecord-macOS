@@ -73,13 +73,14 @@ pub struct SpsInfo {
 }
 
 /// RBSP bit reader with emulation prevention (`00 00 03`) removal.
-struct Bits {
+#[derive(Clone)]
+pub(crate) struct Bits {
     data: Vec<u8>,
-    at: usize,
+    pub(crate) at: usize,
 }
 
 impl Bits {
-    fn new(escaped: &[u8]) -> Self {
+    pub(crate) fn new(escaped: &[u8]) -> Self {
         let mut data = Vec::with_capacity(escaped.len());
         let mut zeros = 0;
         for &byte in escaped {
@@ -100,11 +101,11 @@ impl Bits {
         Some(u32::from(bit))
     }
 
-    fn bits(&mut self, count: u32) -> Option<u32> {
+    pub(crate) fn bits(&mut self, count: u32) -> Option<u32> {
         (0..count).try_fold(0, |value, _| Some((value << 1) | self.bit()?))
     }
 
-    fn skip(&mut self, count: usize) -> Option<()> {
+    pub(crate) fn skip(&mut self, count: usize) -> Option<()> {
         let next = self.at.checked_add(count)?;
         if next > self.data.len() * 8 {
             return None;
@@ -113,11 +114,11 @@ impl Bits {
         Some(())
     }
 
-    fn flag(&mut self) -> Option<bool> {
+    pub(crate) fn flag(&mut self) -> Option<bool> {
         self.bit().map(|b| b == 1)
     }
 
-    fn ue(&mut self) -> Option<u32> {
+    pub(crate) fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while self.bit()? == 0 {
             zeros += 1;
@@ -128,7 +129,7 @@ impl Bits {
         Some((1u32 << zeros) - 1 + self.bits(zeros)?)
     }
 
-    fn se(&mut self) -> Option<i64> {
+    pub(crate) fn se(&mut self) -> Option<i64> {
         let code = i64::from(self.ue()?);
         Some(if code % 2 == 1 {
             (code + 1) / 2
@@ -138,7 +139,7 @@ impl Bits {
     }
 }
 
-fn skip_profile_tier_level(bits: &mut Bits, max_sub_layers_minus1: u32) -> Option<()> {
+pub(crate) fn skip_profile_tier_level(bits: &mut Bits, max_sub_layers_minus1: u32) -> Option<()> {
     // general_profile_space(2) + general_tier_flag(1) + general_profile_idc(5)
     // + general_profile_compatibility_flag(32) + general_constraint_indicator_flags(48)
     // + general_level_idc(8) = 96 bits.

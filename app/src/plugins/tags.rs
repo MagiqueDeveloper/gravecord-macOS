@@ -208,6 +208,7 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "HideMedia" => &[Chat, Appearance],
         "HideMessages" => &[Chat, Utility],
         "HideServers" => &[Servers, Utility],
+        "HideUserPresence" => &[Privacy, Friends, Activity],
         "HomeTyping" => &[Chat],
         "HopOn" => &[Fun],
         "Husk" => &[Emotes, Fun],

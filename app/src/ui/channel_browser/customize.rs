@@ -461,10 +461,11 @@ impl Root {
             (css_hex("--primary-500"), css_hex("--primary-230"))
         };
         let art = img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-            window
-                .use_asset::<EmptyArt>(&(background.clone(), foreground.clone()), cx)
-                .flatten()
-                .map(Ok)
+            super::super::asset_pictures::asset_picture::<EmptyArt>(
+                &(background.clone(), foreground.clone()),
+                window,
+                cx,
+            )
         })
         .w(px(120.))
         .h(px(80.));

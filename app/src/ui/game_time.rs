@@ -179,6 +179,8 @@ mod tests {
         let cx = cx.add_empty_window();
         let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
         root.update_in(cx, |root, _, _| {
+            // The stored games are shared by every test of the process, and one of these tests turns a game off.
+            root.detect.store = dc_state::running_games::RunningGames::from_json(&Value::Null);
             let ready = json!({
                 "user": {"id": "1", "username": "me"},
                 "user_settings_proto": "",

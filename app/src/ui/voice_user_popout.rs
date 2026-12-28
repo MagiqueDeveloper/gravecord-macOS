@@ -1294,6 +1294,7 @@ impl Root {
                     running.application_id == app.application && running.channel == channel.id
                 });
                 let id = app.application.clone();
+                let channel = channel.id;
                 let button = ds_button(
                     format!("voice-user-activity-join-{}", app.application),
                     if joined {
@@ -1311,7 +1312,7 @@ impl Root {
                     button
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.voice_hover_dismiss(cx);
-                            this.launch_activity(&id, cx);
+                            this.launch_activity_at(guild, channel, &id, cx);
                         }))
                         .into_any_element()
                 });

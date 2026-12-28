@@ -398,6 +398,7 @@ async fn stream_once(
     let primary_compact = crate::chromium::compact_tls_active();
     let mut read = 0usize;
     let mut take = |piece: &[u8]| -> Result<bool, Failure> {
+        crate::traffic::add(crate::traffic::Kind::File, piece.len());
         if piece.len() > fetch.max_bytes - read {
             return Err(Failure::TooLarge);
         }
@@ -487,6 +488,7 @@ fn check(
 }
 
 fn append(bytes: &mut Vec<u8>, chunk: &[u8], fetch: Fetch) -> Result<(), Failure> {
+    crate::traffic::add(crate::traffic::Kind::File, chunk.len());
     if chunk.len() > fetch.max_bytes - bytes.len() {
         return Err(Failure::TooLarge);
     }

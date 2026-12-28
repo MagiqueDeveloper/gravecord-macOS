@@ -168,8 +168,8 @@ fn unlocked_text_notification_click_acks_jumps_and_focuses_main_window() {
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let root = app.new(|cx| Root::new(requests, updates, cx));
         let main = app.add_window(|_, _| MainBlank);
-        main.update(app, |_, window, _| {
-            super::super::memory_release::watch_window(&root, window);
+        main.update(app, |_, window, cx| {
+            super::super::memory_release::watch_window(&root, window, cx);
         })
         .unwrap();
 
@@ -324,8 +324,8 @@ fn with_the_overlay_chat_a_text_or_now_playing_click_opens_the_chat_widget() {
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let root = app.new(|cx| Root::new(requests, updates, cx));
         let main = app.add_window(|_, _| MainBlank);
-        main.update(app, |_, window, _| {
-            super::super::memory_release::watch_window(&root, window);
+        main.update(app, |_, window, cx| {
+            super::super::memory_release::watch_window(&root, window, cx);
         })
         .unwrap();
         root.update(app, |root, cx| {

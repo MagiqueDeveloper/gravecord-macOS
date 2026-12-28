@@ -519,9 +519,8 @@ pub(super) struct State {
     pub(super) grids: [Grid; 2],
     /// The people whose camera's tile the grid has scrolled out of view.
     pub(super) offscreen_cameras: HashSet<Id>,
-    /// The red button of the tray shows Stop Watching, not Disconnect (`D` of `eT` in module 105225: it changes
-    /// once the button has shrunk).
-    pub end_shows_stream: std::cell::Cell<bool>,
+    /// What the red button of the tray shows (`D` of `eT` in module 105225: it changes once the button has shrunk).
+    pub end_shows: std::cell::Cell<EndButton>,
     /// `controlsBottom` of the focused tile (module 699707): how far the call bar reaches into it.
     pub controls_bottom: std::cell::Cell<f32>,
     /// The call view is being built for a call this account has not joined (`inCall` is false): every participant
@@ -549,6 +548,30 @@ pub(super) struct State {
     /// The tip was drawn last frame: it holds the call's idle off (`preventIdle("popup")`, module 246356).
     pub soundboard_nux_up: std::cell::Cell<bool>,
     pub(super) background: super::call_background::State,
+}
+
+/// The red button of the call tray (`M` of `eT` in module 105225): what it leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EndButton {
+    /// Leave Activity: the selected participant is the activity this session has open.
+    Activity,
+    /// Stop Watching: it is someone else's stream this client watches.
+    Stream,
+    /// Disconnect.
+    Call,
+}
+
+/// The icon colour and the fill of the call bar's activity button: `greenGlow` (`fill`) while this session is in an
+/// activity (`isActive` of module 543274).
+fn activity_button_look(
+    in_activity: bool,
+    fill: gpui::Rgba,
+) -> (&'static str, Option<gpui::Rgba>) {
+    if in_activity {
+        ("--green-300", Some(fill))
+    } else {
+        ("--white", None)
+    }
 }
 
 /// The call whose grid was drawn last (guild, channel), and how far it is scrolled.
@@ -584,7 +607,7 @@ impl Default for State {
             popout_on_top: false,
             outside: false,
             pointer_in: false,
-            end_shows_stream: std::cell::Cell::new(false),
+            end_shows: std::cell::Cell::new(EndButton::Call),
             controls_bottom: std::cell::Cell::new(0.),
             shown_call: (0, 0),
             grids: Default::default(),
@@ -631,6 +654,8 @@ struct FocusCrumb {
     viewers: Vec<Option<std::sync::Arc<gpui::Image>>>,
     /// Who those viewers are, for the pile's popout.
     viewer_ids: Vec<Id>,
+    /// The focused tile is the open activity: `avatar` is its application's icon.
+    activity: bool,
 }
 
 /// The quality half of a stream's live pill (module 872363, CSS 102137): the Nitro wheel (`premiumStreamIcon`, 14px,
@@ -1182,6 +1207,7 @@ impl Root {
                     if !keep {
                         this.vv.ticking = false;
                     }
+                    crate::keep_awake::hold(this.call_shows_video());
                     cx.notify();
                     keep
                 }) else {
@@ -1193,6 +1219,19 @@ impl Root {
             }
         })
         .detach();
+    }
+
+    /// Whether a camera is on in the call, or a stream is sent or watched (module 451099's `h`).
+    fn call_shows_video(&self) -> bool {
+        self.call.as_ref().is_some_and(|call| {
+            call.camera
+                || self.video.sends_or_watches_a_stream()
+                || self
+                    .stores
+                    .voice_members(call.guild, call.channel)
+                    .iter()
+                    .any(|state| state.self_video)
+        })
     }
 
     /// `onActive` of the call's root (module 156652, a move or a press): the controls show, and the view goes idle
@@ -1492,14 +1531,10 @@ impl Root {
         }
     }
 
-    /// Nitro profile theme gradient for voice/video tiles (modules 697682 and 991988 `VIDEO_TILE_BACKGROUND`):
-    /// `linear-gradient(mix(primary 20%, modal_bg), mix(secondary 60%, modal_bg))`.
+    /// The gradient of a call tile whose person has profile colours (modules 697682 and 991988).
     fn tile_theme_gradient(&self, user: &User) -> Option<gpui::Background> {
         let body = self.fetched.get(&format!("profile:{}", user.id))?;
-        let colors = body["user_profile"]["theme_colors"].as_array()?;
-        let primary = colors.first()?.as_u64()? as u32;
-        let secondary = colors.get(1)?.as_u64()? as u32;
-        let (top, bottom) = video_tile_theme_stops(primary, secondary, mid("--modal-background"));
+        let (top, bottom) = super::profile_theme::video_tile_stops(body, self.guild)?;
         Some(linear_gradient(
             180.,
             linear_color_stop(top, 0.),
@@ -1723,7 +1758,25 @@ impl Root {
                 .map(|user| self.images.get(&super::avatar_source(user).0).cloned())
                 .collect(),
             viewer_ids: viewers.iter().map(|user| user.id).collect(),
+            activity: false,
         }
+    }
+
+    /// The header crumb of the focused activity (`ei` of module 681281): its application's 24px icon and name.
+    fn activity_crumb(&self) -> Option<FocusCrumb> {
+        let running = self.activities.running.as_ref()?;
+        Some(FocusCrumb {
+            title: self.running_activity_name()?,
+            avatar: self
+                .images
+                .get(&format!("shelf-icon:{}", running.application_id))
+                .cloned(),
+            stream: false,
+            quality: None,
+            viewers: Vec::new(),
+            viewer_ids: Vec::new(),
+            activity: true,
+        })
     }
 
     /// Focus mode (module 699707): the tile large in the middle, a responsive strip of thumbnails above the
@@ -1747,11 +1800,7 @@ impl Root {
         // whole area, as large as its 16:9 fits.
         // `showParticipants: participantsOpen && (!j || N)` of module 540462, `j` being the layouts that share the
         // column with the chat (`MINIMUM`, `NORMAL`): there the focused tile has the whole area to itself.
-        let strip_shown = !self.vv.members_hidden
-            && height > 384.
-            && width >= 140.
-            && !others.is_empty()
-            && self.call_layout_is_full();
+        let strip_shown = !others.is_empty() && self.focus_strip_shown(width, height);
         let strip_top = height - 192.;
         let (main_top, main_bottom) = if strip_shown {
             // Reserve 44px between the focused tile and the 112px strip so the 32px Hide Members pill
@@ -1815,40 +1864,9 @@ impl Root {
         if cameras.is_none() && !self.vv.outside {
             self.call_cameras.cancel();
         }
-        let strip: Vec<AnyElement> = if strip_shown {
-            let strip = self.vv.strip.layout(
-                self.vv.shown_call.1,
-                width,
-                self.stores.current_user.as_ref().map(|me| me.id),
-                people.iter().map(|p| (&p.tile, p.speaking)),
-                Instant::now(),
-            );
-            let count = strip.len();
-            strip
-                .into_iter()
-                .enumerate()
-                .map(|(slot, (at, tile_width))| {
-                    let small = GridLayout {
-                        tile_width,
-                        tile_height: 112.,
-                        ..big
-                    };
-                    let tile = self.tile(&people[at], small, true, false, cx);
-                    if slot == 0 || slot + 1 == count {
-                        div()
-                            .flex_none()
-                            .when(slot == 0, |this| this.parity("call-strip-first"))
-                            .when(slot + 1 == count, |this| this.parity("call-strip-last"))
-                            .child(tile)
-                            .into_any_element()
-                    } else {
-                        tile
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let strip = strip_shown
+            .then(|| self.focus_strip(people, width, strip_top, cx))
+            .flatten();
         div()
             .absolute()
             .inset_0()
@@ -1865,22 +1883,139 @@ impl Root {
                     .child(self.tile(&people[index], big, false, no_border, cx)),
             )
             .children(cameras)
-            .when(!strip.is_empty(), |this| {
-                this.child(
+            .children(strip)
+            .into_any_element()
+    }
+
+    /// What the red button of the call in `channel` leaves; `watching`: the selected tile is a stream of someone else.
+    pub(super) fn end_button(&self, channel: Id, watching: bool) -> EndButton {
+        if self.activity_focused_in(channel) {
+            EndButton::Activity
+        } else if watching {
+            EndButton::Stream
+        } else {
+            EndButton::Call
+        }
+    }
+
+    /// Whether the member strip shows under the focused tile: `showParticipants` of module 540462
+    /// (`participantsOpen && (!j || N)`: `j` the layouts that share the column with the chat, `N` a private channel with
+    /// an activity) in an area over 384px high (`Q` of module 699707).
+    fn focus_strip_shown(&self, width: f32, height: f32) -> bool {
+        let (guild, channel) = self.vv.shown_call;
+        !self.vv.members_hidden
+            && height > 384.
+            && width >= 140.
+            && (self.call_layout_is_full() || (guild == 0 && self.activities.any_in(channel)))
+    }
+
+    /// The strip of thumbnails over the call bar (module 163432), or none without people.
+    fn focus_strip(
+        &mut self,
+        people: &[Participant],
+        width: f32,
+        top: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let strip = self.vv.strip.layout(
+            self.vv.shown_call.1,
+            width,
+            self.stores.current_user.as_ref().map(|me| me.id),
+            people.iter().map(|p| (&p.tile, p.speaking)),
+            Instant::now(),
+        );
+        let count = strip.len();
+        if count == 0 {
+            return None;
+        }
+        let tiles: Vec<AnyElement> = strip
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (at, tile_width))| {
+                let small = GridLayout {
+                    columns: 1,
+                    rows: 1,
+                    tile_width,
+                    tile_height: 112.,
+                    pad_top: 0.,
+                    pad_bottom: 0.,
+                };
+                let tile = self.tile(&people[at], small, true, false, cx);
+                if slot == 0 || slot + 1 == count {
                     div()
-                        .parity("call-strip")
-                        .absolute()
-                        .left(px(8.))
-                        .right(px(8.))
-                        .top(px(strip_top))
-                        .h(px(112.))
-                        .overflow_hidden()
-                        .flex()
-                        .justify_center()
-                        .gap(px(TILE_GAP))
-                        .children(strip),
-                )
+                        .flex_none()
+                        .when(slot == 0, |this| this.parity("call-strip-first"))
+                        .when(slot + 1 == count, |this| this.parity("call-strip-last"))
+                        .child(tile)
+                        .into_any_element()
+                } else {
+                    tile
+                }
             })
+            .collect();
+        Some(
+            div()
+                .parity("call-strip")
+                .absolute()
+                .left(px(8.))
+                .right(px(8.))
+                .top(px(top))
+                .h(px(112.))
+                .overflow_hidden()
+                .flex()
+                .justify_center()
+                .gap(px(TILE_GAP))
+                .children(tiles)
+                .into_any_element(),
+        )
+    }
+
+    /// Focus mode with the open activity as the selected participant (module 699707): its page on the stage, the people
+    /// of the call in the strip under it.
+    fn activity_focus_body(
+        &mut self,
+        people: &[Participant],
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::activity_host::{VoiceAppSurfaceState, activity_stage_box};
+        self.activities.stage_seen = true;
+        self.vv.controls_bottom.set(0.);
+        let strip_shown = !people.is_empty() && self.focus_strip_shown(width, height);
+        let stage = activity_stage_box(width, height, strip_shown, self.activity_fills_stage());
+        let has_page = self
+            .activities
+            .running
+            .as_ref()
+            .is_some_and(|running| running.url.is_some());
+        let surface = self.render_voice_channel_app_surface(if has_page {
+            VoiceAppSurfaceState::Launched
+        } else {
+            VoiceAppSurfaceState::Loading
+        });
+        let strip = strip_shown
+            .then(|| self.focus_strip(people, width, height - 192., cx))
+            .flatten();
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .parity("call-activity-stage")
+                    .absolute()
+                    .left(px(stage.left))
+                    .top(px(stage.top))
+                    .w(px(stage.width))
+                    .h(px(stage.height))
+                    // `noBorder` once the stage is as wide as the area.
+                    .when(stage.width < width - 0.5, |this| {
+                        this.rounded(px(crate::ui::theme_radius(8.)))
+                    })
+                    .overflow_hidden()
+                    .child(surface),
+            )
+            .children(strip)
             .into_any_element()
     }
 
@@ -1917,80 +2052,111 @@ impl Root {
         let main_height = (main_width / aspect).floor();
         let tile_bottom = main_top + (room + main_height) / 2.;
         let toggle_top = focus_toggle_top(strip_shown, tile_bottom, strip_top, height, main_height);
-        let members_open = !self.vv.members_hidden;
-        Some(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(toggle_top))
-                .opacity(fade_t)
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("call-members-toggle-wrap")
-                        .occlude()
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            self.with_tip(
-                                "call-members-toggle-tip",
-                                Tip::text(
-                                    dc_intl::tr(if members_open {
-                                        "Hide Members"
-                                    } else {
-                                        "Show Members"
-                                    }),
-                                    Side::Top,
-                                ),
-                                div()
-                                    .id("call-members-toggle")
-                                    .occlude()
-                                    .h(px(32.))
-                                    .px(px(8.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(color("--border-subtle"))
-                                    .bg(color("--primary-630"))
-                                    .hover(|style| style.bg(color("--primary-700")))
-                                    .shadow(vec![super::shadow_high()])
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .cursor_pointer()
-                                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                                        this.set_control_hover("call-members-toggle", *inside, cx);
-                                    }))
-                                    .child(icon(
-                                        if members_open {
-                                            "clips_chevron_down"
-                                        } else {
-                                            "clips_chevron_up"
-                                        },
-                                        24.,
-                                        "--white",
-                                    ))
-                                    .child(icon("members", 24., "--white"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.vv.members_hidden = !this.vv.members_hidden;
-                                        cx.notify();
-                                    })),
-                                cx,
-                            ),
-                        ),
-                )
-                .into_any_element(),
-        )
+        Some(self.members_toggle_pill(toggle_top, fade_t, cx))
     }
 
-    /// Whether the call has its whole area to itself (`NO_CHAT`, `FULL_SCREEN`, a server's voice channel) and not
-    /// the upper part of a direct message's column (`MINIMUM`, `NORMAL`).
+    /// The pill under the focused activity: in every layout over 384px high (`et` of module 699707: `!Z && (!ee || K)`).
+    fn activity_members_toggle(
+        &self,
+        people: &[Participant],
+        width: f32,
+        height: f32,
+        shown: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let fade_t = self.call_idle_t(shown);
+        if people.is_empty() || width < 140. || (!shown && fade_t <= 0.01) {
+            return None;
+        }
+        let top = super::activity_host::activity_stage_box(
+            width,
+            height,
+            self.focus_strip_shown(width, height),
+            self.activity_fills_stage(),
+        )
+        .toggle_top?;
+        Some(self.members_toggle_pill(top, fade_t, cx))
+    }
+
+    fn members_toggle_pill(
+        &self,
+        toggle_top: f32,
+        fade_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let members_open = !self.vv.members_hidden;
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(toggle_top))
+            .opacity(fade_t)
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("call-members-toggle-wrap")
+                    .occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        self.with_tip(
+                            "call-members-toggle-tip",
+                            Tip::text(
+                                dc_intl::tr(if members_open {
+                                    "Hide Members"
+                                } else {
+                                    "Show Members"
+                                }),
+                                Side::Top,
+                            ),
+                            div()
+                                .id("call-members-toggle")
+                                .occlude()
+                                .h(px(32.))
+                                .px(px(8.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(color("--border-subtle"))
+                                .bg(color("--primary-630"))
+                                .hover(|style| style.bg(color("--primary-700")))
+                                .shadow(vec![super::shadow_high()])
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .cursor_pointer()
+                                .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                                    this.set_control_hover("call-members-toggle", *inside, cx);
+                                }))
+                                .child(icon(
+                                    if members_open {
+                                        "clips_chevron_down"
+                                    } else {
+                                        "clips_chevron_up"
+                                    },
+                                    24.,
+                                    "--white",
+                                ))
+                                .child(icon("members", 24., "--white"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.vv.members_hidden = !this.vv.members_hidden;
+                                    cx.notify();
+                                })),
+                            cx,
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Whether the call has its whole area to itself (`NO_CHAT`, `FULL_SCREEN`, a server's voice channel, its own
+    /// window) and not the upper part of a direct message's column (`MINIMUM`, `NORMAL`).
     fn call_layout_is_full(&self) -> bool {
         self.vv.fullscreen
+            || self.vv.popout_render
             || self.dmc.no_chat
             || self.call.as_ref().is_some_and(|call| call.guild != 0)
     }
@@ -2060,11 +2226,7 @@ impl Root {
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
         if guild == 0 {
-            self.dmc.video = self
-                .dm_call_people(channel)
-                .iter()
-                .any(|person| person.video)
-                || self.call.as_ref().is_some_and(|call| call.camera);
+            self.dmc.video = self.dm_call_video(channel, &self.dm_call_people(channel));
         }
         if !fullscreen_holds(guild, self.dmc.video) {
             // `componentDidUpdate` of module 540462: the mode went from video to voice (the last stream or camera
@@ -2272,25 +2434,27 @@ impl Root {
         if people.iter().any(|person| person.ended) {
             self.request_image(ENDED_STREAM_ART.to_owned(), ENDED_STREAM_ART.to_owned());
         }
-        let focus_head = focused.map(|index| self.focus_crumb(&people[index]));
+        // The page is a child of the main window: the popped-out one has the activity's tile in its grid.
+        let activity_stage =
+            !outside && !self.vv.popout_render && self.activity_focused_in(channel);
+        let focus_head = if activity_stage {
+            self.activity_crumb()
+        } else {
+            focused.map(|index| self.focus_crumb(&people[index]))
+        };
         if !self.vv.outside {
             self.stream_zoom.follow(focused.and_then(|index| {
                 let tile = &people[index].tile;
                 (tile.kind == TileKind::Stream).then_some(tile.user)
             }));
         }
-        let activity_stage = self
-            .activities
-            .running
-            .as_ref()
-            .is_some_and(|running| running.channel == channel && running.url.is_some());
-        if activity_stage {
-            self.activities.stage_seen = true;
-        }
-        let members_toggle = (!activity_stage)
-            .then_some(focused)
-            .flatten()
-            .and_then(|index| self.focus_members_toggle(&people, index, width, height, shown, cx));
+        let members_toggle = if activity_stage {
+            self.activity_members_toggle(&people, width, height, shown, cx)
+        } else {
+            focused.and_then(|index| {
+                self.focus_members_toggle(&people, index, width, height, shown, cx)
+            })
+        };
         // The toggle went with the focus while the pointer was on it: nothing reports that it left.
         if members_toggle.is_none() && self.vv.hovered_controls.remove("call-members-toggle") {
             self.vv.idle.allow("call-members-toggle", Instant::now());
@@ -2305,13 +2469,13 @@ impl Root {
         // The people whose camera is on in a tile of the grid that is scrolled out of view.
         let mut offscreen = HashSet::new();
         let grid = if activity_stage {
-            // Module 12830 (`VoiceChannelAppSurface`): 16:9 embedded app stage over `--black`.
-            self.render_voice_channel_app_surface(
-                super::activity_host::VoiceAppSurfaceState::Launched,
-            )
+            self.activity_focus_body(&people, width, height, cx)
         } else if let Some(index) = focused {
             self.focus_body(&people, index, width, height, cx)
-        } else if people.is_empty() && hides_participants {
+        } else if people.is_empty()
+            && hides_participants
+            && self.activities.in_channel(channel).is_empty()
+        {
             self.no_video_view(width, height, cx)
         } else {
             // Building a tile also requests the participant's video at
@@ -2456,7 +2620,6 @@ impl Root {
                 let members = (!show_non_video).then_some(user_count);
                 this.child(self.call_header(channel, shown, focus_head, members, cx))
             })
-            .children(activity_stage.then(|| self.activity_leave_button(cx)))
             .child(self.call_bar(guild, channel, width, shown, cx))
             // Module 394412 in `eventPromptsContainer_9bvEB0`, which fades with the controls.
             .children(self.event_prompts(guild, channel, self.call_idle_t(shown), cx))
@@ -2570,9 +2733,20 @@ impl Root {
                         && self.can_in_channel(ch, USE_EMBEDDED_ACTIVITIES)
                 });
         let join_app = app_id.clone();
+        // `M` of module 804980: the activity this session has open has no Join; a press selects it.
+        let mine = self
+            .activities
+            .running
+            .as_ref()
+            .is_some_and(|running| running.channel == channel && running.application_id == app_id);
+        let can_join = can_join && !mine;
 
         div()
             .id(SharedString::from(format!("voice-activity-tile-{app_id}")))
+            .when(mine, |this| {
+                this.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.show_running_activity(cx)))
+            })
             .relative()
             .w(px(layout.tile_width))
             .h(px(layout.tile_height))
@@ -2643,34 +2817,11 @@ impl Root {
                                 .child(dc_intl::t("4i2vj+"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.launch_activity(&join_app, cx);
+                                    this.launch_activity_at(guild, channel, &join_app, cx);
                                 })),
                         )
                     }),
             )
-            .into_any_element()
-    }
-
-    /// Leave, over the stage's top right while an activity runs (`Hi1/aQ`; the official panel has no capture here).
-    fn activity_leave_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("activity-leave")
-            .absolute()
-            .top(px(12.))
-            .right(px(72.))
-            .h(px(32.))
-            .px(px(12.))
-            .rounded(px(crate::ui::theme_radius(8.)))
-            .bg(mid("--control-critical-primary-background-default"))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .text_size(px(14.))
-            .line_height(px(18.))
-            .font_weight(FontWeight(500.))
-            .text_color(mid("--white"))
-            .on_click(cx.listener(|this, _, _, cx| this.leave_activity_by_hand(cx)))
-            .child(dc_intl::tr("Leave"))
             .into_any_element()
     }
 
@@ -4202,7 +4353,12 @@ impl Root {
                                     .bg(mid("--interactive-icon-default")),
                             )
                             .children(crumb.avatar.clone().map(|picture| {
-                                img(picture).flex_none().size(px(24.)).rounded_full()
+                                let picture = img(picture).flex_none().size(px(24.));
+                                if crumb.activity {
+                                    picture.rounded(px(crate::ui::theme_radius(4.)))
+                                } else {
+                                    picture.rounded_full()
+                                }
                             }))
                             .child(div().min_w_0().truncate().child(crumb.title.clone()))
                     }))
@@ -4666,6 +4822,8 @@ impl Root {
                 .bg(mid("--background-surface-high"))
                 .children(children)
         };
+        let (activity_tint, activity_fill) =
+            activity_button_look(self.activities.running.is_some(), active_fill);
         let more_open = self.vv.menu == Some(Menu::More);
         let more = self
             .bar_opener(
@@ -4808,14 +4966,16 @@ impl Root {
                                 self.with_tip(
                                     "call-activity-tip",
                                     Tip::text(dc_intl::tr("Start An Activity"), Side::Top),
-                                    // Module 168754: the hover events, and `play()` (the `click` marker) on click.
+                                    // Module 168754: the hover events, and `play()` (the `click` marker) on click;
+                                    // green (`greenGlow`) while this session is in an activity (`k` of 543274).
                                     animated(
                                         "call-activity",
                                         &activity_id,
                                         Anim::Activity,
                                         None,
-                                        "--white",
+                                        activity_tint,
                                     )
+                                    .when_some(activity_fill, |this, fill| this.bg(fill))
                                     .on_click({
                                         let id = activity_id.clone();
                                         cx.listener(move |this, _, window, cx| {
@@ -4878,8 +5038,8 @@ impl Root {
                 .collect(),
             ))
             .child({
-                // `eT` of module 105225: Stop Watching while the focused tile is a stream of someone else that this
-                // client watches, else Disconnect. On a change the button shrinks to 0.7 and fades to 0.2 (spring:
+                // `eT` of module 105225: Leave Activity while the open activity is the selected participant, Stop
+                // Watching while a stream of someone else that this client watches is, else Disconnect. On a change the button shrinks to 0.7 and fades to 0.2 (spring:
                 // mass 2, tension 600, friction 45, clamped), swaps, and comes back (tension 1000).
                 let watched = self.vv.focus.tile.and_then(|(user, kind)| {
                     (kind == TileKind::Stream
@@ -4888,9 +5048,8 @@ impl Root {
                             .is_some_and(|info| info.role == dc_voice::streams::Role::Watch))
                     .then_some(user)
                 });
-                let wanted = watched.is_some();
-                let shown_stream = self.vv.end_shows_stream.get();
-                let changing = wanted != shown_stream;
+                let wanted = self.end_button(channel, watched.is_some());
+                let changing = wanted != self.vv.end_shows.get();
                 let key = super::motion::key(&"call-end-swap");
                 let mut config =
                     super::motion::SpringConfig::new(if changing { 600. } else { 1000. }, 45.);
@@ -4899,7 +5058,7 @@ impl Root {
                 config.precision = Some(0.01);
                 let t = super::motion::spring_value(key, if changing { 0. } else { 1. }, config);
                 if changing && super::motion::settled(&[key]) {
-                    self.vv.end_shows_stream.set(wanted);
+                    self.vv.end_shows.set(wanted);
                     cx.notify();
                 }
                 let scale = if super::motion::reduced() {
@@ -4907,11 +5066,14 @@ impl Root {
                 } else {
                     0.7 + 0.3 * t
                 };
-                let stream = self.vv.end_shows_stream.get();
+                let end = self.vv.end_shows.get();
+                let stream = end == EndButton::Stream;
                 let others = self.watched_streams().len();
                 // Module 984624: Disconnect gets the chevron of Disconnect Actions while a running event of this
                 // channel can be managed by this account.
-                let exit_event = (!stream).then(|| self.call_manageable_event()).flatten();
+                let exit_event = (end == EndButton::Call)
+                    .then(|| self.call_manageable_event())
+                    .flatten();
                 let nub_shown = others > usize::from(stream) || exit_event.is_some();
                 let button = div()
                     .id("call-disconnect")
@@ -4931,12 +5093,14 @@ impl Root {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // What the button shows decides, also while it is swapping.
-                        if this.vv.end_shows_stream.get() {
-                            if let Some(owner) = watched {
-                                this.unwatch_stream_of(owner, cx);
+                        match this.vv.end_shows.get() {
+                            EndButton::Activity => this.leave_activity_by_hand(cx),
+                            EndButton::Stream => {
+                                if let Some(owner) = watched {
+                                    this.unwatch_stream_of(owner, cx);
+                                }
                             }
-                        } else {
-                            this.disconnect_from_call(cx);
+                            EndButton::Call => this.disconnect_from_call(cx),
                         }
                     }))
                     // Stop Watching is 958449 with `streamActive` (`useScreenshareLottie("disable")`), Disconnect
@@ -4951,7 +5115,16 @@ impl Root {
                     ))
                     .child({
                         let tint = color("--control-critical-primary-text-default");
-                        if stream {
+                        if end == EndButton::Activity {
+                            // 383831: `DoorExitIcon`, still.
+                            lottie_icon::forget(&disconnect_id);
+                            lottie_icon::forget(&stop_watching_id);
+                            gpui::svg()
+                                .path("icons/activity_leave.svg")
+                                .size(px(20. * scale))
+                                .text_color(tint)
+                                .into_any_element()
+                        } else if stream {
                             lottie_icon::forget(&disconnect_id);
                             lottie_icon::icon(
                                 &stop_watching_id,
@@ -5022,11 +5195,11 @@ impl Root {
                     .child(self.with_tip(
                         "call-disconnect-tip",
                         Tip::text(
-                            dc_intl::tr(if stream {
-                                "Stop Watching"
-                            } else {
-                                "Disconnect"
-                            }),
+                            match end {
+                                EndButton::Activity => dc_intl::t("R/FK4A"),
+                                EndButton::Stream => dc_intl::tr("Stop Watching"),
+                                EndButton::Call => dc_intl::tr("Disconnect"),
+                            },
                             Side::Top,
                         ),
                         button,
@@ -5476,6 +5649,7 @@ impl Root {
                     Some((owner, TileKind::Stream)) => Some(owner),
                     _ => None,
                 };
+                let activity_focused = self.activity_focused_in(call_channel);
                 let mut rows = Vec::new();
                 let mut rows_height = 16.;
                 if can_invite {
@@ -5499,23 +5673,33 @@ impl Root {
                         "vmenu-grid",
                         None,
                         dc_intl::tr("Grid View"),
-                        Some(self.vv.focus.tile.is_none()),
+                        Some(self.vv.focus.tile.is_none() && !activity_focused),
                         true,
                         cx,
-                        |this, _, _| {
-                            // Checked: the grid shows. Unchecking it focuses the first tile (`AUTO`; a stream sorts
-                            // first).
-                            if this.vv.focus.tile.is_some() {
+                        move |this, _, _| {
+                            // Checked: the grid shows. Unchecking it focuses the first tile (`AUTO`; an activity sorts
+                            // first, then a stream).
+                            let (guild, channel) = this.vv.shown_call;
+                            if this.vv.focus.tile.is_some() || activity_focused {
                                 this.vv.focus.grid();
+                            } else if this
+                                .activities
+                                .running
+                                .as_ref()
+                                .is_some_and(|running| running.channel == channel)
+                            {
+                                this.vv.focus.activity();
                             } else {
-                                let (guild, channel) = this.vv.shown_call;
                                 if let Some(first) =
                                     this.participants(guild, channel).into_iter().next()
                                 {
                                     this.vv.focus.click(first.tile.user, first.tile.kind);
                                 }
                             }
-                            set_call_setting(GRID_VIEW, this.vv.focus.tile.is_none());
+                            set_call_setting(
+                                GRID_VIEW,
+                                this.vv.focus.tile.is_none() && !this.activity_focused_in(channel),
+                            );
                         },
                     ));
                     rows_height += 36.;
@@ -6247,27 +6431,6 @@ fn scale_rgb_saturation(rgb: [u8; 3], factor: f32) -> Rgba {
     }
 }
 
-/// `.user-profile-video-tile-background.background_SZIJT_` (modules 697682 and 991988):
-/// `linear-gradient(color-mix(primary 20%, modal_bg), color-mix(secondary 60%, modal_bg))`.
-fn video_tile_theme_stops(primary: u32, secondary: u32, modal_bg: Rgba) -> (Rgba, Rgba) {
-    let from_hex = |hex: u32| Rgba {
-        r: ((hex >> 16) & 0xff) as f32 / 255.,
-        g: ((hex >> 8) & 0xff) as f32 / 255.,
-        b: (hex & 0xff) as f32 / 255.,
-        a: 1.,
-    };
-    let mix = |a: Rgba, b: Rgba, weight: f32| Rgba {
-        r: a.r * weight + b.r * (1. - weight),
-        g: a.g * weight + b.g * (1. - weight),
-        b: a.b * weight + b.b * (1. - weight),
-        a: 1.,
-    };
-    (
-        mix(from_hex(primary), modal_bg, 0.20),
-        mix(from_hex(secondary), modal_bg, 0.60),
-    )
-}
-
 /// Module 987933 (`554146.M.SOUNDBOARD_DESKTOP_NUX = 805`): dismissible content bit for Soundboard Desktop NUX.
 pub(crate) const SOUNDBOARD_DESKTOP_NUX: u16 = 805;
 
@@ -6463,6 +6626,16 @@ fn focus_toggle_top(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_activity_button_glows_green_while_this_session_is_in_an_activity() {
+        let green = gpui::rgba(0x00854520);
+        assert_eq!(
+            super::activity_button_look(true, green),
+            ("--green-300", Some(green))
+        );
+        assert_eq!(super::activity_button_look(false, green), ("--white", None));
+    }
+
     #[test]
     fn a_stream_tile_leaves_its_preview_when_watch_stream_is_pressed() {
         use super::{StreamTilePhase as Phase, stream_tile_phase as phase};
@@ -6674,16 +6847,11 @@ mod tests {
     }
 
     #[test]
-    fn avatar_color_desaturates_toward_lightness_and_theme_stops_mix_into_modal_bg() {
+    fn avatar_color_desaturates_toward_lightness() {
         let full = scale_rgb_saturation([0x58, 0x65, 0xf2], 1.0);
         assert!((full.b - 0xf2 as f32 / 255.).abs() < 1e-3);
         let gray = scale_rgb_saturation([0x58, 0x65, 0xf2], 0.0);
         assert!((gray.r - gray.g).abs() < 1e-4 && (gray.g - gray.b).abs() < 1e-4);
-
-        let bg = rgba(0x101014ff);
-        let (top, bottom) = video_tile_theme_stops(0xff0000, 0x0000ff, bg);
-        assert!(top.r > bg.r && top.r < 0.3);
-        assert!(bottom.b > 0.55 && bottom.b < 0.7);
     }
 
     #[test]

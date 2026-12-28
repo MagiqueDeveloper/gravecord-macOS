@@ -709,6 +709,9 @@ impl FocusStrip {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Focus {
     pub tile: Option<(u64, TileKind)>,
+    /// A press chose a person or the grid over the activity this session has open in the call. Opening an activity
+    /// selects it (`OPEN_EMBEDDED_ACTIVITY`, modules 596339 and 277344), so it starts out selected.
+    pub activity_aside: bool,
 }
 
 impl Focus {
@@ -716,10 +719,22 @@ impl Focus {
     pub fn click(&mut self, user: u64, kind: TileKind) {
         let tile = Some((user, kind));
         self.tile = if self.tile == tile { None } else { tile };
+        self.activity_aside = true;
     }
 
     pub fn grid(&mut self) {
         self.tile = None;
+        self.activity_aside = true;
+    }
+
+    /// The activity this session has open is the selected participant.
+    pub fn activity(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether the activity this session has open, if there is one in the call, is the selected participant.
+    pub fn on_activity(&self) -> bool {
+        self.tile.is_none() && !self.activity_aside
     }
 
     /// The focused tile left the call (or its stream ended): the view goes back to the grid, as the official store
@@ -1044,6 +1059,11 @@ mod tests {
         focus.click(1, TileKind::User);
         focus.grid();
         assert_eq!(focus.tile, None);
+        assert!(!focus.on_activity(), "the grid was asked for");
+        focus.activity();
+        assert!(focus.on_activity());
+        focus.click(1, TileKind::User);
+        assert!(!focus.on_activity());
     }
 
     #[test]

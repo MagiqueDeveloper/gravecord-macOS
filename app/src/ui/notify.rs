@@ -14,6 +14,9 @@ use gpui::{
 };
 use serde_json::json;
 
+/// How long closed and opened categories wait for more of them before they are saved.
+const CATEGORY_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// (seconds, label) of `p()` in module 995102.
 const DURATIONS: [(i64, &str); 6] = [
     (900, "For 15 Minutes"),
@@ -119,8 +122,10 @@ impl Root {
         let _ = self.requests.send(request);
     }
 
-    /// Collapses or opens a category (`collapsed` in its channel override).
-    pub(super) fn toggle_category(&mut self, guild: Id, category: Id) {
+    /// Collapses or opens a category (`collapsed` in its channel override). As the official client (module 931260)
+    /// all that change within a moment are saved with one request: each answer carries the whole server's settings,
+    /// so the answers of single requests would open and close the categories again.
+    pub(super) fn toggle_category(&mut self, guild: Id, category: Id, cx: &mut Context<Self>) {
         let collapsed = self
             .stores
             .guild_settings
@@ -128,18 +133,19 @@ impl Root {
             .collapsed;
         self.stores
             .guild_settings
-            .guilds
-            .entry(guild)
-            .or_default()
-            .channels
-            .entry(category)
-            .or_insert(dc_state::guild_settings::Override {
-                message_notifications: INHERIT,
-                ..Default::default()
-            })
-            .collapsed = !collapsed;
-        let body = json!({"guilds": {guild.to_string(): {"channel_overrides": {category.to_string(): {"collapsed": !collapsed}}}}});
-        let _ = self.requests.send(Request::GuildSettings { body });
+            .set_collapsed(guild, category, !collapsed);
+        self.category_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CATEGORY_SAVE_WAIT).await;
+            let _ = this.update(cx, |this, _| this.save_categories());
+        }));
+    }
+
+    pub(super) fn save_categories(&mut self) {
+        if let Some(guilds) = self.stores.guild_settings.take_unsaved_collapses() {
+            let _ = self.requests.send(Request::GuildSettings {
+                body: json!({"guilds": guilds}),
+            });
+        }
     }
 
     pub(super) fn channel_muted_now(&self) -> bool {
@@ -777,6 +783,91 @@ impl Root {
             })
             .collect();
         Some(self.submenu_frame(rows, row, window))
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod category_tests {
+    use super::*;
+    use crate::net::request_channel;
+    use crate::ui::context_menu::{Act, Target};
+    use gpui::{AppContext, TestAppContext};
+
+    const GUILD: Id = 10;
+
+    #[gpui::test]
+    fn categories_closed_together_are_saved_together(cx: &mut TestAppContext) {
+        let (requests, mut queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": "1", "username": "me"},
+                    "guilds": [{"id": "10", "properties": {"name": "fixture", "owner_id": "1"}, "channels": [
+                        {"id": "11", "type": 4, "name": "one", "position": 0},
+                        {"id": "12", "type": 4, "name": "two", "position": 1},
+                        {"id": "13", "type": 0, "name": "chat", "position": 0, "parent_id": "11"},
+                        {"id": "14", "type": 0, "name": "alone", "position": 0}
+                    ]}],
+                    "user_guild_settings": {"entries": [{"guild_id": "10", "message_notifications": 1,
+                        "channel_overrides": [{"channel_id": "12", "message_notifications": 2}]}]}
+                }),
+            );
+            root.toggle_category(GUILD, 11, cx);
+            root.toggle_category(GUILD, 12, cx);
+            // The answer to an older save.
+            root.stores.dispatch(
+                "USER_GUILD_SETTINGS_UPDATE",
+                &json!({"guild_id": "10", "message_notifications": 1, "channel_overrides": [
+                    {"channel_id": "11", "collapsed": false},
+                    {"channel_id": "12", "message_notifications": 2, "collapsed": false}
+                ]}),
+            );
+            assert!(root.stores.guild_settings.channel(GUILD, 11).collapsed);
+            assert!(root.stores.guild_settings.channel(GUILD, 12).collapsed);
+        });
+        let mut saves = || {
+            std::iter::from_fn(|| queue.try_recv())
+                .filter_map(|request| match request {
+                    Request::GuildSettings { body } => Some(body),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(saves().is_empty());
+        cx.executor().advance_clock(CATEGORY_SAVE_WAIT);
+        cx.run_until_parked();
+        assert_eq!(
+            saves(),
+            [json!({"guilds": {"10": {"channel_overrides": {
+                "11": {"collapsed": true}, "12": {"collapsed": true}}}}})]
+        );
+        root.read_with(cx, |root, _| {
+            let picked = |target| {
+                let rows = root.context_sub_rows(Act::Notifications, target);
+                assert_eq!(rows.len(), 4);
+                let on: Vec<_> = rows.iter().filter(|row| row.on).collect();
+                assert_eq!(on.len(), 1);
+                (rows[0].label.clone(), on[0].label.clone())
+            };
+            let text = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+            assert_eq!(picked(Target::Category(12)), text("Use Server Default", "Nothing"));
+            assert_eq!(
+                picked(Target::Category(11)),
+                text("Use Server Default", "Use Server Default")
+            );
+            assert_eq!(
+                picked(Target::Channel(13)),
+                text("Use Category Default", "Use Category Default")
+            );
+            assert_eq!(
+                picked(Target::Channel(14)),
+                text("Use Server Default", "Use Server Default")
+            );
+        });
     }
 }
 

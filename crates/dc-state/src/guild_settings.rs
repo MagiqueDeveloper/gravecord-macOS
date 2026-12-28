@@ -5,8 +5,8 @@
 use crate::Id;
 use crate::fields::fields;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 
 pub const ALL_MESSAGES: u64 = 0;
 pub const ONLY_MENTIONS: u64 = 1;
@@ -130,6 +130,8 @@ pub fn mute_active(muted: bool, end: Option<DateTime<Utc>>, now: DateTime<Utc>) 
 #[derive(Default)]
 pub struct GuildSettingsStore {
     pub guilds: HashMap<Id, GuildSettings>,
+    /// Categories closed or opened here and not saved yet, per guild. The answer to an earlier save must not undo them.
+    unsaved_collapses: HashMap<Id, BTreeMap<Id, bool>>,
 }
 
 impl GuildSettingsStore {
@@ -146,7 +148,47 @@ impl GuildSettingsStore {
             snowflake(&entry["guild_id"])
         } {
             self.guilds.insert(guild, GuildSettings::from_value(entry));
+            let unsaved = self.unsaved_collapses.get(&guild).cloned();
+            for (category, collapsed) in unsaved.into_iter().flatten() {
+                self.override_mut(guild, category).collapsed = collapsed;
+            }
         }
+    }
+
+    fn override_mut(&mut self, guild: Id, channel: Id) -> &mut Override {
+        self.guilds
+            .entry(guild)
+            .or_default()
+            .channels
+            .entry(channel)
+            .or_insert(Override {
+                message_notifications: INHERIT,
+                ..Override::default()
+            })
+    }
+
+    /// Closes or opens a category here at once; `take_unsaved_collapses` has it until it is saved.
+    pub fn set_collapsed(&mut self, guild: Id, category: Id, collapsed: bool) {
+        self.override_mut(guild, category).collapsed = collapsed;
+        self.unsaved_collapses
+            .entry(guild)
+            .or_default()
+            .insert(category, collapsed);
+    }
+
+    /// The `guilds` of one `PATCH /users/@me/guilds/settings` with every category changed since the last one.
+    pub fn take_unsaved_collapses(&mut self) -> Option<Value> {
+        let guilds: serde_json::Map<String, Value> = std::mem::take(&mut self.unsaved_collapses)
+            .into_iter()
+            .map(|(guild, categories)| {
+                let overrides: serde_json::Map<String, Value> = categories
+                    .into_iter()
+                    .map(|(id, collapsed)| (id.to_string(), json!({"collapsed": collapsed})))
+                    .collect();
+                (guild.to_string(), json!({"channel_overrides": overrides}))
+            })
+            .collect();
+        (!guilds.is_empty()).then_some(Value::Object(guilds))
     }
 
     pub fn channel(&self, guild: Id, channel: Id) -> Override {
@@ -245,7 +287,28 @@ impl GuildSettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn an_older_answer_does_not_undo_a_category_closed_since() {
+        let mut store = GuildSettingsStore::default();
+        store.set_collapsed(1, 5, true);
+        store.set_collapsed(1, 6, true);
+        store.update(&json!({
+            "guild_id": "1", "message_notifications": 1,
+            "channel_overrides": [{"channel_id": "5", "message_notifications": 2, "collapsed": false}]
+        }));
+        assert!(store.channel(1, 5).collapsed && store.channel(1, 6).collapsed);
+        assert_eq!(store.channel(1, 5).message_notifications, 2);
+        store.set_collapsed(1, 6, false);
+        assert_eq!(
+            store.take_unsaved_collapses(),
+            Some(json!({"1": {"channel_overrides": {"5": {"collapsed": true}, "6": {"collapsed": false}}}}))
+        );
+        assert_eq!(store.take_unsaved_collapses(), None);
+        // Saved: what another device does counts again.
+        store.update(&json!({"guild_id": "1", "channel_overrides": []}));
+        assert!(!store.channel(1, 5).collapsed);
+    }
 
     #[test]
     fn reads_the_recorded_update() {

@@ -2,8 +2,8 @@
 //!
 //! When no window of the client is focused:
 //! - Idle background (no voice call, no voice message playback, no visible/audible video, no Picture-in-Picture):
-//!   enables process EcoQoS (`SetProcessInformation(ProcessPowerThrottling)` `{1, 1, 1}`) and lowers the process to
-//!   `IDLE_PRIORITY_CLASS` (`0x40`).
+//!   enables process EcoQoS (`SetProcessInformation(ProcessPowerThrottling)` `{1, 1, 1}`) at normal priority so
+//!   the UI thread can still process window messages under load.
 //! - Background media (voice call, voice message playback including `VoiceMessagesInBackground`, or active video
 //!   including `PictureInPicture`): enables process EcoQoS (`{1, 1, 1}`) while keeping `NORMAL_PRIORITY_CLASS`
 //!   (`0x20`), opts real-time audio and video threads out (`{1, 1, 0}`), opts background worker threads in
@@ -26,6 +26,7 @@ const NORMAL_PRIORITY_CLASS_RAW: u32 = 0x20;
 #[cfg(windows)]
 pub(crate) const START_PRIORITY: u32 = NORMAL_PRIORITY_CLASS_RAW;
 /// Win32 `IDLE_PRIORITY_CLASS`.
+#[cfg(all(windows, test))]
 const IDLE_PRIORITY_CLASS_RAW: u32 = 0x40;
 /// Win32 `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` / `THREAD_POWER_THROTTLING_EXECUTION_SPEED`.
 const EXECUTION_SPEED_MASK: u32 = 0x1;
@@ -49,7 +50,7 @@ const RESCAN_INTERVAL_MS: u64 = 1_000;
 pub(crate) enum Mode {
     /// Window is focused: normal priority class, process throttling reset, thread overrides cleared.
     Full,
-    /// Unfocused with no active voice call or real-time media: EcoQoS and `IDLE_PRIORITY_CLASS`.
+    /// Unfocused with no active voice call or real-time media: EcoQoS at normal priority.
     IdleBackground,
     /// Unfocused with an active voice call, voice message, or video/PiP: EcoQoS with `NORMAL_PRIORITY_CLASS` and
     /// per-thread opt-out for real-time audio/video threads.
@@ -60,8 +61,9 @@ impl Mode {
     const fn process_state(self) -> (u32, ThrottlingState) {
         match self {
             Self::Full => (NORMAL_PRIORITY_CLASS_RAW, ThrottlingState::RESET),
-            Self::IdleBackground => (IDLE_PRIORITY_CLASS_RAW, ThrottlingState::ECO),
-            Self::BackgroundMedia => (NORMAL_PRIORITY_CLASS_RAW, ThrottlingState::ECO),
+            Self::IdleBackground | Self::BackgroundMedia => {
+                (NORMAL_PRIORITY_CLASS_RAW, ThrottlingState::ECO)
+            }
         }
     }
 }
@@ -1468,19 +1470,19 @@ mod tests {
         assert!(ops.events.is_empty());
         assert_eq!(ctrl.apply(Mode::Full, &mut ops), ApplyOutcome::Unchanged);
 
-        // Full -> IdleBackground enables process EcoQoS and IDLE_PRIORITY_CLASS without touching threads.
+        // Full -> IdleBackground enables EcoQoS without lowering the UI thread's process priority.
         assert_eq!(
             ctrl.apply(Mode::IdleBackground, &mut ops),
             ApplyOutcome::Applied(Mode::IdleBackground)
         );
-        assert_eq!(ops.process.priority_class, IDLE_PRIORITY_CLASS_RAW);
+        assert_eq!(ops.process.priority_class, NORMAL_PRIORITY_CLASS_RAW);
         assert!(throttling_matches(
             ops.process.throttling.unwrap(),
             ThrottlingState::ECO
         ));
         assert!(ctrl.tracked.is_empty());
 
-        // IdleBackground -> BackgroundMedia restores NORMAL_PRIORITY_CLASS and applies per-thread roles.
+        // IdleBackground -> BackgroundMedia applies per-thread roles.
         ops.events.clear();
         assert_eq!(
             ctrl.apply(Mode::BackgroundMedia, &mut ops),
@@ -1548,23 +1550,27 @@ mod tests {
             .expect("process eco");
         assert!(audio_opt_out_idx < process_eco_idx);
 
-        // BackgroundMedia -> IdleBackground restores tracked threads before dropping to IDLE_PRIORITY_CLASS.
+        // BackgroundMedia -> IdleBackground restores tracked threads without lowering process priority.
         ops.events.clear();
         assert_eq!(
             ctrl.apply(Mode::IdleBackground, &mut ops),
             ApplyOutcome::Applied(Mode::IdleBackground)
         );
-        let last_restore_idx = ops
-            .events
-            .iter()
-            .rposition(|event| matches!(event, Event::RestoreThread(..)))
-            .expect("thread restore");
-        let idle_prio_idx = ops
-            .events
-            .iter()
-            .position(|event| *event == Event::SetPriorityClass(IDLE_PRIORITY_CLASS_RAW))
-            .expect("idle priority");
-        assert!(last_restore_idx < idle_prio_idx);
+        assert_eq!(ops.process.priority_class, NORMAL_PRIORITY_CLASS_RAW);
+        assert!(throttling_matches(
+            ops.process.throttling.unwrap(),
+            ThrottlingState::ECO
+        ));
+        assert!(
+            ops.events
+                .iter()
+                .any(|e| matches!(e, Event::RestoreThread(..)))
+        );
+        assert!(
+            !ops.events
+                .iter()
+                .any(|e| matches!(e, Event::SetPriorityClass(_)))
+        );
         assert_eq!(ops.threads[&2].priority, Some(PRIO_NORMAL));
         assert!(ctrl.tracked.is_empty());
     }
@@ -1711,7 +1717,7 @@ mod tests {
             ApplyOutcome::Applied(Mode::IdleBackground)
         );
         assert!(!ctrl.externally_overridden);
-        assert_eq!(ops.process.priority_class, IDLE_PRIORITY_CLASS_RAW);
+        assert_eq!(ops.process.priority_class, NORMAL_PRIORITY_CLASS_RAW);
 
         assert_eq!(
             ctrl.apply(Mode::Full, &mut ops),

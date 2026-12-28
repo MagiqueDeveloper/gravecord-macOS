@@ -278,8 +278,8 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        plugins::update(|s| s.set_enabled(pid, !enabled));
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_plugin(pid, !enabled);
                                         cx.notify();
                                     }))
                                     .child(

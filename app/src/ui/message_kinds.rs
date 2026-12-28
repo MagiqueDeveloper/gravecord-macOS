@@ -689,7 +689,7 @@ impl Root {
             let piece = div().flex_none();
             match tag.as_deref() {
                 Some("userHook") => out.push(
-                    self.profile_trigger(
+                    self.mention_trigger(
                         format!("interaction-user-{message_id}"),
                         user.id,
                         piece
@@ -702,6 +702,8 @@ impl Root {
                             .text_color(self.guild_author_color(user.id, "--text-strong"))
                             .hover(|style| style.underline())
                             .child(self.role_named(user, self.guild_display_name(user))),
+                        false,
+                        self.channel,
                         cx,
                     ),
                 ),

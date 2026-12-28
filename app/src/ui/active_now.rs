@@ -250,7 +250,7 @@ fn uncut_party_corner(radii: dc_themes::ThemeRadii) -> Option<f32> {
 fn masked_art(image: Arc<Image>, voice: bool, size: f32) -> AnyElement {
     let source = MaskedSource(image, voice);
     img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-        window.use_asset::<MaskedArt>(&source, cx).flatten().map(Ok)
+        super::asset_pictures::asset_picture::<MaskedArt>(&source, window, cx)
     })
     .size(px(size))
     .into_any_element()

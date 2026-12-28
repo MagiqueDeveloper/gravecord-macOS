@@ -1,7 +1,7 @@
 //! The Commands section of a bot's profiles (module 612770): the DM profile (`aG` of module 289287 in both sidebar
-//! layouts), the bot popout (module 476897) and the About tab of the bot profile modal (`ep` of module 148540). It
-//! lists the application's popular commands (`application.popular_application_command_ids` of the profile answer) as
-//! 842209 `ZV` finds them: in the application's section of the user-installed index (`/users/@me/
+//! layouts) and the bot popout (module 476897), and the Commands tab of an app's full profile (`s3` of module
+//! 957383). It lists the application's popular commands (`application.popular_application_command_ids` of the profile
+//! answer) as 842209 `ZV` finds them: in the application's section of the user-installed index (`/users/@me/
 //! application-command-index`) or else of the channel's index, through the permission filter `zl` of module 46477,
 //! then without NSFW commands and commands with sub-commands (612770's own filter). Each is a `sm` secondary "/name"
 //! button with its description as a tooltip (990474 `Oh`) in `list_QBk4TQ` (wrapping, 6px apart) under the
@@ -10,6 +10,7 @@
 
 use super::Root;
 use super::dm_profile::Palette;
+use super::profile_bot::AddAppPress;
 use super::tooltip::{Body, Side, Tip};
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
@@ -483,21 +484,151 @@ impl Root {
         }
     }
 
+    /// An app's popular commands, in the profile's order, that may be used in the open channel.
+    fn shown_popular_commands(&self, user: Id) -> Vec<(String, String, String)> {
+        let Some(profile) = self.fetched.get(&format!("profile:{user}")) else {
+            return Vec::new();
+        };
+        // 612770 needs the channel in view (`null != h`).
+        if self.channel.is_none() {
+            return Vec::new();
+        }
+        popular_commands(
+            profile,
+            self.fetched.get(USER_INDEX_KEY),
+            self.command_index_value(),
+            &self.command_place(),
+        )
+    }
+
+    /// Whether the open channel takes messages (module 167074), without which an app's full profile has no Commands.
+    pub(super) fn commands_usable_here(&self) -> bool {
+        if self.channel.is_none() {
+            return false;
+        }
+        let place = self.command_place();
+        let pending = place
+            .guild
+            .and_then(|guild| self.stores.members.get(guild, place.me))
+            .is_some_and(|member| member.pending);
+        place.private || (place.send_messages && !pending)
+    }
+
+    /// The Commands tab of an app's full profile (`s3` of module 957383): a card per popular command (`card_t2LpFS`,
+    /// 8px apart) and "View All Commands", which opens the app launcher on the app. Grey cards stand in until the
+    /// command index arrives; without a command to show the tab says so.
+    pub(super) fn bot_commands_tab(
+        &self,
+        user: Id,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let commands = self.shown_popular_commands(user);
+        let strong = palette.token("--text-strong");
+        let subtle = palette.token("--text-subtle");
+        let card_bg = palette.token("--background-mod-subtle");
+        let card_hover = palette.token("--background-mod-normal");
+        let radius = px(super::theme_radii().md_or(12.));
+        let card = move || {
+            div()
+                .rounded(radius)
+                .bg(card_bg)
+                .p(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+        };
+        let list = div().pt(px(20.)).flex().flex_col().gap(px(8.));
+        let application = self
+            .fetched
+            .get(&format!("profile:{user}"))
+            .map_or(&Value::Null, |profile| &profile["application"]);
+        if commands.is_empty() && self.command_index_loading() {
+            let count = application["popular_application_command_ids"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let bar = move |width: f32, height: f32| {
+                div().w(px(width)).h(px(height)).rounded(px(4.)).bg(card_hover)
+            };
+            return list
+                .children((0..count).map(|_| card().child(bar(120., 20.)).child(bar(240., 18.))))
+                .into_any_element();
+        }
+        if commands.is_empty() {
+            return div()
+                .size_full()
+                .pt(px(20.))
+                .min_h(px(240.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(strong)
+                .child(dc_intl::t("YSNlV2"))
+                .into_any_element();
+        }
+        let app_id = application["id"].as_str().unwrap_or_default().to_owned();
+        list.children(
+            commands
+                .into_iter()
+                .filter_map(|(id, name, description)| {
+                    let command = id.parse::<u64>().ok()?;
+                    let mention = name.clone();
+                    Some(
+                        card()
+                            .id(SharedString::from(format!("full-profile-command-{id}")))
+                            .debug_selector(move || format!("full-profile-command-{command}"))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(card_hover))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(strong)
+                                    .child(format!("/{name}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .text_color(subtle)
+                                    .child(description),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.full_profile = None;
+                                this.press_command_mention(mention.clone(), command, window, cx);
+                            })),
+                    )
+                }),
+        )
+        .child(
+            div().pt(px(8.)).flex().justify_center().child(
+                self.profile_small_button(
+                    "full-profile-all-commands",
+                    dc_intl::t("VEfKyb"),
+                    false,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.press_add_app(&AddAppPress::OpenApp, &app_id, window, cx);
+                })),
+            ),
+        )
+        .into_any_element()
+    }
+
     pub(super) fn profile_commands_section(
         &self,
         user: Id,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let profile = self.fetched.get(&format!("profile:{user}"))?;
-        // 612770 needs the channel in view (`null != h`).
-        self.channel?;
-        let commands = popular_commands(
-            profile,
-            self.fetched.get(USER_INDEX_KEY),
-            self.command_index_value(),
-            &self.command_place(),
-        );
+        let commands = self.shown_popular_commands(user);
         if commands.is_empty() {
             return None;
         }

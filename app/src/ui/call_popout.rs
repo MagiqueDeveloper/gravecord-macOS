@@ -562,7 +562,7 @@ impl Root {
         }
         if self.call.is_none() {
             // What belonged to the call that ended.
-            self.vv.end_shows_stream.set(false);
+            self.vv.end_shows.set(super::voice_view::EndButton::Call);
             self.call_drags_end();
             if self.vv.popout.is_some() {
                 self.close_call_popout(cx);

@@ -5703,6 +5703,9 @@ impl Stores {
     /// The status the last presence carried for `user`, if any (`presences`), remembered as asked like
     /// `PresenceStore::get`.
     pub fn known_status(&self, user: Id) -> Option<&String> {
+        if !self.presence.shows(user) {
+            return None;
+        }
         self.presence.mark_asked(user);
         self.presences.get(&user)
     }
@@ -7315,6 +7318,93 @@ mod tests {
         assert_eq!(stores.current_user.as_ref().unwrap().username, "me");
         assert_eq!(stores.guilds[0].name, "gravecord fixture");
         assert_eq!(stores.guilds[1].icon.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn hide_user_presence_is_selective_and_keeps_own_and_friend_details() {
+        let mut stores = Stores::default();
+        stores
+            .presence
+            .set_hidden_users(std::sync::Arc::new([10, 20].into()));
+        let remote = json!({
+            "user":{"id":"20", "username":"zed"}, "user_id":"20", "status":"online",
+            "client_status":{"mobile":"online"},
+            "activities":[{"type":0,"name":"Game"},{"type":2,"name":"Spotify"},
+                {"type":4,"state":"Custom"}]
+        });
+        stores.dispatch("READY", &ready_with_people());
+        stores.dispatch(
+            "READY_SUPPLEMENTAL",
+            &json!({"merged_presences":{"friends":[remote]}}),
+        );
+        stores.dispatch("PRESENCE_UPDATE", &remote);
+        stores.dispatch(
+            "GUILD_MEMBERS_CHUNK",
+            &json!({"guild_id":"2","presences":[remote]}),
+        );
+        stores
+            .presence
+            .dispatch("PRESENCES_REPLACE", &json!([remote]));
+        stores.presence.dispatch(
+            "GUILD_MEMBER_LIST_UPDATE",
+            &json!({
+                "guild_id":"2", "ops":[{"op":"UPDATE","index":1,
+                "item":{"member":{"user":{"id":"20"},"presence":remote}}}]
+            }),
+        );
+        assert!(stores.presence.get(20, None).is_none());
+        assert!(stores.presence.get(20, Some(2)).is_none());
+        assert!(!stores.presence.is_mobile_online(20));
+        assert!(stores.known_status(20).is_none());
+        assert_eq!(stores.friends().len(), 2);
+        stores
+            .presence
+            .set_own("idle", vec![json!({"type":4,"state":"mine"})]);
+        let own = stores.presence.get(10, Some(2)).unwrap();
+        assert_eq!(own.status, "idle");
+        assert_eq!(own.activities[0]["state"], "mine");
+
+        assert_eq!(stores.presence.all().count(), 0);
+        assert!(!stores.has_online_friends());
+        stores.dispatch(
+            "PRESENCE_UPDATE",
+            &json!({
+                "user": {"id":"21"}, "status": "online", "client_status": {"mobile":"online"},
+                "activities":[{"type":0,"name":"Game"}]
+            }),
+        );
+        assert_eq!(stores.status(20), "offline");
+        stores.dispatch("TYPING_START", &json!({"channel_id":"30","user_id":"20"}));
+        assert_eq!(stores.typing_users(30, std::time::Instant::now()), [20]);
+        assert_eq!(stores.status(21), "online");
+        assert!(stores.presence.is_mobile_online(21));
+        assert_eq!(stores.presence.get(21, None).unwrap().activities.len(), 1);
+        assert_eq!(
+            stores
+                .online_friends()
+                .iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            [21]
+        );
+        // Turning the plugin (or the master switch) off restores even updates received while hidden.
+        stores.presence.set_hidden_users(Default::default());
+        assert_eq!(stores.status(20), "online");
+        assert!(stores.presence.is_mobile_online(20));
+        assert_eq!(stores.presence.get(20, None).unwrap().activities.len(), 3);
+        assert_eq!(stores.status(10), "idle");
+        stores
+            .presence
+            .set_hidden_users(std::sync::Arc::new([10, 20].into()));
+        assert!(stores.presence.get(20, None).is_none());
+
+        // A reconnect under a different ID must never expose the previous session's data.
+        let mut next = ready_with_people();
+        next["user"]["id"] = json!("11");
+        stores.dispatch("READY", &next);
+        assert!(stores.presence.get(10, None).is_none());
+        assert!(!stores.presence.shows(10));
+        assert!(stores.presence.shows(11));
     }
 
     fn ready_with_people() -> Value {

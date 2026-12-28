@@ -305,8 +305,53 @@ fn merge_painted_image(existing: &mut PaintedImage, incoming: PaintedImage) {
     let stale_hollow =
         old_render.id == new_render.id && old_render.has_pixels() && !new_render.has_pixels();
     if !stale_hollow {
+        if old_render.id != new_render.id {
+            let replaced = (old_image.clone(), old_render.clone());
+            REPLACED.with(|pictures| {
+                let mut pictures = pictures.borrow_mut();
+                pictures.remove(&new_render.id);
+                pictures.insert(old_render.id, replaced);
+            });
+        }
         *old_render = new_render;
     }
+}
+
+thread_local! {
+    /// Decodes of a picture this cache holds in another size since: a picture opened over the chat is decoded whole
+    /// beside its preview. By render id, until no window shows them.
+    static REPLACED: RefCell<HashMap<gpui::ImageId, PaintedImage>> = RefCell::new(HashMap::new());
+}
+
+/// Lets go of what no window shows any more of the replaced decodes (`REPLACED`) and of the pictures made from others
+/// (`asset_pictures`). Whether a later sweep may let go of more.
+fn release_unshown(now: Instant, cx: &mut App) -> bool {
+    if REPLACED.with(|pictures| pictures.borrow().is_empty()) && super::asset_pictures::is_empty() {
+        return false;
+    }
+    let Some(shown) = cx.shown_images() else {
+        return true;
+    };
+    let shown: HashSet<gpui::ImageId> = shown.into_iter().collect();
+    let (gone, waiting) = REPLACED.with(|pictures| {
+        let mut pictures = pictures.borrow_mut();
+        let gone: Vec<PaintedImage> = pictures
+            .extract_if(|id, _| !shown.contains(id))
+            .map(|(_, picture)| picture)
+            .collect();
+        (gone, !pictures.is_empty())
+    });
+    let mut released = gone.len();
+    for (image, render) in gone {
+        gpui::forget_decoded_image(&image, &render, cx);
+    }
+    let (made, more) = super::asset_pictures::sweep(&shown, now, cx);
+    released += made;
+    if released > 0 {
+        // The tiles go with the last holder of the picture, when the buffers are trimmed.
+        schedule_trailing_gpu_trim(cx);
+    }
+    waiting || more
 }
 
 /// Drains pending `PAINTED_IMAGES` reported by GPUI since the last sync into `cache`.
@@ -372,6 +417,7 @@ pub(super) fn sweep(cx: &mut App) -> bool {
     for (image, hollow) in released {
         gpui::replace_decoded_image(&image, hollow, cx);
     }
+    let more = release_unshown(now, cx) || more;
     refill_wanted(cx);
     if reconcile {
         crate::latency::trigger(crate::latency::Trigger::Sweep);
@@ -471,6 +517,11 @@ fn drop_pictures(dropped: Vec<PaintedImage>, cx: &mut App) {
     for (image, render) in dropped {
         clear_awaiting_bytes(image.id);
         REFILLED.with(|refilled| refilled.borrow_mut().remove(&image.id));
+        REPLACED.with(|pictures| {
+            pictures
+                .borrow_mut()
+                .retain(|_, (replaced, _)| replaced.id != image.id);
+        });
         image.remove_asset(cx);
         renders.push(render);
     }
@@ -1235,5 +1286,201 @@ mod tests {
         assert_eq!(BUDGET, 10 * 1024 * 1024);
         assert_eq!(IDLE_AFTER, Duration::from_secs(20));
         assert_eq!(BACKGROUND_IDLE_AFTER, Duration::from_secs(10));
+    }
+}
+
+/// The decoded copies and the sprite atlas together, counted in the bytes of the tiles a window's atlas holds.
+#[cfg(all(test, feature = "capture"))]
+mod atlas_tests {
+    use super::*;
+    use gpui::{
+        Context, Image, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+        StyledImage as _, TestAppContext, Window, div, img, px,
+    };
+    use std::sync::Arc;
+
+    fn png(seed: u8) -> Arc<Image> {
+        png_of(seed, 800, 400)
+    }
+
+    fn png_of(seed: u8, width: u32, height: u32) -> Arc<Image> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(width, height, image::Rgba([seed, 34, 56, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode");
+        Arc::new(Image::from_bytes(gpui::ImageFormat::Png, bytes))
+    }
+
+    /// Previews decoded at 200 pixels, as the chat draws them, and one of them opened over the page at its full size.
+    struct Page {
+        previews: Vec<Arc<Image>>,
+        opened: Option<Arc<Image>>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(self.previews.iter().map(|picture| {
+                    img(picture.clone())
+                        .w(px(100.))
+                        .h(px(50.))
+                        .max_decode_side(200)
+                }))
+                .children(
+                    self.opened
+                        .clone()
+                        .map(|picture| img(picture).absolute().top_0().left_0().w(px(300.)).h(px(150.))),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn an_opened_picture_gives_its_memory_back_while_its_preview_stays(cx: &mut TestAppContext) {
+        let previews: Vec<_> = (0..6).map(png).collect();
+        let (page, cx) = cx.add_window_view(|_, _| Page {
+            previews: previews.clone(),
+            opened: None,
+        });
+        cx.run_until_parked();
+        let before = cx.update(|window, _| window.atlas_images());
+        assert_eq!(before.count, 6);
+        let mut held = Vec::new();
+        // Six hours, one picture opened every five minutes.
+        for round in 0..72 {
+            for opened in [Some(previews[round % 6].clone()), None] {
+                page.update(cx, |page, cx| {
+                    page.opened = opened;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.update(|_, cx| cx.defer(|cx| _ = sweep(cx)));
+                cx.run_until_parked();
+            }
+            held.push(cx.update(|window, _| window.atlas_images().bytes));
+        }
+        assert_eq!(
+            held,
+            vec![before.bytes; 72],
+            "only the previews' tiles stay"
+        );
+    }
+
+    /// A 1920 by 1080 original in the chat, and the viewer over it at the size it has in a window as large
+    /// (`lightbox::stage`), growing for a frame as it opens.
+    struct Viewer {
+        picture: Arc<Image>,
+        opened: Option<f32>,
+    }
+
+    impl Render for Viewer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    img(self.picture.clone())
+                        .w(px(550.))
+                        .h(px(309.))
+                        .max_decode_side(1152),
+                )
+                .children(self.opened.map(|scale| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .paint_scale(scale, gpui::point(0.5, 0.5))
+                        .child(img(self.picture.clone()).w(px(1607.)).h(px(904.)))
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn a_full_size_original_leaves_nothing_behind_in_the_viewer(cx: &mut TestAppContext) {
+        let picture = png_of(1, 1920, 1080);
+        let (viewer, cx) = cx.add_window_view(|_, _| Viewer {
+            picture,
+            opened: None,
+        });
+        cx.simulate_resize(gpui::size(px(1920.), px(1080.)));
+        cx.run_until_parked();
+        let before = cx.update(|window, _| window.atlas_images().bytes);
+        let mut left = Vec::new();
+        for _ in 0..3 {
+            for opened in [Some(0.5), Some(1.), None] {
+                viewer.update(cx, |viewer, cx| {
+                    viewer.opened = opened;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.update(|_, cx| cx.defer(|cx| _ = sweep(cx)));
+                cx.run_until_parked();
+            }
+            left.push(cx.update(|window, _| window.atlas_images().bytes));
+        }
+        assert_eq!(
+            left,
+            vec![before; 3],
+            "only the chat's tile stays after each time it was open"
+        );
+    }
+
+    struct Tinted;
+
+    impl gpui::Asset for Tinted {
+        type Source = u8;
+        type Output = Option<Arc<RenderImage>>;
+
+        fn load(
+            source: u8,
+            _: &mut App,
+        ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+            let pixels = image::RgbaImage::from_pixel(64, 64, image::Rgba([source, 0, 0, 255]));
+            std::future::ready(Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                pixels,
+            )]))))
+        }
+    }
+
+    struct Badge(u8);
+
+    impl Render for Badge {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let source = self.0;
+            img(move |window: &mut Window, cx: &mut App| {
+                super::super::asset_pictures::asset_picture::<Tinted>(&source, window, cx)
+            })
+            .size(px(64.))
+        }
+    }
+
+    #[gpui::test]
+    fn pictures_made_from_others_go_once_they_are_not_shown(cx: &mut TestAppContext) {
+        let (badge, cx) = cx.add_window_view(|_, _| Badge(0));
+        for source in 0..72 {
+            badge.update(cx, |badge, cx| {
+                badge.0 = source;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(super::super::asset_pictures::len(), 72);
+        let sweep_at = |now: Instant, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| cx.defer(move |cx| _ = release_unshown(now, cx)));
+            cx.run_until_parked();
+            (
+                super::super::asset_pictures::len(),
+                cx.update(|window, _| window.atlas_images().count),
+            )
+        };
+        assert_eq!(sweep_at(Instant::now(), cx), (72, 72), "not idle yet");
+        assert_eq!(
+            sweep_at(Instant::now() + IDLE_AFTER, cx),
+            (1, 1),
+            "the one on screen stays"
+        );
+        assert_eq!(sweep_at(Instant::now() + IDLE_AFTER * 9, cx), (1, 1));
     }
 }

@@ -1958,7 +1958,7 @@ impl Root {
                     )
                 })
                 .when(has_chevron, |r| {
-                    r.child(icon("chevron_right_20", 14., "--interactive-icon-default"))
+                    r.child(icon("plugin_chevron_right", 14., "--interactive-icon-default"))
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {

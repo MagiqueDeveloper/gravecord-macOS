@@ -815,7 +815,7 @@ impl Root {
             })
             .collect();
         for category in categories_to_toggle(&categories) {
-            self.toggle_category(guild, category);
+            self.toggle_category(guild, category, cx);
         }
         cx.notify();
     }
@@ -1135,6 +1135,11 @@ mod switch_focus_tests {
         cx.run_until_parked();
     }
 
+    fn press_primary(root: &Entity<Root>, cx: &mut VisualTestContext, keys: &str) {
+        let modifier = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        press(root, cx, &format!("{modifier}-{keys}"));
+    }
+
     fn open(root: &Entity<Root>, cx: &mut VisualTestContext) -> (Option<u64>, bool) {
         cx.update(|_, cx| {
             let root = root.read(cx);
@@ -1207,20 +1212,20 @@ mod switch_focus_tests {
                 root.update(cx, |root, cx| {
                     assert_eq!(root.composer.read(cx).text(), "first draft")
                 });
-                press(&root, cx, "ctrl-shift-2");
+                press_primary(&root, cx, "shift-2");
                 assert_eq!(open(&root, cx).0, Some(OTHER));
                 root.update(cx, |root, cx| {
                     assert_eq!(root.composer.read(cx).text(), "second draft")
                 });
-                press(&root, cx, "ctrl-shift-p");
-                press(&root, cx, "ctrl-3");
+                press_primary(&root, cx, "shift-p");
+                press_primary(&root, cx, "3");
                 assert_eq!(open(&root, cx), (Some(READ_ONLY), true));
                 root.update(cx, |root, _| assert_eq!(root.channel_tabs.tabs.len(), 3));
-                press(&root, cx, "ctrl-w");
+                press_primary(&root, cx, "w");
                 assert_eq!(open(&root, cx).0, Some(OTHER));
-                press(&root, cx, "ctrl-t");
+                press_primary(&root, cx, "t");
                 assert_eq!(open(&root, cx).0, None);
-                press(&root, cx, "ctrl-w");
+                press_primary(&root, cx, "w");
                 root.update(cx, |root, cx| {
                     assert_eq!(root.composer.read(cx).text(), "second draft")
                 });
@@ -1230,7 +1235,7 @@ mod switch_focus_tests {
             .unwrap();
     }
 
-    /// Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+digit pressed one after another: a switch into a channel the account may
+    /// Ctrl+Tab, Ctrl+Shift+Tab and server shortcuts pressed one after another: a switch into a channel the account may
     /// not send in must not leave the focus on the composer of the channel before, which the read-only text area does
     /// not draw. Every following switch, and typing once back in a writable channel, still reach the window.
     #[test]
@@ -1279,11 +1284,11 @@ mod switch_focus_tests {
         press(&root, cx, "ctrl-shift-tab");
         assert_eq!(open(&root, cx).0, Some(READ_ONLY));
 
-        press(&root, cx, "ctrl-2");
-        assert_eq!(open(&root, cx).0, Some(WRITABLE), "Ctrl+2 out of the read-only channel");
+        press_primary(&root, cx, "2");
+        assert_eq!(open(&root, cx).0, Some(WRITABLE), "switch out of the read-only channel");
 
-        press(&root, cx, "ctrl-3");
-        press(&root, cx, "ctrl-4");
+        press_primary(&root, cx, "3");
+        press_primary(&root, cx, "4");
         assert_eq!(open(&root, cx).0, Some(OTHER));
         let typed = cx.update(|window, cx| {
             window.focus(&composer, cx);

@@ -1135,6 +1135,20 @@ impl D3d11Readback {
         let Some((texture, subresource)) = sample_dxgi_texture(sample) else {
             return Ok(None);
         };
+        self.export_or_read_texture_nv12(&texture, subresource, crop, max_bytes, read)
+            .map(Some)
+    }
+
+    /// Exports one subresource of a texture of this device into a shared zero-copy NV12 slot when eligible, otherwise
+    /// reads it back into CPU memory.
+    pub(super) fn export_or_read_texture_nv12(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+        crop: (u32, u32, u32, u32),
+        max_bytes: usize,
+        read: impl FnOnce(&[u8], u32, u32, u32) -> Result<Picture>,
+    ) -> Result<Picture> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `texture` is a valid D3D11 surface owned for this call.
         unsafe { texture.GetDesc(&mut desc) };
@@ -1172,11 +1186,11 @@ impl D3d11Readback {
                 })
             };
             if let Some(pool) = self.nv12_pool.as_ref() {
-                match pool.acquire_and_copy(&texture, subresource, src_box) {
+                match pool.acquire_and_copy(texture, subresource, src_box) {
                     Ok(Some(handle)) => {
                         // Drop any transient fallback staging texture once zero-copy succeeds.
                         self.staging = None;
-                        return Ok(Some(Picture::gpu_nv12(handle)));
+                        return Ok(Picture::gpu_nv12(handle));
                     }
                     Ok(None) => {
                         // All 8 slots are busy (in-flight on consumer/UI); fall back to CPU staging for this frame.
@@ -1194,8 +1208,33 @@ impl D3d11Readback {
                 }
             }
         }
-        // SAFETY: `texture` is a valid D3D11 surface owned for the duration of this readback.
-        unsafe { self.read_texture(&texture, subresource, max_bytes, read) }.map(Some)
+        self.read_device_texture(texture, subresource, max_bytes, read)
+    }
+
+    /// Reads one subresource of a texture of this device back into CPU memory.
+    pub(super) fn read_device_texture<T>(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+        max_bytes: usize,
+        read: impl FnOnce(&[u8], u32, u32, u32) -> Result<T>,
+    ) -> Result<T> {
+        // SAFETY: `texture` is a valid D3D11 surface borrowed for the duration of this readback.
+        unsafe { self.read_texture(texture, subresource, max_bytes, read) }
+    }
+
+    pub(super) fn device(&self) -> &ID3D11Device {
+        &self.shared.core.device
+    }
+
+    /// Runs `work` on the immediate context while no other decoder of this device uses it.
+    pub(super) fn with_context<T>(&self, work: impl FnOnce(&ID3D11DeviceContext) -> T) -> T {
+        let _ctx_guard = self.shared.core.lock_context();
+        work(&self.shared.core.context)
+    }
+
+    pub(super) fn is_lost(&self) -> bool {
+        self.shared.core.is_lost()
     }
 
     /// Reads back buffer 0 when `sample` wraps an `IMFDXGIBuffer` (`ID3D11Texture2D`), returning `Ok(None)` if the

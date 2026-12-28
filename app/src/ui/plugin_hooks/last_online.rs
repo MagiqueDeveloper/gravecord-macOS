@@ -63,18 +63,21 @@ pub(in crate::ui) fn wanted() -> bool {
     crate::plugins::on(ID)
 }
 
-/// The two lists that show the line.
+/// The lists that show the line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum List {
     Members,
+    /// A group DM's member list, which the main view draws itself.
+    GroupMembers,
     DirectMessages,
 }
 
 impl List {
-    fn region(self) -> regions::Kind {
+    fn region(self) -> Option<regions::Kind> {
         match self {
-            Self::Members => regions::Kind::Members,
-            Self::DirectMessages => regions::Kind::Sidebar,
+            Self::Members => Some(regions::Kind::Members),
+            Self::GroupMembers => None,
+            Self::DirectMessages => Some(regions::Kind::Sidebar),
         }
     }
 }
@@ -92,6 +95,9 @@ impl Root {
         status: &str,
         has_line: bool,
     ) -> Option<(Settings, DateTime<Local>)> {
+        if !self.shows_presence(user) {
+            return None;
+        }
         if has_line || !matches!(status, "offline" | "invisible") {
             return None;
         }
@@ -134,7 +140,7 @@ impl Root {
     /// Draws the list once more in a minute. Each drawing that still shows such a line asks again, so nothing runs
     /// while none is on screen.
     fn last_online_tick(&self, list: List, cx: &mut Context<Self>) {
-        let bit = regions::reader_bit(list.region());
+        let bit = list.region().map_or(1 << 31, regions::reader_bit);
         if TICKING.get() & bit != 0 {
             return;
         }
@@ -143,7 +149,10 @@ impl Root {
             cx.background_executor().timer(TICK).await;
             TICKING.set(TICKING.get() & !bit);
             let _ = this.update(cx, |_, cx| {
-                if !regions::wake_kinds(cx, &[list.region()]) {
+                if !list
+                    .region()
+                    .is_some_and(|region| regions::wake_kinds(cx, &[region]))
+                {
                     cx.notify();
                 }
             });

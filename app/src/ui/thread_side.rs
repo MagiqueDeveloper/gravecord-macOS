@@ -565,6 +565,28 @@ impl Root {
         })
     }
 
+    /// Puts a mention of `user` at the caret of the composer that writes to `channel`: an open view's, or the chat's.
+    pub(super) fn mention_in(
+        &mut self,
+        channel: Id,
+        user: Id,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_popout = self.input_in_popout(cx);
+        let views = self.side_views().map(|side| (side.kind, side.channel));
+        let composer = reply_view(views, channel, in_popout)
+            .and_then(|kind| self.side_view(kind))
+            .map_or(&self.composer, |side| &side.composer)
+            .clone();
+        // The press began or stretched a text selection on the name.
+        self.selection.borrow_mut().clear();
+        composer.update(cx, |composer, cx| composer.insert(&format!("<@{user}> "), cx));
+        let focus = gpui::Focusable::focus_handle(composer.read(cx), cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
     /// A reply started on a message of an open view goes into that view's composer.
     pub(super) fn begin_thread_reply(
         &mut self,
@@ -675,6 +697,24 @@ impl Root {
         if let Some(side) = self.side_view_mut(kind) {
             side.draft.pending_files = files;
         }
+    }
+
+    /// Escape in a view's composer takes the files waiting there away, then the reply. False when it holds neither or
+    /// has no focus.
+    pub(super) fn side_composer_escape(&mut self, window: &gpui::Window, cx: &mut Context<Self>) -> bool {
+        let Some(side) = self.side_views_mut().find(|side| {
+            (!side.draft.pending_files.is_empty() || side.draft.replying.is_some())
+                && gpui::Focusable::focus_handle(side.composer.read(cx), cx).is_focused(window)
+        }) else {
+            return false;
+        };
+        if side.draft.pending_files.is_empty() {
+            side.draft.replying = None;
+        } else {
+            side.draft.pending_files.clear();
+        }
+        cx.notify();
+        true
     }
 
     pub(super) fn thread_side_resize_move(&mut self, x: f32, cx: &mut Context<Self>) {

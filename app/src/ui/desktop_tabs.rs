@@ -397,6 +397,17 @@ impl Root {
         cx.notify();
     }
 
+    /// ChannelTabs was turned on while "Desktop tabs" was off, which hides the plugin's bar too.
+    pub(super) fn show_tabs_for_plugin(&mut self) {
+        if self.desktop_tabs_enabled {
+            return;
+        }
+        self.desktop_tabs_enabled = true;
+        if !cfg!(test) && !crate::storage::settings_writes_blocked() {
+            crate::storage::set(ENABLED_KEY, serde_json::Value::Bool(true));
+        }
+    }
+
     pub(super) fn native_tabs_enabled(&self) -> bool {
         self.desktop_tabs_enabled && self.ready
             // A start-cache snapshot can be missing a DM or a server. Do

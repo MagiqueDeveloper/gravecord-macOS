@@ -195,7 +195,8 @@ pub fn feed(
     }
     let blocked = |id: Id| stores.is_ignored(id) || stores.relationships.get(&id) == Some(&2);
     priority.retain(|id| {
-        stores.users.get(id).is_some_and(|user| !user.bot)
+        stores.presence.shows(*id)
+            && stores.users.get(id).is_some_and(|user| !user.bot)
             && stores.current_user.as_ref().is_none_or(|me| me.id != *id)
     });
     let mut groups: BTreeMap<String, Vec<Id>> = BTreeMap::new();
@@ -331,7 +332,7 @@ pub fn feed(
             let mut voice_members: Vec<Id> = states
                 .iter()
                 .map(|state| state.user_id)
-                .filter(|id| stores.users.contains_key(id))
+                .filter(|id| stores.presence.shows(*id) && stores.users.contains_key(id))
                 .collect();
             voice_members.sort_by(|a, b| match sort {
                 Sort::Default => (
@@ -442,6 +443,34 @@ mod tests {
     fn voice(stores: &mut Stores, user: Id, stream: bool, discoverable: bool) {
         stores.dispatch("VOICE_STATE_UPDATE", &json!({"guild_id":"10","channel_id":"11",
             "user_id":user.to_string(),"session_id":"fixture","self_stream":stream,"discoverable":discoverable}));
+    }
+
+    #[test]
+    fn hide_user_presence_removes_only_the_selected_people_from_active_now() {
+        let mut stores = stores();
+        activity(&mut stores, 2, game("one", "101"));
+        activity(&mut stores, 3, game("two", "102"));
+        voice(&mut stores, 2, true, true);
+        voice(&mut stores, 3, false, true);
+        voice(&mut stores, 4, false, true);
+        stores
+            .presence
+            .set_hidden_users(std::sync::Arc::new([2, 4].into()));
+        let result = feed(&stores, &[], Sort::Default, application);
+        let card = &result.parties[0];
+        assert_eq!(card.priority, [3]);
+        assert_eq!(card.members, [3]);
+        assert_eq!(card.activities.len(), 1);
+        assert_eq!(card.voice[0].members, [3]);
+        assert!(card.streams.is_empty());
+        assert_eq!(stores.voice_members(10, 11).len(), 3);
+        stores.presence.set_hidden_users(Default::default());
+        assert_eq!(
+            feed(&stores, &[], Sort::Default, application).parties[0]
+                .members
+                .len(),
+            3
+        );
     }
 
     #[test]

@@ -334,6 +334,9 @@ impl Root {
             | "INTERACTION_SUCCESS"
             | "INTERACTION_FAILURE"
             | "MESSAGE_CREATE" => {
+                if matches!(name, "INTERACTION_SUCCESS" | "INTERACTION_FAILURE") {
+                    self.activity_interaction_event(name, data, cx);
+                }
                 self.command_event(name, data);
                 self.interaction_modal_synced();
                 cx.notify();

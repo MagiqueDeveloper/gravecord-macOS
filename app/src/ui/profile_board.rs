@@ -17,7 +17,10 @@ use super::Root;
 use super::dm_profile::Palette;
 use super::profile_editor::save::WidgetGame;
 use dc_state::Id;
-use gpui::{AnyElement, Context, FontWeight, IntoElement, Window, div, img, prelude::*, px, svg};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, hsla, img, linear_color_stop,
+    linear_gradient, prelude::*, px, svg,
+};
 
 /// The content box of a Board card in the full profile: the 432px tab column (`tabPanelScroller_y4ZEM5`, 448 wide
 /// less its 8px right padding, `design/dom/modals/full-profile-darker-cozy.json`) less the card's 16px sides and
@@ -377,6 +380,70 @@ impl Root {
         }
     }
 
+    /// [`Self::board_game_cover`] as `v` of module 788593 draws it for a game that has a profile: a press opens it, and
+    /// `clickable_R0hw0B` lays a shine and a shade over the hovered cover. `tip` is the game's name over the cover, which
+    /// a detail card leaves out.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn board_game_cover_link(
+        &self,
+        widget_key: &str,
+        game: &str,
+        name: &str,
+        tip: bool,
+        has_profile: bool,
+        width: f32,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cover = self.board_game_cover(game, name, width, palette);
+        let key = SharedString::from(format!("board-cover-{widget_key}-{game}"));
+        let cover = if has_profile {
+            let opened = game.to_owned();
+            let wash = || {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(crate::ui::theme_radius(8.)))
+                    .invisible()
+                    .group_hover(key.clone(), |wash| wash.visible())
+            };
+            div()
+                .id(key.clone())
+                .group(key.clone())
+                .relative()
+                .flex_none()
+                .cursor_pointer()
+                .child(cover)
+                .child(wash().bg(hsla(0., 0., 0., 0.2)))
+                .child(wash().bg(linear_gradient(
+                    150.,
+                    linear_color_stop(hsla(0., 0., 1., 0.2), 0.),
+                    linear_color_stop(hsla(0., 0., 1., 0.), 0.4),
+                )))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_game_profile(opened.clone(), cx);
+                }))
+                .into_any_element()
+        } else {
+            cover
+        };
+        if !tip {
+            return cover;
+        }
+        self.with_tip(
+            SharedString::from(format!("{key}-tip")),
+            super::tooltip::Tip::body(
+                super::tooltip::Body::Text(name.to_owned().into()),
+                super::tooltip::Side::Top,
+            ),
+            cover,
+            cx,
+        )
+        .flex_none()
+        .into_any_element()
+    }
+
     /// `z` of module 132085 for a visitor: the cover in the first grid column, then the name, comment and tags.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn board_game_card(
@@ -384,6 +451,7 @@ impl Root {
         widget_key: &str,
         game: &WidgetGame,
         name: String,
+        has_profile: bool,
         content_width: f32,
         palette: &Palette,
         window: &mut Window,
@@ -469,7 +537,16 @@ impl Root {
             .flex()
             .items_start()
             .gap(px(gap))
-            .child(self.board_game_cover(&game.game_id, &name, cover_width, palette))
+            .child(self.board_game_cover_link(
+                widget_key,
+                &game.game_id,
+                &name,
+                false,
+                has_profile,
+                cover_width,
+                palette,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -485,7 +562,26 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(palette.token("--text-default"))
-                            .child(name),
+                            .flex()
+                            .child({
+                                // `clickableText_2y0Mhw`: only the name itself, underlined under the pointer.
+                                let opened = game.game_id.clone();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "board-name-{widget_key}-{}",
+                                        game.game_id
+                                    )))
+                                    .min_w(px(0.))
+                                    .child(name)
+                                    .when(has_profile, |name| {
+                                        name.cursor_pointer().hover(|name| name.underline()).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_game_profile(opened.clone(), cx);
+                                            }),
+                                        )
+                                    })
+                            }),
                     )
                     .when_some(comment, |this, (first, rest)| {
                         let line = || {

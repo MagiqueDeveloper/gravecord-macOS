@@ -27,6 +27,8 @@ pub(in crate::ui) struct Settings {
     pub remove_sticker_button: bool,
     pub remove_emoji_button: bool,
     pub remove_apps_button: bool,
+    // Not Equicord's: the marks of calls, streams and events on the server list.
+    pub remove_server_call_icons: bool,
     pub remove_unavailable_emoji_picker: bool,
     pub remove_audio_menus: bool,
     pub remove_button_tooltips: bool,
@@ -59,6 +61,7 @@ pub(in crate::ui) fn read_in(state: &State) -> Option<Settings> {
         remove_sticker_button: state.value(ID, "removeStickerButton") == Value::Bool(true),
         remove_emoji_button: state.value(ID, "removeEmojiButton") == Value::Bool(true),
         remove_apps_button: state.value(ID, "removeAppsButton") == Value::Bool(true),
+        remove_server_call_icons: state.value(ID, "removeServerCallIcons") == Value::Bool(true),
         remove_unavailable_emoji_picker: state.value(ID, "removeUnavailableEmojiPicker")
             == Value::Bool(true),
         remove_audio_menus: state.value(ID, "removeAudioMenus") == Value::Bool(true),
@@ -144,6 +147,10 @@ pub(in crate::ui) fn hides_apps_button() -> bool {
     check(|s| s.remove_apps_button)
 }
 
+pub(in crate::ui) fn hides_server_call_icons() -> bool {
+    check(|s| s.remove_server_call_icons)
+}
+
 pub(in crate::ui) fn hides_unavailable_emoji_picker() -> bool {
     check(|s| s.remove_unavailable_emoji_picker)
 }
@@ -183,6 +190,7 @@ mod tests {
         // The buttons Equicord's plugin leaves alone go only when asked to.
         assert!(!settings.remove_gif_button && !settings.remove_sticker_button);
         assert!(!settings.remove_emoji_button && !settings.remove_apps_button);
+        assert!(!settings.remove_server_call_icons);
         assert!(!settings.remove_avatar_decoration);
         assert!(!settings.remove_button_tooltips);
     }

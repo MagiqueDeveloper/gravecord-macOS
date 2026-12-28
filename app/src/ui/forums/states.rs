@@ -639,7 +639,7 @@ impl Root {
                 div()
                     .mt(px(10.))
                     .flex_none()
-                    .child(icon("chevron_right_20", 16., "--text-default")),
+                    .child(icon("plugin_chevron_right", 16., "--text-default")),
             )
             .on_click(cx.listener(move |this, _, window, cx| match kind {
                 StepKind::Permissions => this.open_forum_post_perms(guild_id, id, cx),

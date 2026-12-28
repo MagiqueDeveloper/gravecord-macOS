@@ -163,7 +163,7 @@ fn resolve_latest_sync_activity(
     fallback: &Value,
 ) -> (Option<Id>, Value) {
     presence
-        .spotify_activity_merged(user)
+        .spotify_activity_for_sync(user)
         .map(|(scope, act)| (scope, act.clone()))
         .unwrap_or_else(|| (None, fallback.clone()))
 }
@@ -639,7 +639,8 @@ impl Root {
                 self.spotify_actions.held_play = None;
                 let mut hold = false;
                 if let Some(sync) = self.stores.spotify.syncing_with()
-                    && let Some((_, act)) = self.stores.presence.spotify_activity_merged(sync.user_id)
+                    && let Some((_, act)) =
+                        self.stores.presence.spotify_activity_for_sync(sync.user_id)
                 {
                     let wants_context = !plan.expect_advance
                         && sync.follows_context()
@@ -1468,7 +1469,8 @@ impl Root {
                 && let Some(sync) = self.stores.spotify.syncing_with().cloned()
                 && sync.generation == generation
                 && sync.resource == Resource::Track
-                && let Some((scope, act)) = self.stores.presence.spotify_activity_merged(sync.user_id)
+                && let Some((scope, act)) =
+                    self.stores.presence.spotify_activity_for_sync(sync.user_id)
             {
                 let act = act.clone();
                 if let Some(plan) = self.stores.spotify.start_sync_with_metadata(
@@ -2477,6 +2479,8 @@ mod tests {
             "PRESENCE_UPDATE",
             &json!({"guild_id":"88","user":{"id":"2"},"status":"online","activities":[]}),
         );
+        presence.set_hidden_users(std::sync::Arc::new([2].into()));
+        assert!(presence.spotify_activity_merged(2).is_none());
         let (scope, picked) = resolve_latest_sync_activity(&presence, 2, &stale);
         assert_eq!(scope, Some(77));
         assert_eq!(picked["sync_id"], "freshTrack");

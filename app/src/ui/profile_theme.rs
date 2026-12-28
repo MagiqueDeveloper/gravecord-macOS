@@ -47,13 +47,8 @@ pub(super) fn profile_colours(
     profile_colours_for(body, palette, guild, false)
 }
 
-pub(super) fn profile_colours_for(
-    body: &Value,
-    palette: Option<[u32; 2]>,
-    guild: Option<dc_state::Id>,
-    own_nitro: bool,
-) -> Option<(u32, u32)> {
-    // `themeColors`: the guild member profile's when it has them for the active guild, else the user profile's.
+/// `themeColors`: the guild member profile's when it has them for the active guild, else the user profile's.
+fn listed_colours(body: &Value, guild: Option<dc_state::Id>) -> (Option<u32>, Option<u32>) {
     let listed = |profile: &Value| -> Option<(Option<u32>, Option<u32>)> {
         let list = profile["theme_colors"].as_array()?;
         let at = |index: usize| list.get(index).and_then(Value::as_u64).map(|v| v as u32);
@@ -62,12 +57,36 @@ pub(super) fn profile_colours_for(
     let for_guild = guild.is_some_and(|g| {
         body["guild_member_profile"]["guild_id"].as_str() == Some(g.to_string().as_str())
     });
-    let (first, second) = for_guild
+    for_guild
         .then(|| listed(&body["guild_member_profile"]))
         .flatten()
         .filter(|(a, b)| a.is_some() || b.is_some())
         .or_else(|| listed(&body["user_profile"]))
-        .unwrap_or((None, None));
+        .unwrap_or((None, None))
+}
+
+/// The background of a call tile (`VIDEO_TILE_BACKGROUND`, module 697682), top and bottom: only for a profile that has
+/// both colours, in the profile's own theme. `.user-profile-video-tile-background` mixes 20% of the first and 60% of the
+/// second into the profile's modal background, which is a light one for a light first colour.
+pub(super) fn video_tile_stops(body: &Value, guild: Option<dc_state::Id>) -> Option<(Rgba, Rgba)> {
+    let (Some(_), Some(_)) = listed_colours(body, guild) else {
+        return None;
+    };
+    let colours = profile_colours_for(body, None, guild, false)?;
+    let theme = ProfileTheme::new(colours, None, Theme::Darker, false);
+    Some((
+        mix_oklab_fraction(theme.primary, theme.modal_background, 0.2),
+        mix_oklab_fraction(theme.secondary, theme.modal_background, 0.6),
+    ))
+}
+
+pub(super) fn profile_colours_for(
+    body: &Value,
+    palette: Option<[u32; 2]>,
+    guild: Option<dc_state::Id>,
+    own_nitro: bool,
+) -> Option<(u32, u32)> {
+    let (first, second) = listed_colours(body, guild);
     let explicit_tier = body["premium_type"]
         .as_u64()
         .or_else(|| body["user"]["premium_type"].as_u64());
@@ -724,6 +743,19 @@ mod tests {
         assert!(!dark_colours(0xffffff));
         // 1 - (.299*200 + .587*200 + .114*200)/255 = 0.2157: light.
         assert!(!dark_colours(0xc8c8c8));
+    }
+
+    #[test]
+    fn a_call_tile_is_mixed_into_the_profiles_own_background() {
+        let tile = |colours: Value| {
+            video_tile_stops(&json!({"premium_type": 2, "user_profile": {"theme_colors": colours}}), None)
+        };
+        let (top, bottom) = tile(json!([0xffd1dc, 0xfff0a5])).expect("a tile");
+        assert!(!dark_colours(hex(top)) && !dark_colours(hex(bottom)));
+        let (top, bottom) = tile(json!([0x101020, 0x201010])).expect("a tile");
+        assert!(dark_colours(hex(top)) && dark_colours(hex(bottom)));
+        assert!(tile(json!([0xffd1dc, null])).is_none());
+        assert!(tile(json!(null)).is_none());
     }
 
     #[test]

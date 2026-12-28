@@ -536,7 +536,8 @@ impl Root {
         let entries = feed.entries.clone();
         let mut members = Vec::new();
         for entry in &entries {
-            if self.stores.members.get(guild_id, entry.author).is_none()
+            if self.shows_presence(entry.author)
+                && self.stores.members.get(guild_id, entry.author).is_none()
                 && self
                     .inventory
                     .requested_members
@@ -617,6 +618,7 @@ impl Root {
         };
         feed.entries
             .iter()
+            .filter(|entry| self.shows_presence(entry.author))
             .filter(|entry| entry.is_live() || !capped.contains(&entry.id))
             .filter(|entry| {
                 let presence = self.stores.presence.get(entry.author, None);

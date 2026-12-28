@@ -1367,10 +1367,7 @@ impl Root {
                         }))
                         // Not in the pinned client: ImageZoom's wheel while the lens is held.
                         .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                            let delta = match event.delta {
-                                gpui::ScrollDelta::Lines(lines) => -lines.y * 100.,
-                                gpui::ScrollDelta::Pixels(pixels) => -f32::from(pixels.y),
-                            };
+                            let delta = lens_delta(event.delta);
                             if this.image_zoom_scroll(delta, event.modifiers.shift, cx) {
                                 cx.stop_propagation();
                             }
@@ -1464,10 +1461,7 @@ impl Root {
                 }),
             )
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                let delta = match event.delta {
-                    gpui::ScrollDelta::Lines(lines) => -lines.y * 100.,
-                    gpui::ScrollDelta::Pixels(pixels) => -f32::from(pixels.y),
-                };
+                let delta = lens_delta(event.delta);
                 if this.image_zoom_scroll(delta, event.modifiers.shift, cx) {
                     cx.stop_propagation();
                     return;
@@ -1892,6 +1886,15 @@ impl Root {
     }
 }
 
+/// The wheel step ImageZoom's lens gets. With Shift held the system turns the wheel sideways.
+fn lens_delta(delta: gpui::ScrollDelta) -> f32 {
+    let (x, y) = match delta {
+        gpui::ScrollDelta::Lines(lines) => (lines.x * 100., lines.y * 100.),
+        gpui::ScrollDelta::Pixels(pixels) => (f32::from(pixels.x), f32::from(pixels.y)),
+    };
+    if y == 0. { -x } else { -y }
+}
+
 #[cfg(test)]
 mod details_tests {
     use super::{display_name, size_label};
@@ -1912,6 +1915,13 @@ mod details_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lens_follows_a_wheel_turned_sideways_by_shift() {
+        let lines = |x, y| lens_delta(gpui::ScrollDelta::Lines(gpui::point(x, y)));
+        assert_eq!(lines(0., 1.), -100.);
+        assert_eq!(lines(1., 0.), -100.);
+    }
 
     #[test]
     fn the_wheel_scrolls_a_zoomed_picture_up_to_its_edges() {

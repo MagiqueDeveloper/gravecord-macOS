@@ -165,6 +165,9 @@ impl Root {
         place: Place,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.shows_presence(user) {
+            return None;
+        }
         if crate::plugins::bypassed() || !crate::plugins::with(|state| shown_in(state, place)) {
             return None;
         }

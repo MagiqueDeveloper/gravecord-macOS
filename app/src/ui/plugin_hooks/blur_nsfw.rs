@@ -2,6 +2,7 @@
 //! blurs attachment and embed media in NSFW channels (or all channels) until hovered.
 
 use super::super::Root;
+use super::super::media_image::{BLURS, cover_color};
 use crate::plugins::State;
 use dc_state::Id;
 use gpui::{
@@ -103,7 +104,10 @@ impl Root {
                     .inset_0()
                     .rounded(px(radius))
                     .backdrop_blur(px(blur_px))
-                    .group_hover(group, |style| style.backdrop_blur(px(0.))),
+                    .bg(cover_color(gpui::rgba(0), BLURS))
+                    .group_hover(group, |style| {
+                        style.backdrop_blur(px(0.)).bg(gpui::rgba(0))
+                    }),
             )
             .into_any_element()
     }

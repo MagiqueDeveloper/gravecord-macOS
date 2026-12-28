@@ -451,6 +451,18 @@ fn paint_open_critic_arc(
     }
 }
 
+/// `shouldOpenGameProfile` of module 611656: a record that is not disabled (`GAME_DISABLED`, bit 0 of `game_flags`)
+/// and not adult-rated.
+pub(super) fn has_profile(game: &Value) -> bool {
+    game["game_flags"].as_u64().unwrap_or(0) & 1 == 0
+        && game["content_classification"]["discord_classifications"]
+            .as_str()
+            .and_then(|bits| bits.parse::<u64>().ok())
+            .unwrap_or(0)
+            & 0b11001
+            == 0
+}
+
 impl Root {
     /// `ie`: OpenCritic with the tier's badge and the top critics' rating ring, or "Not Enough Top Critic Reviews"
     /// without either; shown when the record has an OpenCritic review and page, beside the store reviews (`h`).
@@ -682,18 +694,9 @@ impl Root {
             .cloned()
     }
 
-    /// `shouldOpenGameProfile` of module 611656: a record that is not disabled (`GAME_DISABLED`, bit 0 of
-    /// `game_flags`) and not adult-rated.
+    /// [`has_profile`] for a game whose own record was read.
     pub(super) fn game_profile_available(&self, id: &str) -> bool {
-        self.game_record(id).is_some_and(|game| {
-            game["game_flags"].as_u64().unwrap_or(0) & 1 == 0
-                && game["content_classification"]["discord_classifications"]
-                    .as_str()
-                    .and_then(|bits| bits.parse::<u64>().ok())
-                    .unwrap_or(0)
-                    & 0b11001
-                    == 0
-        })
+        self.game_record(id).is_some_and(|game| has_profile(&game))
     }
 
     fn game_profile_bar_button(

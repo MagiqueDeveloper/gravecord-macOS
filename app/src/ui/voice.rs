@@ -685,7 +685,7 @@ impl Root {
         self.vv.members_hidden = false;
         self.vv.invite_suggestions.clear();
         self.call_controls_moved();
-        self.vv.focus.tile = None;
+        self.vv.focus = Default::default();
         // The popped-out window and what was dragged belong to the call, whether or not the main window draws.
         self.call_popout_frame(cx);
         self.close_rtc_debug(cx);
@@ -1874,6 +1874,7 @@ impl Root {
     /// the member rows' 32px and type (DOM.md has none for activities).
     pub(super) fn voice_activity_rows(
         &self,
+        guild: Id,
         channel: Id,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1958,7 +1959,7 @@ impl Root {
                                     if mine {
                                         this.leave_activity_by_hand(cx);
                                     } else {
-                                        this.launch_activity(&app, cx);
+                                        this.launch_activity_at(guild, channel, &app, cx);
                                     }
                                 })),
                         )

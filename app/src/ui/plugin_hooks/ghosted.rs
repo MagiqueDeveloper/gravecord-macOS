@@ -155,12 +155,12 @@ impl Root {
                 .dm_recipient(ch)
                 .is_some_and(|u| u.bot || u.system);
         let msgs = self.stores.messages.get(&channel_id);
-        let (has_last_message, last_from_me, last_from_other, last_ts_ms) =
+        let (has_last_message, last_from_other, last_ts_ms) =
             if let Some(last) = msgs.and_then(|list| list.last()) {
                 let from_me = me.is_some_and(|id| last.author.id == id);
-                (true, from_me, !from_me, last.timestamp.timestamp_millis())
+                (true, !from_me, last.timestamp.timestamp_millis())
             } else {
-                (false, false, false, 0)
+                (false, false, 0)
             };
         let now_ms = chrono::Utc::now().timestamp_millis();
         ensure_unghosted(|unghosted| {
@@ -168,7 +168,6 @@ impl Root {
                 channel_id,
                 is_group: ch.kind == 3,
                 recipient_is_bot,
-                last_message_from_me: last_from_me,
                 last_message_from_other: last_from_other,
                 has_last_message,
                 last_message_at_ms: last_ts_ms,

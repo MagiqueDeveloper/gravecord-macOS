@@ -116,10 +116,7 @@ pub(super) fn channel_guild_icon(
         Some(picture) => {
             let source = MaskedSource(picture);
             img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                window
-                    .use_asset::<MaskedPicture>(&source, cx)
-                    .flatten()
-                    .map(Ok)
+                super::asset_pictures::asset_picture::<MaskedPicture>(&source, window, cx)
             })
             .size(px(TILE))
             .into_any_element()

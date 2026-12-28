@@ -89,6 +89,10 @@ pub(super) enum Tab {
     Wishlist,
     Friends,
     Servers,
+    /// `BOT_COMMANDS`: an app's popular commands.
+    Commands,
+    /// `BOT_DATA_ACCESS`: what an app may read.
+    DataAccess,
     GroupDms,
     GitHub,
     SongSpotlight,
@@ -118,12 +122,12 @@ pub(super) fn profile_tabs(body: Option<&Value>, other: bool) -> Vec<Tab> {
     tabs
 }
 
-/// The tab `o7` mounts on: the first of the tabs the profile has at that moment.
-fn initial_tab(body: Option<&Value>, other: bool) -> Tab {
-    profile_tabs(body, other)
-        .first()
-        .copied()
-        .unwrap_or(Tab::Activity)
+fn visible_tabs(body: Option<&Value>, other: bool, hidden: bool) -> Vec<Tab> {
+    let mut tabs = profile_tabs(body, other);
+    if hidden && other {
+        tabs.retain(|tab| *tab != Tab::Activity);
+    }
+    tabs
 }
 
 /// Module 776879: a profile with nothing to show (empty bio and pronouns, no banner or accent colour key, no badges,
@@ -258,8 +262,6 @@ pub(super) struct FullProfile {
     saved_note: String,
     /// Board widgets whose Show more was pressed (`t9`'s `expanded`), by widget key.
     board_expanded: std::collections::HashSet<String>,
-    /// The bot profile modal's tab (`e1` of module 148540, `initialSection ?? BOT_INFO`).
-    pub(super) bot_tab: super::profile_bot::BotTab,
     /// Restricted blocked/ignored profile gate dismissed for this open (`ip` of module 148540).
     pub(super) restricted_revealed: bool,
     pub(super) body_scroll: gpui::ScrollHandle,
@@ -1084,7 +1086,8 @@ impl Root {
                 let channel_id = group.id;
                 let title =
                     super::plugin_hooks::mutual_group_dms::group_label(&self.stores, &group);
-                let member_count = group.recipients.len();
+                // The recipients are everyone but the account.
+                let member_count = group.recipients.len() + 1;
                 let icon_url = group.icon.as_ref().map(|hash| {
                     format!(
                         "https://cdn.discordapp.com/channel-icons/{channel_id}/{hash}.png?size=64"
@@ -1184,6 +1187,8 @@ impl Root {
             Some("group-dms") => Some(Tab::GroupDms),
             Some("github") => Some(Tab::GitHub),
             Some("song-spotlight") => Some(Tab::SongSpotlight),
+            Some("commands") => Some(Tab::Commands),
+            Some("data-access") => Some(Tab::DataAccess),
             _ => None,
         };
         match tab {
@@ -1216,12 +1221,6 @@ impl Root {
         if let Some(open) = self.full_profile.as_mut() {
             open.tab = tab;
             open.explicit = true;
-            // The bot modal's Mutual Servers (`MUTUAL_GUILDS`); any other section falls back to its first tab.
-            open.bot_tab = if tab == Tab::Servers {
-                super::profile_bot::BotTab::Servers
-            } else {
-                super::profile_bot::BotTab::Info
-            };
         }
         cx.notify();
     }
@@ -1348,8 +1347,16 @@ impl Root {
         });
         // `o7`: the tab is chosen once, as the modal mounts, from the tabs the profile then has (`useState`). A profile
         // not read yet has no Board, so the modal opens on Activity and stays there when the Board arrives.
-        let other = self.stores.current_user.as_ref().map(|me| me.id) != Some(user);
-        let first = initial_tab(self.fetched.get(&format!("profile:{user}")), other);
+        let known = self.full_profile_user(user);
+        let first = self
+            .full_profile_tabs(&known)
+            .first()
+            .copied()
+            .unwrap_or(if self.shows_presence(user) {
+                Tab::Activity
+            } else {
+                Tab::Board
+            });
         self.full_profile = Some(FullProfile {
             user,
             guild: self.guild,
@@ -1359,18 +1366,17 @@ impl Root {
             note,
             saved_note: String::new(),
             board_expanded: std::collections::HashSet::new(),
-            bot_tab: super::profile_bot::BotTab::Info,
             restricted_revealed: false,
             body_scroll: gpui::ScrollHandle::new(),
             panel_scroll: gpui::ScrollHandle::new(),
             _events: events,
         });
-        // The bot modal (`e8` of module 148540) has no activity tab, so an app's outbox is not read.
-        let app = self
-            .stores
-            .users
-            .get(&user)
-            .is_some_and(super::profile_bot::app_bot);
+        // An app has no recent activity, only what it shows now, so its outbox is not read; its Commands tab waits for
+        // the command index instead.
+        let app = known.bot;
+        if app {
+            self.request_command_index();
+        }
         for (key, route) in [
             (format!("profile:{user}"), profile_route(user, self.guild)),
             (
@@ -1379,7 +1385,7 @@ impl Root {
             ),
             (format!("note:{user}"), format!("/users/@me/notes/{user}")),
         ] {
-            if app && key.starts_with("outbox:") {
+            if (app || !self.shows_presence(user)) && key.starts_with("outbox:") {
                 continue;
             }
             let _ = self.requests.send(Request::Fetch { key, route });
@@ -2399,6 +2405,7 @@ impl Root {
                 .copied()
                 .find(|game| game["id"].as_str() == Some(id))
         };
+        let has_profile = |id: &str| game(id).is_some_and(super::game_profile::has_profile);
         let tile_bg = palette.tile_background(false);
         let visitor = !me;
         let content_width = super::profile_board::FULL_PROFILE_CARD_CONTENT;
@@ -2454,6 +2461,7 @@ impl Root {
                                     &key,
                                     entry,
                                     game_name(&entry.game_id),
+                                    has_profile(&entry.game_id),
                                     content_width,
                                     palette,
                                     window,
@@ -2487,11 +2495,15 @@ impl Root {
                             .gap(px(8.))
                             .child(div().flex().flex_wrap().gap(px(gap)).children(
                                 games.iter().take(shown).map(|entry| {
-                                    self.board_game_cover(
+                                    self.board_game_cover_link(
+                                        &key,
                                         &entry.game_id,
                                         &game_name(&entry.game_id),
+                                        true,
+                                        has_profile(&entry.game_id),
                                         cover,
                                         palette,
+                                        cx,
                                     )
                                 }),
                             ))
@@ -3004,10 +3016,10 @@ impl Root {
                     .children(heart_overlay)
                     .children(cta_btn)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.full_profile = None;
                         if show_details_cta {
                             this.shop_open_product(&sku_card, cx);
                         } else {
-                            this.full_profile = None;
                             this.shop_open_wishlist_gift(&sku_card, user, cx);
                         }
                     }))
@@ -3220,13 +3232,25 @@ impl Root {
         }
     }
 
+    /// The tabs the full profile of `user` has now (957383 `e2`), without those of plugins.
+    fn full_profile_tabs(&self, user: &dc_state::User) -> Vec<Tab> {
+        let body = self.fetched.get(&format!("profile:{}", user.id));
+        if user.bot {
+            let active = self.shows_presence(user.id)
+                && self.stores.presence.get(user.id, None).is_some_and(|presence| !presence.visible_activities().is_empty());
+            return super::profile_bot::bot_tabs(user, body, self.commands_usable_here(), active);
+        }
+        let me = self.stores.current_user.as_ref().map(|me| me.id) == Some(user.id);
+        visible_tabs(body, !me, !self.shows_presence(user.id))
+    }
+
     pub(super) fn full_profile_modal(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // `iN` of module 148540: restricted blocked/ignored profile -> `ip`, non-user bot -> `is`, app bot -> `e8`,
-        // regular user -> `ig` (`UserProfileModalV2`).
+        // A blocked or ignored person's profile asks first; every other one is this modal (`UserProfileModalV2`, module
+        // 957383), a bot's with its own buttons and tabs.
         let open_user = self.full_profile.as_ref()?.user;
         let resolved_user = self.full_profile_user(open_user);
         {
@@ -3237,12 +3261,6 @@ impl Root {
                 && !self.restricted_profile_bypass.contains(&open_user);
             if is_restricted {
                 return self.restricted_profile_modal(window, cx);
-            }
-            if resolved_user.non_user_bot() {
-                return self.non_user_bot_modal(window, cx);
-            }
-            if super::profile_bot::app_bot(&resolved_user) {
-                return self.bot_profile_modal(window, cx);
             }
         }
         let (open_user, open_guild, open_tab, explicit, note_entity) = {
@@ -3274,8 +3292,11 @@ impl Root {
         let me_id = self.stores.current_user.as_ref().map(|known| known.id);
         let me = me_id == Some(open_user);
         let profile_body = self.fetched.get(&format!("profile:{open_user}"));
-        let mut tab_list = profile_tabs(profile_body, !me);
+        let mut tab_list = self.full_profile_tabs(&resolved_user);
+        let bot = resolved_user.bot;
+        let non_user_bot = resolved_user.non_user_bot();
         let mutual_group_list = if !me
+            && !bot
             && !profile_body.is_some_and(stub_profile)
             && super::plugin_hooks::mutual_group_dms::on()
         {
@@ -3286,10 +3307,10 @@ impl Root {
         } else {
             Vec::new()
         };
-        if self.github_repos_should_show_tab(profile_body) {
+        if !bot && self.github_repos_should_show_tab(profile_body) {
             tab_list.push(Tab::GitHub);
         }
-        if self.song_spotlight_should_show_tab(open_user) {
+        if !bot && self.song_spotlight_should_show_tab(open_user) {
             tab_list.push(Tab::SongSpotlight);
         }
         let tab = if explicit && tab_list.contains(&open_tab) {
@@ -3475,6 +3496,10 @@ impl Root {
             .children(status_bubble);
         let has_pronouns = pronouns.is_some();
         let has_tag = user.tag.is_some() && !super::plugin_hooks::declutter::hides_clan_tag();
+        let bot_names = bot.then(|| {
+            self.profile_names("full-profile", &user, open_guild, &palette, None, true, cx)
+                .into_any_element()
+        });
         let names = div()
             .flex()
             .flex_col()
@@ -3807,6 +3832,20 @@ impl Root {
                         ),
                     ),
             );
+        let buttons = if bot {
+            self.bot_modal_buttons(&user, &palette, cx)
+        } else {
+            Some(buttons)
+        };
+        // The Links under an app's bio (`tz`).
+        let links = (bot && !non_user_bot)
+            .then(|| self.bot_links(id, &palette, cx))
+            .flatten();
+        // `ep`: an app's date is "Created On" unless its profile in a server it is in is shown.
+        let created_on = bot
+            && open_guild.is_none_or(|guild| {
+                self.stores.guild(guild).is_none() || self.stores.members.get(guild, id).is_none()
+            });
         // Module 560296 (`eV.A` after the buttons on your own profile): "Amp up your profile" until dismissed.
         let upsell = (me && self.profile_upsell_shown()).then(|| {
             super::profile::upsell_card_in_modal(self.premium().is_subscriber(), cx)
@@ -3889,14 +3928,14 @@ impl Root {
                                     .flex()
                                     .flex_col()
                                     .gap(px(24.))
-                                    .child(names)
+                                    .child(bot_names.unwrap_or_else(|| names.into_any_element()))
                             .when(private_profile, |this| {
                                 this.child(super::profile_board::private_notice(
                                     &private_name,
                                     &palette,
                                 ))
                             })
-                            .child(buttons)
+                            .children(buttons)
                             .children(upsell)
                             .when_some(bio.filter(|_| !streamer), |this, bio| {
                                 this.child(section(None).child(self.bio(
@@ -3906,8 +3945,11 @@ impl Root {
                                     cx,
                                 )))
                             })
+                            .when_some(links, |this, links| {
+                                this.child(section(Some(dc_intl::t!("l6DP2n"))).child(links))
+                            })
                             .child(
-                                section(Some(if user.bot {
+                                section(Some(if created_on {
                                     dc_intl::t!("A//N4k")
                                 } else {
                                     dc_intl::t!("a6XYD9")
@@ -3947,8 +3989,10 @@ impl Root {
                             .when_some(connections.filter(|_| !streamer), |d, conns| {
                                 d.child(section(Some(dc_intl::t!("3fe7U5"))).child(conns))
                             })
-                            // `ry`: the note shows on every profile, your own included.
-                            .child(section(Some(dc_intl::t!("mQKv+v"))).child(note_field))
+                            // `ry`: the note shows on every profile, your own included, but not on a bot that is not a user.
+                            .when(!non_user_bot, |this| {
+                                this.child(section(Some(dc_intl::t!("mQKv+v"))).child(note_field))
+                            })
                             // Not in the pinned client: ReviewDB (`plugin_hooks/review_db.rs`).
                             .children(self.review_db_profile_section(
                                 id,
@@ -3967,6 +4011,7 @@ impl Root {
             let selected = which == tab;
             div()
                 .id(SharedString::from(format!("full-profile-tab-{label}")))
+                .debug_selector(move || format!("full-profile-tab-{which:?}"))
                 .relative()
                 .h(px(30.))
                 .mb(px(-1.))
@@ -4005,7 +4050,12 @@ impl Root {
             .when(tab_list.contains(&Tab::Board), |this| {
                 this.child(tab_item(Tab::Board, dc_intl::t!("laViwx").to_owned()))
             })
-            .child(tab_item(Tab::Activity, dc_intl::t!("chq59f").to_owned()))
+            .when(tab_list.contains(&Tab::Commands), |this| {
+                this.child(tab_item(Tab::Commands, dc_intl::t("0hKkS+").to_owned()))
+            })
+            .when(tab_list.contains(&Tab::Activity), |this| {
+                this.child(tab_item(Tab::Activity, dc_intl::t!("chq59f").to_owned()))
+            })
             .when(tab_list.contains(&Tab::Wishlist), |this| {
                 this.child(tab_item(Tab::Wishlist, dc_intl::t!("7lZ31J").to_owned()))
             })
@@ -4015,6 +4065,9 @@ impl Root {
             })
             .when(tab_list.contains(&Tab::Servers), |this| {
                 this.child(tab_item(Tab::Servers, mutual_servers_label(server_count)))
+            })
+            .when(tab_list.contains(&Tab::DataAccess), |this| {
+                this.child(tab_item(Tab::DataAccess, dc_intl::t("WstFb0").to_owned()))
             })
             .when(tab_list.contains(&Tab::GroupDms), |this| {
                 this.child(tab_item(
@@ -4072,6 +4125,7 @@ impl Root {
         });
         let tile_bg = palette.tile_background(false);
         let panel: AnyElement = match tab {
+            _ if tab_list.is_empty() => div().into_any_element(),
             Tab::Board => self.full_profile_board(id, me, &palette, window, cx),
             Tab::Wishlist => wishlist_panel.unwrap_or_else(|| div().into_any_element()),
             Tab::Activity => {
@@ -4097,6 +4151,12 @@ impl Root {
                 cx,
             ),
             Tab::SongSpotlight => self.song_spotlight_tab_panel(id, cx),
+            Tab::Commands => self.bot_commands_tab(id, &palette, cx),
+            Tab::DataAccess => super::profile_bot::bot_data_access_tab(
+                self.fetched.get(&format!("profile:{id}")),
+                &palette,
+                cx,
+            ),
             Tab::Friends if friend_count == Some(0) => mutual_empty(false),
             Tab::Servers if server_count == Some(0) => mutual_empty(true),
             Tab::Friends => div()
@@ -4309,6 +4369,11 @@ impl Root {
             .children(frame_back)
             .child(identity)
             .children(frame_front);
+        let details = if non_user_bot {
+            self.non_user_bot_art(&user, cx)
+        } else {
+            details.into_any_element()
+        };
         let columns = columns.child(identity).child(details);
         let border_normal = palette.token("--border-normal");
         let modal = div()
@@ -4511,7 +4576,7 @@ pub(super) fn resolve_status_emoji(
 mod tests {
     use super::{
         ConnectionMeta, STEAM_DOTA2_ICON, STEAM_TF2_ICON, Tab, activity_empty_text,
-        connection_metadata, full_profile_modal_geometry, initial_tab, mutual_counts,
+        connection_metadata, full_profile_modal_geometry, mutual_counts,
         mutual_empty_text, mutual_friend_label, mutual_friends_label, mutual_servers_label,
         parse_connected_accounts, profile_date, profile_route, profile_tabs,
         should_apply_guild_member, status_label, wishlist_is_private,
@@ -4581,6 +4646,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn hide_user_presence_excludes_only_selected_users_activity() {
+        assert_eq!(
+            super::visible_tabs(None, true, true),
+            [Tab::Friends, Tab::Servers]
+        );
+        assert_eq!(
+            super::visible_tabs(None, false, true),
+            [Tab::Board, Tab::Activity, Tab::Wishlist]
+        );
+        assert!(super::visible_tabs(None, true, false).contains(&Tab::Activity));
+    }
+
+    #[test]
     fn board_and_wishlist_tabs_always_show_on_own_profile_and_respect_content_on_others() {
         let app_widget = json!({
             "widgets": [{"id": "1", "data": {"type": "application", "application_id": "1346069614634864772"}}]
@@ -4643,13 +4721,13 @@ mod tests {
         let stub = json!({"user": {"flags": 0, "public_flags": 0}, "user_profile": {"bio": "", "pronouns": ""}});
         assert!(!profile_tabs(Some(&stub), true).contains(&Tab::Friends));
         // The modal mounts on the first tab it has then: Activity before the profile is read, the Board after.
-        assert_eq!(initial_tab(None, true), Tab::Activity);
-        assert_eq!(initial_tab(None, false), Tab::Board);
+        assert_eq!(profile_tabs(None, true).first(), Some(&Tab::Activity));
+        assert_eq!(profile_tabs(None, false).first(), Some(&Tab::Board));
         let board = json!({
             "user_profile": {"bio": "", "banner": null},
             "widgets": [{"id": "1", "data": {"type": "favorite_games", "games": [{"game_id": "1"}]}}]
         });
-        assert_eq!(initial_tab(Some(&board), true), Tab::Board);
+        assert_eq!(profile_tabs(Some(&board), true).first(), Some(&Tab::Board));
         let (heading, line) = activity_empty_text("Ann", 2);
         assert_eq!(heading, "Ann doesn't have any activity to share here");
         assert_eq!(

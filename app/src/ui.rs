@@ -46,6 +46,7 @@ mod app_storefront;
 mod app_sub_cancel;
 mod applications;
 mod apps;
+mod asset_pictures;
 mod attachment_modal;
 mod audio_attachment;
 mod audio_menu;
@@ -309,6 +310,7 @@ pub(crate) mod mem_report;
 mod member_avatars;
 mod member_filters;
 mod member_onboarding;
+mod member_row;
 pub(crate) mod memory_release;
 pub(crate) mod memory_trim;
 mod menu;
@@ -2144,6 +2146,7 @@ pub struct Root {
     hovered_nameplate: Option<Id>,
     /// The group DM member list row under the pointer.
     hovered_group_member: Option<Id>,
+    group_members_scroll: group_manage::MembersScroll,
     /// The invite settings revoke button under the pointer (`revokeInvite_k0kUi1`, module 422542).
     hovered_invite_revoke: Option<SharedString>,
     /// The pointer is over the bottom-left user panel row (renders animated nameplate + username roll).
@@ -2171,6 +2174,7 @@ pub struct Root {
     detect: running_games::Games,
     /// "Report game time to Discord" (`game_time`).
     game_time: game_time::Reporter,
+    category_save: Option<gpui::Task<()>>,
     /// The game overlay window and what it follows (`overlay`).
     overlay: overlay::Overlay,
     tray_runtime: crate::tray::Runtime,
@@ -3071,6 +3075,7 @@ impl Root {
         cx.on_app_quit(|this, cx| {
             this.end_game_time();
             this.clips_end_session();
+            this.save_categories();
             this.flush_draft(cx);
             this.flush_audio_sync();
             crate::storage::flush();
@@ -3215,6 +3220,7 @@ impl Root {
             onboarding_prompts: Default::default(),
             hovered_nameplate: None,
             hovered_group_member: None,
+            group_members_scroll: Default::default(),
             hovered_invite_revoke: None,
             account_panel_hovered: false,
             hovered_welcome: false,
@@ -3230,6 +3236,7 @@ impl Root {
             notification_runtime: crate::notifications::Runtime::new(updates.clone()),
             detect: running_games::Games::new(updates.clone()),
             game_time: game_time::Reporter::default(),
+            category_save: None,
             overlay: overlay::Overlay::default(),
             tray_runtime: crate::tray::Runtime::new(updates.clone()),
             #[cfg(feature = "capture")]
@@ -3863,17 +3870,25 @@ impl Root {
         theme_layout().map_or(1., |layout| layout.gap)
     }
 
-    fn chat_column_width(&self, include_dm_profile: bool, extra_right: f32) -> f32 {
+    /// The width of the main column. `beside_messages` takes off the panels that share the row of the messages (the
+    /// search results, the member list and the profile of a DM); the call area of a private channel is above that row.
+    fn chat_column_width(&self, beside_messages: bool, extra_right: f32) -> f32 {
         let left_w = self.combined_sidebar_width();
         let members_collapsed = plugin_hooks::collapsible_ui::members_list_collapsed();
         let search_open = self.search.as_ref().is_some_and(|s| s.shown.is_some());
-        let search_w = if search_open { side_panel_width(419.) } else { 0. };
+        let search_w = if beside_messages && search_open {
+            side_panel_width(419.)
+        } else {
+            0.
+        };
         let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
             crate::plugins::sidebar_chat::current_width()
         } else {
             0.
         };
-        let members_w = if !members_collapsed
+        let members_w = if !beside_messages {
+            0.
+        } else if !members_collapsed
             && self.guild.is_some()
             && self.show_members
             && self.new_thread.is_none()
@@ -3882,12 +3897,9 @@ impl Root {
         {
             self.member_list_width() + Self::member_list_separation()
         } else if !members_collapsed && self.current_dm().is_some() {
-            let dm_profile = if include_dm_profile {
-                self.dm_profile_region_width(self.viewport.0, self.viewport.1)
-                    .unwrap_or(0.)
-            } else {
-                0.
-            };
+            let dm_profile = self
+                .dm_profile_region_width(self.viewport.0, self.viewport.1)
+                .unwrap_or(0.);
             let group_members = if self.group_members_shown() {
                 self.member_list_width() + Self::member_list_separation()
             } else {
@@ -4815,21 +4827,7 @@ impl Root {
                     self.refresh_quick_switcher();
                 }
                 self.soundboard_dispatch(&name, &data, cx);
-                match name.as_str() {
-                    "EMBEDDED_ACTIVITY_UPDATE_V2" => self.activity_instance_update(&data, cx),
-                    "READY_SUPPLEMENTAL" => {
-                        for guild in data["guilds"].as_array().into_iter().flatten() {
-                            for instance in
-                                guild["activity_instances"].as_array().into_iter().flatten()
-                            {
-                                let mut instance = instance.clone();
-                                instance["guild_id"] = guild["id"].clone();
-                                self.activity_instance_update(&instance, cx);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                self.activity_dispatched(&name, &data, cx);
                 self.stream_dispatch(&name, &data, cx);
                 if name == "VOICE_STATE_UPDATE" {
                     let (others, streamers) = voice_before.unwrap_or_default();
@@ -5327,6 +5325,10 @@ impl Root {
                     return;
                 }
                 if self.last_active_answered(&key, &body, cx) {
+                    return;
+                }
+                if let Some(id) = key.strip_prefix(violation_appeal::APPEAL_KEY) {
+                    self.violation_appeal_answered(id, &body, cx);
                     return;
                 }
                 if self.handle_squad_invite_cancel_fetched(&key, &body, cx) {
@@ -6293,6 +6295,9 @@ impl Root {
                     body
                 };
                 self.fetched.insert(key.clone(), body);
+                if key == settings::SAFETY_HUB_KEY {
+                    self.standing_answered(cx);
+                }
                 // A profile's `/games` answer names the icons of its collection breadcrumb: ask for them while a
                 // surface showing that profile is open (the popouts draw it without asking again on render).
                 if let Some(user) = dm_profile::profile_games_user(&key)
@@ -8594,386 +8599,34 @@ impl Root {
                     premium_since,
                     ..
                 } => {
-                    let status = self
-                        .stores
-                        .presence
-                        .get(user.id, self.guild)
-                        .map_or(status.as_str(), |p| p.status.as_str());
-                    let name = self
-                        .smyn_first_name(
+                    let status = if self.shows_presence(user.id) {
+                        self.stores
+                            .presence
+                            .get(user.id, self.guild)
+                            .map_or(status.as_str(), |p| p.status.as_str())
+                    } else {
+                        "offline"
+                    };
+                    self.member_row(
+                        member_row::MemberLine {
                             user,
-                            self.guild,
-                            plugin_hooks::show_me_your_name::Place::MemberList,
-                        )
-                        .unwrap_or_else(|| {
-                            nick.clone()
-                                .unwrap_or_else(|| user.display_name().to_owned())
-                        });
-                    // Module 110574 draws module 342312's `ActivityStatus` here (BetterActivities patches it).
-                    let activity = self.activity_status_line(
-                        user,
-                        self.guild,
-                        16.,
-                        "--channels-default",
-                        "member",
+                            name: nick
+                                .clone()
+                                .unwrap_or_else(|| user.display_name().to_owned()),
+                            status,
+                            owner: (owner == Some(user.id)).then(|| dc_intl::t("pclUFJ")),
+                            premium_since: premium_since.as_deref(),
+                            typing: false,
+                            probes: member_row::Probes {
+                                activity: first_activity == Some(user.id),
+                                nameplate: first_nameplate == Some(user.id),
+                                styled: first_styled == Some(user.id),
+                                decoration: first_decoration == Some(user.id),
+                            },
+                            list: member_row::MemberList::Server,
+                        },
                         cx,
-                    );
-                    let density = self.ui_density();
-                    let height = density.member_row_height(activity.is_some()) - 2.;
-                    // Not in the pinned client: LastOnline (`plugin_hooks/last_online.rs`). Its line fits the plain
-                    // row's height.
-                    let activity = self.or_last_online(
-                        activity,
-                        user,
-                        status,
-                        plugin_hooks::last_online::List::Members,
-                        "--channels-default",
-                        cx,
-                    );
-                    let row_w = density.member_row_width();
-                    let has_nameplate =
-                        user.nameplate.is_some() && !plugin_hooks::declutter::hides_nameplate();
-                    let text_width = Rc::new(std::cell::Cell::new(0.));
-                    let measured_width = text_width.clone();
-                    let suppress_nameplate =
-                        self.banners_everywhere_suppresses_nameplate(user, self.guild);
-                    let nameplate = (!suppress_nameplate)
-                        .then(|| {
-                            self.member_nameplate(user, text_width, first_nameplate == Some(user.id))
-                        })
-                        .flatten();
-                    let member_selected = self
-                        .profile
-                        .as_ref()
-                        .is_some_and(|profile| profile.user == user.id);
-                    let member_banner = self.banners_everywhere_layer(
-                        user,
-                        self.guild,
-                        self.hovered_nameplate == Some(user.id),
-                        member_selected,
-                        cx,
-                    );
-                    let member_user = user.id;
-                    let slide = theme_interactions::slide(theme_interactions::Row::Member, member_user);
-                    let member_row_group =
-                        SharedString::from(format!("member-row-grp-{member_user}"));
-                    let custom_member_color = self.guild_author_color_opt(user.id, true);
-                    let dimmed = member_avatars::member_row_dimmed(status, member_selected);
-                    let item = plugin_hooks::dragify::wrap_user_drag(
-                        div().id(SharedString::from(format!("member-item-{member_user}"))),
-                        member_user,
-                        name.clone(),
                     )
-                        .group(member_row_group.clone())
-                        .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
-                            this.nameplate_hover(member_user, *inside, cx)
-                        }))
-                        .relative()
-                        .h(px(height))
-                        .w(px(row_w))
-                        .pl(px(density.space_xs() + slide.offset))
-                        .pr(px(if has_nameplate { 32. } else { 8. }))
-                        .rounded(px(theme_radii().sm_or(8.)))
-                        .flex()
-                        .items_center()
-                        .when(dimmed, |this| {
-                            this.opacity(member_avatars::OFFLINE_MEMBER_OPACITY)
-                        })
-                        .hover(|style| {
-                            style.opacity(1.0).bg(color("--interactive-background-hover"))
-                        })
-                        // `.clickable_J1Adu_:active .childContainer_J1Adu_` (56606): the pressed row.
-                        .active(|style| style.bg(color("--interactive-background-active")))
-                        .when(
-                            member_selected,
-                            |this| this.bg(color("--interactive-background-selected")),
-                        )
-                        .children(member_banner)
-                        .children(nameplate)
-                        .child(self.member_avatar(
-                            user,
-                            member_avatars::member_row_avatar_status(status),
-                            first_decoration == Some(user.id),
-                            member_avatars::member_row_decoration_hovered(
-                                self.hovered_nameplate == Some(user.id),
-                                member_selected,
-                            ),
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .relative()
-                                .ml(px(12.))
-                                .min_w(px(0.))
-                                .max_w(px(if has_nameplate {
-                                    row_w - 84.
-                                } else {
-                                    row_w - 60.
-                                }))
-                                .flex()
-                                .flex_col()
-                                .items_start()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .min_w(px(0.))
-                                        // `username_Iy0c7A`: `max-width: 100%`, so a long name is cut at the column.
-                                        .max_w_full()
-                                        .h(px(20.))
-                                        // "Next to names" (`roleStyle` "dot"): the role's dot before the name, 4px
-                                        // clear of it (`.roleDot` 790340).
-                                        .children(
-                                            self.role_dots_shown()
-                                                .then(|| self.role_color_of(user.id))
-                                                .flatten()
-                                                .map(|rgb| {
-                                                    div()
-                                                        .flex_none()
-                                                        .size(px(20.))
-                                                        .mr(px(4.))
-                                                        .rounded(px(4.))
-                                                        .bg(color("--background-mod-normal"))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        // Not in the pinned client: BetterRoleDot copies
-                                                        // the colour (`plugin_hooks/better_role_dot.rs`).
-                                                        .child(self.role_dot_copy(
-                                                            format!("member-{}", user.id),
-                                                            rgb,
-                                                            self.role_dot_of(user.id, rgb),
-                                                            cx,
-                                                        ))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w(px(0.))
-                                                .when(first_styled == Some(user.id), |this| {
-                                                    this.parity("member-name-styled")
-                                                })
-                                                // `content_J1Adu_`: `white-space: nowrap; text-overflow: ellipsis`.
-                                                .truncate()
-                                                .line_height(px(20.))
-                                                .font_weight(FontWeight(500.))
-                                                .text_color(custom_member_color.unwrap_or_else(|| {
-                                                    color(if member_selected {
-                                                        "--interactive-text-active"
-                                                    } else {
-                                                        "--channels-default"
-                                                    })
-                                                }))
-                                                .when(
-                                                    custom_member_color.is_none()
-                                                        && !member_selected,
-                                                    |this| {
-                                                        this.group_hover(
-                                                            member_row_group,
-                                                            |style| {
-                                                                style.text_color(color(
-                                                                    "--interactive-text-hover",
-                                                                ))
-                                                            },
-                                                        )
-                                                    },
-                                                )
-                                                .child({
-                                                    let allow_styles = !plugin_hooks::declutter::hides_display_name_styles();
-                                                    match self
-                                                        .role_gradient_of(user)
-                                                        .filter(|_| {
-                                                            allow_styles
-                                                                && self
-                                                                    .irc_color_for(
-                                                                        user.id,
-                                                                        self.role_color_of(user.id),
-                                                                        true,
-                                                                    )
-                                                                    .is_none()
-                                                                && self
-                                                                    .name_styles(user, self.guild)
-                                                                    .is_none()
-                                                        }) {
-                                                        // 463930: the gradient slides while the
-                                                        // pointer is on the row.
-                                                        Some(colors) => role_gradient::name(
-                                                            name.clone(),
-                                                            colors,
-                                                        )
-                                                        .animate(
-                                                            self.hovered_nameplate == Some(user.id)
-                                                                // Not in the pinned client: AlwaysAnimate.
-                                                                || plugin_hooks::always_animate(
-                                                                    plugin_hooks::AnimatePart::ChatAndMemberGradients,
-                                                                ),
-                                                        )
-                                                        .into_any_element(),
-                                                        None => name_styles::name(
-                                                            format!("member-{}", user.id),
-                                                            name,
-                                                            allow_styles
-                                                                .then(|| {
-                                                                    self.name_styles(
-                                                                        user,
-                                                                        self.guild,
-                                                                    )
-                                                                })
-                                                                .flatten()
-                                                                .as_ref(),
-                                                            // 110574: without a guild (a group DM's
-                                                            // list) the full effect shows, animated
-                                                            // under the row's pointer.
-                                                            if !allow_styles || self.guild.is_some() {
-                                                                name_styles::Display::Font
-                                                            } else if self.hovered_nameplate
-                                                                == Some(user.id)
-                                                                || plugin_hooks::always_animate(
-                                                                    plugin_hooks::AnimatePart::ChatAndMemberGradients,
-                                                                )
-                                                            {
-                                                                name_styles::Display::Animated
-                                                            } else {
-                                                                name_styles::Display::Static
-                                                            },
-                                                        )
-                                                        .into_any_element(),
-                                                    }
-                                                }),
-                                        )
-                                        .children(user.tag.as_ref().map(|tag| {
-                                            self.server_tag_chip(tag).ml(px(4.)).flex_none()
-                                        }))
-                                        .children({
-                                            let kind = if user.system {
-                                                Some(message_header::AppTag::Official)
-                                            } else if user.bot
-                                                && !plugin_hooks::more_user_tags_hides_bot_tag()
-                                            {
-                                                Some(message_header::AppTag::App {
-                                                    verified: user.verified_bot(),
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                            kind.map(|kind| {
-                                                self.app_tag_px(
-                                                    kind,
-                                                    format!("member-verified-{member_user}"),
-                                                    cx,
-                                                )
-                                                .ml(px(4.))
-                                            })
-                                        })
-                                        .when(owner == Some(user.id), |this| {
-                                            this.child(self.with_tip(
-                                                format!("member-owner-{member_user}"),
-                                                Tip::text(dc_intl::t("pclUFJ"), Side::Top),
-                                                div().ml(px(4.)).flex_none().child(icon(
-                                                    "owner_crown",
-                                                    14.,
-                                                    "--text-feedback-warning",
-                                                )),
-                                                cx,
-                                            ))
-                                        })
-                                        .children({
-                                            let boost_since =
-                                                premium_since.as_deref().or_else(|| {
-                                                    self.guild
-                                                        .and_then(|g| {
-                                                            self.stores.members.get(g, user.id)
-                                                        })
-                                                        .and_then(|m| m.premium_since.as_deref())
-                                                });
-                                            boost_since.map(|since| {
-                                                let date_label =
-                                                    chrono::DateTime::parse_from_rfc3339(since)
-                                                        .map(|dt| {
-                                                            let local =
-                                                                dt.with_timezone(&chrono::Local);
-                                                            format!(
-                                                                "{} {}, {}",
-                                                                local.format("%b"),
-                                                                local.day(),
-                                                                local.year()
-                                                            )
-                                                        })
-                                                        .unwrap_or_else(|_| since.to_owned());
-                                                self.with_tip(
-                                                    format!("member-boost-{member_user}"),
-                                                    Tip::body(
-                                                        Body::Text(
-                                                            dc_intl::format(
-                                                                "IWkAq7",
-                                                                &[("date", date_label.into())],
-                                                            )
-                                                            .into(),
-                                                        ),
-                                                        Side::Top,
-                                                    ),
-                                                    div().ml(px(4.)).flex_none().child(icon(
-                                                        "boost_gem",
-                                                        14.,
-                                                        "--guild-boosting-pink",
-                                                    )),
-                                                    cx,
-                                                )
-                                            })
-                                        })
-                                        // Not in the pinned client: MoreUserTags
-                                        // (`plugin_hooks/more_user_tags.rs`).
-                                        .children(self.more_user_tags_member_tag(user))
-                                        // Not in the pinned client: PlatformIndicators
-                                        // (`plugin_hooks/platform_indicators.rs`).
-                                        .children(self.platform_icons(
-                                            user.id,
-                                            plugin_hooks::PlatformPlace::MemberList,
-                                            cx,
-                                        ))
-                                        // Not in the pinned client: UserVoiceShow
-                                        // (`plugin_hooks/user_voice_show.rs`).
-                                        .children(self.user_voice_indicator(
-                                            user.id,
-                                            plugin_hooks::VoicePlace::MemberList,
-                                            cx,
-                                        )),
-                                )
-                                .children(activity.map(|line| {
-                                    presence::sub_text()
-                                        .when(first_activity == Some(user.id), |this| {
-                                            this.parity("presence-line")
-                                        })
-                                        .child(line)
-                                }))
-                                .child(
-                                    gpui::canvas(
-                                        move |bounds, _, _| {
-                                            measured_width.set(f32::from(bounds.size.width))
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full(),
-                                ),
-                        );
-                    div()
-                        .flex_none()
-                        .h(px(height + 2.))
-                        .relative()
-                        .children(slide.probe())
-                        .pt(px(1.))
-                        .pl(px(8.))
-                        .child(self.profile_trigger_side(
-                            format!("member-{}", user.id),
-                            user.id,
-                            item,
-                            true,
-                            cx,
-                        ))
-                        .into_any_element()
                 }
                 MemberRow::Unknown => Self::member_placeholder_row(row_index),
             }})
@@ -9955,14 +9608,22 @@ impl Root {
         {
             return true;
         }
-        if !self.composer.read(cx).focus_handle(cx).is_focused(window) || self.composer_disabled() {
-            return false;
-        }
         let plain = !(keys.modifiers.control
             || keys.modifiers.alt
             || keys.modifiers.shift
             || keys.modifiers.platform);
+        let clears_files =
+            keys.key == "escape" && plain && !is_held && !self.any_layer_open();
+        if !self.composer.read(cx).focus_handle(cx).is_focused(window) || self.composer_disabled() {
+            return clears_files && self.side_composer_escape(window, cx);
+        }
         if self.slash_key(keys, window, cx) {
+            return true;
+        }
+        // Module 5206 `handleKeyDown`: Escape with files waiting takes them all away (`clearAll`) and does nothing else.
+        if clears_files && !self.pending_files.is_empty() {
+            self.pending_files.clear();
+            cx.notify();
             return true;
         }
         // Pasting a picture or file attaches it. The field handles plain text.
@@ -12180,7 +11841,7 @@ impl Root {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(guild) = guild {
-                        this.toggle_category(guild, category);
+                        this.toggle_category(guild, category, cx);
                     }
                     cx.notify();
                 }))
@@ -13491,7 +13152,7 @@ impl Root {
                                 extra_h += members_h;
                                 children.extend(members);
                             }
-                            let activity_rows = self.voice_activity_rows(row.id, cx);
+                            let activity_rows = self.voice_activity_rows(guild.id, row.id, cx);
                             extra_h += 32. * (activity_rows.len() as f32);
                             children.extend(activity_rows);
                             if !collapsed
@@ -22356,6 +22017,7 @@ fn avatar_source_at(user: &User, side: u32) -> (String, String) {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_presence_plugin();
         #[cfg(feature = "capture")]
         crate::perf::RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if plugin_hooks::passcode_lock::locked() {
@@ -22423,6 +22085,7 @@ impl Render for Root {
         motion::set_window_active(window.is_window_active());
         motion::set_window_visible(window_visible);
         self.sync_gravecord_memory_timer(window_visible, cx);
+        self.pump_event_requests(cx);
         dc_http::set_focused(window.is_window_active());
         self.video_note_window(window, cx);
         // Not in the pinned client: VoiceStats follows its own switch (`plugin_hooks/voice_stats.rs`).
@@ -23825,7 +23488,10 @@ impl Render for Root {
                     }
                     cx.notify();
                     cx.stop_propagation();
-                } else if event.keystroke.key == "escape" && this.profile_editor.is_some() {
+                } else if event.keystroke.key == "escape"
+                    && this.profile_editor.is_some()
+                    && this.shop.modal.is_none()
+                {
                     // An inline edit gets the first Escape, leaving the profile open.
                     if !this.profile_editor_inline_focused(window, cx) {
                         this.profile_editor_escape(cx);
@@ -25427,7 +25093,7 @@ pub fn bind_focus(root: &gpui::Entity<Root>, window: &mut Window, cx: &mut App) 
         })
         .detach();
     });
-    memory_release::watch_window(root, window);
+    memory_release::watch_window(root, window, cx);
 }
 
 /// Built-in sections; anything else is a hoisted role, named from the guild's roles.

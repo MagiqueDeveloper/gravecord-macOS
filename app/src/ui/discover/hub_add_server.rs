@@ -377,7 +377,7 @@ impl Root {
                                                     .child(g.name.clone()),
                                             )
                                             .child(icon(
-                                                "chevron_right_20",
+                                                "plugin_chevron_right",
                                                 18.,
                                                 "--interactive-icon-default",
                                             ))
@@ -556,7 +556,7 @@ impl Root {
                                 .text_color(color("--text-strong"))
                                 .child(dc_intl::t(label)),
                         )
-                        .child(icon("chevron_right_20", 18., "--interactive-icon-default"))
+                        .child(icon("plugin_chevron_right", 18., "--interactive-icon-default"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(m) = this.hub_add_server_modal.as_mut() {
                                 m.selected_template = Some(tpl_id.to_owned());

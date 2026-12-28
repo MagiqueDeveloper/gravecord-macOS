@@ -42,6 +42,19 @@ pub(crate) enum ClaimStage {
 
 impl Root {
     pub(in crate::ui) fn shop_open_product(&mut self, sku: &str, cx: &mut Context<Self>) {
+        // Nitro on a wishlist is no shop product (`oV` of module 957383): Nitro Home with a subscription, else its plans.
+        if sku == data::NITRO_TIER_2_SKU {
+            self.full_profile = None;
+            self.profile_editor = None;
+            self.close_settings(cx);
+            if self.stores.account.premium_type == Some(2) {
+                self.open_nitro(cx);
+            } else {
+                self.open_purchase(false, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.shop.modal = Some(sku.to_owned());
         self.shop.bundle_slide = 0;
         self.shop.checkout = None;

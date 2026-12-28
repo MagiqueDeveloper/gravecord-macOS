@@ -973,7 +973,7 @@ impl Root {
     /// Whether `user`'s profile is open on `surface` (`crate::inline::PROFILE_MODAL` and the rest).
     pub(super) fn profile_surface_shown(&self, user: Id, surface: u32) -> bool {
         match surface {
-            crate::inline::PROFILE_MODAL | crate::inline::PROFILE_BOT => {
+            crate::inline::PROFILE_MODAL => {
                 self.full_profile.as_ref().is_some_and(|open| open.user == user)
             }
             crate::inline::PROFILE_POPOUT => {
@@ -1422,8 +1422,8 @@ impl Root {
 
     /// `displayNameRow` and `usernameAndPronounsRow` of module 465829, with the note button (module 243166) after the
     /// name in the sidebar and the bot popout (`note_visible`: shown while hovering; `None`: no note button). `large`
-    /// is `displayNameSize: "lg"` (`heading-xl/semibold`, the bot profile modal of module 148540, whose names open
-    /// nothing). With a guild the name is the member's (`getName(guild, channel, user)`).
+    /// is `displayNameSize: "lg"` (`heading-xl/semibold`, a bot's full profile, whose names open nothing). With a
+    /// guild the name is the member's (`getName(guild, channel, user)`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn profile_names(
         &self,
@@ -1519,7 +1519,7 @@ impl Root {
         let select = (
             user_id,
             match place {
-                "bot-modal" => crate::inline::PROFILE_BOT,
+                "full-profile" => crate::inline::PROFILE_MODAL,
                 "bot-popout" => crate::inline::PROFILE_POPOUT,
                 _ => crate::inline::PROFILE_DM,
             },

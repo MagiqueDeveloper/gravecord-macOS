@@ -29,6 +29,8 @@ pub(crate) enum ViolationAppealState {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct ViolationDetailModal {
+    /// The classification's id, which an appeal names.
+    pub id: String,
     pub classification: String,
     pub guild_name: Option<String>,
     pub origin: ViolationOrigin,
@@ -36,7 +38,16 @@ pub(crate) struct ViolationDetailModal {
     pub expiration_date: Option<String>,
     pub explainer_url: String,
     pub appeal: ViolationAppealState,
+    /// "Let us know" opens the appeal modal (`isAppealEligible`), else the support form.
+    pub appeal_here: bool,
+    /// That modal takes the appeal itself.
+    pub appeal_in_app: bool,
+    pub is_dsa_eligible: bool,
 }
+
+/// `d$.APPEALS_LINK` of module 239093.
+const APPEALS_LINK: &str =
+    "https://support.discord.com/hc/requests/new?ticket_form_id=360000029731";
 
 impl Root {
     pub(crate) fn close_violation_detail(&mut self) -> bool {
@@ -182,18 +193,26 @@ impl Root {
                                 .child(chunk)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(m) = this.violation_detail_modal.clone() {
+                                        if !m.appeal_here {
+                                            cx.open_url(APPEALS_LINK);
+                                            return;
+                                        }
                                         let token = this
                                             .suspended_safety_hub
                                             .as_ref()
                                             .map(|h| h.suspended_token.clone());
                                         this.open_violation_appeal(
-                                            format!("violation:{}", m.classification),
+                                            m.id,
                                             m.classification,
                                             m.explainer_url,
                                             m.appeal == ViolationAppealState::CoppaAgeVerify,
                                             token,
                                             cx,
                                         );
+                                        if let Some(appeal) = this.violation_appeal_modal.as_mut() {
+                                            appeal.in_app_eligible = m.appeal_in_app;
+                                            appeal.is_dsa_eligible = m.is_dsa_eligible;
+                                        }
                                     }
                                 }))
                                 .into_any_element()
@@ -382,12 +401,7 @@ impl Root {
                                 18.,
                                 "--interactive-text-default",
                             ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(m) = this.violation_detail_modal.as_mut() {
-                                    m.appeal = ViolationAppealState::Appealed;
-                                }
-                                cx.notify();
-                            })),
+                            .on_click(|_, _, cx| cx.open_url(APPEALS_LINK)),
                     )
                     .child(tos_paragraph)
             } else {
@@ -468,6 +482,7 @@ impl Root {
             _ => (ViolationOrigin::User, ViolationAppealState::Eligible),
         };
         self.violation_detail_modal = Some(ViolationDetailModal {
+            id: "cls-demo-1".to_owned(),
             classification: "Spam & Platform Manipulation".to_owned(),
             guild_name: Some("gravecord fixture".to_owned()),
             origin,
@@ -478,6 +493,9 @@ impl Root {
             expiration_date: Some("Nov 20, 2027".to_owned()),
             explainer_url: "https://discord.com/safety/spam-policy-explainer".to_owned(),
             appeal,
+            appeal_here: true,
+            appeal_in_app: true,
+            is_dsa_eligible: true,
         });
         cx.notify();
         format!("violation-detail: {arg}")

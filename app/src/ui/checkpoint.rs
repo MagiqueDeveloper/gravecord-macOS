@@ -12017,7 +12017,9 @@ mod tests {
                 let (requests, _queue) = crate::net::request_channel();
                 let (updates, _) = tokio::sync::mpsc::unbounded_channel();
                 let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
-                cx.update(|window, _| super::super::memory_release::watch_window(&root, window));
+                cx.update(|window, cx| {
+                    super::super::memory_release::watch_window(&root, window, cx)
+                });
                 let (music, stinger) = root.update(cx, |root, cx| {
                     root.open_checkpoint_with_body(&realistic_checkpoint_fixture(), cx);
                     let cp = root.checkpoint_2026.as_mut().unwrap();

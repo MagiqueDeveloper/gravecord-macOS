@@ -34,34 +34,34 @@ fn codec_subtype(codec: VideoCodec) -> Option<GUID> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PixelKind {
+pub(super) enum PixelKind {
     Nv12,
     P010,
     I420,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HdrTransfer {
+pub(super) enum HdrTransfer {
     Pq,
     Hlg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HdrSpec {
-    transfer: HdrTransfer,
-    bt2020_matrix: bool,
-    bt2020_primaries: bool,
-    full_range: bool,
+pub(super) struct HdrSpec {
+    pub transfer: HdrTransfer,
+    pub bt2020_matrix: bool,
+    pub bt2020_primaries: bool,
+    pub full_range: bool,
 }
 
 #[derive(Clone, Copy)]
-struct OutputFormat {
-    width: u32,
-    height: u32,
-    stride: u32,
-    crop: (u32, u32, u32, u32),
-    kind: PixelKind,
-    hdr: Option<HdrSpec>,
+pub(super) struct OutputFormat {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub crop: (u32, u32, u32, u32),
+    pub kind: PixelKind,
+    pub hdr: Option<HdrSpec>,
 }
 
 fn read_hdr_spec(media_type: &IMFMediaType) -> Option<HdrSpec> {
@@ -153,19 +153,6 @@ pub(super) fn probe_decoder(codec: VideoCodec) -> bool {
 }
 
 impl MfCodecDecoder {
-    pub(super) fn open(config: &VodConfig) -> Result<Self> {
-        Self::open_with_hardware(config, true)
-    }
-
-    pub(super) fn open_with_hardware(config: &VodConfig, prefer_d3d11: bool) -> Result<Self> {
-        Self::open_with_options(config, prefer_d3d11, false, None, true)
-    }
-
-    /// Probes CPU-only Media Foundation candidates without touching the shared D3D11 device.
-    pub(super) fn open_cpu_only(config: &VodConfig) -> Result<Self> {
-        Self::open_with_options(config, false, false, None, false)
-    }
-
     /// Opens a live low-latency decoder (HEVC / AV1) with `MF_LOW_LATENCY = 1` and `CODECAPI_AVLowLatencyMode = true`.
     pub(super) fn open_live(
         config: &VodConfig,
@@ -922,7 +909,7 @@ unsafe fn friendly_name(activate: &IMFActivate) -> Option<String> {
     }
 }
 
-fn decode_surface(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
+pub(super) fn decode_surface(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     match format.kind {
         PixelKind::Nv12 => crop_nv12(bytes, format),
         PixelKind::P010 => crop_p010_to_nv12(bytes, format),

@@ -201,6 +201,11 @@ pub(super) struct GuildMediaState {
 
 /// Priority order and tint matching module 771640 (`N` / `oi`).
 pub(super) fn guild_media_badge(state: GuildMediaState) -> Option<(&'static str, &'static str)> {
+    // Not in the pinned client: Declutter (`plugin_hooks/declutter.rs`). Your own call keeps its green mark.
+    if !state.is_current_user_connected && super::plugin_hooks::declutter::hides_server_call_icons()
+    {
+        return None;
+    }
     let glyph = if state.active_event {
         "events"
     } else if state.live_stage {

@@ -23,7 +23,8 @@ use gpui::{
     prelude::*, px,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 /// The key of a template's resolve (`GET /guilds/templates/{code}`, GuildTemplateStore's `resolveGuildTemplate`).
 pub(super) const TEMPLATE_KEY: &str = "coded-template:";
@@ -96,6 +97,47 @@ pub(super) struct State {
     pub event_click: Option<(Id, Id)>,
     /// What was asked for already.
     asked: HashSet<String>,
+    /// The events and the interested counts still to be asked for, as (server, event).
+    events: EmbedQueue,
+    counts: EmbedQueue,
+    /// Asks for what waits in the two queues, while something does.
+    pump: Option<gpui::Task<()>>,
+}
+
+/// How many events the queue of module 955817 starts in how long, and how many interested counts.
+const EVENT_STARTS: (usize, Duration) = (5, Duration::from_secs(5));
+const COUNT_STARTS: (usize, Duration) = (20, Duration::from_secs(10));
+
+/// The fetch queue of event embeds (module 955817): a channel full of event links asks for them a few at a time, or the
+/// server refuses most of them.
+#[derive(Default)]
+struct EmbedQueue {
+    waiting: VecDeque<(Id, Id)>,
+    starts: VecDeque<Instant>,
+}
+
+impl EmbedQueue {
+    /// The next one that may be asked for at `now`, when `limit` starts fit in its window. One that `known` says is
+    /// there by now is passed over and does not count.
+    fn next(
+        &mut self,
+        now: Instant,
+        (limit, window): (usize, Duration),
+        known: impl Fn(Id) -> bool,
+    ) -> Option<(Id, Id)> {
+        while self.starts.front().is_some_and(|start| now.duration_since(*start) >= window) {
+            self.starts.pop_front();
+        }
+        while self.waiting.front().is_some_and(|(_, event)| known(*event)) {
+            self.waiting.pop_front();
+        }
+        if self.starts.len() >= limit {
+            return None;
+        }
+        let next = self.waiting.pop_front()?;
+        self.starts.push_back(now);
+        Some(next)
+    }
 }
 
 /// What a click on an invite link does (module 697794 `Y`).
@@ -517,6 +559,48 @@ impl Root {
         self.quest_embed_fallback_card(quest, reason, &prefix, cx)
     }
 
+    /// Asks for the events and counts whose turn it is. The server's event list may have brought an event meanwhile.
+    fn ask_for_waiting_events(&mut self, now: Instant) {
+        while let Some((guild, event)) = {
+            let store = &self.stores.scheduled_events;
+            self.coded_links.events.next(now, EVENT_STARTS, |event| {
+                store.get_guild_scheduled_event(event).is_some()
+            })
+        } {
+            let _ = self.requests.send(Request::Fetch {
+                key: format!("{EVENT_KEY}{guild}:{event}"),
+                route: format!("/guilds/{guild}/scheduled-events/{event}"),
+            });
+        }
+        while let Some((guild, event)) = self.coded_links.counts.next(now, COUNT_STARTS, |_| false) {
+            self.event_fetch_counts(guild, event);
+        }
+    }
+
+    /// Goes on asking for what [`Self::request_coded_links`] left waiting. Called at every draw.
+    pub(super) fn pump_event_requests(&mut self, cx: &mut Context<Self>) {
+        let waits = |state: &State| !(state.events.waiting.is_empty() && state.counts.waiting.is_empty());
+        if self.coded_links.pump.is_some() || !waits(&self.coded_links) {
+            return;
+        }
+        self.coded_links.pump = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let more = this.update(cx, |this, _| {
+                    this.ask_for_waiting_events(Instant::now());
+                    let more = waits(&this.coded_links);
+                    if !more {
+                        this.coded_links.pump = None;
+                    }
+                    more
+                });
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// The coded links of the open channel's messages that need something from the server: each invite
     /// (`resolveInvite`), template (`resolveGuildTemplate`) and event (`fetchGuildEvent`) once.
     pub(super) fn request_coded_links(&mut self) {
@@ -548,7 +632,7 @@ impl Root {
                         .asked
                         .insert(format!("coded-event-counts:{event}"))
                     {
-                        self.event_fetch_counts(guild, event);
+                        self.coded_links.counts.waiting.push_back((guild, event));
                     }
                     if self
                         .stores
@@ -558,12 +642,8 @@ impl Root {
                     {
                         continue;
                     }
-                    let key = format!("{EVENT_KEY}{guild}:{event}");
-                    if self.coded_links.asked.insert(key.clone()) {
-                        let _ = self.requests.send(Request::Fetch {
-                            key,
-                            route: format!("/guilds/{guild}/scheduled-events/{event}"),
-                        });
+                    if self.coded_links.asked.insert(format!("{EVENT_KEY}{guild}:{event}")) {
+                        self.coded_links.events.waiting.push_back((guild, event));
                     }
                 }
                 // The event card of an invite reads its count the same way (826383).
@@ -581,7 +661,7 @@ impl Root {
                         .asked
                         .insert(format!("coded-event-counts:{event}"))
                     {
-                        self.event_fetch_counts(guild, event);
+                        self.coded_links.counts.waiting.push_back((guild, event));
                     }
                 }
                 Kind::AppDirectoryProfile
@@ -627,6 +707,7 @@ impl Root {
                 _ => {}
             }
         }
+        self.ask_for_waiting_events(Instant::now());
     }
 
     /// The app router's `/app/gifts/:giftCode` (module 596339): the gift is resolved, then its accept dialog opens
@@ -1713,6 +1794,23 @@ impl Root {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A channel of 40 event links asks for five events in five seconds, and not at all for those that came with the
+    /// server's list in the meantime.
+    #[test]
+    fn event_links_are_asked_for_a_few_at_a_time() {
+        let mut queue = EmbedQueue::default();
+        queue.waiting.extend((0..40).map(|event| (1, event)));
+        let start = Instant::now();
+        let mut take = |after: u64, known: &dyn Fn(Id) -> bool| {
+            let now = start + Duration::from_millis(after);
+            std::iter::from_fn(|| queue.next(now, EVENT_STARTS, known)).map(|(_, event)| event).collect::<Vec<_>>()
+        };
+        assert_eq!(take(0, &|_| false), [0, 1, 2, 3, 4]);
+        assert!(take(4_900, &|_| false).is_empty(), "the five seconds are not over");
+        assert_eq!(take(5_000, &|event| event < 36), [36, 37, 38, 39]);
+        assert!(take(60_000, &|_| false).is_empty(), "nothing waits");
+    }
 
     #[test]
     fn other_coded_link_codes_parse() {

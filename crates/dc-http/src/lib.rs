@@ -19,6 +19,7 @@ mod mfa;
 pub mod plain;
 pub mod redact;
 pub mod spotify;
+pub mod traffic;
 mod upload;
 mod webhook;
 
@@ -921,7 +922,9 @@ async fn read_body<E: Into<Error>>(
     loop {
         match tokio::time::timeout(LOOK_EVERY, body.next()).await {
             Ok(Some(piece)) => {
-                bytes.extend_from_slice(&piece.map_err(Into::into)?);
+                let piece = piece.map_err(Into::into)?;
+                traffic::add(traffic::Kind::Picture, piece.len());
+                bytes.extend_from_slice(&piece);
                 last = tokio::time::Instant::now();
                 arrived();
             }
@@ -2281,6 +2284,7 @@ impl Client {
         let status = response.status();
         debug!("GET {} as bearer: {status}", log_path(route));
         let text = response.text().await?;
+        traffic::add(traffic::Kind::Api, text.len());
         let value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status.is_success() {
             Ok(value)
@@ -2358,6 +2362,7 @@ impl Client {
                 continue;
             }
             let text = response.text().await?;
+            traffic::add(traffic::Kind::Api, text.len());
             let value = if text.is_empty() {
                 Value::Null
             } else {
@@ -2402,6 +2407,7 @@ impl Client {
         let status = response.status();
         debug!("POST {}: {status}", log_path(route));
         let text = response.text().await?;
+        traffic::add(traffic::Kind::Api, text.len());
         let value = if text.is_empty() {
             Value::Null
         } else {
@@ -2685,6 +2691,7 @@ impl Client {
                 let chunk = chunk.inspect_err(|_| {
                     self.reset_slot_if_gen(&slot, CDN_POOL, generation);
                 })?;
+                traffic::add(traffic::Kind::Picture, chunk.len());
                 bytes.extend_from_slice(&chunk);
                 if bytes.len() > limit {
                     return Ok(LimitedGet::TooLarge);
@@ -2696,6 +2703,7 @@ impl Client {
                 return Ok(end);
             }
             while let Some(chunk) = response.chunk().await? {
+                traffic::add(traffic::Kind::Picture, chunk.len());
                 bytes.extend_from_slice(&chunk);
                 if bytes.len() > limit {
                     return Ok(LimitedGet::TooLarge);
@@ -2729,6 +2737,7 @@ impl Client {
                 let content_type = content_type(response.headers());
                 let response = response.error_for_status()?;
                 let bytes = response.bytes().await?.to_vec();
+                traffic::add(traffic::Kind::Picture, bytes.len());
                 dc_proto::replay::record_http(
                     "GET",
                     url,

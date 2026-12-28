@@ -94,19 +94,60 @@ impl Speech {
             .map(|(pull, answer)| pull - answer)
             .collect()
     }
+
+    /// A row that says `other`, and in which `token` at `place` of the phrases loses `lost`.
+    fn unsure(
+        &self,
+        phrases: &Phrases,
+        (place, token): (usize, usize),
+        other: usize,
+        lost: f32,
+    ) -> Vec<f32> {
+        let (sure, wrong) = (
+            self.row(phrases, place, token),
+            self.row(phrases, 0, other),
+        );
+        let mix = |share: f32| -> Vec<f32> {
+            let both = sure.iter().zip(&wrong);
+            both.map(|(a, b)| a + share * (b - a)).collect()
+        };
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..30 {
+            let middle = (low + high) / 2.0;
+            if phrases.lost(&mix(middle), place, token) < lost {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let row = mix(low);
+        assert!((phrases.lost(&row, place, token) - lost).abs() < 0.1);
+        row
+    }
 }
 
-/// The token of each arc on the way from the start to an end, with the place it leaves from.
-fn a_phrase(phrases: &Phrases) -> Vec<(usize, usize)> {
-    let mut at = phrases.ends()[0];
-    let mut way = Vec::new();
-    while at != 0 {
-        let [from, _, token] = *phrases.arcs().iter().find(|arc| arc[1] == at).unwrap();
-        way.push((from, token));
-        at = from;
+/// Every way from the start to an end: the place each token leaves from, the token, and the part it belongs to.
+fn ways(phrases: &Phrases) -> Vec<Vec<(usize, usize, usize)>> {
+    let mut whole = Vec::new();
+    let mut open = vec![(0, Vec::new())];
+    while let Some((at, way)) = open.pop() {
+        if phrases.ends().contains(&at) {
+            whole.push(way);
+            continue;
+        }
+        for &[_, to, token, part] in phrases.arcs().iter().filter(|arc| arc[0] == at) {
+            let mut way = way.clone();
+            way.push((at, token, part));
+            open.push((to, way));
+        }
     }
-    way.reverse();
-    way
+    whole
+}
+
+/// The tokens of one phrase, with the place each leaves from.
+fn a_phrase(phrases: &Phrases) -> Vec<(usize, usize)> {
+    let way = &ways(phrases)[0];
+    way.iter().map(|&(place, token, _)| (place, token)).collect()
 }
 
 #[test]
@@ -128,6 +169,46 @@ fn a_phrase_is_found_and_half_of_it_is_not() {
     assert!(say(&way));
     assert!(!say(&way[..way.len() / 2]));
     assert!(!say(&way[way.len() / 2..]));
+}
+
+/// The name is said without a doubt, once whole and once as "grave". Then comes nothing, or something else, with some
+/// likeness to the command.
+#[test]
+fn the_name_does_not_stand_in_for_the_command() {
+    let mut spotter = Spotter::new(16_000);
+    let speech = Speech::new();
+    let ways = ways(&spotter.phrases);
+    for begins in [1, 2] {
+        let way = ways.iter().find(|way| way.iter().any(|at| at.2 == begins));
+        let way = way.unwrap();
+        let name = way.iter().filter(|at| at.2 == 0).count();
+        let tokens = way.len() - name;
+        // No token, and another one than any of the phrases has.
+        let other = (3..500).find(|n| spotter.phrases.arcs().iter().all(|arc| arc[2] != *n));
+        for other in [0, other.unwrap()] {
+            let mut say = |lost: &dyn Fn(usize) -> f32| {
+                spotter.left = spotter.phrases.start();
+                let mut said = false;
+                for (n, &(place, token, _)) in way.iter().enumerate() {
+                    let row = if n < name || lost(n - name) == 0.0 {
+                        speech.row(&spotter.phrases, place, token)
+                    } else {
+                        let lost = lost(n - name);
+                        speech.unsure(&spotter.phrases, (place, token), other, lost)
+                    };
+                    spotter.rows[..OUT].copy_from_slice(&row);
+                    said |= spotter.step(0);
+                }
+                said
+            };
+            assert!(say(&|_| 0.0), "the phrase itself");
+            assert!(say(&|_| 4.0 / tokens as f32), "a bad microphone");
+            assert!(!say(&|_| 12.0 / tokens as f32), "all of it is unlikely");
+            for n in 0..tokens {
+                assert!(!say(&|at| if at == n { 5.5 } else { 0.0 }), "token {n}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -281,8 +362,8 @@ fn against_onnxruntime() {
 }
 
 /// Listens to every sound of `KEYWORD_SET.txt` (a line for each: name, first sample, samples) in the raw f32 file
-/// `KEYWORD_SET.f32` with `KEYWORD_RATE` samples a second (16 000), and writes the best score of every row to
-/// `KEYWORD_SET.out`.
+/// `KEYWORD_SET.f32` with `KEYWORD_RATE` samples a second (16 000), and writes the seconds at which a phrase was heard
+/// to `KEYWORD_SET.out`.
 #[test]
 #[ignore = "measurement; needs KEYWORD_SET"]
 fn set() {
@@ -315,19 +396,13 @@ fn set() {
                         .map(|b| gain * f32::from_le_bytes(*b))
                         .collect();
                     let mut spotter = Spotter::new(rate as u32);
-                    spotter.phrases.set_limit(24.0);
-                    spotter.left = spotter.phrases.start();
-                    let mut scores = String::from(name);
-                    for part in sound.chunks(rate / 100) {
-                        spotter.resampler.push(part, &mut spotter.sound);
-                        // The same as `chunk`, but every row's score is kept and nothing starts over.
-                        while spotter.sound.len() >= SOUND {
-                            spotter.rows.fill(f32::NAN);
-                            spotter.chunk_scores(&mut scores);
-                            spotter.sound.drain(..STEP * HOP);
+                    let mut heard = String::from(name);
+                    for (n, part) in sound.chunks(rate / 100).enumerate() {
+                        if spotter.hear(part) {
+                            heard += &format!(" {:.2}", (n + 1) as f32 / 100.0);
                         }
                     }
-                    results.lock().unwrap()[n] = scores;
+                    results.lock().unwrap()[n] = heard;
                 }
             });
         }
@@ -335,24 +410,6 @@ fn set() {
     let mut out = std::fs::File::create(format!("{set}.out")).unwrap();
     for line in results.into_inner().unwrap() {
         writeln!(out, "{line}").unwrap();
-    }
-}
-
-impl Spotter {
-    fn chunk_scores(&mut self, out: &mut String) {
-        use std::fmt::Write;
-        if !self.listen() {
-            write!(out, " -").unwrap();
-            return;
-        }
-        for row in 0..ROWS {
-            self.step(row);
-            let best = self.phrases.best(&self.left);
-            if best > -23.9 {
-                write!(out, " {best:.2}").unwrap();
-            }
-        }
-        write!(out, " /").unwrap();
     }
 }
 

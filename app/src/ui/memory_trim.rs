@@ -511,6 +511,14 @@ impl Root {
     fn trim_memory(&mut self, cx: &mut gpui::App) {
         let empty = std::collections::HashSet::new();
         self.trim_memory_with(false, &empty, cx);
+        #[cfg(windows)]
+        super::render_health::note_held(super::render_health::Held {
+            media_bytes: self.combined_media_bytes(),
+            messages: self.stores.messages.values().map(Vec::len).sum(),
+            members: self.stores.members.total_len(),
+            presences: self.stores.presences.len(),
+            users: self.stores.users.len(),
+        });
         self.release_idle_paused_videos(false, cx);
         let now = Instant::now();
         if !super::memory_release::effective_shown() {

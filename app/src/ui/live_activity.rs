@@ -1075,6 +1075,9 @@ impl Root {
         hover_owner: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        if !self.shows_presence(user) {
+            return Vec::new();
+        }
         let large = surface == Surface::Modal;
         if self.is_blocked(user) || self.stores.is_ignored(user) {
             return Vec::new();

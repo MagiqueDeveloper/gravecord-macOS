@@ -183,6 +183,7 @@ impl Root {
         }
     }
 
+    /// The heart of a card (module 301198): `md` on the 133px cards of the wished items, `xs` on the 90px suggestions.
     fn wishlist_heart_overlay(
         &self,
         id_prefix: &str,
@@ -199,11 +200,12 @@ impl Root {
         } else {
             Tip::text(dc_intl::t!("19b82d"), Side::Top)
         };
+        let large = wished;
         let target_sku = sku.clone();
         let button = div()
             .id(SharedString::from(format!("{id_prefix}-heart-{sku}")))
-            .size(px(26.))
-            .rounded(px(crate::ui::theme_radius(9999.)))
+            .size(px(if large { 32. } else { 26. }))
+            .rounded(px(crate::ui::theme_radius(if large { 8. } else { 9999. })))
             .bg(color("--background-surface-highest"))
             .border_1()
             .border_color(color("--border-subtle"))
@@ -214,10 +216,14 @@ impl Root {
             .invisible()
             .group_hover(group_name, |s| s.visible())
             .child(icon(
-                "shop_heart_16",
+                if wished {
+                    "shop_heart_card"
+                } else {
+                    "shop_heart_16"
+                },
                 16.,
                 if wished {
-                    "--text-feedback-critical"
+                    "--status-danger"
                 } else {
                     "--text-strong"
                 },
@@ -226,11 +232,51 @@ impl Root {
                 cx.stop_propagation();
                 this.shop_toggle_wishlist(&target_sku, cx);
             }));
+        let inset = px(if large { 8. } else { 6. });
         div()
             .absolute()
-            .top(px(6.))
-            .right(px(6.))
+            .top(inset)
+            .right(inset)
             .child(self.with_tip(format!("{id_prefix}-heart-tip-{sku}"), tip, button, cx))
+            .into_any_element()
+    }
+
+    /// "View Details" over the bottom of a hovered card (module 662349, `fullWidth`).
+    fn wishlist_details_button(
+        &self,
+        group_name: SharedString,
+        sku: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let sku = sku.to_owned();
+        div()
+            .id(SharedString::from(format!("pe-wl-details-{sku}")))
+            .absolute()
+            .left(px(8.))
+            .right(px(8.))
+            .bottom(px(8.))
+            .h(px(32.))
+            .rounded(px(crate::ui::theme_radius(8.)))
+            .bg(color("--control-primary-background-default"))
+            .hover(|s| s.bg(color("--control-primary-background-hover")))
+            .active(|s| s.bg(color("--control-primary-background-active")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .invisible()
+            .group_hover(group_name, |s| s.visible())
+            .child(div().min_w(px(0.)).truncate().child(text(
+                dc_intl::t!("FdGl5A"),
+                12.,
+                16.,
+                500.,
+                "--control-primary-text-default",
+            )))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.shop_open_product(&sku, cx);
+            }))
             .into_any_element()
     }
 
@@ -262,9 +308,15 @@ impl Root {
             "19b82d",
             cx,
         );
+        let details = self.wishlist_details_button(group_name.clone(), sku, cx);
+        let target_sku = sku.to_owned();
         div()
             .id(group_name.clone())
             .group(group_name)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.shop_open_product(&target_sku, cx);
+            }))
             .relative()
             .size(px(133.))
             .flex_none()
@@ -281,6 +333,7 @@ impl Root {
                     .border_color(rgba(0x97979f1f)),
             )
             .child(heart)
+            .child(details)
     }
 
     fn profile_editor_tile(
@@ -315,9 +368,14 @@ impl Root {
             tip_key,
             cx,
         );
+        let target_sku = target_sku.to_owned();
         div()
             .id(group_name.clone())
             .group(group_name)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.shop_open_product(&target_sku, cx);
+            }))
             .relative()
             .size(px(90.))
             .flex_none()

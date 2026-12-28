@@ -239,9 +239,19 @@ impl<'a> VideoTrack<'a> {
             .map(|(w, h)| self.transform.display_dimensions(w, h))
     }
 
+    /// What the decoder learns about the stream before the first sample: the `av1C` box, or the HEVC parameter sets as
+    /// Annex B.
     pub(crate) fn extra_data(&self) -> Vec<u8> {
         match &self.params {
             CodecParams::Av1 { av1c, .. } => av1c.clone(),
+            CodecParams::Hevc { param_sets, .. } => {
+                let mut out = Vec::new();
+                for set in param_sets {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(set);
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
@@ -2498,6 +2508,8 @@ mod tests {
         assert_eq!(htrack.codec(), VideoCodec::Hevc);
         assert_eq!(htrack.dimensions(), Some((64, 48)));
         assert_eq!(htrack.len(), 6);
+        // The decoder gets the parameter sets when it opens, so a stream it cannot decode fails right there.
+        assert!(dc_media::hevc::has_parameter_sets(&htrack.extra_data()));
     }
 
     #[test]

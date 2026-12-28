@@ -405,9 +405,47 @@ impl Root {
         .detach();
     }
 
+    /// Copies the picture as it was uploaded: `picture` is only as large as it is shown. That one is copied when the
+    /// original does not come or cannot be decoded.
+    pub(super) fn copy_picture_with_source(
+        &mut self,
+        key: Option<String>,
+        url: Option<String>,
+        picture: std::sync::Arc<gpui::Image>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(original) = self.original_source(key.as_deref(), url.as_deref()) else {
+            self.copy_shown_picture(key, url, picture, cx);
+            return;
+        };
+        let fetched = cx.background_executor().spawn(async move {
+            crate::sounds::fetch_url_limited(&original, MAX_COPIED_BYTES)
+                .and_then(|bytes| {
+                    crate::clipboard_image::decode(&bytes)
+                        .ok_or_else(|| "the original could not be decoded".to_owned())
+                })
+        });
+        cx.spawn(async move |this, cx| {
+            let fetched = fetched.await;
+            let _ = this.update(cx, |this, cx| match fetched {
+                Ok(decoded) => this.finish_copy_decoded(Some(decoded), cx),
+                Err(reason) => {
+                    tracing::warn!(reason, "copy image: the shown size is copied");
+                    this.copy_shown_picture(key, url, picture, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Where the picture shown under `key` is as it was uploaded, when what is shown is a copy of it.
+    fn original_source(&self, key: Option<&str>, url: Option<&str>) -> Option<String> {
+        super::media_image::original_url(key.and_then(|key| self.images.remembered_url(key)).or(url)?)
+    }
+
     /// Like [`Self::copy_picture`], transparently reloading bytes from disk cache when `picture` was thinned
     /// while on screen, and triggering a background refetch if the disk entry is gone.
-    pub(super) fn copy_picture_with_source(
+    fn copy_shown_picture(
         &mut self,
         key: Option<String>,
         url: Option<String>,
@@ -515,8 +553,9 @@ impl Root {
         );
     }
 
-    /// Like [`Self::save_picture`], transparently reloading bytes from disk cache when `image` was thinned
-    /// while on screen, and triggering a background refetch if the disk entry is gone.
+    /// Saves the picture as it was uploaded. One that is shown as it is comes from memory like in
+    /// [`Self::save_picture`], or from the disk cache when `image` was thinned while on screen; a background refetch
+    /// starts if the disk entry is gone.
     pub(super) fn save_picture_with_source(
         &mut self,
         key: Option<String>,
@@ -524,6 +563,11 @@ impl Root {
         image: std::sync::Arc<gpui::Image>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(original) = self.original_source(key.as_deref(), Some(url)) {
+            let name = image_save_name(url);
+            self.save_as(original, &name, super::save_as::SaveKind::Image, cx);
+            return;
+        }
         if !image.bytes().is_empty() {
             self.save_picture(image, url, cx);
             return;
@@ -556,6 +600,9 @@ impl Root {
         .detach();
     }
 }
+
+/// The largest file whose picture Copy Image fetches; what is shown is copied for a larger one.
+const MAX_COPIED_BYTES: usize = 100 * 1024 * 1024;
 
 fn image_save_name(url: &str) -> String {
     url.split(['?', '#'])

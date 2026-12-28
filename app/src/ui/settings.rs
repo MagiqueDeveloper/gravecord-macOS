@@ -8,6 +8,7 @@ mod account_panels;
 mod mfa;
 pub(in crate::ui) use account_dialogs::FORM_KEY as ACCOUNT_FORM_KEY;
 pub(in crate::ui) use account_dialogs::USERNAME_KEY as ACCOUNT_USERNAME_KEY;
+pub(in crate::ui) use account_nested::SAFETY_HUB_KEY;
 pub(in crate::ui) use account_panels::LOGOUT_KEY as SESSIONS_LOGOUT_KEY;
 pub(in crate::ui) use mfa::{CREDENTIALS_KEY as MFA_CREDENTIALS_KEY, MFA_KEY};
 mod actions;
@@ -59,6 +60,7 @@ pub(in crate::ui) mod theme_mix_tokens;
 mod theme_state;
 mod themes;
 pub(in crate::ui) mod typing_indicator;
+mod violations;
 #[cfg(target_os = "windows")]
 pub(in crate::ui) use themes::sync_opaque_window;
 mod voice;
@@ -326,6 +328,8 @@ impl gpui::Render for Pane {
         let kind = self.kind;
         let content = match self.root.upgrade() {
             Some(root) => root.update(cx, |root, cx| {
+                // What this pane laid out for the keyboard last time is laid out again below.
+                root.keys.stops.begin_region(motion::current_view());
                 let el = match kind {
                     PaneKind::Sidebar => root.settings_sidebar(window, cx),
                     PaneKind::Content => root.settings_content(window, cx),
@@ -4061,6 +4065,26 @@ mod gravecord_gpui_tests {
             root.close_settings(cx);
             assert!(!root.settings_extra.memory.is_running());
         });
+    }
+
+    #[gpui::test]
+    fn the_sidebar_drawn_again_does_not_add_its_items_again(cx: &mut gpui::TestAppContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let root = cx.update(|cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update(cx, |root, cx| root.open_settings_page("appearance", cx));
+        let of_root = root.clone();
+        let (pane, cx) = cx.add_window_view(|_, cx| Pane::new(&of_root, PaneKind::Sidebar, cx));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            pane.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| root.keys.stops.count("settings-nav"))
+        };
+        let first = draw(cx);
+        assert!(first > 0);
+        let later = (0..50).map(|_| draw(cx)).last();
+        assert_eq!(later, Some(first));
+        root.update(cx, |root, cx| root.close_settings(cx));
     }
 
     #[gpui::test]

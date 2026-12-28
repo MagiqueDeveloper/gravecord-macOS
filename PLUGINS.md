@@ -22,6 +22,10 @@ port in a native client, or was removed upstream.
 gravecord's own plugins have no original and are not in the list: PasscodeLock (`app/src/plugins/passcode_lock.rs`
 and `app/src/ui/plugin_hooks/passcode_lock.rs`, tests in both) asks for a 6 digit PIN before the app can be used.
 
+HideUserPresence (`app/src/ui/plugin_hooks/hide_user_presence.rs`, tests in it)
+shows selected users as offline locally and hides their activities. The user and DM menus share the Hidden Users
+list. Turning off Show Presence Button leaves the list editable in the plugin settings.
+
 Not in the list either, as it is a user plugin outside that checkout: LastOnline (`app/src/ui/plugin_hooks/last_online.rs`
 and `crates/dc-state/src/last_online.rs`, tests in both), after k1ng0p's LastOnlineTracker
 (<https://github.com/k1ng0p/LastOnlineTracker>, GPL-3.0). Its option to keep the times on disk is not ported.

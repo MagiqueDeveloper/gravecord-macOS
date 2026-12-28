@@ -17,6 +17,9 @@ impl Root {
         activity_tab: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.shows_presence(user) {
+            return None;
+        }
         let (guild_id, channel, streaming) = self
             .guild
             .into_iter()

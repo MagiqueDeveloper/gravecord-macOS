@@ -2324,3 +2324,42 @@ fn a_sent_message_whose_echo_is_late_expedites_one_heartbeat() {
     });
 }
 
+/// Module 21299: Shift+click on a name in the chat puts a mention at the caret, on the avatar it opens the profile.
+#[test]
+fn a_shift_click_on_a_name_mentions_the_author_at_the_caret() {
+    with_window(|cx| {
+        let (root, _queue, cx) = root(cx);
+        cx.update(|window, _| window.activate_window());
+        root.update(cx, |root, cx| {
+            root.stores.load_messages(DM, &page(DM, 1));
+            root.select_home(Some(DM));
+            cx.notify();
+        });
+        run_frames(cx);
+        root.update(cx, |root, cx| {
+            root.composer.update(cx, |composer, cx| composer.insert("hey ", cx));
+        });
+        run_frames(cx);
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let click = |cx: &mut VisualTestContext, key: String, modifiers| {
+            let at = root.read_with(cx, |root, _| {
+                root.tip_anchors.borrow()[&gpui::SharedString::from(key)].center()
+            });
+            cx.simulate_click(at, modifiers);
+            run_frames(cx);
+        };
+        click(cx, format!("name-{LAST}"), shift);
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.composer.read(cx).text(), format!("hey <@{OTHER}> "));
+            assert!(root.profile.is_none());
+        });
+        click(cx, format!("avatar-{LAST}"), shift);
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.composer.read(cx).text(), format!("hey <@{OTHER}> "));
+            assert!(root.profile.is_some());
+        });
+    });
+}

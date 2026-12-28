@@ -1,7 +1,8 @@
 //! The Video and Go Live widgets (module 415173 `iS` and `e2`) as plain rules.
 //!
 //! - Video: the cameras of the voice channel (`getVideoParticipants`) in tiles of at most 192 px, at least 120, 4 px
-//!   apart, at most 8 (`i` of module 163432 with `cropSelfVideo`); our own camera always takes the last place. The
+//!   apart, at most 8 (`i` of module 163432 with `cropSelfVideo`); our own camera always takes the last place. A
+//!   camera that stays shown keeps its place: who speaks only decides who is shown when there is no room for all. The
 //!   tiles fill the widget's height when it is horizontal (its default), its width when vertical. Drawn while there is
 //!   a camera and the overlay is unlocked or the widget pinned; unlocked with none, the empty state.
 //! - Go Live: the streams of the voice channel other than our own (`getStreamParticipants`), ended, failed or paused
@@ -20,8 +21,14 @@ pub const GO_LIVE_RATIO: f32 = 9. / 16.;
 
 /// The tiles the Video widget shows along `available` px: the ids in order and each tile's length.
 ///
-/// `others` are the other cameras in the store's order, `me` our own when it is on.
-pub fn video_tiles(available: f32, others: &[u64], me: Option<u64>) -> (Vec<u64>, f32) {
+/// `others` are the other cameras in the store's order (who speaks or spoke last first), `me` our own when it is on.
+/// `places` are the other cameras as they were placed last time (`m.current`), and is updated.
+pub fn video_tiles(
+    available: f32,
+    others: &[u64],
+    me: Option<u64>,
+    places: &mut Vec<u64>,
+) -> (Vec<u64>, f32) {
     let total = others.len() + usize::from(me.is_some());
     let fit = ((available - TILE_MARGIN) / (TILE_MIN_WIDTH + TILE_MARGIN)).floor();
     let count = (fit.max(0.) as usize).min(TILE_LIMIT).min(total);
@@ -30,7 +37,20 @@ pub fn video_tiles(available: f32, others: &[u64], me: Option<u64>) -> (Vec<u64>
     } else {
         ((available - TILE_MARGIN) / count as f32 - TILE_MARGIN).min(TILE_WIDTH)
     };
-    let mut shown: Vec<u64> = others.iter().copied().take(count).collect();
+    let mut slots = vec![None; count];
+    let mut fresh = Vec::new();
+    for id in others.iter().copied().take(count) {
+        match places.iter().position(|placed| *placed == id) {
+            Some(place) if place < count => slots[place] = Some(id),
+            _ => fresh.push(id),
+        }
+    }
+    let mut fresh = fresh.into_iter();
+    let mut shown: Vec<u64> = slots
+        .into_iter()
+        .filter_map(|slot| slot.or_else(|| fresh.next()))
+        .collect();
+    places.clone_from(&shown);
     if let Some(me) = me {
         if !shown.is_empty() && shown.len() >= count {
             let last = shown.len() - 1;
@@ -133,19 +153,39 @@ mod tests {
     #[test]
     fn the_video_tiles_fit_the_widget_and_keep_our_camera_last() {
         // The default widget: 408 wide less 2 * (8 padding + 2 border) = 388.
-        let (shown, width) = video_tiles(388., &[2, 3], Some(1));
+        let (shown, width) = video_tiles(388., &[2, 3], Some(1), &mut Vec::new());
         assert_eq!(shown, [2, 3, 1]);
         assert_eq!(width, (388. - 4.) / 3. - 4.);
         // Room for two: our camera takes the last place.
-        let (shown, width) = video_tiles(260., &[2, 3, 4], Some(1));
+        let (shown, width) = video_tiles(260., &[2, 3, 4], Some(1), &mut Vec::new());
         assert_eq!(shown, [2, 1]);
         assert_eq!(width, 124.);
         // Wide: at most 192 each, at most eight.
-        let (shown, width) = video_tiles(4000., &[2, 3, 4, 5, 6, 7, 8, 9, 10], None);
+        let (shown, width) = video_tiles(
+            4000.,
+            &[2, 3, 4, 5, 6, 7, 8, 9, 10],
+            None,
+            &mut Vec::new(),
+        );
         assert_eq!(shown.len(), 8);
         assert_eq!(width, 192.);
-        assert_eq!(video_tiles(388., &[], None), (Vec::new(), 0.));
-        assert_eq!(video_tiles(388., &[], Some(1)).0, [1]);
+        assert_eq!(video_tiles(388., &[], None, &mut Vec::new()), (Vec::new(), 0.));
+        assert_eq!(video_tiles(388., &[], Some(1), &mut Vec::new()).0, [1]);
+    }
+
+    #[test]
+    fn a_shown_camera_keeps_its_place_whoever_speaks() {
+        let mut places = Vec::new();
+        assert_eq!(video_tiles(388., &[2, 3, 4], None, &mut places).0, [2, 3, 4]);
+        // 4 speaks, then 3: the store's order changes, the places do not.
+        assert_eq!(video_tiles(388., &[4, 2, 3], None, &mut places).0, [2, 3, 4]);
+        assert_eq!(video_tiles(388., &[3, 4, 2], None, &mut places).0, [2, 3, 4]);
+        // No room for 5 until it speaks: it takes the place of the one who goes, the others stay.
+        assert_eq!(video_tiles(388., &[5, 3, 4, 2], None, &mut places).0, [5, 3, 4]);
+        // One leaves: the rest close up.
+        assert_eq!(video_tiles(388., &[5, 4], None, &mut places).0, [5, 4]);
+        // Our own camera stays last.
+        assert_eq!(video_tiles(388., &[4, 5], Some(1), &mut places).0, [5, 4, 1]);
     }
 
     #[test]

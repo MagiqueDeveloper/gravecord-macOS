@@ -4423,6 +4423,12 @@ pub(crate) const DEFS: &[Def] = &[
                 kind: Kind::Switch { default: false },
             },
             Setting {
+                key: "removeServerCallIcons",
+                label: "Remove Call Icons on Servers",
+                description: "Remove the voice, stream and event icons from the server list, except for your own call.",
+                kind: Kind::Switch { default: false },
+            },
+            Setting {
                 key: "removeUnavailableEmojiPicker",
                 label: "Remove Unavailable Emojis",
                 description: "Remove unavailable categories from the emoji picker.",
@@ -6384,6 +6390,43 @@ pub(crate) const DEFS: &[Def] = &[
             description: "Show menu to unhide servers at the bottom of the list",
             kind: Kind::Switch { default: true },
         }],
+    },
+    Def {
+        id: "HideUserPresence",
+        name: "HideUserPresence",
+        description: "Show selected users as offline and hide their activities on your device. Right-click a user to hide or show their presence.",
+        origin: Origin::Gravecord,
+        source: "",
+        authors: &["Saicooh"],
+        default_on: false,
+        settings: &[
+            Setting {
+                key: "showPresenceButton",
+                label: "Show Presence Button",
+                description: "Display \"Show Presence\" when you right-click a hidden user or their DM. You can always remove them from Hidden Users.",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "hiddenUsers",
+                label: "Hidden Users",
+                description: "Choose Hide Presence from a user's menu or paste a Discord user ID below. Remove a row to see their status again. This only affects your view.",
+                kind: Kind::List {
+                    fields: &[ListField {
+                        key: "userId",
+                        label: "User ID",
+                        description: "",
+                        kind: ListFieldKind::Text {
+                            default: "",
+                            max_len: 64,
+                            placeholder: "Paste a Discord user ID",
+                        },
+                    }],
+                    defaults: &[],
+                    trailing_empty: true,
+                    object_key: None,
+                },
+            },
+        ],
     },
     Def {
         id: "HomeTyping",

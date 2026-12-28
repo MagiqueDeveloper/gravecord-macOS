@@ -26,6 +26,26 @@ pub fn hides_on_close() -> bool {
     ONLINE.load(Ordering::Relaxed) && CLOSE_TO_TRAY.load(Ordering::Relaxed)
 }
 
+/// Whether Plasma is logging out, restarting or shutting down now (`isShuttingDown` of its session manager). Blocks for
+/// the answer; false on every other desktop, where the name has no owner.
+pub fn session_ends() -> bool {
+    let ask = || -> zbus::Result<bool> {
+        zbus::blocking::connection::Builder::session()?
+            .method_timeout(std::time::Duration::from_secs(2))
+            .build()?
+            .call_method(
+                Some("org.kde.ksmserver"),
+                "/KSMServer",
+                Some("org.kde.KSMServerInterface"),
+                "isShuttingDown",
+                &(),
+            )?
+            .body()
+            .deserialize()
+    };
+    ask().unwrap_or(false)
+}
+
 pub(super) struct Binding {
     updates: mpsc::Sender<State>,
     /// The state last handed over: the main view refreshes it often, and each change is a D-Bus signal.

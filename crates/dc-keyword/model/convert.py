@@ -23,12 +23,13 @@ reader = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(reader)
 
 # What the model writes for the phrases, in quiet, in noise and in several accents. One of each column, in order; the
-# empty one is "grave clip that".
+# empty one is "grave clip that". It also writes CLIFF for "clip", and AT for "that": they are left out, for it writes them
+# as well where "cord" is all that was said after "grave", and for the Turkish "klip at".
 PHRASE = [
     ["GRAVE", "GRIEVE", "GRIEF"],
     ["CORD", "COURT", "GORD", ""],
-    ["CLIP", "CLIPPED", "CLIFF", "CLEAP", "GLEAP", "GLIP"],
-    ["THAT", "IT", "AT", "DEBT", "DID", "DEAD"],
+    ["CLIP", "CLIPPED", "CLEAP", "GLEAP", "GLIP"],
+    ["THAT", "IT", "DEBT", "DID", "DEAD"],
 ]
 # Frames a chunk has, frames of the past, and half the convolution kernel of each layer.
 LAYERS = [(16, 64, 15), (8, 32, 15), (4, 16, 7), (2, 8, 7), (4, 16, 7), (8, 32, 15)]
@@ -47,9 +48,11 @@ def tokens(word, ids):
 
 def graph(ids):
     """The phrases as places joined by tokens. A place is known by the two tokens before it, all the decoder looks at;
-    the first is the start."""
+    the first is the start. An arc's last number says what it belongs to: 0 the name, 1 the command's first token after
+    the whole name, 2 the same after "grave" alone, 3 the rest of the command."""
     start = (-1, 0)
     contexts, places, arcs, front = [start], {}, [], [0]
+    grave = []
     for column, words in enumerate(PHRASE):
         after = []
         for place in front:
@@ -62,12 +65,15 @@ def graph(ids):
                     if key not in places:
                         places[key] = len(contexts)
                         contexts.append(context)
-                    if (at, places[key], token) not in arcs:
-                        arcs.append((at, places[key], token))
+                    part = 0 if column < 2 else 3 if i or column > 2 else 2 if place in grave else 1
+                    if (at, places[key], token, part) not in arcs:
+                        arcs.append((at, places[key], token, part))
                     at = places[key]
                 if at not in after:
                     after.append(at)
         front = after
+        if column == 0:
+            grave = after
     return contexts, arcs, front
 
 

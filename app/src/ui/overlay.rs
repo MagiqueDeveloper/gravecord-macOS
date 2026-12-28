@@ -485,6 +485,10 @@ pub(super) struct Overlay {
     pub(super) invite_rows: RefCell<std::collections::HashSet<Id>>,
     /// Live video sources painted in the overlay window's last frame.
     pub(super) video_keys: RefCell<Vec<super::video_tiles::Key>>,
+    /// The other cameras of the Video widget as last placed (`m.current` of module 163432).
+    pub(super) video_places: Vec<Id>,
+    /// When each camera's person was last heard, and whether they spoke in the last frame (`lastSpoke`).
+    pub(super) video_spoke: HashMap<Id, (std::time::Instant, bool)>,
     pub(super) notices: Queue<Toast>,
     tick_at: Option<f64>,
     /// The game the overlay was mounted for, and when (the welcome nudge's clock).
@@ -640,6 +644,8 @@ impl Default for Overlay {
             toast_hovered: None,
             reply: None,
             video_keys: RefCell::new(Vec::new()),
+            video_places: Vec::new(),
+            video_spoke: HashMap::new(),
             #[cfg(feature = "capture")]
             probe: (0, Vec::new()),
         }

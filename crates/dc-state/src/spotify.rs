@@ -2386,7 +2386,7 @@ impl SpotifyStore {
         };
         let offline = presence.is_user_offline(host_id);
         let found = presence
-            .spotify_activity_merged(host_id)
+            .spotify_activity_for_sync(host_id)
             .map(|(scope, act)| (scope, act.clone()));
         match found {
             Some((scope, activity)) => {

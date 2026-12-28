@@ -1159,7 +1159,11 @@ impl Root {
             }
             AuthorPopoutTarget::SuppressedPendingInteraction => target.into_any_element(),
             AuthorPopoutTarget::UserProfile { user_id } => {
-                self.profile_trigger(key, user_id, target, cx)
+                // A name mentions with Shift+click, an avatar only opens the profile (`O` and `D` of module 21299).
+                let mention = (key.starts_with("name-") || key.starts_with("reply-name-"))
+                    .then_some(self.channel)
+                    .flatten();
+                self.mention_trigger(key, user_id, target, false, mention, cx)
             }
         }
     }

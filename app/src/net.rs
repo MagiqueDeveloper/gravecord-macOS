@@ -6138,6 +6138,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             // Retry only if a fresh download would need the same conversion.
                             let decoded = decoded.filter(|bytes| {
                                 crate::ui::media_image::webp_of_avif(&key, &url, bytes).is_none()
+                                    && !crate::ui::media_image::still_of_clip(&key, bytes)
                             });
                             if let Some(bytes) = decoded {
                                 if lottie_still {

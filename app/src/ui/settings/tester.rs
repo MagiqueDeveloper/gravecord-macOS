@@ -1010,7 +1010,9 @@ impl Root {
                 }
             }, cx)],
         );
-        let keep = (!updater::tester_build()).then(|| {
+        let keep = if updater::tester_build() {
+            row("Keep a log", "Always on in nightly versions. It stays on this PC until you send a report.", Vec::new())
+        } else {
             let switch = self.settings_stop(
                 super::render::plain_switch(
                     "report-keep-log".into(),
@@ -1027,7 +1029,7 @@ impl Root {
                 "Stays on this PC until you send a report. Nightly versions always keep one.",
                 vec![switch.into_any_element()],
             )
-        });
+        };
         let folder = logging.then(|| {
             self.bug_report_button("report-open-logs", "Open Log Folder", Secondary, |_, cx| {
                 if let Some(folder) = crate::logging::tester_folder() {
@@ -1061,7 +1063,7 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(24.))
-                .children(keep)
+                .child(keep)
                 .child(version)
                 .into_any_element(),
         ]

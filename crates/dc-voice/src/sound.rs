@@ -4,6 +4,7 @@
 //! The official player sets `audio.volume = min(outputVolume / 100 * volume, 1)` and routes by `outputChannel`:
 //! `DEFAULT` goes to the system default speaker, `VOICE` to the speaker chosen in Voice & Video. Both are kept: the
 //! caller passes the factor (`volume`), and the chosen output volume is read here from [`crate::prefs`].
+use crate::aac::TrackDecoder;
 use crate::audio::{output_config, pick, prefs};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Cursor;
@@ -14,7 +15,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{CODEC_TYPE_NULL, DecoderOptions},
+    codecs::CODEC_TYPE_NULL,
     errors::Error as DecodeError,
     formats::FormatOptions,
     io::MediaSourceStream,
@@ -152,22 +153,22 @@ fn decode_with<B: AsRef<[u8]> + Send + Sync + 'static>(
     if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
         return decode_opus(&mut format, track_id, limit);
     }
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|_| "The sound file's codec is unavailable")?;
+    let mut decoder = TrackDecoder::open(&track.codec_params)?;
     let (mut rate, mut channels, mut samples) = (0u32, 0u16, Vec::new());
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
+    let mut ended = false;
+    while !ended {
+        let decoded = match format.next_packet() {
+            Ok(packet) if packet.track_id() != track_id => continue,
+            Ok(packet) => decoder.decode(&packet),
             // The end of the file arrives as an unexpected EOF.
-            Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => break,
+            Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => {
+                ended = true;
+                Ok(decoder.finish())
+            }
             Err(_) => return Err("The mp3 file is damaged"),
         };
-        if packet.track_id() != track_id {
-            continue;
-        }
-        match decoder.decode(&packet) {
-            Ok(buffer) => {
+        match decoded {
+            Ok(Some(buffer)) => {
                 let spec = *buffer.spec();
                 let mut converted = SampleBuffer::<f32>::new(buffer.capacity() as u64, spec);
                 converted.copy_interleaved_ref(buffer);
@@ -176,7 +177,7 @@ fn decode_with<B: AsRef<[u8]> + Send + Sync + 'static>(
                 samples.extend_from_slice(converted.samples());
             }
             // A bad frame is skipped, as players do.
-            Err(DecodeError::DecodeError(_)) => continue,
+            Ok(None) | Err(DecodeError::DecodeError(_)) => continue,
             Err(_) => return Err("The mp3 file is damaged"),
         }
         if channels > 0 && samples.len() > limit * rate as usize * usize::from(channels) {
@@ -490,22 +491,23 @@ fn decode_packets(
         }
         return Ok(());
     }
-    let mut decoder = symphonia::default::get_codecs()
-        .make(params, &DecoderOptions::default())
-        .map_err(|_| "The sound file's codec is unavailable")?;
+    let mut decoder = TrackDecoder::open(params)?;
     let mut resampler: Option<Resampler> = None;
     let mut converted: Option<SampleBuffer<f32>> = None;
-    loop {
-        let packet = match next() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            Err(()) if written > 0 => break,
-            Err(()) => return Err("The sound file is damaged"),
+    let mut ended = false;
+    while !ended {
+        let decoded = match next() {
+            Ok(Some(packet)) => decoder.decode(&packet),
+            Err(()) if written == 0 => return Err("The sound file is damaged"),
+            Ok(None) | Err(()) => {
+                ended = true;
+                Ok(decoder.finish())
+            }
         };
-        let buffer = match decoder.decode(&packet) {
-            Ok(buffer) => buffer,
+        let buffer = match decoded {
+            Ok(Some(buffer)) => buffer,
             // A bad frame is skipped, as players do.
-            Err(DecodeError::DecodeError(_)) => continue,
+            Ok(None) | Err(DecodeError::DecodeError(_)) => continue,
             Err(_) => return Err("The sound file is damaged"),
         };
         let spec = *buffer.spec();

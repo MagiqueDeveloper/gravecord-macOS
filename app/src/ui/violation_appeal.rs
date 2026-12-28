@@ -13,6 +13,9 @@ use gpui::{
 };
 use std::ops::Range;
 
+/// The key an appeal's answer comes back under, before the classification's id.
+pub(in crate::ui) const APPEAL_KEY: &str = "safety-hub-appeal:";
+
 /// Official `239093.Iv` appeal signals, ordered as `239093.Qv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AppealSignal {
@@ -298,42 +301,48 @@ impl Root {
             )
         };
         let _ = self.requests.send(Request::Rest {
-            key: Some(format!("safety-hub-appeal:{classification_id}")),
+            key: Some(format!("{APPEAL_KEY}{classification_id}")),
             method: reqwest::Method::PUT,
             route,
             body: Some(body),
         });
-        // Optimistically advance to RequestSent in offline/replay captures and mark the parent detail appealed.
-        if let Some(detail) = self.violation_detail_modal.as_mut() {
-            detail.appeal = super::violation_detail::ViolationAppealState::Appealed;
-        }
-        if let Some(modal) = self.violation_appeal_modal.as_mut() {
-            modal.submitting = false;
-            modal.slide = AppealSlide::RequestSent;
-        }
         cx.notify();
     }
 
-    /// Handles REST answers for `safety-hub-appeal:{id}` (`393033.Tk`).
-    #[allow(dead_code)]
-    pub(crate) fn on_violation_appeal_response(
+    /// The answer to the appeal of classification `id`: under review, or why it was not taken (`Tk` of module 393033).
+    pub(in crate::ui) fn violation_appeal_answered(
         &mut self,
-        ok: bool,
-        error_code: Option<u32>,
+        id: &str,
+        answer: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        let Some(modal) = self.violation_appeal_modal.as_mut() else {
-            return;
-        };
-        modal.submitting = false;
-        if ok {
-            modal.error = None;
-            modal.slide = AppealSlide::RequestSent;
-            if let Some(detail) = self.violation_detail_modal.as_mut() {
+        let taken = answer["ok"].as_bool() == Some(true);
+        if taken {
+            self.violation_appealed(id);
+            if let Some(detail) = self
+                .violation_detail_modal
+                .as_mut()
+                .filter(|detail| detail.id == id)
+            {
                 detail.appeal = super::violation_detail::ViolationAppealState::Appealed;
             }
-        } else {
-            modal.error = Some(appeal_error_text(error_code));
+        }
+        // The modal may have been closed, or opened for another classification, before the answer came.
+        if let Some(modal) = self
+            .violation_appeal_modal
+            .as_mut()
+            .filter(|modal| modal.classification_id == id)
+        {
+            modal.submitting = false;
+            if taken {
+                modal.error = None;
+                modal.slide = AppealSlide::RequestSent;
+            } else {
+                let code = answer["body"]["code"]
+                    .as_u64()
+                    .and_then(|code| u32::try_from(code).ok());
+                modal.error = Some(appeal_error_text(code));
+            }
         }
         cx.notify();
     }

@@ -663,6 +663,9 @@ impl Root {
         user: dc_state::Id,
         guild: Option<dc_state::Id>,
     ) -> Option<ResolvedCustomStatus> {
+        if !self.shows_presence(user) {
+            return None;
+        }
         let guild_animated = |eid: u64| -> bool {
             self.stores
                 .guilds

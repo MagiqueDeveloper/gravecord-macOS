@@ -530,7 +530,7 @@ impl Root {
                             .child(dc_intl::t("cEts68"))
                             .into_any_element()
                     } else {
-                        icon("chevron_right_20", 20., "--interactive-text-default")
+                        icon("plugin_chevron_right", 20., "--interactive-text-default")
                             .into_any_element()
                     };
 

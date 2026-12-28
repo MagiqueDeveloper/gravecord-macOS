@@ -534,10 +534,13 @@ pub fn set_master_enabled(enabled: bool) {
     }
 }
 
+/// Turning a theme on also ends the pause of the switch over all custom themes: with it off the theme's own switch
+/// would show it on and nothing would change.
 pub fn toggle_local_theme(filename: &str, enable: bool) {
     let mut rt = lock_rt();
     ensure_loaded_locked(&mut rt);
     if enable {
+        rt.config.enabled = true;
         if !rt.config.enabled_files.iter().any(|f| f == filename) {
             rt.config.enabled_files.push(filename.to_owned());
         }
@@ -2510,6 +2513,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn a_theme_turned_on_ends_the_pause_and_one_turned_off_does_not() {
+        let _guard = TestQuickCssGuard::install("");
+        set_master_enabled(false);
+        toggle_local_theme("a.theme.css", false);
+        assert!(!config_snapshot().enabled);
+        toggle_local_theme("a.theme.css", true);
+        let config = config_snapshot();
+        assert!(config.enabled);
+        assert_eq!(config.enabled_files, ["a.theme.css"]);
     }
 
     /// A theme's stored values come after every theme and before QuickCSS, and a theme without stored values adds

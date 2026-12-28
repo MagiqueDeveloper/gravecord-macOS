@@ -1,8 +1,16 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..b644a21 100644
+index 75da2eb..e2bb05e 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
-@@ -983,6 +983,8 @@ pub struct App {
+@@ -963,6 +963,7 @@ pub struct App {
+         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+     pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
+     pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
++    pub(crate) home_window_by_entity: FxHashMap<EntityId, WindowId>,
+     #[cfg(any(feature = "inspector", debug_assertions))]
+     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
+     #[cfg(any(feature = "inspector", debug_assertions))]
+@@ -983,6 +984,8 @@ pub struct App {
      pub(crate) accessibility_force_disabled: bool,
      pending_updates: usize,
      quit_mode: QuitMode,
@@ -11,7 +19,15 @@ index 75da2eb..b644a21 100644
      quitting: bool,
  
      // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
-@@ -1084,6 +1086,8 @@ impl App {
+@@ -1057,6 +1060,7 @@ impl App {
+                 tracked_entities: FxHashMap::default(),
+                 window_invalidators_by_entity: FxHashMap::default(),
+                 current_window_by_entity: FxHashMap::default(),
++                home_window_by_entity: FxHashMap::default(),
+                 event_listeners: SubscriberSet::new(),
+                 release_listeners: SubscriberSet::new(),
+                 keystroke_observers: SingleSubscriberSet::new(),
+@@ -1084,6 +1088,8 @@ impl App {
                  #[cfg(any(feature = "inspector", debug_assertions))]
                  inspector_element_registry: InspectorElementRegistry::default(),
                  quit_mode: QuitMode::default(),
@@ -20,7 +36,7 @@ index 75da2eb..b644a21 100644
                  quitting: false,
                  cursor_hide_mode: CursorHideMode::default(),
                  reduce_motion: false,
-@@ -1093,8 +1097,8 @@ impl App {
+@@ -1093,8 +1099,8 @@ impl App {
  
                  #[cfg(any(test, feature = "test-support", debug_assertions))]
                  name: None,
@@ -31,7 +47,7 @@ index 75da2eb..b644a21 100644
  
                  #[cfg(any(test, gpui_leak_detection))]
                  _ref_counts,
-@@ -1341,9 +1345,23 @@ impl App {
+@@ -1341,9 +1347,23 @@ impl App {
  
      /// Gracefully quit the application via the platform's standard routine.
      pub fn quit(&self) {
@@ -55,7 +71,7 @@ index 75da2eb..b644a21 100644
      /// Switches the platform between headless and windowed modes.
      ///
      /// On Linux, headless means no display server: windows opened afterwards lay out and handle
-@@ -1417,10 +1435,37 @@ impl App {
+@@ -1417,10 +1437,37 @@ impl App {
  
      /// Schedules all windows in the application to be redrawn. This can be called
      /// multiple times in an update cycle and still result in a single redraw.
@@ -93,7 +109,7 @@ index 75da2eb..b644a21 100644
      #[inline(always)]
      pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
          self.start_update();
-@@ -1624,6 +1669,11 @@ impl App {
+@@ -1624,6 +1671,11 @@ impl App {
                      // where DispatchTree::root_node_id asserts on empty nodes
                      let clear = window.draw(cx);
                      clear.clear(cx);
@@ -105,7 +121,7 @@ index 75da2eb..b644a21 100644
  
                      cx.window_handles.insert(id, window.handle);
                      cx.windows.get_mut(id).unwrap().replace(Box::new(window));
-@@ -1866,6 +1916,9 @@ impl App {
+@@ -1866,6 +1918,9 @@ impl App {
  
      /// Writes data to the platform clipboard.
      pub fn write_to_clipboard(&self, item: ClipboardItem) {
@@ -115,7 +131,7 @@ index 75da2eb..b644a21 100644
          self.platform.write_to_clipboard(item)
      }
  
-@@ -1942,7 +1995,11 @@ impl App {
+@@ -1942,7 +1997,11 @@ impl App {
      }
  
      /// Directs the platform's default browser to open the given URL.
@@ -128,7 +144,7 @@ index 75da2eb..b644a21 100644
          self.platform.open_url(url);
      }
  
-@@ -2033,6 +2090,11 @@ impl App {
+@@ -2033,6 +2092,11 @@ impl App {
          &self,
          options: PathPromptOptions,
      ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
@@ -140,7 +156,7 @@ index 75da2eb..b644a21 100644
          self.platform.prompt_for_paths(options)
      }
  
-@@ -2047,16 +2109,27 @@ impl App {
+@@ -2047,16 +2111,27 @@ impl App {
          directory: &Path,
          suggested_name: Option<&str>,
      ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
@@ -168,7 +184,15 @@ index 75da2eb..b644a21 100644
          self.platform.open_with_system(path)
      }
  
-@@ -2281,12 +2354,17 @@ impl App {
+@@ -2219,6 +2294,7 @@ impl App {
+                 self.event_listeners.remove(&entity_id);
+                 self.window_invalidators_by_entity.remove(&entity_id);
+                 self.current_window_by_entity.remove(&entity_id);
++                self.home_window_by_entity.remove(&entity_id);
+                 for release_callback in self.release_listeners.remove(&entity_id) {
+                     release_callback(entity.as_mut(), self);
+                 }
+@@ -2281,12 +2357,17 @@ impl App {
      }
  
      fn apply_refresh_effect(&mut self) {
@@ -186,7 +210,30 @@ index 75da2eb..b644a21 100644
      }
  
      fn apply_notify_global_observers_effect(&mut self, type_id: TypeId) {
-@@ -3126,12 +3204,50 @@ impl App {
+@@ -2338,11 +2419,21 @@ impl App {
+         entity_id: EntityId,
+         f: impl FnOnce(&mut Window, &mut App) -> R,
+     ) -> Option<R> {
+-        let window_id = *self.current_window_by_entity.get(&entity_id)?;
++        let window_id = *self
++            .home_window_by_entity
++            .get(&entity_id)
++            .or_else(|| self.current_window_by_entity.get(&entity_id))?;
+         self.update_window_id(window_id, |_, window, cx| f(window, cx))
+             .ok()
+     }
+ 
++    /// Makes `window` the one [`Self::with_window`] gives for the entity for as long as it is open, whichever window
++    /// draws the entity. Without it, a second window that also shows the entity takes over what the first one
++    /// deferred, observed or subscribed to.
++    pub fn set_home_window(&mut self, entity_id: EntityId, window: WindowId) {
++        self.home_window_by_entity.insert(entity_id, window);
++    }
++
+     fn ensure_window(&mut self, entity_id: EntityId, window: WindowId) {
+         self.current_window_by_entity
+             .entry(entity_id)
+@@ -3126,12 +3217,50 @@ impl App {
          self.loading_assets.remove(&asset_id);
      }
  
@@ -239,7 +286,7 @@ index 75da2eb..b644a21 100644
      }
  
      /// Starts loading an uncached asset and returns its result once available.
-@@ -3163,7 +3279,14 @@ impl App {
+@@ -3163,7 +3292,14 @@ impl App {
      }
  
      /// Tell GPUI that an entity has changed and observers of it should be notified.
@@ -254,7 +301,7 @@ index 75da2eb..b644a21 100644
          let window_invalidators = mem::take(
              self.window_invalidators_by_entity
                  .entry(entity_id)
-@@ -3210,6 +3333,28 @@ impl App {
+@@ -3210,6 +3346,28 @@ impl App {
          self.platform.can_select_mixed_files_and_dirs()
      }
  
@@ -283,7 +330,43 @@ index 75da2eb..b644a21 100644
      /// Removes an image from the sprite atlas on all windows.
      ///
      /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
-@@ -3888,3 +4033,50 @@ mod test {
+@@ -3226,6 +3384,27 @@ impl App {
+         }
+     }
+ 
++    /// The pictures the last drawn frame of any window shows, or `None` while a window is being updated and cannot be
++    /// asked.
++    pub fn shown_images(&self) -> Option<FxHashSet<crate::ImageId>> {
++        let mut shown = FxHashSet::default();
++        for window in self.windows.values() {
++            window.as_ref()?.add_shown_images(&mut shown);
++        }
++        Some(shown)
++    }
++
++    /// The sprite atlas textures of every window (zero where the platform does not count them), and the picture tiles
++    /// in them, each with their bytes. A window being updated is left out.
++    pub fn atlas_usage(&self) -> (crate::AtlasUsage, crate::AtlasUsage) {
++        let (mut textures, mut images) = Default::default();
++        for window in self.windows.values().flatten() {
++            textures += window.atlas_textures();
++            images += window.atlas_images();
++        }
++        (textures, images)
++    }
++
+     /// Sets the renderer for the inspector.
+     #[cfg(any(feature = "inspector", debug_assertions))]
+     pub fn set_inspector_renderer(&mut self, f: crate::InspectorRenderer) {
+@@ -3273,6 +3452,7 @@ impl App {
+                     cx.end_platform_drag(window_id);
+                     cx.window_handles.remove(&window_id);
+                     cx.windows.remove(window_id);
++                    cx.home_window_by_entity.retain(|_, home| *home != window_id);
+                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
+                         for entity_id in tracked {
+                             if let Some(windows) =
+@@ -3888,3 +4068,50 @@ mod test {
          MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
      }
  }
@@ -641,10 +724,22 @@ index 4c7bee1..aa3d3ef 100644
          match &mut *self.state.borrow_mut() {
              CachedLoadState::Loading(views) => {
 diff --git a/crates/gpui/src/assets.rs b/crates/gpui/src/assets.rs
-index cb8b47e..004e22f 100644
+index cb8b47e..a4e9544 100644
 --- a/crates/gpui/src/assets.rs
 +++ b/crates/gpui/src/assets.rs
-@@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
+@@ -6,7 +6,10 @@ use std::{
+     borrow::Cow,
+     fmt,
+     hash::Hash,
+-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering::SeqCst},
++    },
+ };
+ 
+ /// A source of assets for this app to use.
+@@ -37,6 +40,8 @@ pub struct ImageId(pub usize);
  pub struct RenderImageParams {
      pub image_id: ImageId,
      pub frame_index: usize,
@@ -653,7 +748,7 @@ index cb8b47e..004e22f 100644
  }
  
  /// A cached and processed image, in BGRA format
-@@ -45,7 +47,14 @@ pub struct RenderImage {
+@@ -45,7 +50,17 @@ pub struct RenderImage {
      pub id: ImageId,
      /// The scale factor of this image on render.
      pub(crate) scale_factor: f32,
@@ -665,10 +760,13 @@ index cb8b47e..004e22f 100644
 +    released: Option<SmallVec<[(u32, u32, Delay); 1]>>,
 +    /// Optional `(max_side, cover)` decode cap used when creating this image via `ScaledImageDecoder`.
 +    pub(crate) max_decode: Option<(u32, bool)>,
++    /// Shared by every copy of this picture (the same id): once the last one is gone nothing can draw it, and the
++    /// windows free the tiles they made for it ([`crate::Window::trim_frame_buffers`]).
++    pub(crate) alive: Arc<()>,
  }
  
  impl PartialEq for RenderImage {
-@@ -64,10 +73,94 @@ impl RenderImage {
+@@ -64,10 +79,98 @@ impl RenderImage {
          Self {
              id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
              scale_factor: 1.0,
@@ -676,6 +774,7 @@ index cb8b47e..004e22f 100644
              data: data.into(),
 +            released: None,
 +            max_decode: None,
++            alive: Arc::new(()),
          }
      }
  
@@ -707,6 +806,7 @@ index cb8b47e..004e22f 100644
 +                    .collect(),
 +            ),
 +            max_decode: self.max_decode,
++            alive: self.alive.clone(),
 +        }
 +    }
 +
@@ -722,6 +822,7 @@ index cb8b47e..004e22f 100644
 +            data: decoded.data,
 +            released: None,
 +            max_decode: self.max_decode,
++            alive: self.alive.clone(),
 +        })
 +    }
 +
@@ -752,6 +853,7 @@ index cb8b47e..004e22f 100644
 +            data: data.into(),
 +            released: None,
 +            max_decode: self.max_decode,
++            alive: self.alive.clone(),
 +        }
 +    }
 +
@@ -763,7 +865,7 @@ index cb8b47e..004e22f 100644
      /// Convert this image into a byte slice.
      pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
          self.data
-@@ -77,6 +170,12 @@ impl RenderImage {
+@@ -77,6 +180,12 @@ impl RenderImage {
  
      /// Get the size of this image, in pixels.
      pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
@@ -776,7 +878,7 @@ index cb8b47e..004e22f 100644
          self.data
              .get(frame_index)
              .map(|frame| {
-@@ -94,6 +193,12 @@ impl RenderImage {
+@@ -94,6 +203,12 @@ impl RenderImage {
  
      /// Get the delay of this frame from the previous
      pub fn delay(&self, frame_index: usize) -> Delay {
@@ -789,7 +891,7 @@ index cb8b47e..004e22f 100644
          self.data
              .get(frame_index)
              .map(|frame| frame.delay())
-@@ -102,7 +207,10 @@ impl RenderImage {
+@@ -102,7 +217,10 @@ impl RenderImage {
  
      /// Get the number of frames for this image.
      pub fn frame_count(&self) -> usize {
@@ -801,7 +903,7 @@ index cb8b47e..004e22f 100644
      }
  }
  
-@@ -130,4 +238,37 @@ mod tests {
+@@ -130,4 +248,37 @@ mod tests {
          assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
          let _ = format!("{image:?}");
      }
@@ -2108,7 +2210,7 @@ index 9b34aa2..3bf3556 100644
                      };
                      if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
 diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
-index a9878f4..30e7f1c 100644
+index a9878f4..9632868 100644
 --- a/crates/gpui/src/elements/img.rs
 +++ b/crates/gpui/src/elements/img.rs
 @@ -1,9 +1,9 @@
@@ -2132,7 +2234,7 @@ index a9878f4..30e7f1c 100644
      io::{self},
      ops::{Deref, DerefMut},
      path::{Path, PathBuf},
-@@ -20,10 +21,253 @@ use std::{
+@@ -20,10 +21,273 @@ use std::{
      sync::Arc,
      time::Duration,
  };
@@ -2327,6 +2429,26 @@ index a9878f4..30e7f1c 100644
 +    }
 +}
 +
++/// Removes one decode of `image` from `img()`'s cache, the one `data` is a copy of, and leaves its other sizes. The
++/// next draw at that size decodes it again. Whether it was there.
++pub fn forget_decoded_image(image: &Arc<Image>, data: &RenderImage, cx: &mut App) -> bool {
++    let same = |loaded: &Result<Arc<RenderImage>, ImageCacheError>| {
++        loaded.as_ref().is_ok_and(|loaded| loaded.id == data.id)
++    };
++    if let Some((max_side, cover)) = data.max_decode {
++        cx.remove_loaded_asset_if::<AssetLogger<ScaledImageDecoder>>(
++            &ScaledImage {
++                image: image.clone(),
++                max_side,
++                cover,
++            },
++            same,
++        )
++    } else {
++        cx.remove_loaded_asset_if::<AssetLogger<ImageDecoder>>(image, same)
++    }
++}
++
 +/// Removes any cached decode error for `image` (both full and scaled decode entries) while
 +/// preserving any valid `Ok(RenderImage)` already held in the asset cache.
 +pub fn clear_failed_image_asset(image: &Arc<Image>, cx: &mut App) -> bool {
@@ -2386,7 +2508,7 @@ index a9878f4..30e7f1c 100644
  /// The delay before showing the loading state.
  pub const LOADING_DELAY: Duration = Duration::from_millis(200);
  
-@@ -125,6 +369,7 @@ where
+@@ -125,6 +389,7 @@ where
  pub struct ImageStyle {
      grayscale: bool,
      object_fit: ObjectFit,
@@ -2394,7 +2516,7 @@ index a9878f4..30e7f1c 100644
      loading: Option<Box<dyn Fn() -> AnyElement>>,
      fallback: Option<Box<dyn Fn() -> AnyElement>>,
  }
-@@ -134,6 +379,7 @@ impl Default for ImageStyle {
+@@ -134,6 +399,7 @@ impl Default for ImageStyle {
          Self {
              grayscale: false,
              object_fit: ObjectFit::Contain,
@@ -2402,7 +2524,7 @@ index a9878f4..30e7f1c 100644
              loading: None,
              fallback: None,
          }
-@@ -157,6 +403,13 @@ pub trait StyledImage: Sized {
+@@ -157,6 +423,13 @@ pub trait StyledImage: Sized {
          self
      }
  
@@ -2416,7 +2538,7 @@ index a9878f4..30e7f1c 100644
      /// Set a fallback function that will be invoked to render an error view should
      /// the image fail to load.
      fn with_fallback(mut self, fallback: impl Fn() -> AnyElement + 'static) -> Self {
-@@ -186,7 +439,7 @@ impl StyledImage for Stateful<Img> {
+@@ -186,7 +459,7 @@ impl StyledImage for Stateful<Img> {
  
  /// An image element.
  pub struct Img {
@@ -2425,7 +2547,7 @@ index a9878f4..30e7f1c 100644
      source: ImageSource,
      style: ImageStyle,
      image_cache: Option<AnyImageCache>,
-@@ -196,7 +449,7 @@ pub struct Img {
+@@ -196,7 +469,7 @@ pub struct Img {
  #[track_caller]
  pub fn img(source: impl Into<ImageSource>) -> Img {
      Img {
@@ -2434,7 +2556,7 @@ index a9878f4..30e7f1c 100644
          source: source.into(),
          style: ImageStyle::default(),
          image_cache: None,
-@@ -229,6 +482,12 @@ impl Img {
+@@ -229,6 +502,12 @@ impl Img {
              ..self
          }
      }
@@ -2447,7 +2569,7 @@ index a9878f4..30e7f1c 100644
  }
  
  impl Deref for Stateful<Img> {
-@@ -245,6 +504,33 @@ impl DerefMut for Stateful<Img> {
+@@ -245,6 +524,33 @@ impl DerefMut for Stateful<Img> {
      }
  }
  
@@ -2481,7 +2603,7 @@ index a9878f4..30e7f1c 100644
  /// The image state between frames
  struct ImgState {
      frame_index: usize,
-@@ -256,6 +542,7 @@ struct ImgState {
+@@ -256,6 +562,7 @@ struct ImgState {
  pub struct ImgLayoutState {
      frame_index: usize,
      replacement: Option<AnyElement>,
@@ -2489,7 +2611,7 @@ index a9878f4..30e7f1c 100644
  }
  
  impl Element for Img {
-@@ -280,6 +567,7 @@ impl Element for Img {
+@@ -280,6 +587,7 @@ impl Element for Img {
          let mut layout_state = ImgLayoutState {
              frame_index: 0,
              replacement: None,
@@ -2497,7 +2619,7 @@ index a9878f4..30e7f1c 100644
          };
  
          window.with_optional_element_state(global_id, |state, window| {
-@@ -292,6 +580,7 @@ impl Element for Img {
+@@ -292,6 +600,7 @@ impl Element for Img {
              });
  
              let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
@@ -2505,7 +2627,7 @@ index a9878f4..30e7f1c 100644
  
              let layout_id = self.interactivity.request_layout(
                  global_id,
-@@ -300,14 +589,26 @@ impl Element for Img {
+@@ -300,14 +609,26 @@ impl Element for Img {
                  cx,
                  |mut style, window, cx| {
                      let mut replacement_id = None;
@@ -2539,7 +2661,7 @@ index a9878f4..30e7f1c 100644
                          Some(Ok(data)) => {
                              let frame_count = data.frame_count();
                              let max_frame_index = frame_count.saturating_sub(1);
-@@ -343,8 +644,16 @@ impl Element for Img {
+@@ -343,8 +664,16 @@ impl Element for Img {
  
                              let image_size = data.render_size(frame_index);
  
@@ -2557,7 +2679,7 @@ index a9878f4..30e7f1c 100644
                              }
  
                              if let Length::Auto = style.size.width {
-@@ -393,6 +702,7 @@ impl Element for Img {
+@@ -393,6 +722,7 @@ impl Element for Img {
                                  state.started_loading = None;
                              }
                          }
@@ -2565,7 +2687,7 @@ index a9878f4..30e7f1c 100644
                          None => {
                              if let Some(state) = &mut state {
                                  if let Some((started_loading, _)) = state.started_loading {
-@@ -418,7 +728,19 @@ impl Element for Img {
+@@ -418,7 +748,19 @@ impl Element for Img {
                          }
                      }
  
@@ -2586,7 +2708,7 @@ index a9878f4..30e7f1c 100644
                  },
              );
  
-@@ -465,6 +787,8 @@ impl Element for Img {
+@@ -465,6 +807,8 @@ impl Element for Img {
          cx: &mut App,
      ) {
          let source = self.source.clone();
@@ -2595,7 +2717,7 @@ index a9878f4..30e7f1c 100644
          self.interactivity.paint(
              global_id,
              inspector_id,
-@@ -473,16 +797,31 @@ impl Element for Img {
+@@ -473,16 +817,31 @@ impl Element for Img {
              window,
              cx,
              |style, window, cx| {
@@ -2634,7 +2756,7 @@ index a9878f4..30e7f1c 100644
                      let new_bounds = self
                          .style
                          .object_fit
-@@ -498,8 +837,37 @@ impl Element for Img {
+@@ -498,8 +857,37 @@ impl Element for Img {
                              self.style.grayscale,
                          )
                          .log_err();
@@ -2674,7 +2796,7 @@ index a9878f4..30e7f1c 100644
                  }
              },
          )
-@@ -529,11 +897,91 @@ impl IntoElement for Img {
+@@ -529,11 +917,91 @@ impl IntoElement for Img {
  impl StatefulInteractiveElement for Img {}
  
  impl ImageSource {
@@ -2766,7 +2888,7 @@ index a9878f4..30e7f1c 100644
      ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
          match self {
              ImageSource::Resource(resource) => {
-@@ -545,7 +993,28 @@ impl ImageSource {
+@@ -545,7 +1013,28 @@ impl ImageSource {
              }
              ImageSource::Custom(loading_fn) => loading_fn(window, cx),
              ImageSource::Render(data) => Some(Ok(data.to_owned())),
@@ -2796,7 +2918,7 @@ index a9878f4..30e7f1c 100644
          }
      }
  
-@@ -576,7 +1045,19 @@ impl ImageSource {
+@@ -576,7 +1065,19 @@ impl ImageSource {
                  cx.remove_asset::<ImgResourceLoader>(resource);
              }
              ImageSource::Custom(_) | ImageSource::Render(_) => {}
@@ -2817,7 +2939,7 @@ index a9878f4..30e7f1c 100644
          }
      }
  
-@@ -587,11 +1068,64 @@ impl ImageSource {
+@@ -587,11 +1088,64 @@ impl ImageSource {
          match self {
              ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
              ImageSource::Custom(_) | ImageSource::Render(_) => false,
@@ -2883,7 +3005,7 @@ index a9878f4..30e7f1c 100644
  #[derive(Clone)]
  enum ImageDecoder {}
  
-@@ -604,7 +1138,11 @@ impl Asset for ImageDecoder {
+@@ -604,7 +1158,11 @@ impl Asset for ImageDecoder {
          cx: &mut App,
      ) -> impl Future<Output = Self::Output> + Send + 'static {
          let renderer = cx.svg_renderer();
@@ -2896,7 +3018,7 @@ index a9878f4..30e7f1c 100644
      }
  }
  
-@@ -738,7 +1276,6 @@ mod tests {
+@@ -738,7 +1296,6 @@ mod tests {
      use super::*;
      use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
      use image::{Frame, ImageBuffer, Rgba};
@@ -2904,7 +3026,7 @@ index a9878f4..30e7f1c 100644
  
      const TEST_IMG_ID: &str = "test-img";
  
-@@ -915,4 +1452,178 @@ mod tests {
+@@ -915,4 +1472,307 @@ mod tests {
                  .into_any_element()
          });
      }
@@ -3018,6 +3140,135 @@ index a9878f4..30e7f1c 100644
 +            untouched.size(0),
 +            size(crate::DevicePixels(64), crate::DevicePixels(32))
 +        );
++    }
++
++    struct PictureView {
++        image: Option<Arc<Image>>,
++        max_side: Option<u32>,
++    }
++
++    impl crate::Render for PictureView {
++        fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
++            div().size_full().children(self.image.clone().map(|image| {
++                let picture = img(image).w(px(100.)).h(px(50.));
++                match self.max_side {
++                    Some(side) => picture.max_decode_side(side),
++                    None => picture,
++                }
++            }))
++        }
++    }
++
++    /// Six hours of a picture opened every five minutes: drawn as a preview, then at its full size, then as the
++    /// preview again, and gone from the view. Its owner drops the one decode it saw last, as a cache that knows a
++    /// picture by its [`Image`] id does. The atlas must end each round with no tile left.
++    #[gpui::test]
++    fn a_picture_decoded_at_two_sizes_leaves_no_tiles(cx: &mut TestAppContext) {
++        let (view, cx) = cx.add_window_view(|_, _| PictureView {
++            image: None,
++            max_side: None,
++        });
++        let mut left = Vec::new();
++        for seed in 0..72 {
++            let picture = encoded_png(800, 400, seed);
++            for max_side in [Some(200), None, Some(200)] {
++                view.update(cx, |view, cx| {
++                    view.image = Some(picture.clone());
++                    view.max_side = max_side;
++                    cx.notify();
++                });
++                cx.run_until_parked();
++            }
++            let window_id = cx.update(|window, _| window.window_handle().window_id().as_u64());
++            let last = take_painted_images()
++                .into_iter()
++                .filter(|(window, _)| *window == window_id)
++                .flat_map(|(_, painted)| painted)
++                .last()
++                .expect("the picture was painted");
++            assert_eq!(last.1.max_decode(), Some((200, false)));
++            view.update(cx, |view, cx| {
++                view.image = None;
++                cx.notify();
++            });
++            cx.run_until_parked();
++            cx.update(|_, cx| {
++                cx.defer(move |cx| {
++                    ImageSource::Image(last.0).remove_asset(cx);
++                    cx.drop_image(last.1, None);
++                    cx.trim_frame_buffers();
++                });
++            });
++            cx.run_until_parked();
++            left.push(cx.update(|window, _| window.atlas_images()));
++        }
++        assert_eq!(
++            left.last().copied(),
++            Some(crate::AtlasUsage::default()),
++            "tiles left after 72 pictures; by picture: {:?}",
++            left.iter().map(|usage| usage.bytes).collect::<Vec<_>>()
++        );
++    }
++
++    /// A picture whose last holder is gone keeps its tile while the drawn frame shows it, and loses it afterwards.
++    #[gpui::test]
++    fn a_picture_nobody_holds_keeps_its_tile_while_it_is_shown(cx: &mut TestAppContext) {
++        let picture = encoded_png(100, 50, 9);
++        let (view, cx) = cx.add_window_view(|_, _| PictureView {
++            image: Some(picture.clone()),
++            max_side: None,
++        });
++        cx.run_until_parked();
++        assert_eq!(cx.update(|window, _| window.atlas_images().count), 1);
++        let painted = take_painted_images();
++        cx.update(|_, cx| {
++            cx.defer(move |cx| {
++                ImageSource::Image(picture).remove_asset(cx);
++                drop(painted);
++                cx.trim_frame_buffers();
++            });
++        });
++        cx.update(|window, _| {
++            assert_eq!(window.atlas_images().count, 1, "the drawn frame shows it");
++        });
++        view.update(cx, |view, cx| {
++            view.image = None;
++            cx.notify();
++        });
++        cx.run_until_parked();
++        cx.update(|window, _| assert_eq!(window.atlas_images().count, 0));
++    }
++
++    /// Forgetting one decode leaves the picture's other sizes.
++    #[gpui::test]
++    fn one_decode_of_a_picture_is_forgotten_alone(cx: &mut TestAppContext) {
++        let picture = encoded_png(800, 400, 21);
++        let (view, cx) = cx.add_window_view(|_, _| PictureView {
++            image: Some(picture.clone()),
++            max_side: Some(200),
++        });
++        cx.run_until_parked();
++        view.update(cx, |view, cx| {
++            view.max_side = None;
++            cx.notify();
++        });
++        cx.run_until_parked();
++        cx.update(|_, cx| {
++            let full = cx
++                .fetch_asset::<AssetLogger<ImageDecoder>>(&picture)
++                .expect("decoded")
++                .expect("a picture");
++            assert!(forget_decoded_image(&picture, &full, cx));
++            assert!(!forget_decoded_image(&picture, &full, cx));
++            assert!(!cx.is_asset_present::<AssetLogger<ImageDecoder>>(&picture));
++            assert!(
++                cx.is_asset_present::<AssetLogger<ScaledImageDecoder>>(&ScaledImage {
++                    image: picture.clone(),
++                    max_side: 200,
++                    cover: false,
++                })
++            );
++        });
 +    }
 +
 +    #[gpui::test]
@@ -4713,7 +4964,7 @@ index 0000000..788c6db
 +    }
 +}
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index b84bcc5..6feafd9 100644
+index b84bcc5..676c7da 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -42,8 +42,8 @@ use crate::{
@@ -4813,7 +5064,30 @@ index b84bcc5..6feafd9 100644
              });
          } else {
              position = px(0.);
-@@ -1803,6 +1850,22 @@ pub trait PlatformAtlas {
+@@ -1793,6 +1840,22 @@ impl From<RenderImageParams> for AtlasKey {
+     }
+ }
+ 
++/// How many of something an atlas holds and their bytes.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct AtlasUsage {
++    /// The number of textures or tiles.
++    pub count: usize,
++    /// Their bytes, padding and free space of a texture included.
++    pub bytes: usize,
++}
++
++impl std::ops::AddAssign for AtlasUsage {
++    fn add_assign(&mut self, other: Self) {
++        self.count += other.count;
++        self.bytes += other.bytes;
++    }
++}
++
+ #[expect(missing_docs)]
+ pub trait PlatformAtlas {
+     /// The builder runs with the atlas locked and must not re-enter the same atlas.
+@@ -1803,6 +1866,30 @@ pub trait PlatformAtlas {
      ) -> Result<Option<AtlasTile>>;
      fn remove(&self, key: &AtlasKey);
  
@@ -4822,6 +5096,14 @@ index b84bcc5..6feafd9 100644
 +    fn replace(&self, key: &AtlasKey, _size: Size<DevicePixels>, _bytes: &[u8]) -> bool {
 +        self.remove(key);
 +        false
++    }
++
++    /// Calls `visit` with every [`AtlasKey::Image`] tile. It runs with the atlas locked and must not re-enter it.
++    fn visit_images(&self, _visit: &mut dyn FnMut(&RenderImageParams, AtlasTile)) {}
++
++    /// The atlas textures and their bytes, counted when asked for.
++    fn texture_usage(&self) -> AtlasUsage {
++        AtlasUsage::default()
 +    }
 +
 +    /// Evicts cached [`AtlasKey::Glyph`] and [`AtlasKey::Svg`] entries for which `keep` returns
@@ -4836,7 +5118,7 @@ index b84bcc5..6feafd9 100644
      #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
      fn contains(&self, _key: &AtlasKey) -> bool {
          false
-@@ -1819,6 +1882,11 @@ pub trait AtlasBackend {
+@@ -1819,6 +1906,11 @@ pub trait AtlasBackend {
      ) -> Result<AtlasTile>;
  
      fn remove(&mut self, tile: AtlasTile);
@@ -4848,7 +5130,7 @@ index b84bcc5..6feafd9 100644
  }
  
  #[doc(hidden)]
-@@ -1839,8 +1907,19 @@ impl<Backend> AtlasState<Backend> {
+@@ -1839,8 +1931,28 @@ impl<Backend> AtlasState<Backend> {
          self.tiles_by_key.contains_key(key)
      }
  
@@ -4860,6 +5142,15 @@ index b84bcc5..6feafd9 100644
 +        self.tiles_by_key.is_empty()
 +    }
 +
++    /// See [`PlatformAtlas::visit_images`].
++    pub fn visit_images(&self, visit: &mut dyn FnMut(&RenderImageParams, AtlasTile)) {
++        for (key, tile) in &self.tiles_by_key {
++            if let AtlasKey::Image(params) = key {
++                visit(params, *tile);
++            }
++        }
++    }
++
      pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
          self.tiles_by_key.clear();
 +        if self.tiles_by_key.capacity() > 256 {
@@ -4868,7 +5159,7 @@ index b84bcc5..6feafd9 100644
          reset_backend(&mut self.backend);
      }
  }
-@@ -1876,7 +1955,53 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
+@@ -1876,7 +1988,53 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
      pub fn remove(&mut self, key: &AtlasKey) {
          if let Some(tile) = self.tiles_by_key.remove(key) {
              self.backend.remove(tile);
@@ -4887,7 +5178,7 @@ index b84bcc5..6feafd9 100644
 +            && self.backend.upload(tile, bytes)
 +        {
 +            return true;
-+        }
+         }
 +        self.remove(key);
 +        false
 +    }
@@ -4917,12 +5208,12 @@ index b84bcc5..6feafd9 100644
 +            && self.tiles_by_key.capacity() > self.tiles_by_key.len().saturating_mul(4)
 +        {
 +            self.tiles_by_key.shrink_to_fit();
-         }
++        }
 +        evicted
      }
  }
  
-@@ -1917,6 +2042,10 @@ impl AtlasBackend for HeadlessAtlasBackend {
+@@ -1917,6 +2075,10 @@ impl AtlasBackend for HeadlessAtlasBackend {
          })
      }
  
@@ -4933,7 +5224,7 @@ index b84bcc5..6feafd9 100644
      fn remove(&mut self, _tile: AtlasTile) {}
  }
  
-@@ -1933,6 +2062,10 @@ impl PlatformAtlas for HeadlessAtlas {
+@@ -1933,6 +2095,14 @@ impl PlatformAtlas for HeadlessAtlas {
          self.0.lock().remove(key);
      }
  
@@ -4941,10 +5232,14 @@ index b84bcc5..6feafd9 100644
 +        self.0.lock().replace(key, size, bytes)
 +    }
 +
++    fn visit_images(&self, visit: &mut dyn FnMut(&RenderImageParams, AtlasTile)) {
++        self.0.lock().visit_images(visit);
++    }
++
      #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
      fn contains(&self, key: &AtlasKey) -> bool {
          self.0.lock().contains(key)
-@@ -2016,7 +2149,7 @@ pub enum AtlasTextureKind {
+@@ -2016,7 +2186,7 @@ pub enum AtlasTextureKind {
      Subpixel = 2,
  }
  
@@ -4953,7 +5248,7 @@ index b84bcc5..6feafd9 100644
  #[repr(C)]
  #[expect(missing_docs)]
  pub struct TileId(pub u32);
-@@ -3095,6 +3228,42 @@ pub enum CursorStyle {
+@@ -3095,6 +3265,42 @@ pub enum CursorStyle {
      /// A cursor indicating that the operation will result in a context menu
      /// corresponds to the CSS cursor value `context-menu`
      ContextualMenu,
@@ -4996,7 +5291,7 @@ index b84bcc5..6feafd9 100644
  }
  
  /// A clipboard item that should be copied to the clipboard
-@@ -3360,24 +3529,74 @@ pub struct Image {
+@@ -3360,24 +3566,74 @@ pub struct Image {
      pub id: u64,
  }
  
@@ -5073,7 +5368,7 @@ index b84bcc5..6feafd9 100644
  
      let mut data = image.into_rgba8();
      for pixel in data.chunks_exact_mut(4) {
-@@ -3420,14 +3639,35 @@ pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+@@ -3420,14 +3676,35 @@ pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
      decode_animated_frames(decoder, "GIF")
  }
  
@@ -5110,7 +5405,7 @@ index b84bcc5..6feafd9 100644
      }
  }
  
-@@ -3493,23 +3733,51 @@ impl Image {
+@@ -3493,23 +3770,51 @@ impl Image {
  
      /// Convert the clipboard image to an `ImageData` object.
      pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
@@ -5173,7 +5468,7 @@ index b84bcc5..6feafd9 100644
      }
  
      /// Get the format of the clipboard image
-@@ -3703,6 +3971,7 @@ mod atlas_tests {
+@@ -3703,6 +4008,7 @@ mod atlas_tests {
          AtlasKey::Image(RenderImageParams {
              image_id: crate::ImageId(image_id),
              frame_index: 0,
@@ -5181,7 +5476,7 @@ index b84bcc5..6feafd9 100644
          })
      }
  
-@@ -3772,6 +4041,102 @@ mod atlas_tests {
+@@ -3772,6 +4078,102 @@ mod atlas_tests {
          assert_eq!(state.backend.removed_tiles, vec![tile]);
          Ok(())
      }
@@ -8511,7 +8806,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..5ba3ba1 100644
+index 4e2e1a7..77313b9 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -8790,7 +9085,7 @@ index 4e2e1a7..5ba3ba1 100644
      pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
          self.cursor_styles
              .iter()
-@@ -1216,17 +1375,115 @@ enum InputModality {
+@@ -1216,17 +1375,118 @@ enum InputModality {
      Touch,
  }
  
@@ -8903,10 +9198,13 @@ index 4e2e1a7..5ba3ba1 100644
 +    image_fits: FxHashMap<crate::ImageId, Vec<(u32, u32)>>,
 +    /// Tiles of dropped pictures that the last drawn frame still shows (`release_left_tiles`).
 +    left_tiles: FxHashSet<AtlasKey>,
++    /// The pictures this window made tiles for, to free those of a picture nothing holds any more
++    /// (`release_gone_images`).
++    tiled_images: FxHashMap<crate::ImageId, std::sync::Weak<()>>,
      text_system: Rc<WindowTextSystem>,
      text_rendering_mode: Rc<Cell<TextRenderingMode>>,
      rem_size: Pixels,
-@@ -1242,6 +1499,9 @@ pub struct Window {
+@@ -1242,6 +1502,9 @@ pub struct Window {
      pub(crate) text_style_stack: Vec<TextStyleRefinement>,
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -8916,7 +9214,7 @@ index 4e2e1a7..5ba3ba1 100644
      pub(crate) element_opacity: f32,
      pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
      pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
-@@ -1253,6 +1513,7 @@ pub struct Window {
+@@ -1253,6 +1516,7 @@ pub struct Window {
      pub(crate) image_cache_stack: Vec<AnyImageCache>,
      pub(crate) rendered_frame: Frame,
      pub(crate) next_frame: Frame,
@@ -8924,7 +9222,7 @@ index 4e2e1a7..5ba3ba1 100644
      next_hitbox_id: HitboxId,
      pub(crate) next_tooltip_id: TooltipId,
      pub(crate) tooltip_bounds: Option<TooltipBounds>,
-@@ -1267,6 +1528,9 @@ pub struct Window {
+@@ -1267,6 +1531,9 @@ pub struct Window {
      modifiers: Modifiers,
      capslock: Capslock,
      scale_factor: f32,
@@ -8934,7 +9232,7 @@ index 4e2e1a7..5ba3ba1 100644
      pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
      appearance: WindowAppearance,
      pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
-@@ -1288,6 +1552,7 @@ pub struct Window {
+@@ -1288,6 +1555,7 @@ pub struct Window {
      long_press_timer: Option<Task<()>>,
      long_press_capture: Option<EntityId>,
      pub(crate) refreshing: bool,
@@ -8942,7 +9240,7 @@ index 4e2e1a7..5ba3ba1 100644
      pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
      pub(crate) focus: Option<FocusId>,
      focus_enabled: bool,
-@@ -1919,6 +2184,8 @@ impl Window {
+@@ -1919,6 +2187,8 @@ impl Window {
                  if draw_in_progress() {
                      log::debug!("deferring re-entrant window draw request");
                      deferred_force_render |= request_frame_options.force_render;
@@ -8951,7 +9249,7 @@ index 4e2e1a7..5ba3ba1 100644
                      #[cfg(feature = "profiler")]
                      profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                      return;
-@@ -1926,6 +2193,7 @@ impl Window {
+@@ -1926,6 +2196,7 @@ impl Window {
                  // Take the deferred flag first: `||` short-circuits, and leaving
                  // the flag set when this request already forces a render would
                  // force a second, redundant render on the next frame.
@@ -8959,7 +9257,7 @@ index 4e2e1a7..5ba3ba1 100644
                  let force_render =
                      mem::take(&mut deferred_force_render) || request_frame_options.force_render;
  
-@@ -2007,6 +2275,7 @@ impl Window {
+@@ -2007,6 +2278,7 @@ impl Window {
  
                  let pending_next_frame_callbacks = next_frame_callbacks.take();
                  if !pending_next_frame_callbacks.is_empty() {
@@ -8967,7 +9265,7 @@ index 4e2e1a7..5ba3ba1 100644
                      handle
                          .update(&mut cx, |_, window, cx| {
                              for callback in pending_next_frame_callbacks {
-@@ -2039,9 +2308,16 @@ impl Window {
+@@ -2039,9 +2311,16 @@ impl Window {
                                      // atlas tile references after a GPU device recovery.
                                      window.refresh();
                                  }
@@ -8984,7 +9282,7 @@ index 4e2e1a7..5ba3ba1 100644
                              })
                              .with_context(|| {
                                  format!(
-@@ -2133,7 +2409,7 @@ impl Window {
+@@ -2133,7 +2412,7 @@ impl Window {
              let mut cx = cx.to_async();
              move || {
                  handle
@@ -8993,7 +9291,7 @@ index 4e2e1a7..5ba3ba1 100644
                      .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                      .log_err();
              }
-@@ -2272,6 +2548,15 @@ impl Window {
+@@ -2272,6 +2551,15 @@ impl Window {
                      .unwrap_or(None)
              })
          });
@@ -9009,7 +9307,7 @@ index 4e2e1a7..5ba3ba1 100644
          platform_window.on_move_tab_to_new_window({
              let mut cx = cx.to_async();
              Box::new(move || {
-@@ -2353,11 +2638,17 @@ impl Window {
+@@ -2353,11 +2641,18 @@ impl Window {
              invalidator,
              removed: false,
              platform_window,
@@ -9024,10 +9322,11 @@ index 4e2e1a7..5ba3ba1 100644
              sprite_atlas,
 +            image_fits: FxHashMap::default(),
 +            left_tiles: FxHashSet::default(),
++            tiled_images: FxHashMap::default(),
              text_system,
              text_rendering_mode: cx.text_rendering_mode.clone(),
              rem_size: px(16.),
-@@ -2369,6 +2660,8 @@ impl Window {
+@@ -2369,6 +2664,8 @@ impl Window {
              text_style_stack: Vec::new(),
              rendered_entity_stack: Vec::new(),
              element_offset_stack: Vec::new(),
@@ -9036,7 +9335,7 @@ index 4e2e1a7..5ba3ba1 100644
              content_mask_stack: Vec::new(),
              element_opacity: 1.0,
              requested_autoscroll: None,
-@@ -2376,6 +2669,7 @@ impl Window {
+@@ -2376,6 +2673,7 @@ impl Window {
              focused_text_input: None,
              rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
              next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -9044,7 +9343,7 @@ index 4e2e1a7..5ba3ba1 100644
              next_frame_callbacks,
              next_hitbox_id: HitboxId(0),
              next_tooltip_id: TooltipId::default(),
-@@ -2390,6 +2684,7 @@ impl Window {
+@@ -2390,6 +2688,7 @@ impl Window {
              modifiers,
              capslock,
              scale_factor,
@@ -9052,7 +9351,7 @@ index 4e2e1a7..5ba3ba1 100644
              bounds_observers: SingleSubscriberSet::new(),
              appearance,
              appearance_observers: SingleSubscriberSet::new(),
-@@ -2412,6 +2707,7 @@ impl Window {
+@@ -2412,6 +2711,7 @@ impl Window {
              long_press_timer: None,
              long_press_capture: None,
              refreshing: false,
@@ -9060,7 +9359,7 @@ index 4e2e1a7..5ba3ba1 100644
              activation_observers: SingleSubscriberSet::new(),
              focus: None,
              focus_enabled: true,
-@@ -2475,6 +2771,120 @@ impl ContentMask<Pixels> {
+@@ -2475,6 +2775,120 @@ impl ContentMask<Pixels> {
      }
  }
  
@@ -9181,7 +9480,7 @@ index 4e2e1a7..5ba3ba1 100644
  impl Window {
      fn mark_view_dirty(&mut self, view_id: EntityId) {
          // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-@@ -2490,6 +2900,11 @@ impl Window {
+@@ -2490,6 +2904,11 @@ impl Window {
          }
      }
  
@@ -9193,7 +9492,7 @@ index 4e2e1a7..5ba3ba1 100644
      pub(crate) fn refresh_visibility(&mut self, cx: &mut App) {
          let visibility = self.platform_window.visibility();
          if self.visibility != visibility {
-@@ -2588,18 +3003,165 @@ impl Window {
+@@ -2588,18 +3007,165 @@ impl Window {
      }
  
      /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
@@ -9359,7 +9658,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
      pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
          self.focus
-@@ -2919,8 +3481,19 @@ impl Window {
+@@ -2919,8 +3485,19 @@ impl Window {
      }
  
      /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -9380,7 +9679,7 @@ index 4e2e1a7..5ba3ba1 100644
          self.platform_window.schedule_frame();
          // Next-frame callbacks create frame demand without dirtying the
          // window, so the platform's frame source must be woken explicitly.
-@@ -2939,6 +3512,7 @@ impl Window {
+@@ -2939,6 +3516,7 @@ impl Window {
      /// which automatically respects [`App::reduce_motion`]. When using this
      /// method directly for decorative motion, check [`App::reduce_motion`]
      /// and skip the frame request when it is set.
@@ -9388,7 +9687,7 @@ index 4e2e1a7..5ba3ba1 100644
      pub fn request_animation_frame(&self) {
          let entity = self.current_view();
          self.on_next_frame(move |_, cx| cx.notify(entity));
-@@ -2995,15 +3569,37 @@ impl Window {
+@@ -2995,15 +3573,37 @@ impl Window {
          })
      }
  
@@ -9429,7 +9728,7 @@ index 4e2e1a7..5ba3ba1 100644
  
          self.refresh();
  
-@@ -3119,6 +3715,12 @@ impl Window {
+@@ -3119,6 +3719,12 @@ impl Window {
          self.rendered_frame.scene.underlines.clone()
      }
  
@@ -9442,7 +9741,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Set the content size of the window.
      pub fn resize(&mut self, size: Size<Pixels>) {
          self.platform_window.resize(size);
-@@ -3205,6 +3807,13 @@ impl Window {
+@@ -3205,6 +3811,13 @@ impl Window {
          self.active.get()
      }
  
@@ -9456,7 +9755,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Returns whether this window is considered to be the window
      /// that currently owns the mouse cursor.
      /// On mac, this is equivalent to `is_window_active`.
-@@ -3222,6 +3831,9 @@ impl Window {
+@@ -3222,6 +3835,9 @@ impl Window {
  
      /// Toggle zoom on the window.
      pub fn zoom_window(&self) {
@@ -9466,7 +9765,7 @@ index 4e2e1a7..5ba3ba1 100644
          self.platform_window.zoom();
      }
  
-@@ -3321,6 +3933,76 @@ impl Window {
+@@ -3321,6 +3937,76 @@ impl Window {
          self.platform_window.show_character_palette();
      }
  
@@ -9543,7 +9842,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
-@@ -3507,6 +4189,12 @@ impl Window {
+@@ -3507,6 +4193,12 @@ impl Window {
      }
  
      fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
@@ -9556,7 +9855,7 @@ index 4e2e1a7..5ba3ba1 100644
          Underline {
              order: 0,
              pad: 0,
-@@ -3683,18 +4371,28 @@ impl Window {
+@@ -3683,18 +4375,28 @@ impl Window {
          // cached paint_range indices in reuse_paint find the handler at the
          // expected position.
          if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -9592,7 +9891,7 @@ index 4e2e1a7..5ba3ba1 100644
          if !cx.mode.skip_drawing() {
              self.draw_roots(cx);
              #[cfg(feature = "profiler")]
-@@ -3716,19 +4414,21 @@ impl Window {
+@@ -3716,19 +4418,21 @@ impl Window {
          // paint_range indices remain valid for reuse_paint on the next frame.
          // Search backwards to find the last Some entry, since reuse_paint may
          // have copied None slots from the previous frame. (Fixes #50456)
@@ -9622,7 +9921,7 @@ index 4e2e1a7..5ba3ba1 100644
          self.apply_text_input_configuration(cx);
          let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
          if previous.is_some() != focused_text_input.is_some() {
-@@ -3749,6 +4449,7 @@ impl Window {
+@@ -3749,6 +4453,7 @@ impl Window {
          let previous_window_active = self.rendered_frame.window_active;
          mem::swap(&mut self.rendered_frame, &mut self.next_frame);
          self.next_frame.clear();
@@ -9630,7 +9929,7 @@ index 4e2e1a7..5ba3ba1 100644
          let current_focus_path = self.rendered_frame.focus_path();
          let current_window_active = self.rendered_frame.window_active;
          let mut focus_before_listeners = self.focus;
-@@ -3795,10 +4496,11 @@ impl Window {
+@@ -3795,10 +4500,11 @@ impl Window {
          // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
          // schedule another frame here to render the new focus state and dispatch the
          // resulting focus events.
@@ -9643,7 +9942,7 @@ index 4e2e1a7..5ba3ba1 100644
  
          #[cfg(feature = "profiler")]
          {
-@@ -3815,6 +4517,93 @@ impl Window {
+@@ -3815,6 +4521,94 @@ impl Window {
          arena_scope.exit(&cx.element_arena)
      }
  
@@ -9680,6 +9979,7 @@ index 4e2e1a7..5ba3ba1 100644
 +            layout_engine.trim();
 +        }
 +        self.text_system.trim();
++        self.release_gone_images();
 +        if self.image_fits.capacity() > 256
 +            && self.image_fits.capacity() > self.image_fits.len().saturating_mul(4)
 +        {
@@ -9737,7 +10037,7 @@ index 4e2e1a7..5ba3ba1 100644
      fn record_entities_accessed(&mut self, cx: &mut App) {
          let entities = cx.entities.take_accessed();
          let handle = self.handle;
-@@ -3910,6 +4699,16 @@ impl Window {
+@@ -3910,6 +4704,16 @@ impl Window {
              self.a11y.begin_frame();
          }
  
@@ -9754,7 +10054,7 @@ index 4e2e1a7..5ba3ba1 100644
          let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4727,8 @@ impl Window {
+@@ -3928,14 +4732,8 @@ impl Window {
              }
          };
  
@@ -9770,7 +10070,7 @@ index 4e2e1a7..5ba3ba1 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4767,7 @@ impl Window {
+@@ -3974,6 +4772,7 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
@@ -9778,7 +10078,7 @@ index 4e2e1a7..5ba3ba1 100644
          // Now actually paint the elements.
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4790,13 @@ impl Window {
+@@ -3996,6 +4795,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -9792,7 +10092,7 @@ index 4e2e1a7..5ba3ba1 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +5003,10 @@ impl Window {
+@@ -4202,6 +5008,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -9803,7 +10103,7 @@ index 4e2e1a7..5ba3ba1 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +5022,19 @@ impl Window {
+@@ -4217,6 +5027,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -9823,7 +10123,7 @@ index 4e2e1a7..5ba3ba1 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +5107,7 @@ impl Window {
+@@ -4289,6 +5112,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -9831,7 +10131,7 @@ index 4e2e1a7..5ba3ba1 100644
                  }),
          );
      }
-@@ -4301,6 +5120,8 @@ impl Window {
+@@ -4301,6 +5125,8 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -9840,7 +10140,7 @@ index 4e2e1a7..5ba3ba1 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +5149,20 @@ impl Window {
+@@ -4328,6 +5154,20 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -9861,7 +10161,7 @@ index 4e2e1a7..5ba3ba1 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +5251,9 @@ impl Window {
+@@ -4416,6 +5256,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -9871,7 +10171,7 @@ index 4e2e1a7..5ba3ba1 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +5296,9 @@ impl Window {
+@@ -4458,7 +5301,9 @@ impl Window {
          result
      }
  
@@ -9882,7 +10182,7 @@ index 4e2e1a7..5ba3ba1 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,6 +5612,7 @@ impl Window {
+@@ -4772,6 +5617,7 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -9890,7 +10190,7 @@ index 4e2e1a7..5ba3ba1 100644
          });
      }
  
-@@ -4780,10 +5621,217 @@ impl Window {
+@@ -4780,10 +5626,217 @@ impl Window {
      /// for performance reasons.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
@@ -10108,7 +10408,7 @@ index 4e2e1a7..5ba3ba1 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5864,12 @@ impl Window {
+@@ -4816,9 +5869,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -10121,7 +10421,7 @@ index 4e2e1a7..5ba3ba1 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5889,55 @@ impl Window {
+@@ -4838,6 +5894,55 @@ impl Window {
          }
      }
  
@@ -10177,7 +10477,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5952,12 @@ impl Window {
+@@ -4852,9 +5957,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -10190,7 +10490,7 @@ index 4e2e1a7..5ba3ba1 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +6038,12 @@ impl Window {
+@@ -4935,6 +6043,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -10203,7 +10503,7 @@ index 4e2e1a7..5ba3ba1 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +6118,11 @@ impl Window {
+@@ -5009,6 +6123,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -10215,7 +10515,7 @@ index 4e2e1a7..5ba3ba1 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +6156,10 @@ impl Window {
+@@ -5042,7 +6161,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -10227,7 +10527,7 @@ index 4e2e1a7..5ba3ba1 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +6171,7 @@ impl Window {
+@@ -5054,7 +6176,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -10236,7 +10536,7 @@ index 4e2e1a7..5ba3ba1 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +6197,9 @@ impl Window {
+@@ -5080,6 +6202,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -10246,7 +10546,7 @@ index 4e2e1a7..5ba3ba1 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +6220,7 @@ impl Window {
+@@ -5100,7 +6225,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -10255,7 +10555,7 @@ index 4e2e1a7..5ba3ba1 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +6303,8 @@ impl Window {
+@@ -5183,6 +6308,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -10264,7 +10564,7 @@ index 4e2e1a7..5ba3ba1 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +6312,7 @@ impl Window {
+@@ -5190,7 +6317,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -10273,7 +10573,7 @@ index 4e2e1a7..5ba3ba1 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6364,7 @@ impl Window {
+@@ -5242,7 +6369,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -10282,7 +10582,7 @@ index 4e2e1a7..5ba3ba1 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6433,9 @@ impl Window {
+@@ -5311,6 +6438,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -10292,7 +10592,7 @@ index 4e2e1a7..5ba3ba1 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6444,78 @@ impl Window {
+@@ -5319,23 +6449,85 @@ impl Window {
              return Ok(());
          }
  
@@ -10316,6 +10616,7 @@ index 4e2e1a7..5ba3ba1 100644
          };
  
 +        let atlas_timer = TickTimer::new(11);
++        let mut made = false;
          let tile = self
              .sprite_atlas
              .get_or_insert_with(params.into(), &mut || {
@@ -10332,6 +10633,7 @@ index 4e2e1a7..5ba3ba1 100644
 +                let Some(bytes) = data.as_bytes(frame_index) else {
 +                    return Ok(None);
 +                };
++                made = true;
 +                let source = data.size(frame_index);
 +                if let Some((width, height)) = fit
 +                    && let Some(buffer) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
@@ -10359,6 +10661,11 @@ index 4e2e1a7..5ba3ba1 100644
 +                Ok(Some((source, Cow::Borrowed(bytes))))
 +            })?;
 +        drop(atlas_timer);
++        if made {
++            self.tiled_images
++                .entry(data.id)
++                .or_insert_with(|| Arc::downgrade(&data.alive));
++        }
 +        let tile = match tile {
 +            Some(tile) => tile,
 +            None if data.has_pixels() => return Ok(()),
@@ -10380,20 +10687,32 @@ index 4e2e1a7..5ba3ba1 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5398,38 +6578,284 @@ impl Window {
-         Ok(())
-     }
+@@ -5385,56 +6577,364 @@ impl Window {
+             .scale(self.scale_factor());
+         let opacity = self.element_opacity();
  
--    /// Paint a surface into the scene for the next frame at the current z-index.
--    ///
--    /// This method should only be called as part of the paint phase of element drawing.
--    #[cfg(any(target_os = "macos", target_os = "ios"))]
--    pub fn paint_surface(
--        &mut self,
--        bounds: Bounds<Pixels>,
--        image_buffer: CFRetained<CVPixelBuffer>,
--    ) {
--        use crate::PaintSurface;
+-        self.next_frame.scene.insert_primitive(PolychromeSprite {
+-            order: 0,
+-            pad: 0,
+-            grayscale: grayscale.into(),
+-            bounds: visible_bounds_snapped,
+-            content_mask,
+-            corner_radii,
+-            tile: sub_tile,
+-            opacity,
++        self.next_frame.scene.insert_primitive(PolychromeSprite {
++            order: 0,
++            pad: 0,
++            grayscale: grayscale.into(),
++            bounds: visible_bounds_snapped,
++            content_mask,
++            corner_radii,
++            tile: sub_tile,
++            opacity,
++        });
++        Ok(())
++    }
++
 +    /// Paint a surface into the scene for the next frame at the current z-index.
 +    ///
 +    /// This method should only be called as part of the paint phase of element drawing.
@@ -10562,8 +10881,7 @@ index 4e2e1a7..5ba3ba1 100644
 +                    .flatten()
 +            })
 +    }
- 
--        self.invalidator.debug_assert_paint();
++
 +    /// Writes the first frame of `data` over the pixels of the atlas tile its image id has, where the size is the same;
 +    /// elsewhere that tile is removed, so the next paint uploads `data`. Whether it was written in place.
 +    pub fn replace_image(&mut self, data: &RenderImage) -> bool {
@@ -10578,14 +10896,7 @@ index 4e2e1a7..5ba3ba1 100644
 +        self.sprite_atlas
 +            .replace(&params.into(), data.size(0), bytes)
 +    }
- 
--        let bounds = self.snap_bounds(bounds);
--        let content_mask = self.snapped_content_mask();
--        self.next_frame.scene.insert_primitive(PaintSurface {
--            order: 0,
--            bounds,
--            content_mask,
--            image_buffer,
++
 +    /// [`Self::replace_image`] for a picture the last drawn frame shows: where its pixels were written in place, that
 +    /// frame is presented again at the next frame tick without drawing the window. `false` when the last drawn frame
 +    /// does not show the picture or its tile was dropped; the caller redraws to show it.
@@ -10636,6 +10947,7 @@ index 4e2e1a7..5ba3ba1 100644
 +        let shown = sprites.iter().any(|sprite| {
 +            sprite.tile.tile_id == tile.tile_id && sprite.tile.texture_id == tile.texture_id
          });
+-        Ok(())
 +        // A hidden window gives its memory back at once, and draws all of itself anew when it comes back.
 +        #[cfg(target_os = "windows")]
 +        let shown = if shown && self.platform_window.is_swap_chain_detached() {
@@ -10651,7 +10963,16 @@ index 4e2e1a7..5ba3ba1 100644
 +        }
      }
  
--    /// Removes an image from the sprite atlas.
+-    /// Paint a surface into the scene for the next frame at the current z-index.
+-    ///
+-    /// This method should only be called as part of the paint phase of element drawing.
+-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+-    pub fn paint_surface(
+-        &mut self,
+-        bounds: Bounds<Pixels>,
+-        image_buffer: CFRetained<CVPixelBuffer>,
+-    ) {
+-        use crate::PaintSurface;
 +    /// Removes the tiles kept by `leave_tile` that the last drawn frame does not show any more.
 +    fn release_left_tiles(&mut self) {
 +        if self.left_tiles.is_empty() {
@@ -10661,10 +10982,63 @@ index 4e2e1a7..5ba3ba1 100644
 +            self.leave_tile(key);
 +        }
 +    }
-+
+ 
+-        self.invalidator.debug_assert_paint();
++    /// Frees the tiles of the pictures nothing holds any more. One picture can be decoded more than once (a preview and
++    /// the full size), and a picture can leave a cache while this window is being updated: its last holder goes
++    /// without [`Self::drop_image`], and nothing could name its tiles afterwards.
++    fn release_gone_images(&mut self) {
++        let mut gone = FxHashSet::default();
++        self.tiled_images.retain(|id, alive| {
++            let held = alive.strong_count() > 0;
++            if !held {
++                gone.insert(*id);
++            }
++            held
++        });
++        if gone.is_empty() {
++            return;
++        }
++        let mut keys = Vec::new();
++        self.sprite_atlas.visit_images(&mut |params, _| {
++            if gone.contains(&params.image_id) {
++                keys.push(AtlasKey::Image(params.clone()));
++            }
++        });
++        for key in keys {
++            self.leave_tile(key);
++        }
++        self.image_fits.retain(|id, _| !gone.contains(id));
++    }
+ 
+-        let bounds = self.snap_bounds(bounds);
+-        let content_mask = self.snapped_content_mask();
+-        self.next_frame.scene.insert_primitive(PaintSurface {
+-            order: 0,
+-            bounds,
+-            content_mask,
+-            image_buffer,
++    /// Adds the pictures the last drawn frame shows to `shown`, those painted by cached views too.
++    pub(crate) fn add_shown_images(&self, shown: &mut FxHashSet<crate::ImageId>) {
++        let tiles: FxHashSet<_> = self
++            .rendered_frame
++            .scene
++            .polychrome_sprites
++            .iter()
++            .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id))
++            .collect();
++        self.sprite_atlas.visit_images(&mut |params, tile| {
++            if tiles.contains(&(tile.texture_id, tile.tile_id)) {
++                shown.insert(params.image_id);
++            }
+         });
+     }
+ 
+-    /// Removes an image from the sprite atlas.
 +    /// Removes an image from the sprite atlas, once no drawn frame shows it.
      pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
 +        let fits = self.image_fits.remove(&data.id).unwrap_or_default();
++        self.tiled_images.remove(&data.id);
          for frame_index in 0..data.frame_count() {
              let params = RenderImageParams {
                  image_id: data.id,
@@ -10685,7 +11059,30 @@ index 4e2e1a7..5ba3ba1 100644
          }
  
          Ok(())
-@@ -5444,6 +6870,7 @@ impl Window {
+     }
+ 
++    /// The textures of this window's sprite atlas and their bytes (zero where the platform does not count them).
++    pub fn atlas_textures(&self) -> crate::AtlasUsage {
++        self.sprite_atlas.texture_usage()
++    }
++
++    /// The picture tiles of this window's sprite atlas and the bytes of their pixels.
++    pub fn atlas_images(&self) -> crate::AtlasUsage {
++        let mut usage = crate::AtlasUsage::default();
++        self.sprite_atlas.visit_images(&mut |_, tile| {
++            let size = tile.bounds.size;
++            usage += crate::AtlasUsage {
++                count: 1,
++                bytes: size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4,
++            };
++        });
++        usage
++    }
++
+     /// Returns whether every frame of an image is present in the sprite atlas.
+     #[cfg(any(test, feature = "test-support"))]
+     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
+@@ -5444,6 +6944,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -10693,7 +11090,7 @@ index 4e2e1a7..5ba3ba1 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6952,7 @@ impl Window {
+@@ -5525,6 +7026,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -10701,7 +11098,7 @@ index 4e2e1a7..5ba3ba1 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5566,6 +6994,41 @@ impl Window {
+@@ -5566,6 +7068,41 @@ impl Window {
          self.next_frame.window_control_hitboxes.push((area, hitbox));
      }
  
@@ -10743,7 +11140,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Sets the key context for the current element. This context will be used to translate
      /// keybindings into actions.
      ///
-@@ -5665,6 +7128,11 @@ impl Window {
+@@ -5665,6 +7202,11 @@ impl Window {
          }
      }
  
@@ -10755,7 +11152,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +7332,7 @@ impl Window {
+@@ -5864,6 +7406,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -10763,7 +11160,7 @@ index 4e2e1a7..5ba3ba1 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -5874,7 +7343,10 @@ impl Window {
+@@ -5874,7 +7417,10 @@ impl Window {
          self.last_input_modality = match &event {
              PlatformInput::KeyDown(_) => InputModality::Keyboard,
              PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
@@ -10775,7 +11172,7 @@ index 4e2e1a7..5ba3ba1 100644
              _ => self.last_input_modality,
          };
          if self.last_input_modality != old_modality {
-@@ -6005,6 +7477,20 @@ impl Window {
+@@ -6005,6 +7551,20 @@ impl Window {
              self.dispatch_mouse_event(any_mouse_event, cx);
          } else if let Some(any_key_event) = event.keyboard_event() {
              self.dispatch_key_event(any_key_event, cx);
@@ -10796,7 +11193,7 @@ index 4e2e1a7..5ba3ba1 100644
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
          }
-@@ -6918,6 +8404,13 @@ impl Window {
+@@ -6918,6 +8478,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -10810,7 +11207,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8418,31 @@ impl Window {
+@@ -6925,14 +8492,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -10842,7 +11239,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8667,21 @@ impl Window {
+@@ -7157,6 +8741,21 @@ impl Window {
          }
      }
  
@@ -10864,7 +11261,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9688,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9762,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -10902,7 +11299,7 @@ index 4e2e1a7..5ba3ba1 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9740,20 @@ mod tests {
+@@ -8184,6 +9814,20 @@ mod tests {
          size,
      };
  
@@ -10923,7 +11320,7 @@ index 4e2e1a7..5ba3ba1 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -8979,6 +10549,30 @@ mod tests {
+@@ -8979,6 +10623,30 @@ mod tests {
          );
      }
  
@@ -10954,7 +11351,7 @@ index 4e2e1a7..5ba3ba1 100644
      /// A frame request that arrives while next-frame callbacks are pending
      /// must never strand them: either the frame runs them, or (when the
      /// inactive-window frame-rate throttle defers the frame) the waker fires
-@@ -10517,6 +12111,233 @@ mod tests {
+@@ -10517,6 +12185,233 @@ mod tests {
      }
  }
  
@@ -11188,7 +11585,7 @@ index 4e2e1a7..5ba3ba1 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +12498,121 @@ mod inspector_tests {
+@@ -10677,4 +12572,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -11311,10 +11708,30 @@ index 4e2e1a7..5ba3ba1 100644
 +    }
  }
 diff --git a/crates/gpui_apple/src/metal_atlas.rs b/crates/gpui_apple/src/metal_atlas.rs
-index 8bb14d6..5e98288 100644
+index 8bb14d6..ad529af 100644
 --- a/crates/gpui_apple/src/metal_atlas.rs
 +++ b/crates/gpui_apple/src/metal_atlas.rs
-@@ -557,6 +557,7 @@ mod tests {
+@@ -2,7 +2,7 @@ use anyhow::{Context as _, Result, ensure};
+ use etagere::BucketedAtlasAllocator;
+ use gpui::{
+     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
+-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
++    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams, Size,
+ };
+ use objc2::{rc::Retained, runtime::ProtocolObject};
+ use objc2_metal::{
+@@ -58,6 +58,10 @@ impl PlatformAtlas for MetalAtlas {
+     fn remove(&self, key: &AtlasKey) {
+         self.0.lock().remove(key);
+     }
++
++    fn visit_images(&self, visit: &mut dyn FnMut(&RenderImageParams, AtlasTile)) {
++        self.0.lock().visit_images(visit);
++    }
+ }
+ 
+ impl AtlasBackend for MetalAtlasTextures {
+@@ -557,6 +561,7 @@ mod tests {
          AtlasKey::Image(gpui::RenderImageParams {
              image_id: gpui::ImageId(image_id),
              frame_index,
@@ -12851,7 +13268,7 @@ index 9be210b..82376d8 100644
              }
          }
 diff --git a/crates/gpui_wgpu/src/wgpu_atlas.rs b/crates/gpui_wgpu/src/wgpu_atlas.rs
-index b2a7bfe..908a353 100644
+index b2a7bfe..3a6b844 100644
 --- a/crates/gpui_wgpu/src/wgpu_atlas.rs
 +++ b/crates/gpui_wgpu/src/wgpu_atlas.rs
 @@ -2,13 +2,60 @@ use anyhow::{Context as _, Result};
@@ -12859,7 +13276,7 @@ index b2a7bfe..908a353 100644
  use gpui::{
      AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
 -    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
-+    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
++    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams, Size, TileId,
  };
  use parking_lot::Mutex;
  use std::{borrow::Cow, ops, sync::Arc};
@@ -12933,7 +13350,7 @@ index b2a7bfe..908a353 100644
          })))
      }
  
-@@ -116,12 +166,22 @@ impl PlatformAtlas for WgpuAtlas {
+@@ -116,12 +166,26 @@ impl PlatformAtlas for WgpuAtlas {
          key: AtlasKey,
          build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
      ) -> Result<Option<AtlasTile>> {
@@ -12947,6 +13364,10 @@ index b2a7bfe..908a353 100644
          self.0.lock().remove(key);
      }
 +
++    fn visit_images(&self, visit: &mut dyn FnMut(&RenderImageParams, AtlasTile)) {
++        self.0.lock().visit_images(visit);
++    }
++
 +    fn evict_unused_glyphs_and_svgs(&self, keep: &dyn Fn(AtlasTextureId, TileId) -> bool) -> usize {
 +        let mut lock = self.0.lock();
 +        if lock.len() <= GLYPH_EVICT_MIN_ENTRIES {
@@ -12957,7 +13378,7 @@ index b2a7bfe..908a353 100644
  }
  
  impl AtlasBackend for WgpuAtlasTextures {
-@@ -143,7 +203,9 @@ impl AtlasBackend for WgpuAtlasTextures {
+@@ -143,7 +207,9 @@ impl AtlasBackend for WgpuAtlasTextures {
          };
  
          if let Some(mut texture) = texture_slot.take() {
@@ -12968,7 +13389,7 @@ index b2a7bfe..908a353 100644
              texture.decrement_ref_count();
              if texture.is_unreferenced() {
                  self.pending_uploads
-@@ -164,19 +226,23 @@ impl WgpuAtlasTextures {
+@@ -164,19 +230,23 @@ impl WgpuAtlasTextures {
          size: Size<DevicePixels>,
          texture_kind: AtlasTextureKind,
      ) -> Option<AtlasTile> {
@@ -12994,7 +13415,7 @@ index b2a7bfe..908a353 100644
          texture.allocate(size)
      }
  
-@@ -184,18 +250,10 @@ impl WgpuAtlasTextures {
+@@ -184,18 +254,10 @@ impl WgpuAtlasTextures {
          &mut self,
          min_size: Size<DevicePixels>,
          kind: AtlasTextureKind,
@@ -13017,7 +13438,7 @@ index b2a7bfe..908a353 100644
          let format = match kind {
              AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
              AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
-@@ -229,7 +287,9 @@ impl WgpuAtlasTextures {
+@@ -229,7 +291,9 @@ impl WgpuAtlasTextures {
                  kind,
              },
              generation,
@@ -13028,7 +13449,7 @@ index b2a7bfe..908a353 100644
              format,
              texture,
              view,
-@@ -238,18 +298,10 @@ impl WgpuAtlasTextures {
+@@ -238,18 +302,10 @@ impl WgpuAtlasTextures {
  
          if let Some(ix) = index {
              texture_list.textures[ix] = Some(atlas_texture);
@@ -13049,7 +13470,7 @@ index b2a7bfe..908a353 100644
          }
      }
  
-@@ -338,7 +390,9 @@ impl WgpuAtlasStorage {
+@@ -338,7 +394,9 @@ impl WgpuAtlasStorage {
  struct WgpuAtlasTexture {
      id: AtlasTextureId,
      generation: u64,
@@ -13060,7 +13481,7 @@ index b2a7bfe..908a353 100644
      texture: wgpu::Texture,
      view: wgpu::TextureView,
      format: wgpu::TextureFormat,
-@@ -347,7 +401,22 @@ struct WgpuAtlasTexture {
+@@ -347,7 +405,22 @@ struct WgpuAtlasTexture {
  
  impl WgpuAtlasTexture {
      fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
@@ -13084,7 +13505,7 @@ index b2a7bfe..908a353 100644
          let tile = AtlasTile {
              texture_id: self.id,
              tile_id: allocation.id.into(),
-@@ -442,6 +511,7 @@ mod tests {
+@@ -442,6 +515,7 @@ mod tests {
          let key = AtlasKey::Image(RenderImageParams {
              image_id: ImageId(1),
              frame_index: 0,
@@ -13092,7 +13513,7 @@ index b2a7bfe..908a353 100644
          });
          let size = Size {
              width: DevicePixels(1),
-@@ -464,8 +534,8 @@ mod tests {
+@@ -464,8 +538,8 @@ mod tests {
          let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
  
          let small = Size {
@@ -13103,7 +13524,7 @@ index b2a7bfe..908a353 100644
          };
          let big = Size {
              width: DevicePixels(700),
-@@ -476,6 +546,7 @@ mod tests {
+@@ -476,6 +550,7 @@ mod tests {
              AtlasKey::Image(RenderImageParams {
                  image_id: ImageId(image_id),
                  frame_index: 0,
@@ -13111,7 +13532,7 @@ index b2a7bfe..908a353 100644
              })
          };
          let insert = |key: AtlasKey, size: Size<DevicePixels>| {
-@@ -514,6 +585,7 @@ mod tests {
+@@ -514,6 +589,7 @@ mod tests {
              AtlasKey::Image(RenderImageParams {
                  image_id: ImageId(image_id),
                  frame_index: 0,
@@ -13119,7 +13540,7 @@ index b2a7bfe..908a353 100644
              })
          };
          let insert = |key: AtlasKey| {
-@@ -548,6 +620,182 @@ mod tests {
+@@ -548,6 +624,182 @@ mod tests {
          Ok(())
      }
  
@@ -15320,10 +15741,10 @@ index 82ff963..b9580b1 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
-index 622c1cb..61c8c44 100644
+index 622c1cb..10252ba 100644
 --- a/crates/gpui_windows/src/directx_atlas.rs
 +++ b/crates/gpui_windows/src/directx_atlas.rs
-@@ -3,43 +3,104 @@ use parking_lot::Mutex;
+@@ -3,43 +3,107 @@ use parking_lot::Mutex;
  use windows::Win32::Graphics::{
      Direct3D11::{
          D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -15337,7 +15758,8 @@ index 622c1cb..61c8c44 100644
  use gpui::{
      AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
 -    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
-+    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
++    AtlasTile, AtlasUsage, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams, Size,
++    TileId,
  };
  
 +/// Minimum tile width or height (in device pixels) at which polychrome `AtlasKey::Image` tiles are
@@ -15414,6 +15836,8 @@ index 622c1cb..61c8c44 100644
      id: AtlasTextureId,
      bytes_per_pixel: u32,
 -    allocator: BucketedAtlasAllocator,
++    /// The whole texture's bytes, for the atlas's usage.
++    bytes: usize,
 +    large_image: bool,
 +    dedicated: bool,
 +    allocator: Option<BucketedAtlasAllocator>,
@@ -15436,7 +15860,7 @@ index 622c1cb..61c8c44 100644
          })))
      }
  
-@@ -56,18 +117,14 @@ impl DirectXAtlas {
+@@ -56,18 +120,14 @@ impl DirectXAtlas {
          Some(texture.view.clone())
      }
  
@@ -15458,7 +15882,7 @@ index 622c1cb..61c8c44 100644
          });
      }
  }
-@@ -80,12 +137,28 @@ impl PlatformAtlas for DirectXAtlas {
+@@ -80,12 +140,51 @@ impl PlatformAtlas for DirectXAtlas {
              Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
          >,
      ) -> anyhow::Result<Option<AtlasTile>> {
@@ -15478,6 +15902,29 @@ index 622c1cb..61c8c44 100644
 +        self.0.lock().replace(key, size, bytes)
 +    }
 +
++    fn visit_images(&self, visit: &mut dyn FnMut(&RenderImageParams, AtlasTile)) {
++        self.0.lock().visit_images(visit);
++    }
++
++    fn texture_usage(&self) -> AtlasUsage {
++        let lock = self.0.lock();
++        let textures = &lock.backend;
++        let mut usage = AtlasUsage::default();
++        for list in [
++            &textures.monochrome_textures,
++            &textures.polychrome_textures,
++            &textures.subpixel_textures,
++        ] {
++            for texture in list.textures.iter().flatten() {
++                usage += AtlasUsage {
++                    count: 1,
++                    bytes: texture.bytes,
++                };
++            }
++        }
++        usage
++    }
++
 +    fn evict_unused_glyphs_and_svgs(&self, keep: &dyn Fn(AtlasTextureId, TileId) -> bool) -> usize {
 +        let mut lock = self.0.lock();
 +        if lock.len() <= GLYPH_EVICT_MIN_ENTRIES {
@@ -15488,7 +15935,7 @@ index 622c1cb..61c8c44 100644
  }
  
  impl AtlasBackend for DirectXAtlasTextures {
-@@ -101,10 +174,17 @@ impl AtlasBackend for DirectXAtlasTextures {
+@@ -101,10 +200,17 @@ impl AtlasBackend for DirectXAtlasTextures {
          let texture = self
              .texture(tile.texture_id)
              .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
@@ -15507,7 +15954,7 @@ index 622c1cb..61c8c44 100644
      fn remove(&mut self, tile: AtlasTile) {
          let id = tile.texture_id;
  
-@@ -119,7 +199,9 @@ impl AtlasBackend for DirectXAtlasTextures {
+@@ -119,7 +225,9 @@ impl AtlasBackend for DirectXAtlasTextures {
          };
  
          if let Some(mut texture) = texture_slot.take() {
@@ -15518,7 +15965,7 @@ index 622c1cb..61c8c44 100644
              texture.decrement_ref_count();
              if texture.is_unreferenced() {
                  textures.free_list.push(texture.id.index as usize);
-@@ -136,7 +218,9 @@ impl DirectXAtlasTextures {
+@@ -136,7 +244,9 @@ impl DirectXAtlasTextures {
          size: Size<DevicePixels>,
          texture_kind: AtlasTextureKind,
      ) -> Option<AtlasTile> {
@@ -15529,7 +15976,7 @@ index 622c1cb..61c8c44 100644
              let textures = match texture_kind {
                  AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                  AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-@@ -146,13 +230,14 @@ impl DirectXAtlasTextures {
+@@ -146,13 +256,14 @@ impl DirectXAtlasTextures {
              if let Some(tile) = textures
                  .iter_mut()
                  .rev()
@@ -15545,7 +15992,7 @@ index 622c1cb..61c8c44 100644
          texture.allocate(size)
      }
  
-@@ -160,18 +245,10 @@ impl DirectXAtlasTextures {
+@@ -160,18 +271,10 @@ impl DirectXAtlasTextures {
          &mut self,
          min_size: Size<DevicePixels>,
          kind: AtlasTextureKind,
@@ -15567,7 +16014,7 @@ index 622c1cb..61c8c44 100644
          let pixel_format;
          let bind_flag;
          let bytes_per_pixel;
-@@ -211,7 +288,9 @@ impl DirectXAtlasTextures {
+@@ -211,7 +314,9 @@ impl DirectXAtlasTextures {
          unsafe {
              // This only returns None if the device is lost, which we will recreate later.
              // So it's ok to return None here.
@@ -15578,7 +16025,7 @@ index 622c1cb..61c8c44 100644
                  .CreateTexture2D(&texture_desc, None, Some(&mut texture))
                  .ok()?;
          }
-@@ -225,7 +304,9 @@ impl DirectXAtlasTextures {
+@@ -225,7 +330,9 @@ impl DirectXAtlasTextures {
          let index = texture_list.free_list.pop();
          let view = unsafe {
              let mut view = None;
@@ -15589,11 +16036,12 @@ index 622c1cb..61c8c44 100644
                  .CreateShaderResourceView(&texture, None, Some(&mut view))
                  .ok()?;
              [view]
-@@ -236,7 +317,10 @@ impl DirectXAtlasTextures {
+@@ -236,7 +343,11 @@ impl DirectXAtlasTextures {
                  kind,
              },
              bytes_per_pixel,
 -            allocator: etagere::BucketedAtlasAllocator::new(device_size_to_etagere(size)),
++            bytes: size.width.0 as usize * size.height.0 as usize * bytes_per_pixel as usize,
 +            large_image,
 +            dedicated,
 +            allocator: (!dedicated)
@@ -15601,7 +16049,7 @@ index 622c1cb..61c8c44 100644
              texture,
              view,
              live_atlas_keys: 0,
-@@ -262,7 +346,25 @@ impl DirectXAtlasTextures {
+@@ -262,7 +373,25 @@ impl DirectXAtlasTextures {
  
  impl DirectXAtlasTexture {
      fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
@@ -15628,7 +16076,7 @@ index 622c1cb..61c8c44 100644
          let tile = AtlasTile {
              texture_id: self.id,
              tile_id: allocation.id.into(),
-@@ -281,7 +383,7 @@ impl DirectXAtlasTexture {
+@@ -281,7 +410,7 @@ impl DirectXAtlasTexture {
          device_context: &ID3D11DeviceContext,
          bounds: Bounds<DevicePixels>,
          bytes: &[u8],
@@ -15637,7 +16085,7 @@ index 622c1cb..61c8c44 100644
          // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
          // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
          // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
-@@ -298,7 +400,7 @@ impl DirectXAtlasTexture {
+@@ -298,7 +427,7 @@ impl DirectXAtlasTexture {
                  bounds.size.height.0,
                  expected,
              );
@@ -15646,7 +16094,7 @@ index 622c1cb..61c8c44 100644
          }
          unsafe {
              device_context.UpdateSubresource(
-@@ -317,6 +419,7 @@ impl DirectXAtlasTexture {
+@@ -317,6 +446,7 @@ impl DirectXAtlasTexture {
                  0,
              );
          }
@@ -15654,7 +16102,7 @@ index 622c1cb..61c8c44 100644
      }
  
      fn decrement_ref_count(&mut self) {
-@@ -342,15 +445,21 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
+@@ -342,15 +472,21 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -15677,7 +16125,7 @@ index 622c1cb..61c8c44 100644
  
      fn create_atlas() -> Option<DirectXAtlas> {
          let mut device: Option<ID3D11Device> = None;
-@@ -369,13 +478,25 @@ mod tests {
+@@ -369,13 +505,25 @@ mod tests {
              )
          }
          .ok()?;
@@ -15704,7 +16152,7 @@ index 622c1cb..61c8c44 100644
          })
      }
  
-@@ -389,15 +510,61 @@ mod tests {
+@@ -389,15 +537,61 @@ mod tests {
              .expect("callback returns Some")
      }
  
@@ -15769,7 +16217,7 @@ index 622c1cb..61c8c44 100644
          };
          let big = Size {
              width: DevicePixels(700),
-@@ -408,7 +575,7 @@ mod tests {
+@@ -408,7 +602,7 @@ mod tests {
          let big_key_a = make_image_key(2);
          let big_key_b = make_image_key(3);
  
@@ -15778,7 +16226,7 @@ index 622c1cb..61c8c44 100644
          let tile_a = insert_tile(&atlas, big_key_a.clone(), big);
          assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
  
-@@ -417,4 +584,232 @@ mod tests {
+@@ -417,4 +611,232 @@ mod tests {
          let tile_b = insert_tile(&atlas, big_key_b, big);
          assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
      }
@@ -16012,7 +16460,7 @@ index 622c1cb..61c8c44 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_devices.rs b/crates/gpui_windows/src/directx_devices.rs
-index 8e65e6e..bb7a251 100644
+index 8e65e6e..6d4e660 100644
 --- a/crates/gpui_windows/src/directx_devices.rs
 +++ b/crates/gpui_windows/src/directx_devices.rs
 @@ -1,3 +1,5 @@
@@ -16021,7 +16469,7 @@ index 8e65e6e..bb7a251 100644
  use anyhow::{Context, Result};
  use gpui_util::ResultExt;
  use itertools::Itertools;
-@@ -10,6 +12,7 @@ use windows::Win32::{
+@@ -10,12 +12,13 @@ use windows::Win32::{
          },
          Direct3D11::{
              D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
@@ -16029,6 +16477,14 @@ index 8e65e6e..bb7a251 100644
              D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
              D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
          },
+         Dxgi::{
+-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
+-            IDXGIAdapter1, IDXGIFactory6,
++            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG,
++            DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory6,
+         },
+     },
+ };
 @@ -35,6 +38,12 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
          .context("DirectXRenderer failed to recover from lost device after multiple attempts")
  }
@@ -16124,7 +16580,34 @@ index 8e65e6e..bb7a251 100644
  impl DirectXDevices {
      pub(crate) fn new() -> Result<Self> {
          let debug_layer_available = check_debug_layer_available();
-@@ -147,11 +231,16 @@ fn get_device(
+@@ -114,12 +198,14 @@ fn get_adapter(
+ )> {
+     for adapter_index in 0.. {
+         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
++        let described = unsafe { adapter.GetDesc1() }.ok().map(|desc| {
+             let gpu_name = String::from_utf16_lossy(&desc.Description)
+                 .trim_matches(char::from(0))
+                 .to_string();
+             log::info!("Using GPU: {}", gpu_name);
+-        }
++            let software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
++            (gpu_name, software)
++        });
+         // Check to see whether the adapter supports Direct3D 11 and create
+         // the device if it does.
+         let mut context: Option<ID3D11DeviceContext> = None;
+@@ -132,6 +218,9 @@ fn get_adapter(
+         )
+         .log_err()
+         {
++            if let Some((name, software)) = described {
++                crate::health::adapter_chosen(name, software);
++            }
+             return Ok((adapter, device, context.unwrap(), feature_level));
+         }
+     }
+@@ -147,11 +236,16 @@ fn get_device(
      debug_layer_available: bool,
  ) -> Result<ID3D11Device> {
      let mut device: Option<ID3D11Device> = None;
@@ -16142,7 +16625,7 @@ index 8e65e6e..bb7a251 100644
      unsafe {
          D3D11CreateDevice(
              adapter,
-@@ -192,3 +281,47 @@ fn get_device(
+@@ -192,3 +286,47 @@ fn get_device(
          ))
      }
  }
@@ -19577,10 +20060,10 @@ index e7a45a0..05be7a7 100644
  pub(crate) use windows::Win32::Foundation::HWND;
 diff --git a/crates/gpui_windows/src/health.rs b/crates/gpui_windows/src/health.rs
 new file mode 100644
-index 0000000..9f5b447
+index 0000000..556a6b3
 --- /dev/null
 +++ b/crates/gpui_windows/src/health.rs
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,278 @@
 +//! Counters that say whether windows are still being drawn, for the app's periodic health line and its stall
 +//! watchdog: how many frames were asked for and presented, how many draws failed and why, whether the vsync thread
 +//! still ticks, and how device recoveries went. Every update is a relaxed atomic (or a short lock on a failure path),
@@ -19620,6 +20103,14 @@ index 0000000..9f5b447
 +static LAST_VSYNC_TICK_MS: AtomicU64 = AtomicU64::new(0);
 +static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 +static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
++static ADAPTER: Mutex<Option<(String, bool)>> = Mutex::new(None);
++
++/// The windows are drawn on this adapter from now on; `software` when it is the processor that draws.
++pub(crate) fn adapter_chosen(name: String, software: bool) {
++    if let Ok(mut adapter) = ADAPTER.lock() {
++        *adapter = Some((name, software));
++    }
++}
 +
 +/// A window's frame request ran.
 +pub(crate) fn frame_requested() {
@@ -19764,6 +20255,8 @@ index 0000000..9f5b447
 +    pub since_wake: Option<Duration>,
 +    /// The last draw or recovery error, as the platform described it (an HRESULT and what failed; no content).
 +    pub last_error: Option<String>,
++    /// The graphics adapter's name, and whether it is a software one: its textures are the process's own memory.
++    pub adapter: Option<(String, bool)>,
 +}
 +
 +fn since(ms: u64, now: u64) -> Option<Duration> {
@@ -19790,6 +20283,7 @@ index 0000000..9f5b447
 +        since_vsync_tick: since(LAST_VSYNC_TICK_MS.load(Ordering::Relaxed), now),
 +        since_wake: since(LAST_WAKE_MS.load(Ordering::Relaxed), now),
 +        last_error: LAST_ERROR.lock().ok().and_then(|last| last.clone()),
++        adapter: ADAPTER.lock().ok().and_then(|adapter| adapter.clone()),
 +    }
 +}
 +

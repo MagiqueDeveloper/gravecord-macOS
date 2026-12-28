@@ -1,6 +1,6 @@
 //! A bot's (an app's) profile surfaces. Module 589022 and `iN` of module 148540 route a profile in the same order:
 //! a restricted profile, then a bot that is not a user (`isNonUserBot`: the system account or a `0000` bot, which
-//! keep the user surfaces' non-user-bot branches), then any other bot to these:
+//! keep the user popout's non-user-bot branches), then any other bot to these:
 //!
 //! - The bot popout (module 476897): the profile theme around the 300px card, only the bot overflow menu (module
 //!   630891) on the banner, the names with the app tag (465829), the mutuals (791556), the app's buttons (`buttons_
@@ -8,34 +8,83 @@
 //!   (646986), the popular commands (612770), the roles under a "Roles" heading for a member (900179 + 403369) and the
 //!   message field when the account may write to it (848674 with 570287). No profile effect, frame, private notice,
 //!   wishlist notice or widgets.
-//! - The bot profile modal (`e8` of module 148540): the legacy `user-profile-modal` (600 by 780 at most
-//!   `100vh - 32px`, `root_NxZlvf`), the 210px banner, the 120px avatar 24px in and 68px over the header line, the
-//!   header buttons (Message or its icon, Store, Add App), the profile read warning (559506, `fetchError_NxZlvf`), the
-//!   large names, and the tabs Bio (`ep`: bio, Commands, Links, Roles, Created On, Note), Mutual Servers (`e0`) and Data
-//!   Access (`$`).
+//! - The full profile (module 957383) is everyone's two-column modal (`full_profile.rs`) with an app's parts: the
+//!   buttons (`ns`: Add App, Store, Message, More), the Links under the bio (`tz`), and the tabs Commands (`s3`),
+//!   Activity while the app shows one, Mutual Servers and Data Access (`at`). A bot that is not a user has no tabs and
+//!   no note, but a picture in their place (`r5`).
 
 use super::Root;
 use super::dm_profile::Palette;
+use super::full_profile::Tab;
 use super::profile_menu::Which;
 use super::tooltip::{Side, Tip};
 use crate::parity::Parity;
-use dc_state::{Id, User};
+use dc_state::{Channel, Id, Stores, User};
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, IntoElement, SharedString, Window, deferred, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, IntoElement, SharedString, Window, deferred, div, img,
+    prelude::*, px, rgba,
 };
 use serde_json::Value;
 
-/// The tabs of `e8` (`$` of module 148540): Bio, Mutual Servers, Data Access.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum BotTab {
-    #[default]
-    Info,
-    Servers,
-    DataAccess,
+/// The tabs of an app's full profile (957383 `e2`): Commands when it names popular ones and `commands` may be used in
+/// the open channel, Activity when it is `active`, Mutual Servers and Data Access. A bot that is not a user has none.
+pub(super) fn bot_tabs(user: &User, body: Option<&Value>, commands: bool, active: bool) -> Vec<Tab> {
+    if user.non_user_bot() {
+        return Vec::new();
+    }
+    let popular = profile_app(body).is_some_and(|app| {
+        app["popular_application_command_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    });
+    let mut tabs = Vec::with_capacity(4);
+    if popular && commands {
+        tabs.push(Tab::Commands);
+    }
+    if active {
+        tabs.push(Tab::Activity);
+    }
+    tabs.push(Tab::Servers);
+    tabs.push(Tab::DataAccess);
+    tabs
 }
 
-/// `A.bot` past `isNonUserBot()`: the bot surfaces of modules 476897 and 148540.
+/// How Add App is drawn: `variant`, `hideIcon` and `fullWidth` of module 570314.
+#[derive(Clone, Copy, Debug, Default)]
+struct AddAppLook {
+    primary: bool,
+    hide_icon: bool,
+    full_width: bool,
+}
+
+/// The app's channel in a server (533391 `m`): the open channel when it is one, else the first of the visible
+/// `GUILD_APP` channels that hold the application.
+fn app_channel(stores: &Stores, guild: Id, app: Id, open: Option<Id>) -> Option<Id> {
+    let guild = stores.guild(guild)?;
+    let me = stores.me();
+    let shown = |channel: &&Channel| {
+        channel.kind.is_guild_app()
+            && channel.application_id == Some(app)
+            && !channel.is_obfuscated()
+            && (guild.role_permissions.is_empty()
+                || me.is_none_or(|me| {
+                    dc_state::permissions::can_in_channel(
+                        guild,
+                        channel,
+                        me,
+                        dc_state::permissions::VIEW_CHANNEL,
+                    )
+                }))
+    };
+    guild
+        .channels
+        .iter()
+        .filter(shown)
+        .min_by_key(|channel| (Some(channel.id) != open, channel.position))
+        .map(|channel| channel.id)
+}
+
+/// `A.bot` past `isNonUserBot()`: the bot popout of module 533391 and the app's full profile of module 957383.
 pub(super) fn app_bot(user: &User) -> bool {
     user.bot && !user.non_user_bot()
 }
@@ -180,10 +229,28 @@ fn profile_app(body: Option<&Value>) -> Option<&Value> {
         .filter(|app| app.is_object() && app["id"].is_string())
 }
 
-/// The empty Mutual Servers art (`emptyIconGuilds_6X8yxV`, `images-dark`).
-const EMPTY_GUILDS_ART: &str = "https://discord.com/assets/1fc96c69951bfa5c.svg";
-/// The Streamer Mode art (`emptyIconStreamerMode_6X8yxV`, `images-dark`).
-const STREAMER_ART: &str = "https://discord.com/assets/4120cce23ff52c68.svg";
+/// The pictures beside a bot that is not a user (`r7` for the system account, `r8` for the others; 957383 `r5` draws
+/// one of its two), with their heights at 288px wide.
+const SYSTEM_ART: [(&str, f32); 2] = [
+    (
+        "https://cdn.discordapp.com/assets/content/7bf2418851510895d3d8fa567e4973945fe1d266164347fbef9fc8d0098cd252.svg",
+        162.,
+    ),
+    (
+        "https://cdn.discordapp.com/assets/content/5b083923d43714765afd5f4303bee3c0289b35cab964751bb0c3dac38fa940f8.svg",
+        192.,
+    ),
+];
+const WEBHOOK_ART: [(&str, f32); 2] = [
+    (
+        "https://cdn.discordapp.com/assets/content/3398aacb3a4ca0c289936c55d1365947043212923ee4bd09aad18311f14ea93c.svg",
+        162.,
+    ),
+    (
+        "https://cdn.discordapp.com/assets/content/302e864f51ac83a1bb26d77d44b2de9c48a0f3705f7766d121a2a64380e79519.svg",
+        162.,
+    ),
+];
 /// The Help Center article of the Data Access tab (`b6nqk0`'s `helpCenterUrl`).
 const DATA_ACCESS_HELP: &str = "https://support.discord.com/hc/articles/7933951485975";
 
@@ -271,12 +338,12 @@ impl Root {
     }
 
     /// Add App / Open App (module 570314) when the application can be installed; on the desktop client (`h.p5`) its
-    /// right-click menu `user-bot-profile-add-app` holds Copy Add App URL and the button keeps FD's secondary look.
+    /// right-click menu `user-bot-profile-add-app` holds Copy Add App URL.
     fn add_app_button(
         &self,
         user: Id,
         probe: &'static str,
-        full_width: bool,
+        look: AddAppLook,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -290,13 +357,13 @@ impl Root {
         } else {
             dc_intl::t("NgXl3C")
         };
-        let glyph = (!open).then(|| install_glyph(app));
+        let glyph = (!open && !look.hide_icon).then(|| install_glyph(app));
         let press = add_app_press(app, open);
         let app_id = app["id"].as_str().unwrap_or_default().to_owned();
         Some(
             div()
                 .relative()
-                .when(full_width, |this| this.w_full())
+                .when(look.full_width, |this| this.flex_1().w_full())
                 .flex()
                 .child(self.anchor_probe(probe))
                 .child(
@@ -304,8 +371,8 @@ impl Root {
                         SharedString::from(format!("{probe}-button")),
                         label.into(),
                         glyph,
-                        false,
-                        full_width,
+                        look.primary,
+                        look.full_width,
                         palette,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -324,7 +391,7 @@ impl Root {
         )
     }
 
-    fn press_add_app(
+    pub(super) fn press_add_app(
         &mut self,
         press: &AddAppPress,
         app: &str,
@@ -383,28 +450,187 @@ impl Root {
         )
     }
 
-    /// `buttons_0VkShF` of the bot popout: Add App, then the Store (module 571077), both full width.
+    /// `buttons` of the bot popout (533391): the app's channel in the server has Open App (which goes there) and Add App
+    /// side by side; without one Add App is alone. The Store (module 571077) is under them. All are full width.
     pub(super) fn bot_popout_buttons(
         &self,
         user: Id,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let add = self.add_app_button(user, "bot-popout-add-app", true, palette, cx);
+        let app = profile_app(self.fetched.get(&format!("profile:{user}")))
+            .and_then(|app| app["id"].as_str()?.parse::<Id>().ok());
+        let place = self.guild.zip(app).and_then(|(guild, app)| {
+            Some((guild, app_channel(&self.stores, guild, app, self.channel)?))
+        });
+        let add = self.add_app_button(
+            user,
+            "bot-popout-add-app",
+            AddAppLook {
+                hide_icon: place.is_some(),
+                full_width: true,
+                ..AddAppLook::default()
+            },
+            palette,
+            cx,
+        );
         let store = self.store_button(user, "bot-popout-store", true, palette, cx);
-        if add.is_none() && store.is_none() {
+        if place.is_none() && add.is_none() && store.is_none() {
             return None;
         }
+        let open = place.map(|(guild, channel)| {
+            self.bot_button(
+                "bot-popout-open-app",
+                dc_intl::t("Cia+A8").into(),
+                None,
+                true,
+                true,
+                palette,
+            )
+            .debug_selector(|| "bot-popout-open-app".into())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.profile = None;
+                this.select(guild, Some(channel));
+                cx.notify();
+            }))
+        });
         Some(
             div()
                 .parity("bot-popout-buttons")
                 .flex()
-                .flex_wrap()
+                .flex_col()
                 .gap(px(8.))
-                .children(add)
-                .children(store)
+                .when(open.is_some() || add.is_some(), |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .gap(px(8.))
+                            .children(open)
+                            .children(add),
+                    )
+                })
+                .children(store.map(|store| div().w_full().flex().child(store)))
                 .into_any_element(),
         )
+    }
+
+    /// The buttons under the names of a bot's full profile (957383 `ns`): Add App, the Store, Message (named while it
+    /// is the only one of them) and More. A bot that is not a user has only More (603131), which is there when its
+    /// menu has a row.
+    pub(super) fn bot_modal_buttons(
+        &self,
+        user: &User,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let id = user.id;
+        let non_user = user.non_user_bot();
+        let row = div()
+            .parity("full-profile-buttons")
+            .flex()
+            .flex_wrap()
+            .gap(px(8.));
+        let more = |this: &Self, cx: &mut Context<Self>| {
+            let which = if non_user { Which::Overflow } else { Which::Bot };
+            let button = this
+                .bot_icon_button("full-profile-more", "more_horizontal", palette)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_profile_menu_at(id, which, "full-profile-more", true, cx);
+                }));
+            let target = div()
+                .relative()
+                .child(this.anchor_probe("full-profile-more"))
+                .child(button);
+            this.with_tip(
+                "full-profile-more-tip",
+                Tip::text(dc_intl::t!("UKOtz+"), Side::Top),
+                target,
+                cx,
+            )
+        };
+        if non_user {
+            let shown = self.developer_mode() || self.view_profile_offered(id);
+            return shown.then(|| row.child(more(self, cx)));
+        }
+        let store = self.store_button(id, "bot-modal-store", false, palette, cx);
+        let add = self.add_app_button(
+            id,
+            "bot-modal-add-app",
+            AddAppLook {
+                primary: store.is_none(),
+                ..AddAppLook::default()
+            },
+            palette,
+            cx,
+        );
+        let known = profile_app(self.fetched.get(&format!("profile:{id}"))).is_some();
+        let message: AnyElement = if known && store.is_none() && add.is_none() {
+            self.bot_button(
+                "bot-modal-message",
+                dc_intl::t("zROXEV").into(),
+                Some("chat_bubble"),
+                false,
+                false,
+                palette,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.full_profile = None;
+                this.open_dm_with(id, cx);
+            }))
+            .into_any_element()
+        } else {
+            let target = self
+                .bot_icon_button("bot-modal-message-icon", "chat_bubble", palette)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.full_profile = None;
+                    this.open_dm_with(id, cx);
+                }));
+            self.with_tip(
+                "bot-modal-message-tip",
+                Tip::text(dc_intl::t!("zROXEV"), Side::Top),
+                target,
+                cx,
+            )
+            .into_any_element()
+        };
+        Some(
+            row.children(add)
+                .children(store)
+                .child(message)
+                .child(more(self, cx)),
+        )
+    }
+
+    /// A 32px square secondary button holding one icon.
+    fn bot_icon_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        palette: &Palette,
+    ) -> gpui::Stateful<gpui::Div> {
+        let token = |part: &str| palette.token(&format!("--control-secondary-{part}"));
+        div()
+            .id(id)
+            .size(px(32.))
+            .flex_none()
+            .rounded(px(super::theme_radii().sm_or(8.)))
+            .border_1()
+            .border_color(token("border-default"))
+            .bg(token("background-default"))
+            .hover(|style| style.bg(token("background-hover")))
+            .active(|style| style.bg(token("background-active")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(
+                gpui::svg()
+                    .path(format!("icons/{glyph}.svg"))
+                    .size(px(16.))
+                    .text_color(token("text-default")),
+            )
     }
 
     /// The bot popout's roles: module 403369 under the "Roles" heading of 900179, for a member of the server.
@@ -487,34 +713,7 @@ impl Root {
                 .into_any_element(),
             );
         }
-        // Module 722868 (`useViewUserProfileModalItem`): when full profile is open from a server and the bot
-        // has a per-server profile, allow switching between Main Profile and Server Profile.
-        if let Some((origin_guild, viewing_guild)) = self
-            .full_profile
-            .as_ref()
-            .filter(|fp| fp.user == user)
-            .and_then(|fp| fp.origin_guild.map(|og| (og, fp.guild)))
-            && self.user_has_guild_profile(user, origin_guild)
-        {
-            let target_guild = if viewing_guild.is_some() {
-                None
-            } else {
-                Some(origin_guild)
-            };
-            let label = if viewing_guild.is_some() {
-                dc_intl::t("GISTta").to_owned()
-            } else {
-                dc_intl::t("mrfJ3z").to_owned()
-            };
-            first.push(
-                self.profile_row("bot-view-profile-switch", label.into(), false, false, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.profile_menu = None;
-                        this.switch_full_profile_guild(target_guild, cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
+        first.extend(self.view_profile_item(user, cx));
         first.push(
             self.profile_row(
                 "bot-share-profile",
@@ -655,493 +854,87 @@ impl Root {
         ]
     }
 
-    /// The bot profile modal (`e8` of module 148540) when the open full profile is an app's.
-    pub(super) fn bot_profile_modal(
-        &mut self,
-        window: &mut Window,
+    /// The Links of an app's full profile (`tH` of module 957383): its Terms of Service and Privacy Policy, 20px icons
+    /// beside `body-sm/medium`, 8px apart. `None` without either.
+    pub(super) fn bot_links(
+        &self,
+        user: Id,
+        palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (user_id, guild, tab, note) = {
-            let open = self.full_profile.as_ref()?;
-            (open.user, open.guild, open.bot_tab, open.note.clone())
-        };
-        let user = self.stores.users.get(&user_id)?.clone();
-        let palette = self.profile_palette(user_id, guild, false);
-        let default: Hsla = palette.token("--text-default").into();
-        let placeholder: Hsla = palette.token("--input-placeholder-text-default").into();
-        note.update(cx, |editor, _| {
-            editor.set_style(crate::editor::EditorStyle {
-                size: 14.,
-                line_height: 18.,
-                text: default.into(),
-                placeholder: placeholder.into(),
-                placeholder_italic: true,
-                caret: default.into(),
-                ..super::editor_style()
-            });
-        });
-        let body = self.fetched.get(&format!("profile:{user_id}")).cloned();
-        let presence = self.stores.status(user_id).to_owned();
-        let vh = f32::from(window.viewport_size().height);
-        let height = 780f32.min(vh - 32.);
-        // `.user-profile-modal` with `--custom-user-profile-banner-height: 210px` (themeType MODAL).
-        let banner = if palette.themed {
-            palette.top
-        } else {
-            self.profile_banner_fill(&user, guild)
-        };
-        let banner_area = div()
-            .parity("bot-modal-banner")
-            .relative()
-            .h(px(210.))
-            .flex_none()
-            .overflow_hidden()
-            .bg(banner)
-            .children(
-                self.profile_banner_image_in(user_id, guild)
-                    .map(|image| img(image).size_full().object_fit(gpui::ObjectFit::Cover)),
-            )
-            .children(self.live_banner_in(user_id, guild, 600., 210., cx));
-        // `headerButtons_NxZlvf`: Message (its text, or its icon once another button follows), Store, Add App.
-        let add = self.add_app_button(user_id, "bot-modal-add-app", false, &palette, cx);
-        let store = self.store_button(user_id, "bot-modal-store", false, &palette, cx);
-        let message_icon_only = add.is_some() || store.is_some();
-        let message_label: SharedString = dc_intl::t("zROXEV").into();
-        let message: AnyElement = if message_icon_only {
-            let target = self
-                .profile_small_button("bot-modal-message-icon", "", false, &palette)
-                .min_w(px(32.))
-                .w(px(32.))
-                .px(px(0.))
-                .child(
-                    gpui::svg()
-                        .path("icons/chat_bubble.svg")
-                        .size(px(16.))
-                        .text_color(palette.token("--control-secondary-text-default")),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.full_profile = None;
-                    this.open_dm_with(user_id, cx);
-                }));
-            self.with_tip(
-                "bot-modal-message-tip",
-                Tip::text(dc_intl::t!("zROXEV"), Side::Top),
-                target,
-                cx,
-            )
-            .into_any_element()
-        } else {
-            self.bot_button(
-                "bot-modal-message",
-                message_label,
-                Some("chat_bubble"),
-                false,
-                false,
-                &palette,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.full_profile = None;
-                this.open_dm_with(user_id, cx);
-            }))
-            .into_any_element()
-        };
-        let header = div()
-            .parity("bot-modal-header")
-            .relative()
-            .mr(px(16.))
-            .min_h(px(52.))
-            .flex()
-            .justify_end()
-            .child(
-                // `.user-profile-modal :where(.avatar_WRLIGC)`: 24px in, 68px over the line; the 8px cutout ring of
-                // SIZE_120 around it.
-                div()
-                    .absolute()
-                    .left(px(16.))
-                    .top(px(-76.))
-                    .size(px(136.))
-                    .rounded_full()
-                    .bg(palette.top)
-                    .child(div().size_full().rounded_full().bg(palette.overlay)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(24.))
-                    .top(px(-68.))
-                    .size(px(120.))
-                    .child(self.modal_avatar(&user, guild, &presence, cx)),
-            )
-            .child(
-                div()
-                    .parity("bot-modal-header-buttons")
-                    .flex_1()
-                    // `--custom-button-button-md-height` (38px) under 16px of padding.
-                    .h(px(38. + 16.))
-                    .pt(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(message)
-                    .children(store)
-                    .children(add),
-            );
-        let overflow = div()
-            .absolute()
-            .top(px(12.))
-            .right(px(16.))
-            .child(self.bot_more_button(user_id, "bot-modal-more", cx));
-        let names = div()
-            .parity("bot-modal-names")
-            .mx(px(16.))
-            .mt(px(16.))
-            .child(self.profile_names("bot-modal", &user, guild, &palette, None, true, cx));
-        let tab_item = |which: BotTab, label: String, cx: &mut Context<Self>| {
-            let selected = which == tab;
-            let active: Hsla = palette.token("--interactive-text-active").into();
+        let app = profile_app(self.fetched.get(&format!("profile:{user}")))?;
+        let links: Vec<(&'static str, &'static str, String)> = [
+            ("bot_file", "s7STcY", &app["terms_of_service_url"]),
+            ("access_lock", "kH3JR5", &app["privacy_policy_url"]),
+        ]
+        .into_iter()
+        .filter_map(|(glyph, key, url)| Some((glyph, key, url.as_str()?.to_owned())))
+        .collect();
+        if links.is_empty() {
+            return None;
+        }
+        let tint = palette.token("--text-link");
+        let text = palette.token("--text-default");
+        Some(
             div()
-                .id(SharedString::from(format!("bot-modal-tab-{which:?}")))
-                .relative()
-                .h(px(25.))
-                .mb(px(-1.))
-                .px(px(4.))
-                .pb(px(16.))
-                .rounded_t(px(4.))
-                .text_size(px(14.))
-                .line_height(px(14.))
-                .text_color(if selected { active } else { default })
-                .when(!selected, |this| this.cursor_pointer())
-                .child(label)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(2.))
-                        .rounded_t(px(2.))
-                        .when(selected, |this| this.bg(active))
-                        .when(!selected, |this| {
-                            this.group_hover(format!("bot-modal-tab-{which:?}"), move |style| {
-                                style.bg(active)
-                            })
-                        }),
-                )
-                .group(format!("bot-modal-tab-{which:?}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(open) = this.full_profile.as_mut() {
-                        open.bot_tab = which;
-                    }
-                    cx.notify();
-                }))
-        };
-        let servers = mutual_servers(body.as_ref());
-        let streamer = self.streamer_hides_personal();
-        let tabs: AnyElement = if streamer {
-            // `e1` in Streamer Mode: no tabs, the Streamer Mode art and "Streamer Mode Enabled".
-            empty_state(self, STREAMER_ART, dc_intl::t("Br1ls3"), default, cx)
-        } else {
-            let content: AnyElement = match tab {
-                BotTab::Info => self.bot_info_tab(&user, guild, body.as_ref(), &palette, note, cx),
-                BotTab::Servers => self.bot_servers_tab(&servers, &palette, cx),
-                BotTab::DataAccess => bot_data_access_tab(body.as_ref(), &palette, cx),
-            };
-            div()
-                .parity("bot-modal-tabs")
-                .flex_1()
-                .min_h(px(0.))
                 .flex()
                 .flex_col()
-                .overflow_hidden()
-                .rounded(px(8.))
-                .child(
+                .gap(px(8.))
+                .children(links.into_iter().map(|(glyph, key, url)| {
+                    let label = dc_intl::t(key);
                     div()
-                        .mt(px(16.))
-                        .px(px(16.))
+                        .id(SharedString::from(format!("bot-modal-link-{key}")))
                         .flex()
-                        .gap(px(32.))
-                        .border_b_1()
-                        .border_color(palette.token("--user-profile-border"))
-                        .child(tab_item(BotTab::Info, dc_intl::t("ZzAR2Y").to_owned(), cx))
-                        .child(tab_item(
-                            BotTab::Servers,
-                            super::full_profile::mutual_servers_label(
-                                servers.as_ref().map(Vec::len),
-                            ),
-                            cx,
-                        ))
-                        .child(tab_item(
-                            BotTab::DataAccess,
-                            dc_intl::t("WstFb0").to_owned(),
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .id("bot-modal-tab-panel")
-                        .flex_1()
-                        .min_h(px(0.))
-                        .overflow_y_scroll()
-                        .child(content),
-                )
-                .into_any_element()
-        };
-        let warning = self
-            .profile_fetch_warning(user_id)
-            .map(|warning| div().mx(px(16.)).mt(px(16.)).child(warning));
-        let inner = div()
-            .relative()
-            .size_full()
-            .rounded(px(if palette.themed { 4. } else { 8. }))
-            .overflow_hidden()
-            .bg(palette.overlay)
-            .flex()
-            .flex_col()
-            .child(banner_area)
-            .child(header)
-            .children(warning)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .overflow_hidden()
-                    .child(names)
-                    .child(tabs),
-            )
-            .child(overflow);
-        let modal = div()
-            .parity("bot-profile-modal")
-            .id("bot-profile-modal")
-            .occlude()
-            .w(px(600.))
-            .h(px(height))
-            .rounded(px(8.))
-            .overflow_hidden()
-            .when(palette.themed, |this| this.p(px(4.)))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(palette.top, 0.),
-                linear_color_stop(palette.bottom, 1.),
-            ))
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(inner);
-        let pose = crate::ui::motion::legacy_modal_pose("bot-profile", "bot-profile-layer", false);
-        use crate::ui::motion::Posed as _;
-        Some(
-            deferred(
-                div()
-                    .id("bot-profile-layer")
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(pose.dim(super::color("--background-scrim")))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| this.close_full_profile(cx)))
-                    .child(modal.posed(pose)),
-            )
-            .with_priority(1)
-            .into_any_element(),
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .child(
+                            gpui::svg()
+                                .path(format!("icons/{glyph}.svg"))
+                                .size(px(20.))
+                                .flex_none()
+                                .text_color(tint),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(text)
+                                .child(label),
+                        )
+                        // `trusted: false`: the link goes through the leaving-Discord check.
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.follow_link(&url, label, cx);
+                        }))
+                }))
+                .into_any_element(),
         )
     }
 
-    /// `ep` of module 148540 (`scroller_jxHDeR`: 16px in, sections 20px apart): the bio unclamped, the Commands, the
-    /// Links, the server roles, "Created On" and the note.
-    fn bot_info_tab(
-        &self,
-        user: &User,
-        guild: Option<Id>,
-        body: Option<&Value>,
-        palette: &Palette,
-        note: gpui::Entity<crate::editor::Editor>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = user.id;
-        let default: Hsla = palette.token("--text-default").into();
-        let strong: Hsla = palette.token("--text-strong").into();
-        let subtle: Hsla = palette.token("--text-subtle").into();
-        let bio = super::dm_profile::shown_bio(
-            id,
-            body.and_then(|body| body["user_profile"]["bio"].as_str())
-                .filter(|bio| !bio.is_empty())
-                .map(str::to_owned),
-        );
-        let app = profile_app(body);
-        let links: Vec<(&'static str, &'static str, String)> = app
-            .map(|app| {
-                [
-                    ("file", "s7STcY", &app["terms_of_service_url"]),
-                    ("lock", "kH3JR5", &app["privacy_policy_url"]),
-                ]
-                .into_iter()
-                .filter_map(|(glyph, key, url)| Some((glyph, key, url.as_str()?.to_owned())))
-                .collect()
-            })
-            .unwrap_or_default();
-        let link_color = palette.token("--text-link");
-        let links_section = (!links.is_empty()).then(|| {
-            section(dc_intl::t("l6DP2n"), palette)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .children(links.into_iter().map(|(glyph, key, url)| {
-                            let label = dc_intl::t(key);
-                            let target = url.clone();
-                            div()
-                                .id(SharedString::from(format!("bot-modal-link-{key}")))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .cursor_pointer()
-                                .child(
-                                    gpui::svg()
-                                        .path(format!("icons/{}.svg", link_glyph(glyph)))
-                                        .size(px(20.))
-                                        .flex_none()
-                                        .text_color(link_color),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .line_height(px(18.))
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(default)
-                                        .child(label),
-                                )
-                                // `trusted: false`: the link goes through the leaving-Discord check.
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.follow_link(&target, label, cx);
-                                }))
-                        })),
-                )
-                .into_any_element()
-        });
-        // `s?.guildId != null` (503026): the profile was read with this server's member profile.
-        let roles = guild.and_then(|guild| {
-            let for_guild = body.is_some_and(|body| {
-                body["guild_member_profile"].is_object()
-                    && body["guild_member_profile"]["guild_id"]
-                        .as_str()
-                        .is_none_or(|known| known == guild.to_string())
-            });
-            if !for_guild {
-                return None;
-            }
-            self.stores.members.get(guild, id)?;
-            self.profile_role_chips_for(guild, id, default, cx)
-                .map(|roles| {
-                    section(dc_intl::t("LPJmL/"), palette)
-                        .child(roles)
-                        .into_any_element()
-                })
-        });
-        let note_hover = palette.token("--user-profile-background-hover");
+    /// The picture in place of the tabs of a bot that is not a user (957383 `r5`), centred in the right column. The
+    /// official client draws one of two at random; here the id picks it, so a reopening keeps it.
+    pub(super) fn non_user_bot_art(&self, user: &User, cx: &mut Context<Self>) -> AnyElement {
+        let set = if user.system { &SYSTEM_ART } else { &WEBHOOK_ART };
+        let (art, height) = set[(user.id % 2) as usize];
+        let picture = self.images.get(art).cloned();
+        if picture.is_none() {
+            self.want_image(art.to_owned(), art.to_owned(), cx);
+        }
         div()
-            .parity("bot-modal-info")
-            .p(px(16.))
+            .parity("full-profile-non-user-bot")
+            .debug_selector(|| "full-profile-non-user-bot".into())
+            .flex_1()
+            .min_w(px(0.))
             .flex()
-            .flex_col()
-            .gap(px(20.))
-            .when_some(bio, |this, bio| {
-                this.child(self.bio(&bio, default, Some((id, crate::inline::PROFILE_BOT)), cx))
-            })
-            .children(self.profile_commands_section(id, palette, cx))
-            .children(links_section)
-            .children(roles)
+            .items_center()
+            .justify_center()
             .child(
-                section(dc_intl::t("A//N4k"), palette)
-                    .child(self.full_profile_member_since(id, guild, strong, default, subtle, cx)),
+                div()
+                    .w(px(288.))
+                    .h(px(height))
+                    .children(picture.map(|picture| img(picture).size_full())),
             )
-            .child(
-                section(dc_intl::t("mQKv+v"), palette).child(
-                    div()
-                        .ml(px(-7.))
-                        .mt(px(-4.))
-                        .px(px(7.))
-                        .py(px(1.))
-                        .rounded(px(8.))
-                        .hover(move |style| style.bg(note_hover))
-                        .child(note),
-                ),
-            )
-            .into_any_element()
-    }
-
-    /// `e0` of module 148540 (`listScroller_6X8yxV`, 12px above and below): a row of module 51943 per mutual server,
-    /// or the empty art with "No servers in common".
-    fn bot_servers_tab(
-        &self,
-        servers: &Option<Vec<(Id, Option<String>)>>,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let default: Hsla = palette.token("--text-default").into();
-        let strong: Hsla = palette.token("--text-strong").into();
-        let subtle: Hsla = palette.token("--text-subtle").into();
-        let Some(servers) = servers.as_ref().filter(|servers| !servers.is_empty()) else {
-            return empty_state(self, EMPTY_GUILDS_ART, dc_intl::t("zjVh8h"), default, cx);
-        };
-        let row_hover = palette.token("--user-profile-background-hover");
-        let tile = palette.token("--background-base-low");
-        div()
-            .parity("bot-modal-servers")
-            .py(px(12.))
-            .mr(px(4.))
-            .flex()
-            .flex_col()
-            .children(servers.iter().filter_map(|(guild, nick)| {
-                let known = self.stores.guilds.iter().find(|known| known.id == *guild)?;
-                let guild = *guild;
-                let name = known.name.clone();
-                let picture = self.images.get(&format!("guild:{guild}")).cloned();
-                let leading = div()
-                    .size(px(40.))
-                    .flex_none()
-                    .rounded(px(12.))
-                    .overflow_hidden()
-                    .bg(tile)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(14.))
-                    .text_color(default)
-                    .when_some(picture, |this, picture| {
-                        this.child(img(picture).size(px(40.)).rounded(px(12.)))
-                    })
-                    .when(known.icon.is_none(), |this| this.child(known.acronym()))
-                    .into_any_element();
-                Some(
-                    self.mutual_row(
-                        SharedString::from(format!("bot-modal-server-{guild}")),
-                        leading,
-                        name.clone(),
-                        strong,
-                        row_hover,
-                    )
-                    .ml(px(12.))
-                    .aria_label(dc_intl::t!("Ce2iXp", guildName = name).to_string())
-                    .children(nick.clone().map(|nick| {
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(subtle)
-                            .child(nick)
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.full_profile = None;
-                        this.select(guild, None);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                )
-            }))
             .into_any_element()
     }
 }
@@ -1167,29 +960,6 @@ impl Root {
     }
 }
 
-/// The icons of the Links rows (`FileIcon`, `LockIcon`).
-fn link_glyph(name: &str) -> &'static str {
-    match name {
-        "file" => "bot_file",
-        _ => "access_lock",
-    }
-}
-
-/// The mutual servers of the profile answer; `None` until it arrives (`186272` reads "Mutual Servers" then).
-fn mutual_servers(body: Option<&Value>) -> Option<Vec<(Id, Option<String>)>> {
-    let list = body?["mutual_guilds"].as_array()?;
-    Some(
-        list.iter()
-            .filter_map(|entry| {
-                Some((
-                    entry["id"].as_str()?.parse().ok()?,
-                    entry["nick"].as_str().map(str::to_owned),
-                ))
-            })
-            .collect(),
-    )
-}
-
 /// A section of module 900179: the `body-xs/semibold` heading in `text-default` over its content, 8px apart.
 fn section(heading: &str, palette: &Palette) -> gpui::Div {
     div().flex().flex_col().gap(px(8.)).child(
@@ -1203,49 +973,9 @@ fn section(heading: &str, palette: &Palette) -> gpui::Div {
     )
 }
 
-/// `empty_6X8yxV`: the 240 by 130 art over its line (`emptyText_6X8yxV`: 14px medium on 16px, 12px under it),
-/// centred with 20px above and below.
-fn empty_state(
-    root: &Root,
-    art: &'static str,
-    text: &str,
-    tint: Hsla,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    let picture = root.images.get(art).cloned();
-    if picture.is_none() {
-        root.want_image(art.to_owned(), art.to_owned(), cx);
-    }
-    div()
-        .parity("bot-modal-empty")
-        .flex_1()
-        .size_full()
-        .py(px(20.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(240.))
-                .h(px(130.))
-                .children(picture.map(|picture| img(picture).size_full())),
-        )
-        .child(
-            div()
-                .mt(px(12.))
-                .text_size(px(14.))
-                .line_height(px(16.))
-                .font_weight(FontWeight(500.))
-                .text_color(tint)
-                .child(text.to_owned()),
-        )
-        .into_any_element()
-}
-
-/// `$` of module 148540 (`scroller__BRe_9`: 16px in, 32px apart): a row per intent the application asks for
+/// Data Access (`at` of module 957383, `scroller_SZQ7pF`, 24px apart): a row per intent the application asks for
 /// (152249 `Z`, the limited flags too), then the baseline line with its Help Center link.
-fn bot_data_access_tab(
+pub(super) fn bot_data_access_tab(
     body: Option<&Value>,
     palette: &Palette,
     cx: &mut Context<Root>,
@@ -1256,8 +986,8 @@ fn bot_data_access_tab(
     let strong = palette.token("--text-strong");
     let default = palette.token("--text-default");
     let row = |glyph: &'static str, title: &'static str, description: &'static str| {
-        // `row__BRe_9` (20px apart) with `rowIcon__BRe_9` (40px circle, `--background-mod-muted`, the 20px icon in
-        // `--icon-default`) and `rowText__BRe_9` (4px apart).
+        // `row_SZQ7pF` (20px apart) with `rowIcon_SZQ7pF` (40px circle, `--background-mod-muted`, the 20px icon in
+        // `--icon-default`) and `rowText_SZQ7pF` (4px apart).
         div()
             .flex()
             .items_center()
@@ -1305,10 +1035,10 @@ fn bot_data_access_tab(
     let link = palette.token("--text-link");
     div()
         .parity("bot-modal-data-access")
-        .p(px(16.))
+        .pt(px(20.))
         .flex()
         .flex_col()
-        .gap(px(32.))
+        .gap(px(24.))
         .when(intents.message_content, |this| {
             this.child(row("discover_intent_chat", "7Tmhfu", "eu5x7z"))
         })
@@ -1596,204 +1326,6 @@ impl Root {
         )
     }
 
-    /// `is` of module 148540 (`NonUserBotProfileModal`): webhook / system / `0000` bot profile modal with a single
-    /// Bio tab (`ZzAR2Y`), bio text, and Created On date (`A//N4k`).
-    pub(super) fn non_user_bot_modal(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let open = self.full_profile.as_ref()?;
-        let user_id = open.user;
-        let guild = open.guild;
-        let user = self.stores.users.get(&user_id)?.clone();
-        let display_name = user.display_name().to_owned();
-        let body = self.fetched.get(&format!("profile:{user_id}"));
-        let bio = body
-            .and_then(|b| b["user_profile"]["bio"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let palette = self.profile_palette(user_id, guild, false);
-        let strong: Hsla = palette.token("--text-strong").into();
-        let default: Hsla = palette.token("--text-default").into();
-        let subtle: Hsla = palette.token("--text-subtle").into();
-        let created_el =
-            self.full_profile_member_since(user_id, guild, strong, default, subtle, cx);
-        let (av_key, _) = self.guild_avatar_source_in(&user, guild);
-        let av_img = self.images.get(&av_key).cloned();
-
-        let card = div()
-            .id("non-user-bot-profile-modal")
-            .occlude()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(px(600.))
-            .max_h(px((self.viewport.1 - 32.).max(320.)))
-            .rounded(px(12.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(super::color("--border-subtle"))
-            .bg(super::color("--background-base-low"))
-            .flex()
-            .flex_col()
-            // Banner
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(120.))
-                    .rounded_t(px(11.))
-                    .bg(super::color("--control-primary-background-default"))
-                    .child(
-                        div()
-                            .id("non-user-bot-close")
-                            .absolute()
-                            .top(px(12.))
-                            .right(px(12.))
-                            .size(px(28.))
-                            .rounded_full()
-                            .bg(rgba(0x00000066))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.full_profile = None;
-                                cx.notify();
-                            }))
-                            .child(super::icon("close", 14., "--text-overlay-light")),
-                    ),
-            )
-            // Avatar + name
-            .child(
-                div()
-                    .px(px(24.))
-                    .pt(px(16.))
-                    .pb(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(16.))
-                    .child(
-                        div()
-                            .size(px(72.))
-                            .rounded_full()
-                            .overflow_hidden()
-                            .bg(super::color("--background-surface-high"))
-                            .border_2()
-                            .border_color(super::color("--border-subtle"))
-                            .children(av_img.map(|im| {
-                                img(im)
-                                    .size_full()
-                                    .rounded_full()
-                                    .object_fit(gpui::ObjectFit::Cover)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(20.))
-                                    .line_height(px(24.))
-                                    .font_weight(FontWeight(700.))
-                                    .text_color(super::color("--text-strong"))
-                                    .child(display_name),
-                            )
-                            .child({
-                                let (shown, concealed) = self.profile_username(&user);
-                                self.streamer_tip(
-                                    format!("profile-bot-username-streamer-{}", user.id),
-                                    concealed,
-                                    div()
-                                        .text_size(px(13.))
-                                        .line_height(px(18.))
-                                        .text_color(super::color("--text-muted"))
-                                        .child(shown),
-                                    cx,
-                                )
-                            }),
-                    ),
-            )
-            // Single Bio tab header (`ZzAR2Y`)
-            .child(
-                div()
-                    .mx(px(24.))
-                    .border_b_1()
-                    .border_color(super::color("--border-subtle"))
-                    .flex()
-                    .child(
-                        div()
-                            .pb(px(8.))
-                            .border_b_2()
-                            .border_color(super::color("--text-strong"))
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(super::color("--text-strong"))
-                            .child(dc_intl::t("ZzAR2Y")),
-                    ),
-            )
-            // Bio + Created On (`A//N4k`)
-            .child(
-                div()
-                    .p(px(24.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .when(!bio.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(px(14.))
-                                .line_height(px(20.))
-                                .text_color(super::color("--text-default"))
-                                .child(bio),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(super::color("--text-strong"))
-                                    .child(dc_intl::t("A//N4k")),
-                            )
-                            .child(created_el),
-                    ),
-            );
-
-        Some(
-            deferred(
-                div()
-                    .id("non-user-bot-backdrop")
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x000000b3))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.full_profile = None;
-                            cx.notify();
-                        }),
-                    )
-                    .child(card),
-            )
-            .with_priority(3)
-            .into_any_element(),
-        )
-    }
-
     #[cfg(feature = "capture")]
     pub(crate) fn script_restricted_profile(
         &mut self,
@@ -2056,6 +1588,69 @@ mod tests {
     }
 
     #[test]
+    fn an_apps_tabs_follow_what_it_has() {
+        let bot = User {
+            bot: true,
+            discriminator: "4821".into(),
+            ..User::default()
+        };
+        let popular =
+            json!({"application": {"id": "9", "popular_application_command_ids": ["1"]}});
+        let plain = json!({"application": {"id": "9", "popular_application_command_ids": []}});
+        assert_eq!(
+            bot_tabs(&bot, Some(&popular), true, true),
+            [Tab::Commands, Tab::Activity, Tab::Servers, Tab::DataAccess]
+        );
+        // The open channel takes no messages.
+        assert_eq!(
+            bot_tabs(&bot, Some(&popular), false, false),
+            [Tab::Servers, Tab::DataAccess]
+        );
+        assert_eq!(
+            bot_tabs(&bot, Some(&plain), true, false),
+            [Tab::Servers, Tab::DataAccess]
+        );
+        assert_eq!(bot_tabs(&bot, None, true, false), [Tab::Servers, Tab::DataAccess]);
+        let webhook = User {
+            bot: true,
+            discriminator: "0000".into(),
+            ..User::default()
+        };
+        assert!(bot_tabs(&webhook, Some(&popular), true, true).is_empty());
+    }
+
+    #[test]
+    fn open_app_goes_to_the_open_channel_or_the_first_visible_one_of_the_app() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "1", "username": "me"},
+                "private_channels": [],
+                "guilds": [{
+                    "id": "50",
+                    "properties": {"id": "50", "name": "g", "owner_id": "99"},
+                    "roles": [{"id": "50", "name": "@everyone", "permissions": "1024", "position": 0}],
+                    "members": [{"user": {"id": "1", "username": "me"}, "roles": []}],
+                    "channels": [
+                        {"id": "60", "type": 0, "name": "general", "position": 0},
+                        {"id": "61", "type": 21, "name": "hidden", "position": 1, "application_id": "9",
+                         "permission_overwrites": [{"id": "50", "type": 0, "allow": "0", "deny": "1024"}]},
+                        {"id": "62", "type": 21, "name": "second", "position": 3, "application_id": "9"},
+                        {"id": "63", "type": 21, "name": "first", "position": 2, "application_id": "9"},
+                        {"id": "64", "type": 21, "name": "another app", "position": 0, "application_id": "8"},
+                    ],
+                }],
+            }),
+        );
+        assert_eq!(app_channel(&stores, 50, 9, None), Some(63));
+        assert_eq!(app_channel(&stores, 50, 9, Some(60)), Some(63));
+        assert_eq!(app_channel(&stores, 50, 9, Some(62)), Some(62));
+        assert_eq!(app_channel(&stores, 50, 7, None), None);
+        assert_eq!(app_channel(&stores, 51, 9, None), None);
+    }
+
+    #[test]
     fn add_app_follows_the_install_kind() {
         let custom = json!({"id": "9", "custom_install_url": "https://example.com/add"});
         assert!(installable(&custom));
@@ -2114,18 +1709,6 @@ mod tests {
     }
 
     #[test]
-    fn mutual_servers_wait_for_the_answer() {
-        assert_eq!(mutual_servers(None), None);
-        assert_eq!(mutual_servers(Some(&json!({}))), None);
-        assert_eq!(
-            mutual_servers(Some(
-                &json!({"mutual_guilds": [{"id": "3", "nick": "dj"}, {"id": "x"}]})
-            )),
-            Some(vec![(3, Some("dj".to_owned()))])
-        );
-    }
-
-    #[test]
     fn conjure_footer_parses_project_creator_and_actions() {
         let plain = json!({"id": "9"});
         assert_eq!(parse_conjure_info(&plain, Some(1), Some(2)), None);
@@ -2146,5 +1729,191 @@ mod tests {
         assert!(!dm_info.can_remix);
         assert!(!dc_intl::t("bt75uw").is_empty());
         assert!(!dc_intl::t("276ll6").is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod view_tests {
+    use super::super::full_profile::Tab;
+    use super::Root;
+    use crate::net::{RequestQueue, request_channel};
+    use gpui::{Entity, Modifiers, VisualTestContext};
+    use serde_json::{Value, json};
+
+    const ME: u64 = 1;
+    const BOT: u64 = 9;
+    const WEBHOOK: u64 = 8;
+    const GUILD: u64 = 50;
+
+    fn run_on_big_stack(test: impl FnOnce(&mut gpui::TestAppContext) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || test(&mut gpui::TestAppContext::single()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A server with the bot's own channel, seen from its text channel, and the bot's profile answer with `commands`.
+    fn window(
+        cx: &mut gpui::TestAppContext,
+        channels: Value,
+        commands: Value,
+    ) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+        super::super::motion::force_reduced(Some(true));
+        let (requests, queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        let bot = json!({"id": BOT.to_string(), "username": "helper", "discriminator": "4821", "bot": true});
+        let webhook = json!({"id": WEBHOOK.to_string(), "username": "hook", "discriminator": "0000", "bot": true});
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    "guilds": [{
+                        "id": GUILD.to_string(),
+                        "properties": {"id": GUILD.to_string(), "name": "g", "owner_id": ME.to_string()},
+                        "roles": [{"id": GUILD.to_string(), "name": "@everyone", "permissions": "3072", "position": 0}],
+                        "members": [
+                            {"user": {"id": ME.to_string(), "username": "me"}, "roles": []},
+                            {"user": bot, "roles": [], "joined_at": "2024-03-01T00:00:00Z"},
+                        ],
+                        "channels": channels,
+                    }],
+                    "private_channels": [
+                        {"id": "500", "type": 1, "recipients": [bot]},
+                        {"id": "501", "type": 1, "recipients": [webhook]},
+                    ],
+                }),
+            );
+            root.guild = Some(GUILD);
+            root.channel = Some(60);
+            root.fetched.insert(
+                format!("profile:{BOT}"),
+                json!({
+                    "user": bot,
+                    "user_profile": {"bio": "Helps"},
+                    "application": {
+                        "id": BOT.to_string(),
+                        "popular_application_command_ids": commands,
+                        "install_params": {"scopes": ["bot"], "permissions": "0"},
+                        "terms_of_service_url": "https://example.com/terms",
+                    },
+                }),
+            );
+            root.fetched.insert(
+                format!("command-index:guild:{GUILD}"),
+                json!({
+                    "applications": [{"id": BOT.to_string(), "bot_id": BOT.to_string()}],
+                    "application_commands": [
+                        {"id": "71", "application_id": BOT.to_string(), "name": "play", "description": "Plays"},
+                    ],
+                }),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (root, queue, cx)
+    }
+
+    fn text_channel() -> Value {
+        json!([{"id": "60", "type": 0, "name": "general", "position": 0}])
+    }
+
+    #[test]
+    fn a_bots_full_profile_is_the_two_column_one_with_its_own_tabs() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = window(cx, text_channel(), json!(["71"]));
+            root.update(cx, |root, cx| root.open_full_profile_modal(BOT, cx));
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.full_profile.as_ref().map(|open| open.tab), Some(Tab::Commands));
+            });
+            let commands = cx.debug_bounds("full-profile-tab-Commands").unwrap();
+            let servers = cx.debug_bounds("full-profile-tab-Servers").unwrap();
+            let access = cx.debug_bounds("full-profile-tab-DataAccess").unwrap();
+            assert!(commands.right() <= servers.left() && servers.right() <= access.left());
+            assert!(cx.debug_bounds("full-profile-tab-Activity").is_none());
+            assert!(cx.debug_bounds("full-profile-tab-Board").is_none());
+            assert!(cx.debug_bounds("full-profile-command-71").is_some());
+            cx.simulate_click(access.center(), Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.full_profile.as_ref().map(|open| open.tab), Some(Tab::DataAccess));
+            });
+            assert!(cx.debug_bounds("full-profile-command-71").is_none());
+        });
+    }
+
+    #[test]
+    fn a_bot_without_popular_commands_opens_on_its_mutual_servers() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = window(cx, text_channel(), json!([]));
+            root.update(cx, |root, cx| root.open_full_profile_modal(BOT, cx));
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.full_profile.as_ref().map(|open| open.tab), Some(Tab::Servers));
+            });
+            assert!(cx.debug_bounds("full-profile-tab-Commands").is_none());
+        });
+    }
+
+    #[test]
+    fn a_bot_that_is_not_a_user_has_a_picture_and_no_tabs() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = window(cx, text_channel(), json!([]));
+            root.update(cx, |root, cx| root.open_full_profile_modal(WEBHOOK, cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("full-profile-non-user-bot").is_some());
+            for tab in [
+                "full-profile-tab-Commands",
+                "full-profile-tab-Activity",
+                "full-profile-tab-Servers",
+                "full-profile-tab-DataAccess",
+            ] {
+                assert!(cx.debug_bounds(tab).is_none(), "{tab}");
+            }
+        });
+    }
+
+    fn open_popout(root: &Entity<Root>, cx: &mut VisualTestContext) {
+        root.update(cx, |root, cx| {
+            let anchor = gpui::Bounds::new(
+                gpui::point(gpui::px(900.), gpui::px(200.)),
+                gpui::size(gpui::px(40.), gpui::px(40.)),
+            );
+            root.open_profile(BOT, anchor, false, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn open_app_in_the_popout_goes_to_the_apps_channel() {
+        run_on_big_stack(|cx| {
+            let channels = json!([
+                {"id": "60", "type": 0, "name": "general", "position": 0},
+                {"id": "61", "type": 21, "name": "helper", "position": 1, "application_id": BOT.to_string()},
+            ]);
+            let (root, _queue, cx) = window(cx, channels, json!([]));
+            open_popout(&root, cx);
+            let button = cx.debug_bounds("bot-popout-open-app").expect("Open App");
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!((root.guild, root.channel), (Some(GUILD), Some(61)));
+                assert!(root.profile.is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn the_popout_has_no_open_app_without_an_app_channel() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = window(cx, text_channel(), json!([]));
+            open_popout(&root, cx);
+            root.read_with(cx, |root, _| assert!(root.profile.is_some()));
+            assert!(cx.debug_bounds("bot-popout-open-app").is_none());
+        });
     }
 }

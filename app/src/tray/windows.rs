@@ -50,6 +50,57 @@ impl Drop for OwnedIcon {
         }
     }
 }
+/// The hidden window the icon's menu belongs to. A menu's window has to be in the foreground for a click elsewhere to
+/// close the menu, and the client's own must stay where it is.
+struct MenuOwner(HWND);
+impl MenuOwner {
+    fn new(client: HWND) -> Option<Self> {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("gravecord"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()?;
+            let owner = Self(hwnd);
+            SetWindowSubclass(hwnd, Some(menu_owner), SUBCLASS, client.0 as usize)
+                .as_bool()
+                .then_some(owner)
+        }
+    }
+}
+impl Drop for MenuOwner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+/// The client's window keeps its work going while a menu runs its own message loop (gpui's `WM_ENTERMENULOOP`).
+unsafe extern "system" fn menu_owner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    client: usize,
+) -> LRESULT {
+    unsafe {
+        if matches!(message, WM_ENTERMENULOOP | WM_EXITMENULOOP) {
+            SendMessageW(HWND(client as *mut _), message, Some(wparam), Some(lparam));
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
 struct Menu(HMENU);
 impl Drop for Menu {
     fn drop(&mut self) {
@@ -72,6 +123,7 @@ struct Native {
     failures: Cell<u32>,
     timer_set: Cell<bool>,
     icons: RefCell<Vec<(IconKey, OwnedIcon)>>,
+    menu_owner: std::cell::OnceCell<MenuOwner>,
     sender: UnboundedSender<Update>,
 }
 
@@ -108,6 +160,7 @@ impl Binding {
             failures: Cell::new(0),
             timer_set: Cell::new(false),
             icons: RefCell::new(Vec::new()),
+            menu_owner: std::cell::OnceCell::new(),
             sender,
         });
         let pointer = Rc::into_raw(native.clone());
@@ -284,7 +337,16 @@ impl Native {
             let _ = SetForegroundWindow(self.hwnd);
         }
     }
+    fn menu_owner(&self) -> Option<HWND> {
+        if self.menu_owner.get().is_none() {
+            let _ = self.menu_owner.set(MenuOwner::new(self.hwnd)?);
+        }
+        self.menu_owner.get().map(|owner| owner.0)
+    }
     fn menu(&self, wparam: WPARAM) {
+        let Some(owner) = self.menu_owner() else {
+            return;
+        };
         let Ok(handle) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
@@ -320,18 +382,18 @@ impl Native {
             return;
         }
         let command = unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(owner);
             let command = TrackPopupMenu(
                 menu.0,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                 point.x,
                 point.y,
                 None,
-                self.hwnd,
+                owner,
                 None,
             )
             .0 as usize;
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
             command
         };
         let action = items.into_iter().flatten().find_map(|item| {
@@ -454,8 +516,23 @@ mod tests {
             failures: Cell::new(0),
             timer_set: Cell::new(false),
             icons: RefCell::new(Vec::new()),
+            menu_owner: std::cell::OnceCell::new(),
             sender,
         })
+    }
+
+    #[test]
+    fn the_menu_has_a_hidden_window_of_its_own() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let native = test_native(sender);
+        let owner = native.menu_owner().unwrap();
+        assert_ne!(owner, native.hwnd);
+        assert_eq!(native.menu_owner(), Some(owner));
+        unsafe {
+            assert!(IsWindow(Some(owner)).as_bool() && !IsWindowVisible(owner).as_bool());
+            drop(native);
+            assert!(!IsWindow(Some(owner)).as_bool());
+        }
     }
 
     #[test]

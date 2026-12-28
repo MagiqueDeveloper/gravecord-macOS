@@ -358,6 +358,9 @@ impl Root {
             open.spy.set((0., true));
         }
         self.settings_extra.panel = Some(panel);
+        if panel == super::account_panels::Panel::Standing {
+            self.standing_opened();
+        }
         if panel == super::account_panels::Panel::Family {
             self.settings_extra.family_tab = 0;
             self.family_art_requested();
@@ -482,6 +485,9 @@ impl Root {
     /// The Account Standing panel: the avatar in its ring, "Your account is ...", the policy text and the track of
     /// the five standings with the account's lit (module 37380 `L`).
     pub(in crate::ui) fn standing_body(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Some(failed) = self.standing_failed(cx) {
+            return vec![failed];
+        }
         let user = self.stores.current_user.clone().unwrap_or_default();
         let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let standing = self.standing();
@@ -547,6 +553,7 @@ impl Root {
                 .flex()
                 .flex_col()
                 .child(card)
+                .children(self.violation_drawers(cx))
                 .into_any_element(),
         ]
     }

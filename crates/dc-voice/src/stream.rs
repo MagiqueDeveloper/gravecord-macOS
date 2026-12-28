@@ -5,6 +5,7 @@
 //! sound, the same ones the whole decode of `sound` gives. [`Stream`] runs it on a thread of its own, just far enough
 //! ahead of what the player asked for last.
 
+use crate::aac::TrackDecoder;
 use crate::sound::split_frame;
 use std::io::{ErrorKind, Read, Seek};
 use std::sync::{
@@ -13,7 +14,7 @@ use std::sync::{
 };
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS, CodecParameters, DecoderOptions},
+    codecs::{CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS, CodecParameters},
     errors::Error as DecodeError,
     formats::{FormatOptions, FormatReader, Packet, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions},
@@ -247,16 +248,20 @@ impl<P: TrackPackets> Packets for GivenPackets<P> {
     }
 }
 
-/// Interleaved samples, their rate and their channels.
-type PacketSound<'a> = (&'a [f32], u32, usize);
+/// What a codec gives for a packet.
+enum PacketSound<'a> {
+    /// Interleaved samples, their rate and their channels. Of the packet before while the codec holds one back.
+    Samples(&'a [f32], u32, usize),
+    /// The codec holds the packet back; its samples come with the next.
+    Held,
+    /// A bad packet, skipped as players do.
+    Skipped,
+}
 
 enum Codec {
     /// Symphonia has no Opus decoder.
     Opus(opus2::Decoder, Vec<f32>),
-    Other(
-        Box<dyn symphonia::core::codecs::Decoder>,
-        Option<SampleBuffer<f32>>,
-    ),
+    Other(TrackDecoder, Option<SampleBuffer<f32>>),
 }
 
 const OPUS_CHANNELS: usize = 2;
@@ -269,23 +274,31 @@ impl Codec {
             // The longest Opus packet is 120 ms.
             return Ok(Self::Opus(decoder, vec![0.; 5760 * OPUS_CHANNELS]));
         }
-        symphonia::default::get_codecs()
-            .make(params, &DecoderOptions::default())
-            .map(|decoder| Self::Other(decoder, None))
-            .map_err(|_| "The sound file's codec is unavailable")
+        TrackDecoder::open(params).map(|decoder| Self::Other(decoder, None))
     }
 
-    /// The samples of `packet`; `None` for a bad one, which is skipped as players do.
-    fn decode(&mut self, packet: &Packet) -> Result<Option<PacketSound<'_>>, Stop> {
+    /// The samples of `packet`, or those held back at the end without one.
+    fn decode(&mut self, packet: Option<&Packet>) -> Result<PacketSound<'_>, Stop> {
         match self {
-            Self::Opus(decoder, frame) => Ok(decoder
-                .decode_float(&packet.data, frame, false)
-                .ok()
-                .map(|count| (&frame[..count * OPUS_CHANNELS], RATE as u32, OPUS_CHANNELS))),
+            Self::Opus(decoder, frame) => {
+                let decoded =
+                    packet.map(|packet| decoder.decode_float(&packet.data, frame, false));
+                Ok(match decoded {
+                    Some(Ok(count)) => {
+                        PacketSound::Samples(&frame[..count * OPUS_CHANNELS], RATE as u32, OPUS_CHANNELS)
+                    }
+                    _ => PacketSound::Skipped,
+                })
+            }
             Self::Other(decoder, converted) => {
-                let buffer = match decoder.decode(packet) {
-                    Ok(buffer) => buffer,
-                    Err(DecodeError::DecodeError(_)) => return Ok(None),
+                let decoded = match packet {
+                    Some(packet) => decoder.decode(packet),
+                    None => Ok(decoder.finish()),
+                };
+                let buffer = match decoded {
+                    Ok(Some(buffer)) => buffer,
+                    Ok(None) => return Ok(PacketSound::Held),
+                    Err(DecodeError::DecodeError(_)) => return Ok(PacketSound::Skipped),
                     Err(_) => return Err(Stop::Failed("The sound file is damaged".to_owned())),
                 };
                 let spec = *buffer.spec();
@@ -296,9 +309,9 @@ impl Codec {
                 {
                     *converted = Some(SampleBuffer::new(buffer.capacity() as u64, spec));
                 }
-                Ok(converted.as_mut().map(|held| {
+                Ok(converted.as_mut().map_or(PacketSound::Skipped, |held| {
                     held.copy_interleaved_ref(buffer);
-                    (held.samples(), spec.rate, channels)
+                    PacketSound::Samples(held.samples(), spec.rate, channels)
                 }))
             }
         }
@@ -431,6 +444,10 @@ pub struct Decoder {
     placed: Placed,
     /// The place of the next packet is not known yet, after a seek or at the start.
     unplaced: bool,
+    /// When the packet plays that the codec held back since.
+    held: Option<f64>,
+    /// The last packet was read, and what the codec held back is out.
+    ended: bool,
     /// When the file's first packet plays, on its own clock.
     origin: f64,
     /// Decoding since the file was opened, without a seek.
@@ -561,6 +578,8 @@ impl Decoder {
             params,
             placed: Placed::default(),
             unplaced: true,
+            held: None,
+            ended: false,
             from_start: true,
             len: len.filter(|&len| len > 0),
             interrupt,
@@ -601,6 +620,8 @@ impl Decoder {
                         self.pending = Some(next);
                         self.codec = Codec::new(&self.params)?;
                         self.unplaced = true;
+                        self.held = None;
+                        self.ended = false;
                         return Ok(());
                     }
                     Ok(_) | Err(Stop::Place) => {}
@@ -623,7 +644,11 @@ impl Decoder {
                 None => packets.next(),
             };
             let (packet, seconds) = match next {
-                Ok(Some(packet)) => packet,
+                Ok(Some((packet, seconds))) => (Some(packet), seconds),
+                Ok(None) | Err(Stop::Place) if !self.ended => {
+                    self.ended = true;
+                    (None, 0.)
+                }
                 Ok(None) | Err(Stop::Place) => {
                     let (from, end) = self.placed.finish();
                     return if self.unplaced {
@@ -637,9 +662,13 @@ impl Decoder {
                     return Err(reason);
                 }
             };
-            let (samples, rate, channels) = match self.codec.decode(&packet) {
-                Ok(Some(decoded)) => decoded,
-                Ok(None) => continue,
+            let (samples, rate, channels) = match self.codec.decode(packet.as_ref()) {
+                Ok(PacketSound::Samples(samples, rate, channels)) => (samples, rate, channels),
+                Ok(PacketSound::Held) => {
+                    self.held = self.held.or(Some(seconds));
+                    continue;
+                }
+                Ok(PacketSound::Skipped) => continue,
                 Err(Stop::Place) => return Err("The sound file is damaged".to_owned()),
                 Err(Stop::Failed(reason)) => return Err(reason),
             };
@@ -647,6 +676,7 @@ impl Decoder {
                 continue;
             }
             if self.unplaced {
+                let seconds = self.held.unwrap_or(seconds);
                 let place = (seconds - self.origin).max(0.) * f64::from(rate);
                 let mut frame = if self.from_start {
                     0
@@ -1081,7 +1111,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_streamed_sound_has_the_samples_of_the_whole_decode() {
-        let fixtures: [(&str, Vec<u8>, f32); 6] = [
+        let fixtures: [(&str, Vec<u8>, f32); 9] = [
             ("wav", wav(40., 44_100), 1e-6),
             ("wav at 48 kHz", wav(25., 48_000), 1e-6),
             ("mp3", repeated_mp3(30), 1e-3),
@@ -1099,6 +1129,21 @@ pub(crate) mod tests {
                 "webm opus",
                 include_bytes!("../../../tests/fixtures/av1_clip.webm").to_vec(),
                 1e-2,
+            ),
+            (
+                "mp4 he-aac",
+                include_bytes!("../../../tests/fixtures/he_aac_v1.mp4").to_vec(),
+                1e-2,
+            ),
+            (
+                "mp4 he-aac v2",
+                include_bytes!("../../../tests/fixtures/he_aac_v2.mp4").to_vec(),
+                1e-2,
+            ),
+            (
+                "mp4 aac at 22 kHz",
+                include_bytes!("../../../tests/fixtures/aac_lc_22khz.mp4").to_vec(),
+                1e-4,
             ),
         ];
         for (name, bytes, allowed) in fixtures {

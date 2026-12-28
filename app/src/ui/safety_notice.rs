@@ -171,29 +171,11 @@ impl Root {
                         }))
                         .into_any_element(),
                     (None, false) => {
-                        let classification = notice
-                            .classification_id
-                            .clone()
-                            .unwrap_or_else(|| "Community Guidelines".to_owned());
-                        let explainer = notice
-                            .learn_more_link
-                            .clone()
-                            .unwrap_or_else(|| "https://discord.com/guidelines".to_owned());
+                        let classification = notice.classification_id.clone()?;
                         anchor
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.violation_detail_modal =
-                                    Some(super::violation_detail::ViolationDetailModal {
-                                        classification: classification.clone(),
-                                        guild_name: None,
-                                        origin: super::violation_detail::ViolationOrigin::User,
-                                        actions: Vec::new(),
-                                        expiration_date: None,
-                                        explainer_url: explainer.clone(),
-                                        appeal:
-                                            super::violation_detail::ViolationAppealState::Eligible,
-                                    });
-                                cx.notify();
+                                this.open_violation(&classification, cx);
                             }))
                             .into_any_element()
                     }

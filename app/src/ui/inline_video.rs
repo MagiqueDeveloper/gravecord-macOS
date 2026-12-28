@@ -19,7 +19,7 @@ use std::{
     time::Instant,
 };
 
-pub(super) const PREFIX: &str = "gifv:";
+pub(crate) const PREFIX: &str = "gifv:";
 const TOTAL_DECODED: usize = 48 * 1024 * 1024;
 /// Clips decoded while they play may use this much on top: they start when whole ones have filled the rest.
 const EXTRA_STREAMED: usize = 16 * 1024 * 1024;

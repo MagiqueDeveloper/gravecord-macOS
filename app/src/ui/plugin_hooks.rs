@@ -70,6 +70,7 @@ pub(in crate::ui) mod hide_chat_buttons;
 pub(in crate::ui) mod hide_media;
 pub(in crate::ui) mod hide_messages;
 pub(in crate::ui) mod hide_servers;
+pub(in crate::ui) mod hide_user_presence;
 pub(in crate::ui) mod hop_on;
 pub(in crate::ui) mod husk;
 pub(in crate::ui) mod i_remember_you;
@@ -1323,12 +1324,26 @@ pub(in crate::ui) fn list_row_error(
     row: &serde_json::Value,
 ) -> Option<String> {
     match (id, key) {
+        ("HideUserPresence", "hiddenUsers") => hide_user_presence::id_error(row),
         ("TextReplace", "regexRules") => text_replace::regex_rule_error(row),
         _ => None,
     }
 }
 
 impl super::Root {
+    pub(in crate::ui) fn plugin_list_row_title(
+        &self,
+        id: &str,
+        key: &str,
+        row: &serde_json::Value,
+        empty: bool,
+    ) -> Option<String> {
+        match (id, key) {
+            ("HideUserPresence", "hiddenUsers") => Some(self.hidden_presence_title(row, empty)),
+            _ => None,
+        }
+    }
+
     /// A loaded page of a channel's messages before the stores see it (`LOAD_MESSAGES_SUCCESS`): KeywordNotify marks
     /// its matches, MessageLoggerEnhanced puts its logged deleted messages back. `start`: the page reaches the
     /// channel's newest message; `end`: its first.

@@ -2,6 +2,7 @@
 //! blurs message content containing trigger words until hovered or clicked.
 
 use super::super::Root;
+use super::super::media_image::{BLURS, cover_color};
 use crate::plugins::State;
 use crate::plugins::content_warning::{matches_any, words_from_value};
 use dc_state::{Id, Message};
@@ -75,7 +76,7 @@ impl Root {
             .inset_0()
             .rounded(px(4.))
             .backdrop_blur(px(5.))
-            .bg(rgba(0x00000080))
+            .bg(cover_color(rgba(0x00000080), BLURS))
             .when(!settings.on_click, |this| {
                 this.group_hover(group.clone(), |style| {
                     style.backdrop_blur(px(0.)).bg(rgba(0))

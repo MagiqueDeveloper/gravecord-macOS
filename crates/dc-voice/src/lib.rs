@@ -53,6 +53,7 @@
 //!
 //! Nothing video blocks the audio loop: pictures are dropped, never queued without bound, and a failing decoder or
 //! capture ends only its own source.
+mod aac;
 mod activity;
 mod audio;
 mod bwe;

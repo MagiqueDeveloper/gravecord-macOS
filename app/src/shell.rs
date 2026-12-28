@@ -101,7 +101,23 @@ impl Shell {
                 }
                 true
             };
-            window.on_window_should_close(cx, hide);
+            // Plasma logs out only once every Wayland window it closes is gone, so a window that hides would hold the
+            // logout, restart or shutdown up. The question goes out off the main thread and the app quits on a yes.
+            window.on_window_should_close(cx, move |window, cx| {
+                let closes = hide(window, cx);
+                if !closes {
+                    cx.spawn(async move |cx| {
+                        if cx
+                            .background_spawn(async { crate::tray::session_ends() })
+                            .await
+                        {
+                            cx.update(|cx| cx.quit());
+                        }
+                    })
+                    .detach();
+                }
+                closes
+            });
             window.on_close_request(hide);
         }
         match start {

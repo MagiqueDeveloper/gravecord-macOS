@@ -75,6 +75,20 @@ impl Root {
         left: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.mention_trigger(key, user, target, left, None, cx)
+    }
+
+    /// A profile trigger whose Shift+click mentions the person in the composer of `mention` instead (`S` of module
+    /// 21299 for the names in messages, the rows of module 408593 for the member list).
+    pub(super) fn mention_trigger(
+        &self,
+        key: String,
+        user: Id,
+        target: impl IntoElement,
+        left: bool,
+        mention: Option<Id>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let anchors = self.tip_anchors.clone();
         let stored = SharedString::from(key.clone());
         let lookup = stored.clone();
@@ -130,8 +144,14 @@ impl Root {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, _| this.press_profile(user)),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
+                if event.modifiers().shift
+                    && let Some(channel) = mention
+                {
+                    this.mention_in(channel, user, window, cx);
+                    return;
+                }
                 let anchor = this.tip_anchors.borrow().get(&lookup).copied();
                 if let Some(anchor) = anchor {
                     this.open_profile(user, anchor, left, cx);

@@ -45,7 +45,7 @@ pub(super) const DISCORD_BADGES: &[(u8, &str, &str)] = &[
     (22, "Active Developer", "6bdc42827a38498929a4920da12695d9"),
 ];
 
-const NITRO_HASH: &str = "2ba85e8026a8614b640c2837bcdfe56b";
+const NITRO_HASH: &str = "2ba85e8026a8614b640c2837bcdfe21b";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Settings {
@@ -94,6 +94,34 @@ pub(super) fn discord_flag_badges(flags: u64) -> Vec<(&'static str, &'static str
         .collect()
 }
 
+/// The `(tooltip, icon hash)` of a user's badges: the whole list of their profile once it is loaded (it holds the flag
+/// badges too, and the ones no flag stands for), before that what the public flags of the message's author tell. Nitro is
+/// drawn on its own.
+fn badges_of(flags: u64, profile: Option<&Value>, guild: Option<Id>) -> Vec<(String, String)> {
+    let from_flags = || {
+        discord_flag_badges(flags)
+            .into_iter()
+            .map(|(label, hash)| (label.to_owned(), hash.to_owned()))
+            .collect()
+    };
+    let Some(body) = profile.filter(|body| body["badges"].is_array()) else {
+        return from_flags();
+    };
+    super::super::profile::display_badges(body, guild)
+        .into_iter()
+        .filter(|badge| {
+            let id = badge["id"].as_str().unwrap_or_default();
+            id != "premium" && !id.starts_with("premium_tenure")
+        })
+        .filter_map(|badge| {
+            Some((
+                badge["description"].as_str().unwrap_or("Badge").to_owned(),
+                badge["icon"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 impl Root {
     fn chat_badge_icon(
         &self,
@@ -137,39 +165,19 @@ impl Root {
         let cached_profile = self.fetched.get(&format!("profile:{}", user.id));
 
         if settings.show_discord_profile {
-            let mut list = Vec::new();
-            let flags = user.public_flags | user.flags;
-            for (idx, (label, hash)) in discord_flag_badges(flags).into_iter().enumerate() {
-                list.push(self.chat_badge_icon(
-                    format!("sbic-{message_id}-{}-flag-{idx}", user.id),
-                    label.to_owned(),
-                    hash,
-                    cx,
-                ));
-            }
-            if list.is_empty()
-                && let Some(body) = cached_profile
-            {
-                for (idx, badge) in super::super::profile::display_badges(body, self.guild)
+            let list: Vec<AnyElement> =
+                badges_of(user.public_flags | user.flags, cached_profile, self.guild)
                     .into_iter()
                     .enumerate()
-                {
-                    let Some(hash) = badge["icon"].as_str() else {
-                        continue;
-                    };
-                    let id = badge["id"].as_str().unwrap_or_default();
-                    if id == "premium" || id.starts_with("premium_tenure") {
-                        continue;
-                    }
-                    let label = badge["description"].as_str().unwrap_or("Badge").to_owned();
-                    list.push(self.chat_badge_icon(
-                        format!("sbic-{message_id}-{}-prof-{idx}", user.id),
-                        label,
-                        hash,
-                        cx,
-                    ));
-                }
-            }
+                    .map(|(idx, (label, hash))| {
+                        self.chat_badge_icon(
+                            format!("sbic-{message_id}-{}-{idx}", user.id),
+                            label,
+                            &hash,
+                            cx,
+                        )
+                    })
+                    .collect();
             if !list.is_empty() {
                 groups.push((settings.discord_profile_pos, list));
             }
@@ -292,5 +300,21 @@ mod tests {
         assert_eq!(decoded[0].0, "Discord Staff");
         assert_eq!(decoded[1].0, "HypeSquad Bravery");
         assert_eq!(decoded[2].0, "Active Developer");
+    }
+
+    #[test]
+    fn a_loaded_profile_gives_all_badges_even_when_the_flags_know_one() {
+        let bravery = 1u64 << 6;
+        let labels = |profile: Option<&Value>| -> Vec<String> {
+            badges_of(bravery, profile, None).into_iter().map(|(label, _)| label).collect()
+        };
+        assert_eq!(labels(None), ["HypeSquad Bravery"]);
+        let profile = serde_json::json!({"badges": [
+            {"id": "premium_tenure_12_month_v2", "description": "Subscriber since", "icon": "a"},
+            {"id": "hypesquad_house_1", "description": "HypeSquad Bravery", "icon": "b"},
+            {"id": "game_time", "description": "Played for 100 hours", "icon": "c"},
+        ]});
+        assert_eq!(labels(Some(&profile)), ["HypeSquad Bravery", "Played for 100 hours"]);
+        assert_eq!(labels(Some(&serde_json::json!({"fetch_failed": true}))), ["HypeSquad Bravery"]);
     }
 }

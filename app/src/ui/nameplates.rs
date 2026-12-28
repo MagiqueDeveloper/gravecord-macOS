@@ -36,6 +36,15 @@ const COMPOSED_BUDGET: usize = 8 * 1024 * 1024;
 /// composed frame cache never collide with member-list rows for the same user.
 const ACCOUNT_PANEL_SLOT: Id = u64::MAX;
 
+/// Set on a user's slot in a group DM's member list, so that row and the same person's row in the Direct Messages list
+/// each keep their own animation and composed frame. An id's top bit is its timestamp's, clear until the year 2084.
+const GROUP_ROW: Id = 1 << 63;
+
+/// The person whose group row a slot belongs to.
+fn group_row_user(slot: Id) -> Option<Id> {
+    (slot != ACCOUNT_PANEL_SLOT && slot & GROUP_ROW != 0).then_some(slot & !GROUP_ROW)
+}
+
 /// Where the nameplate is placed (module 88686 / 351952).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Placement {
@@ -1081,16 +1090,6 @@ impl Root {
         if self.guild.is_none() {
             for channel in &self.stores.private_channels {
                 if channel.kind == 3 {
-                    // Group DM member list when that group DM is open.
-                    if selected_dm_channel == Some(channel.id) {
-                        for uid in &channel.recipients {
-                            if let Some(user) = self.stores.users.get(uid)
-                                && let Some(plate) = &user.nameplate
-                            {
-                                members.push((user.id, plate.sku_id));
-                            }
-                        }
-                    }
                     continue;
                 }
                 if let Some(recipient) = self.stores.dm_recipient(channel)
@@ -1107,6 +1106,11 @@ impl Root {
                     }
                 }
             }
+        }
+        if self.group_members_drawn() {
+            members.extend(self.group_member_people().into_iter().filter_map(|user| {
+                Some((GROUP_ROW | user.id, user.nameplate.as_ref()?.sku_id))
+            }));
         }
         if let Some(me) = &self.stores.current_user
             && let Some(plate) = &me.nameplate
@@ -1125,11 +1129,17 @@ impl Root {
             .filter_map(|(user, sku)| {
                 let hovered = if *user == ACCOUNT_PANEL_SLOT {
                     self.account_panel_hovered
+                } else if let Some(user) = group_row_user(*user) {
+                    self.hovered_group_member == Some(user)
                 } else {
                     self.hovered_nameplate == Some(*user) || dm_hovered_user == Some(*user)
                 };
-                let selected = *user != ACCOUNT_PANEL_SLOT
-                    && (selected_profile == Some(*user) || dm_selected_user == Some(*user));
+                let selected = if let Some(user) = group_row_user(*user) {
+                    selected_profile == Some(user)
+                } else {
+                    *user != ACCOUNT_PANEL_SLOT
+                        && (selected_profile == Some(*user) || dm_selected_user == Some(*user))
+                };
                 should_animate_nameplate(
                     window_active,
                     window_visible,
@@ -1291,6 +1301,30 @@ impl Root {
             user,
             hovered,
             selected,
+            user.id,
+            Placement::MemberList,
+            text_width,
+            Corners::all(px(8.)),
+            probe,
+        )
+    }
+
+    /// A group DM's member list row: the look of a server's list, with its own hover state.
+    pub(super) fn group_member_nameplate(
+        &self,
+        user: &User,
+        text_width: Rc<Cell<f32>>,
+        probe: bool,
+    ) -> Option<AnyElement> {
+        let selected = self
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.user == user.id);
+        self.render_nameplate(
+            user,
+            self.hovered_group_member == Some(user.id),
+            selected,
+            GROUP_ROW | user.id,
             Placement::MemberList,
             text_width,
             Corners::all(px(8.)),
@@ -1311,6 +1345,7 @@ impl Root {
             user,
             hovered,
             selected,
+            user.id,
             Placement::Channel,
             text_width,
             Corners::all(px(8.)),
@@ -1331,6 +1366,7 @@ impl Root {
             user,
             hovered,
             false,
+            ACCOUNT_PANEL_SLOT,
             Placement::Account { light },
             Rc::new(Cell::new(0.)),
             Corners {
@@ -1352,6 +1388,7 @@ impl Root {
         user: &User,
         hovered: bool,
         selected: bool,
+        slot: Id,
         placement: Placement,
         text_width: Rc<Cell<f32>>,
         corners: Corners<gpui::Pixels>,
@@ -1370,10 +1407,6 @@ impl Root {
             }
         };
         let sku = plate.sku_id;
-        let cache_id = match placement {
-            Placement::Account { .. } => ACCOUNT_PANEL_SLOT,
-            Placement::MemberList | Placement::Channel => user.id,
-        };
         let tint = plate.background(theme() == dc_tokens::Theme::Light);
         let cache = self.nameplates.clone();
         let mask_adjust = match placement {
@@ -1427,8 +1460,8 @@ impl Root {
                             let frame = {
                                 let mut cache = cache.borrow_mut();
                                 // The view painting it now: a tick redraws this view alone.
-                                cache.drawn_in.insert(cache_id, Some(window.current_view()));
-                                cache.frame(cache_id, sku, image.bytes(), spec)
+                                cache.drawn_in.insert(slot, Some(window.current_view()));
+                                cache.frame(slot, sku, image.bytes(), spec)
                             };
                             if let Some(frame) = frame {
                                 if let Some(retired) = frame.retired {
@@ -1442,7 +1475,7 @@ impl Root {
                                 }
                                 cache
                                     .borrow_mut()
-                                    .paint_frame(cache_id, frame.image, |image| {
+                                    .paint_frame(slot, frame.image, |image| {
                                         // A transient image has only its native-size tile. GPUI
                                         // records a stand-in synchronously when that tile is
                                         // missing, even if there is no substitute to draw.
@@ -1572,6 +1605,15 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A person in the Direct Messages list and in the open group's list has two rows, each with its own animation.
+    #[test]
+    fn a_group_row_has_a_slot_of_its_own() {
+        let user: Id = 1_234_567_890_123_456_789;
+        assert_eq!(group_row_user(GROUP_ROW | user), Some(user));
+        assert_eq!(group_row_user(user), None);
+        assert_eq!(group_row_user(ACCOUNT_PANEL_SLOT), None);
+    }
 
     #[test]
     fn compositing_matches_the_reference_on_every_channel_and_alpha() {

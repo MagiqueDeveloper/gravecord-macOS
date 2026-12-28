@@ -2996,6 +2996,7 @@ mod window_tests {
             let (root, _queue, cx) = setup(app, permissions::KICK_MEMBERS);
             root.update(cx, |root, cx| {
                 root.guild = None;
+                root.channel = None;
                 cx.notify();
             });
             cx.run_until_parked();
@@ -3006,11 +3007,32 @@ mod window_tests {
             );
             root.update(cx, |root, cx| {
                 root.guild = Some(GUILD);
+                root.channel = Some(CHANNEL);
                 cx.notify();
             });
             cx.run_until_parked();
             press(cx, "escape");
             assert!(root.read_with(cx, |root, _| root.mod_view.is_none()));
+        });
+    }
+
+    #[test]
+    fn the_esc_key_closes_mod_view_from_the_message_box() {
+        run(|app| {
+            let (root, _queue, cx) =
+                setup(app, permissions::KICK_MEMBERS | permissions::SEND_MESSAGES);
+            let focused = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| {
+                    let composer = root.read(cx).composer.clone();
+                    composer.read(cx).focus_handle(cx).is_focused(window)
+                })
+            };
+            root.update_in(cx, |root, window, cx| root.focus_composer(window, cx));
+            cx.run_until_parked();
+            assert!(focused(cx));
+            press(cx, "escape");
+            assert!(root.read_with(cx, |root, _| root.mod_view.is_none()));
+            assert!(focused(cx));
         });
     }
 

@@ -111,6 +111,21 @@ pub(super) fn launch_error_message(code: Option<u64>) -> &'static str {
     })
 }
 
+/// The message of module 872142 for a start the gateway refused with `reason` (its `errorType` 1).
+pub(super) fn launch_reason_text(
+    reason: Option<u64>,
+    app_name: &str,
+    country: Option<&str>,
+) -> String {
+    // `ACTIVITY_LAUNCH_INVALID_USER_REGION_FOR_APPLICATION`
+    if reason == Some(20) && country == Some("BR") {
+        return dc_intl::format("GJ27pD", &[("supportArticleUrl", BRAZIL_ARTICLE.into())]);
+    }
+    reason
+        .and_then(|reason| super::command_feedback::failure_reason_text(reason, app_name))
+        .unwrap_or_else(|| launch_error_message(None).to_owned())
+}
+
 /// What a launch is waiting on.
 struct Launching {
     app: String,
@@ -118,11 +133,22 @@ struct Launching {
     guild: Id,
 }
 
+/// A start the server took: the gateway tells with `INTERACTION_SUCCESS` or `INTERACTION_FAILURE` whether the
+/// application launched (`onSuccess`/`onFailure` of module 795816).
+struct Awaiting {
+    nonce: String,
+    app: String,
+}
+
 #[derive(Default)]
 pub(crate) struct Activities {
     pub instances: Vec<Instance>,
     pub running: Option<Running>,
     launching: Option<Launching>,
+    /// The server and channel the chosen activity goes to, while its questions are up.
+    target: Option<(Id, Id)>,
+    /// The start the gateway has not answered yet.
+    awaiting: Option<Awaiting>,
     dialog: Option<Dialog>,
     pub(super) host: Option<super::activity_host::ActivityHost>,
     /// The consent flow an SDK `AUTHORIZE` started.
@@ -191,6 +217,14 @@ impl Activities {
             .iter()
             .filter(|i| i.channel_id.as_deref() == Some(channel.as_str()))
             .collect()
+    }
+
+    /// Whether an activity runs in `channel`, this session's or someone else's (`hasEmbeddedActivity` of module 628983).
+    pub(super) fn any_in(&self, channel: Id) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.channel == channel)
+            || !self.in_channel(channel).is_empty()
     }
 
     /// Whether `participant` is this account in this gateway session.
@@ -325,7 +359,8 @@ pub(crate) fn main_frame_url(app: &str, ticket: Option<&str>, frame_id: &str) ->
     format!("{}/?{}", activity_origin(app), query.join("&"))
 }
 
-/// The body of `POST /interactions` that runs a `PRIMARY_ENTRY_POINT` command (545152 / 870801).
+/// The body of `POST /interactions` that runs a `PRIMARY_ENTRY_POINT` command (545152 / 870801). `command` is the
+/// normalized one (`rootCommand`), whose name is the untranslated one; a guild id that is not there is left out.
 pub(crate) fn launch_interaction(
     command: &Value,
     guild: Option<Id>,
@@ -333,23 +368,29 @@ pub(crate) fn launch_interaction(
     session: &str,
     nonce: &str,
 ) -> Value {
-    json!({
+    let mut data = json!({
+        "version": command["version"],
+        "id": command["id"],
+        "name": command["name"],
+        "type": PRIMARY_ENTRY_POINT,
+        "options": [],
+        "application_command": command,
+    });
+    if let Some(guild) = command["guild_id"].as_str() {
+        data["guild_id"] = json!(guild);
+    }
+    let mut body = json!({
         "type": 2,
         "application_id": command["application_id"],
-        "guild_id": guild.map(|guild| guild.to_string()),
         "channel_id": channel.to_string(),
         "session_id": session,
-        "data": {
-            "version": command["version"],
-            "id": command["id"],
-            "guild_id": command["guild_id"],
-            "name": command["name"],
-            "type": PRIMARY_ENTRY_POINT,
-            "options": [],
-            "application_command": command,
-        },
+        "data": data,
         "nonce": nonce,
-    })
+    });
+    if let Some(guild) = guild {
+        body["guild_id"] = json!(guild.to_string());
+    }
+    body
 }
 
 /// The body of `POST /activities/{channel}/{app}` (join).
@@ -469,7 +510,9 @@ impl Root {
 
     fn shelf_application(&self, app: &str) -> Option<(ShelfCard, u64, bool)> {
         let guild = self
-            .activity_target()
+            .activities
+            .target
+            .or_else(|| self.activity_target())
             .map(|(g, _)| g)
             .filter(|g| *g != 0);
         for key in [shelf_key(guild), shelf_key(None)] {
@@ -527,40 +570,56 @@ impl Root {
 
     /// A card was chosen: the checks, then the join or the start.
     pub(super) fn launch_activity(&mut self, app: &str, cx: &mut Context<Self>) {
-        // A whiteboard running elsewhere cannot take the place of the hub's own instance.
-        let already_running = self.activities.running.as_ref().filter(|running| {
-            running.application_id == app
-                && self
-                    .server_hub_activity_target(app)
-                    .is_none_or(|(_, channel)| running.channel == channel)
-        });
-        #[cfg(target_os = "macos")]
-        if let Some(running) = already_running {
-            let (guild, channel) = (running.guild, running.channel);
-            self.close_activity_shelf(cx);
-            self.open_activity_stage(guild, channel, cx);
-            return;
-        }
+        self.launch_activity_in(self.launch_target(app), app, cx);
+    }
+
+    /// Join of an activity that runs in `channel` (`activityChannelId` of module 211449), whatever channel is open.
+    pub(super) fn launch_activity_at(
+        &mut self,
+        guild: Id,
+        channel: Id,
+        app: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.launch_activity_in(Some((guild, channel)), app, cx);
+    }
+
+    fn launch_activity_in(
+        &mut self,
+        target: Option<(Id, Id)>,
+        app: &str,
+        cx: &mut Context<Self>,
+    ) {
         tracing::info!(
             in_call = self.call.is_some(),
             has_channel = self.channel.is_some(),
+            direct = target.is_some_and(|(guild, _)| guild == 0),
             launching = self.activities.launching.is_some(),
             "activity card chosen"
         );
-        if self.launch_target(app).is_none() {
+        let Some((_, channel)) = target else {
+            tracing::warn!("activity not launched: no channel to start it in");
             self.activities.dialog = Some(Dialog::Failed {
                 text: "Select a channel or join a voice channel to start an Activity.".to_owned(),
             });
             cx.notify();
             return;
-        }
+        };
         if self.activities.launching.is_some() {
+            tracing::info!("activity not launched: another launch is not answered yet");
             return;
         }
         if let Some(running) = &self.activities.running {
-            if already_running.is_some() {
+            // A whiteboard in another location cannot replace the hub's own instance.
+            let same_target = running.channel == channel
+                || (running.channel == 0 && self.server_hub_activity_target(app).is_none());
+            if running.application_id == app && same_target {
+                tracing::info!("activity not launched: it is open already");
+                self.close_activity_shelf(cx);
+                self.show_running_activity(cx);
                 return;
             }
+            self.activities.target = target;
             self.activities.dialog = Some(Dialog::Leave {
                 current: running.name.clone(),
                 next: app.to_owned(),
@@ -568,6 +627,7 @@ impl Root {
             cx.notify();
             return;
         }
+        self.activities.target = target;
         self.launch_after_leave(app, cx);
     }
 
@@ -671,10 +731,24 @@ impl Root {
 
     /// Join the running instance, or start one.
     fn launch_go(&mut self, app: &str, cx: &mut Context<Self>) {
-        let Some((guild, channel)) = self.launch_target(app) else {
+        let Some((guild, channel)) = self.activities.target else {
+            tracing::warn!("activity not launched: its channel is gone");
             return;
         };
-        let session = self.stores.session_id.clone().unwrap_or_default();
+        let joins = self.activities.instance_in(channel, app).is_some();
+        // Modules 211449, 108959 and 90804: a join in a server's voice channel connects to that channel first.
+        if joins
+            && self.is_guild_voice(guild, channel)
+            && self.call.as_ref().is_none_or(|call| call.channel != channel)
+        {
+            self.join_voice(guild, channel, cx);
+            if self.call.as_ref().is_none_or(|call| call.channel != channel) {
+                tracing::info!("activity not launched: its voice channel was not joined");
+                return;
+            }
+        }
+        let session = self.launch_session();
+        self.activities.awaiting = None;
         self.activities.text_stage_minimized = false;
         self.activities.pip_hidden = false;
         self.activities.launching = Some(Launching {
@@ -683,7 +757,8 @@ impl Root {
             guild,
         });
         let guild_id = (guild != 0).then_some(guild);
-        if self.activities.instance_in(channel, app).is_some() {
+        tracing::info!(joins, direct = guild == 0, "activity launch");
+        if joins {
             let _ = self.requests.send(Request::Rest {
                 key: Some(format!("{ACTIVITY_PREFIX}join:{app}")),
                 method: reqwest::Method::POST,
@@ -696,6 +771,51 @@ impl Root {
                 route: format!("/applications/{app}/application-command-index"),
             });
         }
+        cx.notify();
+    }
+
+    /// READY's `session_id`, which every launch request names.
+    fn launch_session(&self) -> String {
+        let session = self.stores.session_id.clone().unwrap_or_default();
+        if session.is_empty() {
+            tracing::warn!("activity launch without a gateway session");
+        }
+        session
+    }
+
+    /// `INTERACTION_SUCCESS` and `INTERACTION_FAILURE` of the start this session waits for: a failure shows the
+    /// "Failed to Launch Activity" dialog (modules 795816, 872142).
+    pub(super) fn activity_interaction_event(
+        &mut self,
+        name: &str,
+        data: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(waiting) = self
+            .activities
+            .awaiting
+            .take_if(|waiting| data["nonce"].as_str() == Some(waiting.nonce.as_str()))
+        else {
+            return;
+        };
+        if name == "INTERACTION_SUCCESS" {
+            tracing::info!("activity launch accepted by the application");
+            return;
+        }
+        let reason = data["reason_code"].as_u64();
+        tracing::warn!(reason, "activity launch failed: INTERACTION_FAILURE");
+        self.activities.launching = None;
+        let app_name = self
+            .shelf_application(&waiting.app)
+            .map(|(card, _, _)| card.name)
+            .unwrap_or_default();
+        self.activities.dialog = Some(Dialog::Failed {
+            text: launch_reason_text(
+                reason,
+                &app_name,
+                self.stores.location_metadata.get_country_code(),
+            ),
+        });
         cx.notify();
     }
 
@@ -734,9 +854,18 @@ impl Root {
                     failed(self, "no primary app command for application", cx);
                     return true;
                 };
-                let session = self.stores.session_id.clone().unwrap_or_default();
+                // GAP: an application that answers the launch itself (`APP_HANDLER`) and is not authorized yet is
+                // asked for first (module 972995); here the server's refusal is shown.
+                tracing::info!(handler = command["handler"].as_u64(), "activity command found");
+                let me = self.stores.current_user.as_ref().map(|user| user.id);
+                let command = super::slash::normalize_index_command(&command, me);
+                let session = self.launch_session();
                 let guild_id = (guild != 0).then_some(guild);
                 let nonce = crate::net::nonce();
+                self.activities.awaiting = Some(Awaiting {
+                    nonce: nonce.clone(),
+                    app: app.clone(),
+                });
                 let _ = self.requests.send(Request::Rest {
                     key: Some(format!("{ACTIVITY_PREFIX}interaction:{app}")),
                     method: reqwest::Method::POST,
@@ -758,25 +887,26 @@ impl Root {
                         self.open_activity_stage(launch.guild, launch.channel, cx);
                     }
                 } else {
-                    failed(self, &format!("{step}: status {}", body["status"]), cx);
+                    self.activities.awaiting = None;
+                    let why = format!("{step}: status {}, code {code:?}", body["status"]);
+                    failed(self, &why, cx);
                 }
             }
             "ticket" => {
                 let ticket = body["body"]["ticket"].as_str().map(str::to_owned);
                 if body["ok"].as_bool() != Some(true) || ticket.is_none() {
+                    // Without a ticket there is no page: the activity is left (module 795816 asks for it first and
+                    // does not go on).
                     if self
                         .activities
                         .running
                         .as_ref()
-                        .is_some_and(|r| r.application_id == app && r.channel == 0)
+                        .is_some_and(|r| r.application_id == app)
                     {
-                        self.activities.running = None;
-                    }
-                    failed(self, "proxy ticket", cx);
-                    #[cfg(target_os = "macos")]
-                    if self.activities.running.as_ref().is_some_and(|running| running.application_id == app) {
                         self.leave_activity(cx);
                     }
+                    let why = format!("proxy ticket: status {}, code {code:?}", body["status"]);
+                    failed(self, &why, cx);
                     return true;
                 }
                 if let Some(running) = self
@@ -832,9 +962,9 @@ impl Root {
         }
         let me = self.stores.current_user.as_ref().map(|user| user.id);
         let session = self.stores.session_id.clone().unwrap_or_default();
+        // `upsert` of module 933958: one instance of an application at a location.
         self.activities.instances.retain(|i| {
-            i.composite_instance_id != instance.composite_instance_id
-                || i.launch_id != instance.launch_id
+            i.application_id != instance.application_id || i.location_id != instance.location_id
         });
         let mine = me.is_some_and(|me| {
             instance
@@ -870,6 +1000,8 @@ impl Root {
                 self.activities.stage_minimized = false;
                 self.activities.text_stage_minimized = false;
                 self.activities.pip_hidden = false;
+                self.vv.focus.activity();
+                self.activities.awaiting = None;
                 self.activities.running = Some(Running {
                     application_id: app.clone(),
                     name,
@@ -900,23 +1032,83 @@ impl Root {
                 self.sync_quest_heartbeats(cx);
             }
             (Some(running), false)
-                if running.launch_id == instance.launch_id
-                    && running.application_id == instance.application_id =>
+                if running.application_id == instance.application_id
+                    && running.location_id == instance.location_id =>
             {
-                // We are no longer listed: the activity closes.
-                let app_id = running.application_id.clone();
-                self.activities.running = None;
-                self.terminate_activity_quest_heartbeats(&app_id);
-                cx.notify();
+                self.activity_closed(cx);
             }
-            (Some(running), true) if running.launch_id == instance.launch_id => {
+            (Some(running), true)
+                if running.application_id == instance.application_id
+                    && running.location_id == instance.location_id =>
+            {
                 if let Some(running) = self.activities.running.as_mut() {
+                    running.launch_id = instance.launch_id.clone();
                     running.instance = instance;
                 }
             }
             _ => {}
         }
         cx.notify();
+    }
+
+    /// The gateway events that carry instances (module 933958).
+    pub(super) fn activity_dispatched(
+        &mut self,
+        name: &str,
+        data: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        match name {
+            "EMBEDDED_ACTIVITY_UPDATE_V2" => self.activity_instance_update(data, cx),
+            // `CONNECTION_OPEN_SUPPLEMENTAL`: what is listed now is all there is.
+            "READY_SUPPLEMENTAL" => {
+                self.activities.instances.clear();
+                for guild in data["guilds"].as_array().into_iter().flatten() {
+                    self.guild_activity_instances(guild, cx);
+                }
+                let me = self.stores.current_user.as_ref().map(|user| user.id);
+                let gone = self.activities.running.as_ref().is_some_and(|running| {
+                    running.channel != 0
+                        && !self.activities.instances.iter().any(|instance| {
+                            instance.application_id == running.application_id
+                                && instance.launch_id == running.launch_id
+                                && instance
+                                    .participants
+                                    .iter()
+                                    .any(|p| me.is_some_and(|me| p.user_id == me.to_string()))
+                        })
+                });
+                if gone {
+                    tracing::info!("the open activity is not listed after the reconnect");
+                    self.activity_closed(cx);
+                }
+            }
+            "GUILD_CREATE" => self.guild_activity_instances(data, cx),
+            "CHANNEL_DELETE" => {
+                if let Some(channel) = data["id"].as_str() {
+                    self.activities
+                        .instances
+                        .retain(|instance| instance.channel_id.as_deref() != Some(channel));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn guild_activity_instances(&mut self, guild: &Value, cx: &mut Context<Self>) {
+        for instance in guild["activity_instances"].as_array().into_iter().flatten() {
+            let mut instance = instance.clone();
+            instance["guild_id"] = guild["id"].clone();
+            self.activity_instance_update(&instance, cx);
+        }
+    }
+
+    /// The gateway no longer lists this session in the open activity: its page goes.
+    fn activity_closed(&mut self, cx: &mut Context<Self>) {
+        if let Some(running) = self.activities.running.take() {
+            self.terminate_activity_quest_heartbeats(&running.application_id);
+            cx.notify();
+        }
     }
 
     /// Leave the running activity: the request, then the page goes.
@@ -1020,7 +1212,7 @@ impl Root {
                         modal::button("activity-leave-confirm", dc_intl::t("cY+Oob"), Tone::Primary, move |this, _, cx| {
                             this.activities.dialog = None;
                             this.leave_activity(cx);
-                            this.launch_activity(&next, cx);
+                            this.launch_activity_in(this.activities.target, &next, cx);
                         }),
                     ],
                     close: close(),
@@ -1208,6 +1400,19 @@ mod tests {
         assert_eq!(dc_intl::t("PtobXW"), "Failed to Launch Activity");
     }
 
+    #[test]
+    fn a_start_the_gateway_refuses_names_its_reason() {
+        assert_eq!(
+            launch_reason_text(Some(9), "x", None),
+            "You cannot launch Activities in this channel."
+        );
+        assert_eq!(
+            launch_reason_text(None, "x", None),
+            "Unable to launch activity"
+        );
+        assert!(launch_reason_text(Some(20), "x", Some("BR")).contains(BRAZIL_ARTICLE));
+    }
+
     fn instance() -> Instance {
         Instance {
             application_id: "880".into(),
@@ -1299,8 +1504,14 @@ mod tests {
 
     #[test]
     fn the_request_bodies_match_the_bundle() {
-        let command = json!({"id": "c", "application_id": "880", "version": "v", "name": "launch", "type": 4, "guild_id": null});
+        let command = json!({"id": "c", "application_id": "880", "version": "v", "name": "ba\u{15f}lat", "name_default": "launch", "type": 4, "guild_id": null});
+        let command = super::super::slash::normalize_index_command(&command, None);
         let body = launch_interaction(&command, Some(44), 55, "sess", "n1");
+        // The server knows the command by its untranslated name, and an absent guild id is no key at all.
+        assert_eq!(body["data"]["name"], "launch");
+        assert!(body["data"].get("guild_id").is_none());
+        let direct = launch_interaction(&command, None, 55, "sess", "n1");
+        assert!(direct.get("guild_id").is_none());
         assert_eq!(body["type"], 2);
         assert_eq!(body["application_id"], "880");
         assert_eq!(body["guild_id"], "44");
@@ -1351,5 +1562,166 @@ mod tests {
         assert!(activities.instance_in(55, "880").is_some());
         assert!(activities.instance_in(56, "880").is_none());
         assert_eq!(activities.in_channel(55).len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod launch_tests {
+    use super::*;
+    use crate::net::RequestQueue;
+    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+
+    const APP: &str = "880";
+    const DM: Id = 600;
+    const TEXT: Id = 501;
+    const VOICE: Id = 502;
+
+    fn root(cx: &mut TestAppContext) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+        let (requests, queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update(cx, |root, _| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "session_id": "s1",
+                    "user": {"id": "1", "username": "me"},
+                    "users": [{"id": "2", "username": "two"}],
+                    "private_channels": [{"id": "600", "type": 1, "recipient_ids": ["2"]}],
+                    "guilds": [{
+                        "id": "500", "name": "Guild", "owner_id": "1",
+                        "channels": [
+                            {"id": "501", "type": 0, "name": "general", "position": 0},
+                            {"id": "502", "type": 2, "name": "voice", "position": 1}
+                        ],
+                        "roles": [
+                            {"id": "500", "name": "@everyone", "position": 0, "permissions": "0"}
+                        ],
+                        "members": [{"user": {"id": "1", "username": "me"}, "roles": []}]
+                    }]
+                }),
+            );
+            root.guild = Some(500);
+            root.channel = Some(TEXT);
+        });
+        (root, queue, cx)
+    }
+
+    /// The gateway's instance of `APP` in `channel` with these participants (user, session).
+    fn event(guild: Option<Id>, channel: Id, launch: &str, people: &[(&str, &str)]) -> Value {
+        let people: Vec<Value> = people
+            .iter()
+            .map(|(user, session)| json!({"user_id": user, "session_id": session}))
+            .collect();
+        json!({
+            "application_id": APP, "launch_id": launch, "composite_instance_id": launch,
+            "location": {
+                "id": format!("loc-{channel}"), "channel_id": channel.to_string(),
+                "guild_id": guild.map(|id| id.to_string())
+            },
+            "participants": people
+        })
+    }
+
+    fn rest(queue: &mut RequestQueue, wanted: &str) -> Option<Value> {
+        std::iter::from_fn(|| queue.try_recv()).find_map(|request| match request {
+            Request::Rest { route, body, .. } if route == wanted => body,
+            _ => None,
+        })
+    }
+
+    #[gpui::test]
+    fn a_join_goes_to_the_channel_the_activity_runs_in(cx: &mut TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            let running = event(Some(500), VOICE, "L1", &[("2", "s2")]);
+            root.activity_instance_update(&running, cx);
+            // In the call, with a text channel open.
+            root.fake_guild_call(500, VOICE);
+            root.launch_activity_at(500, VOICE, APP, cx);
+        });
+        assert_eq!(
+            rest(&mut queue, "/activities/502/880"),
+            Some(json!({"session_id": "s1", "guild_id": "500"}))
+        );
+    }
+
+    #[gpui::test]
+    fn a_join_in_a_voice_channel_connects_to_it_first(cx: &mut TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            let running = event(Some(500), VOICE, "L1", &[("2", "s2")]);
+            root.activity_instance_update(&running, cx);
+            assert!(root.call.is_none());
+            root.launch_activity_at(500, VOICE, APP, cx);
+            assert_eq!(root.call.as_ref().map(|call| call.channel), Some(VOICE));
+        });
+        assert!(rest(&mut queue, "/activities/502/880").is_some());
+    }
+
+    #[gpui::test]
+    fn a_start_the_gateway_refuses_shows_the_failure(cx: &mut TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.guild = None;
+            root.channel = Some(DM);
+            root.launch_activity(APP, cx);
+            let index = json!({"application_commands": [
+                {"id": "3", "type": 4, "application_id": APP, "version": "1", "name": "launch"}
+            ]});
+            root.activity_fetched("activity:index:880", &index, cx);
+        });
+        let body = rest(&mut queue, "/interactions").expect("the start is asked");
+        assert_eq!(body["channel_id"], "600");
+        assert!(body.get("guild_id").is_none());
+        root.update(cx, |root, cx| {
+            root.activity_fetched(
+                "activity:interaction:880",
+                &json!({"ok": true, "status": 204}),
+                cx,
+            );
+            let other = json!({"nonce": "1", "reason_code": 9});
+            root.interaction_dispatched("INTERACTION_FAILURE", &other, cx);
+            assert!(!root.activities.dialog_open(), "another interaction's answer");
+            let ours = json!({"nonce": body["nonce"], "reason_code": 9});
+            root.interaction_dispatched("INTERACTION_FAILURE", &ours, cx);
+            assert!(root.activities.dialog_open());
+            assert!(!root.activities.is_launching());
+        });
+    }
+
+    #[gpui::test]
+    fn a_reconnect_replaces_the_known_instances(cx: &mut TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            let ours = [("1", "s1"), ("2", "s2")];
+            root.activity_instance_update(&event(Some(500), VOICE, "L1", &ours), cx);
+            assert!(root.activities.running.is_some());
+            // A new launch at the same place takes the old one's.
+            root.activity_instance_update(&event(Some(500), VOICE, "L2", &ours), cx);
+            assert_eq!(root.activities.in_channel(VOICE).len(), 1);
+            let listed = event(None, VOICE, "L2", &ours);
+            let ready = json!({"guilds": [{"id": "500", "activity_instances": [listed]}]});
+            root.activity_dispatched("READY_SUPPLEMENTAL", &ready, cx);
+            assert!(root.activities.running.is_some(), "still listed");
+            root.activity_dispatched("READY_SUPPLEMENTAL", &json!({"guilds": [{"id": "500"}]}), cx);
+            assert!(root.activities.in_channel(VOICE).is_empty());
+            assert!(root.activities.running.is_none(), "no longer listed");
+        });
+    }
+
+    #[gpui::test]
+    fn an_activity_without_a_ticket_is_left(cx: &mut TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.activity_instance_update(&event(None, DM, "L1", &[("1", "s1")]), cx);
+            assert!(root.activities.running.is_some());
+            let refused = json!({"ok": false, "status": 403, "body": {"code": 50013}});
+            root.activity_fetched("activity:ticket:880", &refused, cx);
+            assert!(root.activities.running.is_none() && root.activities.dialog_open());
+        });
+        let route = "/applications/880/activities/loc-600/instances/L1/leave";
+        assert!(rest(&mut queue, route).is_some());
     }
 }
