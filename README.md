@@ -611,7 +611,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 ## Status
 
-gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon. The current release is 0.7.0.
+gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon. The current source version is 0.7.1.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
@@ -632,7 +632,7 @@ gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/L
 - **Other UI:**
   - Deep links for invites, gifts and templates are recognised but open nothing yet.
   - There is no screen reader support yet.
-- **macOS:** Game Overlay, automatic updates and security-key or passkey sign-in are currently Windows features.
+- **macOS:** Game Overlay and security-key or passkey sign-in are currently Windows features.
   Sign in on macOS with a password or QR code. Linux support is experimental.
 
 ## Features
@@ -704,13 +704,24 @@ This fork is positioned for native Apple Silicon macOS. The Windows and Linux se
 
 ### macOS
 
-Use the arm64 build from a successful [gravecord-macOS Apple Silicon workflow](https://github.com/MagiqueDeveloper/gravecord-macOS/actions/workflows/macos.yml)
+Use the arm64 build from [Releases](https://github.com/MagiqueDeveloper/gravecord-macOS/releases)
 or [build it from source](#apple-silicon-macos). Extract the ZIP and move `gravecord.app` into Applications.
 The build is ad hoc signed. A copy downloaded from GitHub may require approval in System Settings under
 Privacy & Security before the first launch.
 
 Settings and caches are in `~/Library/Application Support/gravecord`. macOS asks for access when you first use
 the microphone, camera, screen sharing or system-wide keybinds. You can manage access in Privacy & Security.
+
+Open **Settings → gravecord** to see the installed version next to the Apple logo and macOS label,
+check for updates or switch between Stable and Nightly. Release builds download updates in the background.
+Even with a verified download available offline, Gravecord opens normally until you choose **Restart to Update**
+in Settings or use the title bar update button. If you're in a call, Gravecord asks before disconnecting.
+
+The small update window stays open while Gravecord prepares the update, installs it and reopens.
+If the new app crashes before its first window appears, Gravecord tries once more. After a second failure,
+choose **Open Again** to retry or **Show Details** to find the saved copy. Keep the app in a writable folder.
+An update started from 0.7.0 uses its original installer. The new Settings page appears when the new build
+opens, and the new update window applies to updates started from that build.
 
 ### Windows installer
 
@@ -789,7 +800,7 @@ development builds never replace themselves. See [Linux](#linux) for updates on 
   5. A file that fails any check is deleted and never run.
 - **Installing:**
   - When the update is ready, the title bar shows **Update Ready!**.
-  - Clicking it (or Restart to Update on Settings > Gravecord) runs the verified setup silently and quits. If you are in a
+  - Clicking it (or Restart to Update on Settings > Gravecord) starts the verified update. If you are in a
     voice call, it asks first.
   - The setup swaps the files with rollback on failure and starts the new version.
 - **Failures:** a failed check shows nothing in the title bar, as in the official client. Settings > Gravecord shows the
