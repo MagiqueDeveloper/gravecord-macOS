@@ -221,7 +221,11 @@ fn change(text: String) -> gpui::Div {
 }
 
 impl Root {
-    pub(super) fn update_sections(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn update_sections(
+        &self,
+        memory_row: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let state = updater::state();
         let info = updater::status();
         let current = updater::current_version();
@@ -341,13 +345,32 @@ impl Root {
             block =
                 block.child(subtle("Release notes aren’t available for this build.").mt(px(12.)));
         }
-        vec![block.into_any_element(), divider()]
+        let mut sections = vec![block.into_any_element()];
+        if let Some(row) = memory_row {
+            sections.extend([divider(), row]);
+        }
+        sections
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn memory_divider_only_appears_with_a_reading(cx: &mut gpui::TestAppContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let root = cx.update(|cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update(cx, |root, cx| {
+            // The ribbon and support rows share a single divider without a memory sample.
+            root.settings_extra.memory.bytes = None;
+            assert_eq!(root.gravecord_page(cx).len(), 3);
+            root.settings_extra.memory.bytes = Some(214 << 20);
+            assert_eq!(root.gravecord_page(cx).len(), 5);
+        });
+    }
 
     #[test]
     fn ready_still_offers_manual_restart_when_a_newer_check_fails() {

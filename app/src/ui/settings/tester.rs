@@ -799,12 +799,7 @@ impl Root {
             )
         });
 
-        #[cfg(not(target_os = "macos"))]
         let mut sections = self.update_sections(memory_row, cx);
-        #[cfg(target_os = "macos")]
-        let mut sections = self.update_sections(cx);
-        #[cfg(target_os = "macos")]
-        sections.extend(memory_row);
 
         let report_row = self
             .settings_stop(
