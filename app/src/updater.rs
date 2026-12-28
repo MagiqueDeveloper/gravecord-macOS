@@ -153,7 +153,15 @@ pub fn set_channel(channel: Channel) {
         launch::forget_staged(&dir.join("update"));
     }
     set_state(State::NotAvailable);
-    set_status(|status| status.release_notes = None);
+    set_status(|status| {
+        status.release_notes = None;
+        #[cfg(target_os = "macos")]
+        {
+            status.last_checked = None;
+            status.error = None;
+            status.progress = None;
+        }
+    });
     let capture = crate::storage::is_capture_run();
     CHECK_REQUESTS.request_or_recheck(capture, state().allows_check());
 }
@@ -1242,20 +1250,12 @@ async fn stream(
     Ok(())
 }
 
-/// Guards active macOS `apply-*` staging directories against background `sweep()` cleanup.
-#[cfg(target_os = "macos")]
-static APPLYING_MACOS: AtomicBool = AtomicBool::new(false);
-
 /// Removes everything in `dir` except `keep` (a finished file and its partial one) and the notes the launch reads
 /// (`launch::is_note`), plus stale `apply-*` staging directories left behind by failed macOS updates.
 fn sweep(dir: &Path, keep: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    #[cfg(target_os = "macos")]
-    let sweep_apply = !APPLYING_MACOS.load(AtomicOrdering::Acquire);
-    #[cfg(not(target_os = "macos"))]
-    let sweep_apply = true;
     for entry in entries.flatten() {
         let path = entry.path();
         if keep.contains(&path) || launch::is_note(&path) {
@@ -1263,8 +1263,7 @@ fn sweep(dir: &Path, keep: &[PathBuf]) {
         }
         if path.is_file() {
             let _ = std::fs::remove_file(&path);
-        } else if sweep_apply
-            && path.is_dir()
+        } else if path.is_dir()
             && entry
                 .file_name()
                 .to_str()
@@ -1359,131 +1358,8 @@ fn spawn_detached_launch(path: &Path, args: &[OsString], _: SetupWindow) -> std:
         .map(drop)
 }
 
-/// Shell-escapes a path for `/bin/sh` so spaces and quotes in install locations stay literal.
 #[cfg(target_os = "macos")]
-fn sh_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
-}
-
-/// Moves a staged `.app` bundle into place, falling back to `ditto` when `from` and `to` live on different volumes
-/// (`EXDEV`).
-#[cfg(target_os = "macos")]
-fn move_bundle(from: &Path, to: &Path) -> Result<()> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            let status = std::process::Command::new("/usr/bin/ditto")
-                .arg(from)
-                .arg(to)
-                .status()
-                .context("could not start ditto to copy the new app bundle")?;
-            if !status.success() {
-                let _ = std::fs::remove_dir_all(to);
-                bail!("ditto could not copy the new app bundle ({status})");
-            }
-            let _ = std::fs::remove_dir_all(from);
-            Ok(())
-        }
-        Err(error) => Err(error).context("could not stage the new app bundle"),
-    }
-}
-
-/// Extracts the signed macOS zip (body only), stages the new `.app`, and starts a helper that swaps it after this
-/// process exits and opens the updated app.
-#[cfg(target_os = "macos")]
-fn apply_macos(ready: &Ready, install_app: &Path) -> Result<()> {
-    struct ApplyingGuard;
-    impl Drop for ApplyingGuard {
-        fn drop(&mut self) {
-            APPLYING_MACOS.store(false, AtomicOrdering::Release);
-        }
-    }
-    APPLYING_MACOS.store(true, AtomicOrdering::Release);
-    let _guard = ApplyingGuard;
-
-    let file = std::fs::read(&ready.path).context("could not read the downloaded update")?;
-    let (body, _, _) =
-        dc_release::split_signed(&file).context("the update carries no signed update manifest")?;
-    let staging = crate::storage::data_dir()
-        .context("no data folder")?
-        .join("update")
-        .join(format!("apply-{}", ready.manifest.version));
-    let staged = install_app.with_extension("app.gc-new");
-    let backup = install_app.with_extension("app.gc-old");
-    let mut staged_touched = false;
-
-    let result = (|| -> Result<()> {
-        let _ = std::fs::remove_dir_all(&staging);
-        std::fs::create_dir_all(&staging)?;
-        let zip_path = staging.join("package.zip");
-        std::fs::write(&zip_path, body).context("could not write the update archive")?;
-        let extract = staging.join("extract");
-        std::fs::create_dir_all(&extract)?;
-        let status = std::process::Command::new("/usr/bin/ditto")
-            .args(["-x", "-k"])
-            .arg(&zip_path)
-            .arg(&extract)
-            .status()
-            .context("could not start ditto to extract the update")?;
-        if !status.success() {
-            bail!("ditto could not extract the update ({status})");
-        }
-        let new_app =
-            find_app_bundle(&extract).context("the update archive has no gravecord.app")?;
-        let _ = std::fs::remove_dir_all(&staged);
-        staged_touched = true;
-        // Move onto the install volume so the later swap is a rename, not a copy.
-        move_bundle(&new_app, &staged)?;
-        let pid = std::process::id();
-        let script = format!(
-            "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.2; done\n\
-             /bin/rm -rf {backup}\n\
-             if ! /bin/mv {install} {backup}; then /bin/rm -rf {staged} {staging}; exit 1; fi\n\
-             if ! /bin/mv {staged} {install}; then /bin/mv {backup} {install}; /bin/rm -rf {staged} {staging}; exit 1; fi\n\
-             /usr/bin/open {install}\n\
-             /bin/rm -rf {backup}\n\
-             /bin/rm -rf {staging}\n",
-            backup = sh_quote(&backup),
-            install = sh_quote(install_app),
-            staged = sh_quote(&staged),
-            staging = sh_quote(&staging),
-        );
-        std::process::Command::new("/bin/sh")
-            .args(["-c", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .context("could not start the macOS update helper")?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        if staged_touched {
-            let _ = std::fs::remove_dir_all(&staged);
-        }
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    result
-}
-
-#[cfg(target_os = "macos")]
-fn find_app_bundle(root: &Path) -> Option<PathBuf> {
-    let preferred = root.join("gravecord.app");
-    if preferred.is_dir() {
-        return Some(preferred);
-    }
-    let entries = std::fs::read_dir(root).ok()?;
-    entries.flatten().find_map(|entry| {
-        let path = entry.path();
-        (path.extension().is_some_and(|ext| ext == "app") && path.is_dir()).then_some(path)
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn apply_macos(_ready: &Ready, _install_app: &Path) -> Result<()> {
-    bail!("macOS updates are not supported in this build")
-}
+mod macos;
 
 /// Tells a setup that waits for it that this copy's window is on screen (`dc_release::app_drawn_event_name`).
 #[cfg(windows)]
@@ -1509,7 +1385,10 @@ pub fn tell_setup_drawn() {
 }
 
 #[cfg(not(windows))]
-pub fn tell_setup_drawn() {}
+pub fn tell_setup_drawn() {
+    #[cfg(target_os = "macos")]
+    macos::drawn();
+}
 
 /// Checks whether `gravecord-setup` is already installing into the current executable's folder.
 /// If so, brings its live progress splash to the foreground and returns `true` so this second launch
@@ -1797,10 +1676,12 @@ pub fn quit_and_install() -> Result<()> {
     if capture {
         bail!("updates are never applied from a capture run");
     }
-    if cfg!(target_os = "macos") {
-        verify_file(&ready.path, ready.manifest.size, &ready.manifest.sha256)?;
-        apply_macos(&ready, &dir)
-    } else {
+    #[cfg(target_os = "macos")]
+    {
+        macos::install(&ready, &dir)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         apply_with(&ready, &dir, capture, |path, args| {
             spawn_detached_launch(
                 path,
@@ -1841,6 +1722,8 @@ pub fn attach(sender: UnboundedSender<Update>) {
                 else {
                     return;
                 };
+                #[cfg(target_os = "macos")]
+                macos::restore();
                 runtime.block_on(async {
                     let mut requested = false;
                     loop {
@@ -1950,6 +1833,12 @@ async fn cycle() -> Result<()> {
     let Some(ready) = found else {
         return Ok(());
     };
+    // A manual Mac restart has already selected its verified archive. Keep
+    // that file available while the helper opens and prepares the update.
+    #[cfg(target_os = "macos")]
+    if crate::ui::mac_update_in_progress() {
+        return Ok(());
+    }
     if self::channel() != channel {
         // The channel changed during the download: this setup belongs to the one left.
         let _ = std::fs::remove_file(&ready.path);
@@ -2262,10 +2151,18 @@ fn not_uploading(file: &Version, release: &Version) -> Result<()> {
 /// manifest verifies before and after the setup is signed. As P.T.'s updater does, the release itself carries
 /// no file of ours; a release swapped for another build, or one an outsider uploads, fails here.
 pub fn verify_signed(path: &Path, version: &Version, public_key: &[u8; 32]) -> Result<()> {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     let file = std::fs::read(path).context("could not read the downloaded file")?;
+    verify_signed_bytes(&file, version, public_key).map(|_| ())
+}
+
+fn verify_signed_bytes<'a>(
+    file: &'a [u8],
+    version: &Version,
+    public_key: &[u8; 32],
+) -> Result<&'a [u8]> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     let (body, manifest, signature) =
-        dc_release::split_signed(&file).context("the setup carries no signed update manifest")?;
+        dc_release::split_signed(file).context("the setup carries no signed update manifest")?;
     let key = VerifyingKey::from_bytes(public_key).context("the release key is not valid")?;
     key.verify(manifest, &Signature::from_bytes(signature))
         .map_err(|_| {
@@ -2292,7 +2189,7 @@ pub fn verify_signed(path: &Path, version: &Version, public_key: &[u8; 32]) -> R
     if dc_release::authenticode::digest(body) != sha256 {
         bail!("the setup does not match its signed manifest");
     }
-    Ok(())
+    Ok(body)
 }
 
 // ---- the AppImage ----
@@ -2545,25 +2442,6 @@ mod macos_tests {
         assert!(wanted_part.exists());
         assert!(!stale_apply.exists());
         assert!(other_dir.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn move_bundle_moves_staged_app_directory() {
-        let dir = std::env::temp_dir().join(format!(
-            "gc-updater-macos-move-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let from = dir.join("extract/gravecord.app");
-        let to = dir.join("gravecord.app.gc-new");
-        std::fs::create_dir_all(from.join("Contents/MacOS")).unwrap();
-        std::fs::write(from.join("Contents/MacOS/gravecord"), b"bin").unwrap();
-
-        move_bundle(&from, &to).unwrap();
-
-        assert!(!from.exists());
-        assert!(to.join("Contents/MacOS/gravecord").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

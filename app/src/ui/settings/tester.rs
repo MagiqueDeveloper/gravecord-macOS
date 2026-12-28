@@ -15,6 +15,9 @@ use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, pr
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+mod mac_ribbon;
+
 /// Invite code for the Gravecord community server, opened inside gravecord through the existing invite modal.
 pub(crate) const GRAVECORD_INVITE_CODE: &str = "8UV9SQTtAB";
 
@@ -464,44 +467,24 @@ impl Root {
         self.settings_extra.memory.task = Some(task);
     }
 
-    /// The Gravecord settings page: app identity + updater button, optional release notes, update channel segmented
-    /// control, live memory usage, nested Report a Bug row, and Gravecord server invite row.
-    pub(super) fn gravecord_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let state = updater::state();
-        let status = updater::status();
-        let current = updater::current_version();
-        let view = updater_view_for(&state, &status, UpdatePlatform::current());
-        let subtitle = version_subtitle(&current, updater::tester_build(), crate::provenance::BUILD_DATE);
-
-        let app_icon = div()
-            .flex_none()
-            .size(px(52.))
-            .rounded(px(12.))
-            .bg(color("--background-brand"))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                svg()
-                    .path("branding/gravecord/ui/rail_home.svg")
-                    .size(px(34.))
-                    .flex_none()
-                    .text_color(gpui::white()),
-            );
-
-        let btn_kind = if view.primary {
+    fn updater_button(&self, view: &UpdaterView, cx: &mut Context<Self>) -> AnyElement {
+        let btn_kind = if view.primary || cfg!(target_os = "macos") {
             ButtonKind::Primary
         } else {
             ButtonKind::Secondary
         };
         let action = view.action;
-        let action_btn: AnyElement = if view.enabled {
+        if view.enabled {
             self.settings_stop(
                 div()
                     .id("gravecord-update-action-press")
                     .flex_none()
                     .rounded(px(8.))
-                    .child(button("gravecord-update-action", view.button_label, btn_kind)),
+                    .child(button(
+                        "gravecord-update-action",
+                        view.button_label.clone(),
+                        btn_kind,
+                    )),
                 "gravecord-update-action",
                 8.,
                 cx,
@@ -520,10 +503,148 @@ impl Root {
                 .id("gravecord-update-action-disabled")
                 .flex_none()
                 .opacity(0.5)
-                .child(button("gravecord-update-action", view.button_label, btn_kind))
+                .child(button(
+                    "gravecord-update-action",
+                    view.button_label.clone(),
+                    btn_kind,
+                ))
                 .into_any_element()
-        };
+        }
+    }
 
+    fn all_releases(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.settings_stop(
+            div()
+                .id("gravecord-all-releases")
+                .flex_none()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-link"))
+                .when(self.underline_links(), |link| link.underline())
+                .hover(|s| s.underline()),
+            "gravecord-all-releases",
+            4.,
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_open_url(&releases_url(), cx);
+        }))
+        .child("All releases")
+        .into_any_element()
+    }
+
+    fn channel_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current_channel = updater::channel();
+        let busy = crate::ui::mac_update_in_progress();
+        let segment =
+            |id: &'static str, choice: Channel, name: &'static str, cx: &mut Context<Self>| {
+                let active = current_channel == choice;
+                self.settings_stop(
+                    div()
+                        .id(id)
+                        .h(px(32.))
+                        .px(px(14.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if active {
+                            color("--border-subtle")
+                        } else {
+                            gpui::rgba(0)
+                        })
+                        .when(active, |s| s.bg(color("--background-surface-highest")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!busy, |s| s.cursor_pointer())
+                        .when(busy, |s| s.opacity(0.5))
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color(if active {
+                            "--text-strong"
+                        } else {
+                            "--text-subtle"
+                        }))
+                        .when(!active && !busy, |s| {
+                            s.hover(|h| h.text_color(color("--text-strong")))
+                        }),
+                    id,
+                    6.,
+                    cx,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if !crate::ui::mac_update_in_progress() && updater::channel() != choice {
+                        updater::set_channel(choice);
+                    }
+                    cx.notify();
+                }))
+                .child(name)
+                .into_any_element()
+            };
+
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(crate::ui::settings::client_theme::solid(
+                "--background-base-lowest",
+            ))
+            .child(segment(
+                "gravecord-channel-stable",
+                Channel::Stable,
+                "Stable",
+                cx,
+            ))
+            .child(segment(
+                "gravecord-channel-nightly",
+                Channel::Nightly,
+                "Nightly",
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn update_sections(
+        &self,
+        memory_row: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let state = updater::state();
+        let status = updater::status();
+        let current = updater::current_version();
+        let view = updater_view_for(&state, &status, UpdatePlatform::current());
+        let subtitle = version_subtitle(
+            &current,
+            updater::tester_build(),
+            crate::provenance::BUILD_DATE,
+        );
+
+        let app_icon = div()
+            .flex_none()
+            .size(px(52.))
+            .rounded(px(12.))
+            .bg(color("--background-brand"))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .path("branding/gravecord/ui/rail_home.svg")
+                    .size(px(34.))
+                    .flex_none()
+                    .text_color(gpui::white()),
+            );
+
+        let action_btn = self.updater_button(&view, cx);
         let hero = div()
             .flex()
             .flex_col()
@@ -583,28 +704,7 @@ impl Root {
         if let Some((notes_heading, bullets)) =
             updater::notes::notes_for_display(&current, &state, status.release_notes.as_ref())
         {
-            let all_releases = self
-                .settings_stop(
-                    div()
-                        .id("gravecord-all-releases")
-                        .flex_none()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--text-link"))
-                        .when(self.underline_links(), |link| link.underline())
-                        .hover(|s| s.underline()),
-                    "gravecord-all-releases",
-                    4.,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_open_url(&releases_url(), cx);
-                }))
-                .child("All releases");
-
+            let all_releases = self.all_releases(cx);
             sections.push(divider());
             sections.push(
                 div()
@@ -662,69 +762,26 @@ impl Root {
             );
         }
 
-        let current_channel = updater::channel();
-        let segment = |id: &'static str, choice: Channel, name: &'static str, cx: &mut Context<Self>| {
-            let active = current_channel == choice;
-            self.settings_stop(
-                div()
-                    .id(id)
-                    .h(px(32.))
-                    .px(px(14.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if active {
-                        color("--border-subtle")
-                    } else {
-                        gpui::rgba(0)
-                    })
-                    .when(active, |s| s.bg(color("--background-surface-highest")))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color(if active {
-                        "--text-strong"
-                    } else {
-                        "--text-subtle"
-                    }))
-                    .when(!active, |s| s.hover(|h| h.text_color(color("--text-strong")))),
-                id,
-                6.,
-                cx,
-            )
-            .on_click(cx.listener(move |_, _, _, cx| {
-                if updater::channel() != choice {
-                    updater::set_channel(choice);
-                }
-                cx.notify();
-            }))
-            .child(name)
-            .into_any_element()
-        };
-
-        let channel_control = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(color("--border-subtle"))
-            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
-            .child(segment("gravecord-channel-stable", Channel::Stable, "Stable", cx))
-            .child(segment("gravecord-channel-nightly", Channel::Nightly, "Nightly", cx))
-            .into_any_element();
-
         let channel_row = row(
             "Update channel",
             "Nightly gets fixes first, and new bugs too.",
-            vec![channel_control],
+            vec![self.channel_control(cx)],
         );
 
+        sections.push(divider());
+        sections.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .child(channel_row)
+                .children(memory_row)
+                .into_any_element(),
+        );
+        sections
+    }
+
+    pub(super) fn gravecord_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let memory_row = self.settings_extra.memory.bytes.map(|bytes| {
             row(
                 "Memory in use",
@@ -742,16 +799,12 @@ impl Root {
             )
         });
 
-        sections.push(divider());
-        sections.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(20.))
-                .child(channel_row)
-                .children(memory_row)
-                .into_any_element(),
-        );
+        #[cfg(not(target_os = "macos"))]
+        let mut sections = self.update_sections(memory_row, cx);
+        #[cfg(target_os = "macos")]
+        let mut sections = self.update_sections(cx);
+        #[cfg(target_os = "macos")]
+        sections.extend(memory_row);
 
         let report_row = self
             .settings_stop(

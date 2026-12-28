@@ -250,6 +250,7 @@ mod typing_avatar;
 mod unread_badges;
 mod unread_dms;
 mod update_button;
+pub(crate) use update_button::mac_update_in_progress;
 pub(crate) mod update_splash;
 mod vad_permission;
 mod voice_message;

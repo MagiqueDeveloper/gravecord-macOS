@@ -2067,6 +2067,55 @@ mod at_launch {
         link: None,
     };
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_restores_only_a_verified_download_without_an_install_attempt() {
+        let folder = Folder::new("mac-reopen");
+        let dir = &folder.0;
+        let key = test_key().verifying_key().to_bytes();
+        let current = version("0.7.0");
+        let restore = |channel| macos::saved_update(dir, &current, channel, &key);
+        assert!(restore(Channel::Stable).is_none());
+        let ready = stage(dir, "0.7.1", Channel::Stable);
+        let partial = dir.join("pending.zip.part");
+        std::fs::write(&partial, b"partial").unwrap();
+        assert_eq!(restore(Channel::Stable).unwrap().path, ready.path);
+        assert!(restore(Channel::Nightly).is_none());
+        assert!(macos::saved_update(dir, &version("0.7.1"), Channel::Stable, &key).is_none());
+        assert!(macos::saved_update(dir, &current, Channel::Stable, &[0; 32]).is_none());
+        assert!(!dir.join(ATTEMPT_RECORD).exists());
+        assert!(partial.is_file());
+        std::fs::write(&ready.path, b"corrupt").unwrap();
+        assert!(restore(Channel::Stable).is_none());
+        std::fs::write(dir.join(STAGED_RECORD), b"{").unwrap();
+        assert!(restore(Channel::Stable).is_none());
+        let nightly = stage(dir, "0.7.1-nightly.202612271230", Channel::Nightly);
+        assert_eq!(restore(Channel::Nightly).unwrap().path, nightly.path);
+        assert!(restore(Channel::Stable).is_none());
+        record_staged(dir, &nightly, Channel::Stable);
+        assert!(restore(Channel::Stable).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_missing_or_failed_helper_cannot_commit_or_replace_the_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("mac-failed-helper");
+        let dir = &folder.0;
+        let ready = stage(dir, "0.7.1", Channel::Stable);
+        let app = dir.join("Test app.app");
+        let helper = app.join("Contents/Helpers/gravecord-updater");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        let original = files_in(dir);
+        assert!(macos::install(&ready, &app).is_err());
+        assert_eq!(files_in(dir), original);
+        std::fs::write(&helper, b"#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(macos::install(&ready, &app).is_err());
+        assert_eq!(files_in(dir), original);
+        assert!(helper.is_file() && ready.path.is_file());
+    }
+
     #[test]
     fn a_staged_newer_setup_is_installed_once_and_left_to_the_button_after() {
         let folder = Folder::new("staged");

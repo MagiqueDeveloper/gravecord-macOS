@@ -25,6 +25,10 @@ static CONFIRMING: AtomicBool = AtomicBool::new(false);
 /// Prevents spawning two setup processes if the user clicks "Update Ready!" repeatedly while waiting for handover.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn mac_update_in_progress() -> bool {
+    cfg!(target_os = "macos") && INSTALLING.load(Ordering::Acquire)
+}
+
 /// The call an update ended ([`Root::keep_call_for_update`]).
 const CALL_KEY: &str = "update.call";
 
@@ -59,6 +63,7 @@ fn bounce(progress: f32) -> f32 {
 impl Root {
     pub(super) fn update_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (tip, live) = presentation(&updater::state())?;
+        let live = live && !mac_update_in_progress();
         let icon = svg()
             .path("icons/lb_download.svg")
             .size(px(18.))
@@ -105,7 +110,7 @@ impl Root {
 
     /// `handleInstallDownload`.
     pub(in crate::ui) fn update_clicked(&mut self, cx: &mut Context<Self>) {
-        if !matches!(updater::state(), State::Ready { .. }) {
+        if mac_update_in_progress() || !matches!(updater::state(), State::Ready { .. }) {
             return;
         }
         if self.call.as_ref().is_some_and(|call| call.connected) {
@@ -127,7 +132,11 @@ impl Root {
         if INSTALLING.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.put_app_toast("Starting updater\u{2026}".to_owned(), true, cx);
+        if cfg!(target_os = "macos") {
+            cx.notify();
+        } else {
+            self.put_app_toast("Starting updater\u{2026}".to_owned(), true, cx);
+        }
         let install = cx
             .background_executor()
             .spawn(async { updater::quit_and_install() });
@@ -145,6 +154,23 @@ impl Root {
                 INSTALLING.store(false, Ordering::Release);
                 tracing::warn!(error = %format!("{error:#}"), "the update could not be started");
                 let _ = this.update(cx, |this, cx| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        this.put_app_toast(
+                            format!("Couldn’t start the update. {error:#}"),
+                            false,
+                            cx,
+                        );
+                        // Preparation failed, so this window still owns links
+                        // that arrived while the helper was getting ready.
+                        if let Some(dir) = crate::storage::data_dir()
+                            && let Some(url) = crate::deep_link::take_pending(&dir)
+                            && !this.passcode_hold_link(&url)
+                        {
+                            this.open_deep_link(&url, cx);
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     this.put_app_toast("The update could not be started.".to_owned(), false, cx);
                 });
             }

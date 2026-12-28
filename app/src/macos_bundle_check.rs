@@ -24,6 +24,28 @@ fn check() -> Result<()> {
         "run this check from the packaged macOS app"
     );
     let assets = crate::find_assets().context("bundle resources are missing")?;
+    let helper = executable
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("Helpers/gravecord-updater");
+    ensure!(
+        helper.is_file()
+            && std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict"])
+                .arg(&helper)
+                .status()?
+                .success(),
+        "the signed macOS updater helper is missing or invalid"
+    );
+    ensure!(
+        assets.join("icons/apple.svg").is_file()
+            && assets
+                .join("branding/gravecord/ui/mac_ribbon.svg")
+                .is_file(),
+        "Mac Ribbon artwork is missing"
+    );
     ensure!(
         assets
             .join("branding/gravecord/app/gravecord_256.png")

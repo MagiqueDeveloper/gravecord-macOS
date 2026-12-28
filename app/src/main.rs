@@ -506,7 +506,8 @@ fn serve_restore_requests(
                     break;
                 }
                 // A second launch that carried a link left it in a file before signalling.
-                if let Some(shell) = shell
+                if !ui::mac_update_in_progress()
+                    && let Some(shell) = shell
                     && let Some(dir) = storage::data_dir()
                     && let Some(url) = deep_link::take_pending(&dir)
                 {
@@ -1374,6 +1375,12 @@ fn run() -> Result<()> {
                     let target = shell.clone();
                     cx.spawn(async move |cx| {
                         while let Some(url) = mac_urls.recv().await {
+                            if ui::mac_update_in_progress()
+                                && let Some(dir) = storage::data_dir()
+                                && deep_link::write_pending(&dir, &url).is_ok()
+                            {
+                                continue;
+                            }
                             if window
                                 .update(cx, |_, window, _| notifications::restore_window(window))
                                 .is_err()

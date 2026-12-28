@@ -288,12 +288,34 @@ fn publish(
     Ok(())
 }
 
+/// Sign nested code before signing the outer bundle. The helper survives the
+/// replacement of gravecord.app and must not rely on any resource inside it.
+fn stage_updater(repo: &Path, contents: &Path) -> Result<()> {
+    let helpers = contents.join("Helpers");
+    fs::create_dir_all(&helpers)?;
+    let binary = helpers.join("gravecord-updater");
+    run_command(
+        Command::new("xcrun")
+            .current_dir(repo.join("xtask/macos/updater"))
+            .args(["swiftc", "-O", "-target", "arm64-apple-macos15.0"])
+            .args(["Update.swift", "Splash.swift", "main.swift", "-o"])
+            .arg(std::path::absolute(&binary)?),
+    )?;
+    verify_architecture(&binary)?;
+    run_command(
+        Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&binary),
+    )
+}
+
 fn stage(repo: &Path, bundle: &Path, binary: &Path, version: &str) -> Result<()> {
     let contents = bundle.join("Contents");
     let executable = contents.join("MacOS");
     let resources = contents.join("Resources");
     std::fs::create_dir_all(&executable)?;
     std::fs::copy(binary, executable.join("gravecord"))?;
+    stage_updater(repo, &contents)?;
     let info = contents.join("Info.plist");
     std::fs::write(
         &info,

@@ -22,6 +22,9 @@ fn successor_args(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
 /// Starts a new copy of this executable with `successor_args`, to take over once this process has exited. The caller
 /// quits the app right after. A capture run never relaunches.
 pub fn start_successor() -> std::io::Result<()> {
+    if crate::ui::mac_update_in_progress() {
+        return Err(std::io::Error::other("an update is already in progress"));
+    }
     if crate::storage::is_capture_run() {
         return Err(std::io::Error::other("a capture run does not relaunch"));
     }

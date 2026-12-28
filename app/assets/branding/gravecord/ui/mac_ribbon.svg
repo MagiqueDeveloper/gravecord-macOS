@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 710 158" width="1420" height="316">
+  <defs>
+    <linearGradient id="gm-sky" x1="0" y1="0" x2="1" y2=".3"><stop stop-color="#151628"/><stop offset=".46" stop-color="#252453"/><stop offset=".83" stop-color="#5045a2"/><stop offset="1" stop-color="#292b72"/></linearGradient>
+    <linearGradient id="gm-violet" x1=".2" y1="1" x2=".9" y2="0"><stop stop-color="#171c54"/><stop offset=".38" stop-color="#584bb6"/><stop offset=".78" stop-color="#9382ff"/><stop offset="1" stop-color="#cac1ff"/></linearGradient>
+    <linearGradient id="gm-fold" x1=".1" y1=".6" x2=".9" y2=".3"><stop stop-color="#1e2053"/><stop offset=".52" stop-color="#4746b6"/><stop offset=".93" stop-color="#7161ed"/><stop offset="1" stop-color="#908aff"/></linearGradient>
+    <linearGradient id="gm-indigo" x1=".45" y1="1" x2=".6" y2=".15"><stop stop-color="#181c53"/><stop offset=".57" stop-color="#3b45d4"/><stop offset="1" stop-color="#698aff"/></linearGradient>
+    <linearGradient id="gm-ice" x1=".4" y1="1" x2=".72" y2=".19"><stop stop-color="#1c2483"/><stop offset=".6" stop-color="#4560e5"/><stop offset="1" stop-color="#82c4ff"/></linearGradient>
+    <linearGradient id="gm-shade"><stop stop-color="#151626"/><stop offset=".26" stop-color="#181935" stop-opacity=".92"/><stop offset=".66" stop-color="#14173b" stop-opacity="0"/></linearGradient>
+  </defs>
+  <rect width="710" height="158" fill="url(#gm-sky)"/>
+  <path d="M158 168C380 108 377 25 459 -10H762V170Z" fill="url(#gm-violet)"/>
+  <path d="M205 168C406 156 385 49 556 -28L746 -20V168Z" fill="url(#gm-fold)"/>
+  <path d="M248 162C466 105 454 -54 711 5V170Z" fill="#25267d" opacity=".7"/>
+  <path d="M148 163C411 193 471 8 570 -7C652 -19 630 109 721 48V169Z" fill="url(#gm-indigo)"/>
+  <path d="M277 165C449 151 509 -25 577 -6C629 10 613 95 721 46" fill="none" stroke="#beb6ff" opacity=".45" stroke-width="1.5"/>
+  <path d="M239 171C480 178 455 63 640 88Q706 101 721 56V171Z" fill="url(#gm-violet)"/>
+  <path d="M295 166C546 156 469 87 658 95Q697 96 733 66V166Z" fill="url(#gm-fold)"/>
+  <path d="M370 174C493 168 533 123 598 114C658 105 690 152 729 86V171Z" fill="url(#gm-indigo)"/>
+  <path d="M500 169Q633 145 729 38L737 169Z" fill="url(#gm-ice)"/>
+  <rect width="710" height="158" fill="url(#gm-shade)"/>
+</svg>

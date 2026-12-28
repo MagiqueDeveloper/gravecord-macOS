@@ -136,6 +136,8 @@ pub(in crate::ui) struct State {
     pub subpage: Option<Subpage>,
     /// Live private working set readout and refresh timer for Settings > Gravecord.
     pub memory: super::tester::MemoryMonitor,
+    #[cfg(target_os = "macos")]
+    pub expanded_release: Option<String>,
     /// The report file of Report a Bug, from the press until the page is opened again.
     pub report: super::tester::Report,
     /// The Family Center panel's tab: Activity 0, My Family 1, Settings 2.
