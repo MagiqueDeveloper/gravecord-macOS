@@ -352,7 +352,7 @@ impl Root {
                         .bg(color(if selected {
                             "--background-brand"
                         } else {
-                            "--background-mod-subtle"
+                            super::motion::rail::tile_token()
                         }))
                         .when(!selected, |this| {
                             this.group_hover(group, |style| style.bg(color("--background-brand")))

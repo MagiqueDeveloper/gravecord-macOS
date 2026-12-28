@@ -747,7 +747,7 @@ impl Root {
             .bg(if selected {
                 color("--background-brand")
             } else {
-                color("--background-mod-subtle")
+                color(super::super::motion::rail::tile_token())
             })
             .hover(|style| style.bg(color("--background-brand")))
             .rule(super::super::motion::Rule::CircleIconButton)

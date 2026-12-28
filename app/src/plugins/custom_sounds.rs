@@ -345,10 +345,16 @@ pub(crate) fn resolve_override(
     } else {
         None
     };
-    let ov = data.overrides.get(canonical);
+    let switched_on = |id: &str| data.overrides.get(id).filter(|ov| ov.enabled);
+    // `getCustomSoundURL` looks for the override of the sound the pack plays (`lofi_message1`, not `message1`). The
+    // row of the sound the pack replaces works too, when the pack's own row is off.
+    let ov = mapped_sound
+        .as_deref()
+        .and_then(|sound| switched_on(canonical_sound_id(sound)))
+        .or_else(|| switched_on(canonical));
     let mut file_path = None;
     let mut volume_factor = 1.0f32;
-    if let Some(ov) = ov.filter(|o| o.enabled) {
+    if let Some(ov) = ov {
         volume_factor = (ov.volume / 100.0).clamp(0.0, 2.0);
         if ov.selected_sound == "custom" && !ov.file_path.trim().is_empty() {
             file_path = Some(ov.file_path.clone());
@@ -417,5 +423,26 @@ mod tests {
         let res = resolve_override("retro", "halloween_mute", &data).unwrap();
         assert_eq!(res.file_path.as_deref(), Some("C:\\sounds\\pop.wav"));
         assert!((res.volume_factor - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_pack_plays_without_a_switch_and_its_own_row_goes_first() {
+        let mut data = CustomSoundsData::default();
+        let lofi = |sound: &str, data: &CustomSoundsData| resolve_override("lofi", sound, data).unwrap();
+        assert_eq!(lofi("message1", &data).mapped_sound.as_deref(), Some("lofi_message1"));
+        // Module 458640: the pack has a sound of its own for `message1` alone.
+        for sound in ["message3", "mention1", "call_ringing", "call_calling", "user_join"] {
+            assert_eq!(lofi(sound, &data).mapped_sound.as_deref(), Some(sound));
+        }
+        let file = |path: &str| SoundOverride {
+            enabled: true,
+            selected_sound: "custom".into(),
+            file_path: path.into(),
+            ..SoundOverride::default()
+        };
+        data.overrides.insert("message1".into(), file("generic.wav"));
+        assert_eq!(lofi("message1", &data).file_path.as_deref(), Some("generic.wav"));
+        data.overrides.insert("lofi_message1".into(), file("lofi.wav"));
+        assert_eq!(lofi("message1", &data).file_path.as_deref(), Some("lofi.wav"));
     }
 }

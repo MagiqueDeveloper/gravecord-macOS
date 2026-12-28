@@ -840,7 +840,7 @@ impl Root {
             })
     }
 
-    fn voice_summary_avatar(&self, guild: Option<Id>, id: Id) -> (String, String) {
+    pub(super) fn voice_summary_avatar(&self, guild: Option<Id>, id: Id) -> (String, String) {
         let user = self.voice_user_identity(guild, id);
         if guild.is_some() {
             self.guild_avatar_source_in(&user, guild)

@@ -225,6 +225,75 @@ fn open_thread_side(root: &Entity<Root>, cx: &mut VisualTestContext, count: Id) 
     cx.run_until_parked();
 }
 
+/// Where the NEW line of the thread beside the chat stands: the message after it.
+fn side_line(root: &Root) -> Option<Id> {
+    let rows = &root.side_view(SideKind::Thread).unwrap().rows;
+    let line = rows
+        .iter()
+        .position(|row| matches!(row, Row::NewDivider { .. }))?;
+    match rows.get(line + 1) {
+        Some(Row::Message { index, .. }) => Some(root.stores.messages[&THREAD][*index].id),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_thread_opened_with_unread_messages_shows_the_new_line_until_a_local_ack() {
+    fn opened(cx: &mut gpui::TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (root, _queue, cx) = root(cx);
+        open_dm(&root, cx);
+        root.update(cx, |root, cx| {
+            root.stores.load_messages(THREAD, &page(THREAD, 30));
+            root.stores.read_states.ack_local(THREAD, LAST - 5, false);
+            root.open_thread_side(THREAD, cx);
+            root.refresh_side_view(SideKind::Thread);
+        });
+        run_frames(cx);
+        (root, cx)
+    }
+    with_window(|cx| {
+        let (root, cx) = opened(cx);
+        root.update(cx, |root, _| {
+            assert_eq!(side_line(root), Some(LAST - 4));
+            assert_eq!(root.divider_after(), None, "the chat's own line");
+            // Reading the thread keeps the line; the account's own message takes it.
+            root.stores.read_states.ack_local(THREAD, LAST, false);
+            root.refresh_side_view(SideKind::Thread);
+            assert_eq!(side_line(root), Some(LAST - 4));
+            root.start_local_send(THREAD, "hello".into(), Vec::new(), None, Vec::new());
+            root.refresh_side_view(SideKind::Thread);
+            assert_eq!(side_line(root), None);
+        });
+    });
+    with_window(|cx| {
+        let (root, cx) = opened(cx);
+        root.update_in(cx, |root, window, cx| {
+            assert!(root.escape_chain(window, cx));
+            root.refresh_side_view(SideKind::Thread);
+            assert_eq!(side_line(root), None);
+        });
+    });
+}
+
+#[test]
+fn a_threads_first_message_does_not_show_its_own_thread() {
+    with_window(|cx| {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, _| {
+            let mut data = message(THREAD, CHAT, OTHER);
+            data["flags"] = json!(32);
+            data["thread"] = json!({
+                "id": THREAD.to_string(), "parent_id": CHAT.to_string(), "type": 11, "name": "plans",
+            });
+            let first = dc_state::Message::from_value(&data).unwrap();
+            root.channel = Some(CHAT);
+            assert!(root.thread_spine(&first).is_some());
+            root.channel = Some(THREAD);
+            assert!(root.thread_spine(&first).is_none());
+        });
+    });
+}
+
 #[test]
 fn a_thread_kept_at_its_bottom_beside_the_chat_keeps_taking_messages() {
     with_window(|cx| {

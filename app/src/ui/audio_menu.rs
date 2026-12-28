@@ -41,6 +41,52 @@ pub(crate) enum Sub {
     OutputDevices,
 }
 
+/// The backgrounds of a mute, deafen or chevron button of the user panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ButtonFills {
+    /// With the pointer elsewhere.
+    pub rest: Option<gpui::Rgba>,
+    /// With the pointer on the other button of the pair.
+    pub pair: Option<gpui::Rgba>,
+    pub hover: gpui::Rgba,
+}
+
+/// Stylesheets 718878 and 484555. `plate` is the panel's nameplate: whether the theme is light, and its
+/// `--custom-nameplate`. Only the button under the pointer takes that colour (`.plated_Y-8oZW:hover`); the other one
+/// of the pair keeps `--background-mod-muted`. Muted over a nameplate (`.plateMuted_Y-8oZW`) both parts are
+/// `--custom-nameplate-neutral`, module 351952.
+pub(super) fn button_fills(
+    muted: bool,
+    open: bool,
+    chevron: bool,
+    plate: Option<(bool, gpui::Rgba)>,
+) -> ButtonFills {
+    if muted {
+        return match plate {
+            Some((light, _)) => {
+                let neutral = if light { 0xffffff00 } else { 0 };
+                ButtonFills {
+                    rest: Some(gpui::rgba(neutral | 0x38)),
+                    pair: None,
+                    hover: gpui::rgba(neutral | 0x54),
+                }
+            }
+            None => ButtonFills {
+                rest: Some(color("--background-voice-muted")),
+                pair: None,
+                hover: color("--opacity-red-24"),
+            },
+        };
+    }
+    let selected = color("--interactive-background-selected");
+    let pair = color("--background-mod-muted");
+    ButtonFills {
+        rest: open.then_some(if chevron { selected } else { pair }),
+        pair: (!open).then_some(pair),
+        hover: plate.map_or(selected, |(_, plate)| plate),
+    }
+}
+
 /// The palette of the menu: the call container is `theme-midnight`, the user panel follows the app.
 fn tone(call: bool, name: &str) -> gpui::Rgba {
     if call {
@@ -864,6 +910,25 @@ mod popout_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over a nameplate only the button under the pointer takes the plate's colour, the rest of the pair does not go
+    /// dark.
+    #[test]
+    fn a_nameplate_colours_only_the_audio_button_under_the_pointer() {
+        let plate = gpui::rgba(0x1122_3333);
+        for chevron in [false, true] {
+            let bare = button_fills(false, false, chevron, None);
+            let plated = button_fills(false, false, chevron, Some((false, plate)));
+            assert_eq!(plated.pair, bare.pair);
+            assert_eq!(plated.pair, Some(color("--background-mod-muted")));
+            assert_eq!((plated.rest, plated.hover), (None, plate));
+            let muted = button_fills(true, false, chevron, Some((false, plate)));
+            assert_eq!(muted.rest, Some(gpui::rgba(0x0000_0038)));
+            assert_eq!(muted.hover, gpui::rgba(0x0000_0054));
+        }
+        let open = button_fills(false, true, true, Some((false, plate)));
+        assert_eq!(open.rest, Some(color("--interactive-background-selected")));
+    }
 
     /// The user panel's sliders share storage with Voice & Video's, so they share its curve: halfway on the input
     /// slider is a gain of 0.1436 (0.5^2.8), not 0.5, and the far end of the output slider is 2.

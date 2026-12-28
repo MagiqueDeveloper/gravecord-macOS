@@ -13,7 +13,7 @@ use dc_state::Id;
 use gpui::{
     AnyElement, BoxShadow, Context, Entity, Focusable, FontWeight, Hsla, IntoElement, MouseButton,
     MouseDownEvent, Pixels, Point, ScrollHandle, Subscription, anchored, deferred, div, hsla, img,
-    linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
+    linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -73,6 +73,44 @@ fn ordered_role_ids(guild: &dc_state::Guild, ids: &[Id]) -> Vec<Id> {
 
 fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) -> Vec<Id> {
     ordered_role_ids(guild, &member.roles)
+}
+
+/// The colours of a role's chip on a profile (module 166005 `Y` and `$`, styles 434367), beside those of the role.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChipPaint {
+    /// `.role_xL50-d`, and its override under `.custom-user-profile-theme`.
+    border: gpui::Rgba,
+    /// `.dotBorderBase_7RsUnm`: the circle under the dot of "Next to names".
+    dot_base: gpui::Rgba,
+    /// `.connectionRoleIcon_xL50-d`.
+    link: gpui::Rgba,
+    /// `.removeButton_xL50-d`, whatever the role's colour.
+    remove: gpui::Rgba,
+    remove_hover: gpui::Rgba,
+}
+
+impl ChipPaint {
+    fn of(palette: &super::dm_profile::Palette) -> Self {
+        Self {
+            border: palette.token(if palette.themed {
+                "--user-profile-border"
+            } else {
+                "--border-subtle"
+            }),
+            dot_base: palette.token("--text-strong"),
+            link: palette.token("--icon-default"),
+            remove: palette.token("--icon-subtle"),
+            remove_hover: palette.token("--icon-strong"),
+        }
+    }
+}
+
+/// A 12px icon of a role's chip, in the text colour around it.
+fn chip_icon(name: &str) -> gpui::Svg {
+    gpui::svg()
+        .path(format!("icons/{name}.svg"))
+        .size(px(12.))
+        .flex_none()
 }
 
 impl Root {
@@ -146,12 +184,7 @@ impl Root {
                 &owned_palette
             }
         };
-        let border = palette.token(if palette.themed {
-            "--user-profile-border"
-        } else {
-            "--border-subtle"
-        });
-        let dot_halo = palette.token("--background-base-lowest");
+        let paint = ChipPaint::of(palette);
         // Not in the pinned client: BetterRoleDot can draw them with dots (`plugin_hooks/better_role_dot.rs`).
         let role_dot_style = self.popout_role_dots();
         let guild_shows_icons = guild.features.iter().any(|feature| feature == "ROLE_ICONS");
@@ -167,38 +200,18 @@ impl Root {
                     let tint = if role.color == 0 {
                         color("--primary-300")
                     } else {
-                        rgb(role.color)
+                        self.custom_color(role.color)
                     };
                     let indicator = match (role_dot_style, guild.role_colors_of(id)) {
-                        // `roleDot` (`m.W` of 545442): 12px halo with a 10px inner dot.
-                        (true, Some(colors)) => div()
+                        // `roleDot` (`W` of 545442 without its background).
+                        (true, Some(colors)) => {
+                            super::role_dot::dot_gradient_on(&colors, paint.dot_base)
+                                .mx(px(4.))
+                                .flex_none()
+                        }
+                        (true, None) => super::role_dot::dot_on(tint, paint.dot_base)
                             .mx(px(4.))
-                            .size(px(12.))
-                            .flex_none()
-                            .rounded(px(super::theme_radii().round_or(6.)))
-                            .bg(dot_halo)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                gpui::img(super::role_gradient::circle(&colors, 10, 1.))
-                                    .size(px(10.)),
-                            ),
-                        (true, None) => div()
-                            .mx(px(4.))
-                            .size(px(12.))
-                            .flex_none()
-                            .rounded(px(super::theme_radii().round_or(6.)))
-                            .bg(dot_halo)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .size(px(10.))
-                                    .rounded(px(super::theme_radii().round_or(5.)))
-                                    .bg(tint),
-                            ),
+                            .flex_none(),
                         // `roleCircle` (`m.R` of 545442): the gradient or solid tint on the 12px circle.
                         (false, Some(colors)) => div().mx(px(4.)).size(px(12.)).flex_none().child(
                             gpui::img(super::role_gradient::circle(&colors, 12, 1.)).size(px(12.)),
@@ -246,7 +259,7 @@ impl Root {
                         .pl(px(2.))
                         .pr(px(if removable { 0. } else { 8. }))
                         .border_1()
-                        .border_color(border)
+                        .border_color(paint.border)
                         .rounded(px(super::theme_radii().sm_or(8.)))
                         .flex()
                         .items_center()
@@ -285,7 +298,7 @@ impl Root {
                             _ => indicator.into_any_element(),
                         })
                         .when(role.guild_connection, |this| {
-                            this.child(icon("share_link", 12., "--text-default"))
+                            this.child(chip_icon("share_link").mr(px(4.)).text_color(paint.link))
                         })
                         .child(
                             div()
@@ -319,15 +332,9 @@ impl Root {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .child(icon(
-                                        "sb_close",
-                                        12.,
-                                        if super::popout_roles::remove_icon_is_dark(role.color) {
-                                            "--primary-630"
-                                        } else {
-                                            "--interactive-icon-default"
-                                        },
-                                    ))
+                                    .text_color(paint.remove)
+                                    .hover(move |style| style.text_color(paint.remove_hover))
+                                    .child(chip_icon("sb_close"))
                                     .on_click(move |_, _, app| {
                                         app.stop_propagation();
                                         let _ = weak_remove.update(app, |this, cx| {
@@ -1289,6 +1296,40 @@ mod tests {
         assert_eq!(message_border(true, true), None);
         assert_eq!(message_border(false, true), Some("--border-subtle"));
         assert_eq!(message_border(false, false), Some("--input-border-default"));
+    }
+
+    #[test]
+    fn a_role_chip_takes_the_colours_of_its_profile() {
+        let theme = super::super::profile_theme::ProfileTheme::new(
+            (0xffffff, 0xffffff),
+            None,
+            dc_tokens::Theme::Darker,
+            false,
+        );
+        assert!(theme.light());
+        let palette = |theme: Option<super::super::profile_theme::ProfileTheme>| {
+            super::super::dm_profile::Palette {
+                themed: theme.is_some(),
+                theme,
+                top: gpui::rgba(0),
+                bottom: gpui::rgba(0),
+                overlay: hsla(0., 0., 0., 0.),
+                text: hsla(0., 0., 0., 0.),
+                subtle: hsla(0., 0., 0., 0.),
+            }
+        };
+        // `.custom-user-profile-theme.theme-light`: `--user-profile-border` is black at 8%, the icons are dark ones.
+        let light = ChipPaint::of(&palette(Some(theme)));
+        assert!(light.border.r < 0.01 && (light.border.a - 0.078).abs() < 0.001);
+        for dark in [light.dot_base, light.link, light.remove, light.remove_hover] {
+            assert!(dark.r < 0.5, "{dark:?}");
+        }
+        let plain = ChipPaint::of(&palette(None));
+        assert_eq!(plain.border, color("--border-subtle"));
+        assert_eq!(plain.dot_base, color("--text-strong"));
+        assert_eq!(plain.link, color("--icon-default"));
+        assert_eq!(plain.remove, color("--icon-subtle"));
+        assert_eq!(plain.remove_hover, color("--icon-strong"));
     }
 
     #[test]

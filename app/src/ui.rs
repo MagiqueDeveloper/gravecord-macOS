@@ -104,6 +104,8 @@ mod deletion;
 #[cfg(all(test, feature = "capture"))]
 mod deletion_tests;
 #[cfg(all(test, feature = "capture"))]
+mod menu_and_tab_tests;
+#[cfg(all(test, feature = "capture"))]
 mod popout_member_tests;
 #[cfg(all(test, feature = "capture"))]
 mod status_form_tests;
@@ -4464,6 +4466,7 @@ impl Root {
                 self.streaks_dispatch(&name, &data, cx);
                 self.better_backreading_on_dispatch(&name, &data);
                 self.unread_notice_event(&name, &data);
+                self.profile_reads_event(&name, &data);
                 match name.as_str() {
                     "READY" => crate::start_trace::took("dur_ready_dispatch", dispatching),
                     "READY_SUPPLEMENTAL" => {
@@ -8213,15 +8216,17 @@ impl Root {
         if !self.role_names_colored() {
             return None;
         }
-        role_color.map(|role| {
-            let colour = gpui::rgb(role);
-            // "Apply saturation setting to custom colors" (`desaturateUserColors`).
-            if self.pref_on("desaturate_custom_colors", false) && saturation() < 1. {
-                desaturated(colour, saturation())
-            } else {
-                colour
-            }
-        })
+        role_color.map(|role| self.custom_color(role))
+    }
+
+    /// A role's colour (0xRRGGBB) as it is drawn: "Apply saturation setting to custom colors" (`desaturateUserColors`).
+    fn custom_color(&self, rgb: u32) -> Rgba {
+        let colour = gpui::rgb(rgb);
+        if self.pref_on("desaturate_custom_colors", false) && saturation() < 1. {
+            desaturated(colour, saturation())
+        } else {
+            colour
+        }
     }
 
     fn guild_author_color_opt(&self, user: Id, member_list: bool) -> Option<Rgba> {
@@ -11331,10 +11336,7 @@ impl Root {
             .cursor_pointer()
             // Where Shift+F10 puts the server's menu (`keyboard/context_key.rs`).
             .child(self.anchor_probe(format!("stop-guild-{id}")))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(Self::keep_input_for_background_tab),
-            )
+            .map(|row| Self::middle_click_tab(row, Some(id), None, cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let mods = event.modifiers();
                 if (mods.control || mods.platform) && this.background_tab(Some(id), None, cx) {
@@ -11361,7 +11363,7 @@ impl Root {
                     .bg(motion::rail::tile_background(
                         &row_key,
                         selected,
-                        "--background-mod-subtle",
+                        motion::rail::tile_token(),
                     ))
                     .text_size(px(font_size))
                     .line_height(px(font_size * 1.2))
@@ -11415,7 +11417,7 @@ impl Root {
                 .flex_none()
                 .size(px(40.))
                 .rounded(px(rail_icon_radius))
-                .bg(color("--background-mod-subtle"))
+                .bg(color(motion::rail::tile_token()))
                 // `circleIconButton_g8YUxD`: brand coloured on hover, over .15s ease-out.
                 .hover(|style| style.bg(color("--background-brand")))
                 .rule(motion::Rule::CircleIconButton)
@@ -12271,10 +12273,7 @@ impl Root {
                     // row that moved under a still pointer has not had yet.
                     cx.notify();
                 }))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(Self::keep_input_for_background_tab),
-                )
+                .map(|row| Self::middle_click_tab(row, self.guild, Some(target), cx))
                 .on_click(
                     cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         let mods = event.modifiers();
@@ -13773,17 +13772,11 @@ impl Root {
             .flatten()
             .and_then(|plate| plate.background(light))
             .map(|rgb| gpui::rgba((rgb << 8) | 0x33));
-        let nameplate_neutral = if light {
-            gpui::rgba(0xffffff38)
-        } else {
-            gpui::rgba(0x00000038)
-        };
         let nameplate_neutral_hover = if light {
             gpui::rgba(0xffffff54)
         } else {
             gpui::rgba(0x00000054)
         };
-        let plate_pair_hover = nameplate_neutral;
         let plate_item_hover = nameplate_hover.unwrap_or(nameplate_neutral_hover);
         let panel_icon_tint = if has_panel_nameplate {
             if light {
@@ -13839,45 +13832,32 @@ impl Root {
         // pair both take `--background-mod-muted`, the one under it `--interactive-background-selected` and the hovered
         // text colour; when muted (`redGlow_Y-8oZW`) the hovered one is `--opacity-red-24` instead. Open audio
         // popouts keep `.popoutOpen_gKpIZP` applied on both the pair and the chevron (993382 / 718878).
+        // `audio_menu::button_fills` has the colours over a nameplate.
         let audio_look = move |this: gpui::Stateful<gpui::Div>,
                                muted: bool,
                                parent: &'static str,
                                open: bool,
                                is_chevron: bool| {
-            if muted {
+            let fills = audio_menu::button_fills(
+                muted,
+                open,
+                is_chevron,
+                has_panel_nameplate.then_some((light, plate_item_hover)),
+            );
+            this.when_some(fills.rest, |button, rest| button.bg(rest))
                 // `718878`: `.high-contrast-mode button.button_Y-8oZW.redGlow_Y-8oZW` adds a 1px `--opacity-red-52` border.
-                this.bg(color("--background-voice-muted"))
-                    .when(settings::client_theme::high_contrast_enabled(), |btn| {
-                        btn.border_1().border_color(color("--opacity-red-52"))
-                    })
-                    .hover(|style| style.bg(color("--opacity-red-24")))
-            } else if has_panel_nameplate {
-                if open {
-                    this.bg(if is_chevron {
-                        plate_item_hover
-                    } else {
-                        plate_pair_hover
-                    })
-                    .hover(move |style| style.bg(plate_item_hover))
-                } else {
-                    this.group_hover(parent, move |style| style.bg(plate_pair_hover))
-                        .hover(move |style| style.bg(plate_item_hover))
-                }
-            } else if open {
-                this.bg(color(if is_chevron {
-                    "--interactive-background-selected"
-                } else {
-                    "--background-mod-muted"
-                }))
-                .hover(|style| style.bg(color("--interactive-background-selected")))
-            } else {
-                this.group_hover(parent, |style| style.bg(color("--background-mod-muted")))
-                    .hover(|style| style.bg(color("--interactive-background-selected")))
-            }
-            .transition(
-                motion::Props::BACKGROUND,
-                motion::css(200., motion::Ease::Ease),
-            )
+                .when(
+                    muted && settings::client_theme::high_contrast_enabled(),
+                    |btn| btn.border_1().border_color(color("--opacity-red-52")),
+                )
+                .when_some(fills.pair, |button, pair| {
+                    button.group_hover(parent, move |style| style.bg(pair))
+                })
+                .hover(move |style| style.bg(fills.hover))
+                .transition(
+                    motion::Props::BACKGROUND,
+                    motion::css(200., motion::Ease::Ease),
+                )
         };
         // Module 993382 draws `useMicrophoneLottie(muted ? "unmute" : "mute")` and
         // `useDeafenLottie(deafened ? "undeafen" : "deafen")` (348858), the hover events on the button.
@@ -13952,10 +13932,10 @@ impl Root {
                 color("--icon-voice-muted")
             } else if open {
                 color("--interactive-text-hover")
-            } else if has_panel_nameplate {
-                panel_icon_tint
             } else {
-                theme_icon_box_color(dc_themes::IconBox::AccountButton).unwrap_or(panel_icon_tint)
+                // The chevron does not take `iconForeground_g6VwXp`, which whitens the other icons over a nameplate.
+                theme_icon_box_color(dc_themes::IconBox::AccountButton)
+                    .unwrap_or_else(|| color("--icon-subtle"))
             };
             audio_look(div().id(probe), muted, parent, open, true)
                 .relative()
@@ -16797,16 +16777,27 @@ impl Root {
             })
             .collect();
         // A middle click on a link follows it as a left click does (module 9578 `onAuxClick`); a hidden spoiler
-        // still takes the first (left) click.
-        if links.iter().any(Option::is_some) {
+        // still takes the first (left) click. One on a channel mention opens a tab behind this one (753502).
+        let tabs: Vec<Option<(u64, u64)>> = channels
+            .iter()
+            .map(|channel| {
+                let channel = channel.filter(|_| self.native_tabs_enabled())?;
+                match self.channel_mention_look(channel) {
+                    channel_mention::Look::Pill { open, .. } => open,
+                    _ => None,
+                }
+            })
+            .collect();
+        if links.iter().any(Option::is_some) || tabs.iter().any(Option::is_some) {
             let links = links.clone();
             let spoilers = spoilers.to_vec();
             let root = self.weak.clone();
             let marks = links
                 .iter()
+                .zip(&tabs)
                 .zip(spoilers.iter().chain(std::iter::repeat(&None)))
-                .map(|(link, spoiler)| {
-                    link.is_some()
+                .map(|((link, tab), spoiler)| {
+                    (link.is_some() || tab.is_some())
                         && spoiler.is_none_or(|start| {
                             self.spoilers_shown()
                                 || self.revealed.contains(&(key.0, key.1, start))
@@ -16815,7 +16806,11 @@ impl Root {
                 })
                 .collect();
             element = element.on_link_aux_click(marks, move |piece, _, cx| {
-                if let Some(Some((url, label))) = links.get(piece).cloned() {
+                if let Some(Some((guild, channel))) = tabs.get(piece).copied() {
+                    let _ = root.update(cx, |this, cx| {
+                        this.background_tab((guild != 0).then_some(guild), Some(channel), cx)
+                    });
+                } else if let Some(Some((url, label))) = links.get(piece).cloned() {
                     let _ = root.update(cx, |this, cx| {
                         if event {
                             this.follow_untrusted_link(&url, cx);
@@ -20135,6 +20130,73 @@ impl Root {
         self.composer_bar_in(false, cx)
     }
 
+    /// The send button of a composer (`eu`, module 4025): a 1px separator and a 32px button after the other buttons,
+    /// drawn when `AccessibilityStore.isSubmitButtonEnabled` is on and disabled while there is no text, upload or
+    /// sticker (`.button_plpOf8`, `.activeButtonChild_plpOf8`: `--text-brand`, `--icon-muted` when disabled).
+    pub(super) fn composer_send_button(
+        &self,
+        id: &'static str,
+        empty: bool,
+        submit: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.pref_on("enable_send_button_outside_experiment", false) {
+            return None;
+        }
+        let light = matches!(theme(), Theme::Light);
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(22.))
+                        .mr(px(8.))
+                        .bg(color("--border-normal")),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .size(px(32.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .when(empty, |button| {
+                            button
+                                .cursor_not_allowed()
+                                .text_color(color("--icon-muted"))
+                        })
+                        .when(!empty, |button| {
+                            button
+                                .cursor_pointer()
+                                .text_color(color("--text-brand"))
+                                .hover(|style| {
+                                    style
+                                        .bg(color("--interactive-background-selected"))
+                                        .text_color(color(if light {
+                                            "--brand-560"
+                                        } else {
+                                            "--brand-430"
+                                        }))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    submit(this, cx);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(
+                            svg()
+                                .path("icons/send_message.svg")
+                                .size(px(20.))
+                                .flex_none(),
+                        ),
+                ),
+        )
+    }
+
     /// The composer; `overlay` for the one the overlay's Chat widget draws in its own window. That one measures its
     /// box under its own anchor, so each condenses its buttons by its own width (each `ChannelTextAreaContainer`
     /// observes its own text area, module 255397 in live-1204), and leaves the main view's composer region alone.
@@ -20823,67 +20885,17 @@ impl Root {
             lottie_icon::click("composer-apps-lottie");
             this.open_launcher(window, cx);
         }));
-        // The send button (`eu`, module 4025): a 1px separator and a 32px button after the other buttons, drawn when
-        // `AccessibilityStore.isSubmitButtonEnabled` is on and disabled while there is no text, upload or sticker
-        // (`.button_plpOf8`, `.activeButtonChild_plpOf8`: `--text-brand`, `--icon-muted` when disabled).
-        let send_button = self
-            .pref_on("enable_send_button_outside_experiment", false)
-            .then(|| {
-                // `disabled: C || G` of module 4025: a read-only composer's button stays, disabled.
-                let empty = disabled
-                    || (self.composer.read(cx).text().is_empty() && self.pending_files.is_empty());
-                let light = matches!(theme(), Theme::Light);
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(1.))
-                            .h(px(22.))
-                            .mr(px(8.))
-                            .bg(color("--border-normal")),
-                    )
-                    .child(
-                        div()
-                            .id("composer-send")
-                            .size(px(32.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .when(empty, |button| {
-                                button
-                                    .cursor_not_allowed()
-                                    .text_color(color("--icon-muted"))
-                            })
-                            .when(!empty, |button| {
-                                button
-                                    .cursor_pointer()
-                                    .text_color(color("--text-brand"))
-                                    .hover(|style| {
-                                        style
-                                            .bg(color("--interactive-background-selected"))
-                                            .text_color(color(if light {
-                                                "--brand-560"
-                                            } else {
-                                                "--brand-430"
-                                            }))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.autocomplete.open = None;
-                                        this.composer.update(cx, |editor, cx| editor.submit(cx));
-                                        cx.notify();
-                                    }))
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/send_message.svg")
-                                    .size(px(20.))
-                                    .flex_none(),
-                            ),
-                    )
-            });
+        // `disabled: C || G` of module 4025: a read-only composer's button stays, disabled.
+        let send_button = self.composer_send_button(
+            "composer-send",
+            disabled
+                || (self.composer.read(cx).text().is_empty() && self.pending_files.is_empty()),
+            |this, cx| {
+                this.autocomplete.open = None;
+                this.composer.update(cx, |editor, cx| editor.submit(cx));
+            },
+            cx,
+        );
         let layout = theme_layout();
         let detached = self.detached_input(layout);
         let inner_height = layout.and_then(|l| l.shell.input_height).unwrap_or(56.);

@@ -149,6 +149,7 @@ enum Part {
     Composer,
     Attach,
     Emoji,
+    Send,
 }
 
 impl SideKind {
@@ -161,12 +162,14 @@ impl SideKind {
             (Self::Thread, Part::Composer) => "thread-side-composer",
             (Self::Thread, Part::Attach) => "thread-side-attach",
             (Self::Thread, Part::Emoji) => "thread-side-emoji",
+            (Self::Thread, Part::Send) => "thread-side-send",
             (Self::Popout, Part::ReplyPing) => "popout-chat-reply-ping",
             (Self::Popout, Part::ReplyClose) => "popout-chat-reply-close",
             (Self::Popout, Part::FileRemove) => "popout-chat-file-remove",
             (Self::Popout, Part::Composer) => "popout-chat-composer",
             (Self::Popout, Part::Attach) => "popout-chat-attach",
             (Self::Popout, Part::Emoji) => "popout-chat-emoji",
+            (Self::Popout, Part::Send) => "popout-chat-send",
         }
     }
 }
@@ -187,6 +190,9 @@ pub(super) struct SideView {
     /// The ack of a thread opened with unread messages: the first build that holds a message after it lands there
     /// (module 891522 `restoreScroll` with `hasUnreads`), and nothing is read before.
     land_after: Option<Id>,
+    /// The ack the view's NEW line follows, as the chat's `unread_from`: a thread opened with unread messages has it
+    /// until a local ack (module 218461 `eZ`), and reading the thread leaves it.
+    unread_from: Option<Id>,
     /// Whether the last frame drew the view: a thread panel kept while another page has the chat's place is not on
     /// screen, and nothing reads it there.
     pub(super) drawn: bool,
@@ -216,6 +222,7 @@ impl SideView {
             built_from: None,
             row_ids: Vec::new(),
             land_after: None,
+            unread_from: None,
             drawn: false,
             composer,
             placeholder,
@@ -516,11 +523,8 @@ impl Root {
             .and_then(|guild| guild.threads.iter().find(|t| t.id == thread))
             .map(|t| t.name.clone())
             .unwrap_or_default();
-        // `textAreaPlaceholder`: `Message "{name}"` for a thread (`RpfTts` of module 990474's placeholder).
-        let placeholder = dc_intl::format(
-            "4c+CAx",
-            &[("channel", format!("\u{201c}{name}\u{201d}").into())],
-        );
+        // Module 480870, as the chat's composer: `Message "{name}"` for a thread.
+        let placeholder = dc_intl::t!("8lzR/R", channel = format!("\"{name}\""));
         let width = self.thread_side.as_ref().map_or(WIDTH, |side| side.width);
         let mut view = self.new_side_view(SideKind::Thread, thread, placeholder, width, cx);
         view.land_after = self.stores.is_unread(thread).then(|| {
@@ -530,6 +534,7 @@ impl Root {
                 .map_or(0, dc_state::Guild::joined_snowflake);
             self.stores.read_states.acked(thread, joined)
         });
+        view.unread_from = view.land_after;
         self.thread_side = Some(view);
         cx.notify();
     }
@@ -878,6 +883,16 @@ impl Root {
         self.read_side_view(SideKind::Thread, cx);
     }
 
+    /// Moves the NEW line of the views that show `channel` after `acked`, or takes it away.
+    pub(super) fn set_side_unread_line(&mut self, channel: Id, acked: Option<Id>) {
+        for side in self.side_views_mut() {
+            if side.channel == channel && side.unread_from != acked {
+                side.unread_from = acked;
+                side.built_from = None;
+            }
+        }
+    }
+
     /// Escape acks the thread beside the chat as it acks the chat (module 92960 `b(c)`), Mark Unread or not.
     pub(super) fn mark_side_thread_read(&mut self, cx: &mut Context<Self>) {
         let Some(channel) = self.thread_side.as_ref().map(|side| side.channel) else {
@@ -985,9 +1000,12 @@ impl Root {
         let side = self.side_view_mut(kind)?;
         let channel = side.channel;
         let view_width = side.width;
+        let side_line = side.unread_from;
         let mut rows = std::mem::take(&mut side.rows);
         std::mem::swap(&mut self.rows, &mut rows);
         let chat = self.channel.replace(channel);
+        let line = side_line.map(|acked| (channel, acked));
+        let chat_line = std::mem::replace(&mut self.unread_from, line);
         // The channel's server stands in too: a popped-out call's channel need not be in the server open in the main
         // window, and its rows look up their members, roles and emoji there.
         let server = self.guild;
@@ -1002,6 +1020,7 @@ impl Root {
         self.content_width = width;
         self.guild = server;
         self.channel = chat;
+        self.unread_from = chat_line;
         std::mem::swap(&mut self.rows, &mut rows);
         if let Some(side) = self.side_view_mut(kind) {
             side.rows = rows;
@@ -1287,6 +1306,19 @@ impl Root {
                         )
                 }))
         });
+        let no_content = disabled
+            || (composer.read(cx).text().is_empty() && side.draft.pending_files.is_empty());
+        let send = self.composer_send_button(
+            kind.id(Part::Send),
+            no_content,
+            move |this, cx| {
+                if let Some(side) = this.side_view(kind) {
+                    let composer = side.composer.clone();
+                    composer.update(cx, |editor, cx| editor.submit(cx));
+                }
+            },
+            cx,
+        );
         // `form_z_gUBg` of the panel: `--space-xs` in, over the list's last 16px; the 58px text area with the attach button,
         // the text, and Emoji and Apps (the narrow text area keeps only those two, as module 989161 condenses it).
         let inset = self.ui_density().space_xs();
@@ -1350,13 +1382,13 @@ impl Root {
                                     )
                                 }),
                         )
-                        .when(!disabled, |bar| {
-                            bar.child(
-                                gpui::div()
-                                    .mt(px(12.))
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child({
+                        .child(
+                            gpui::div()
+                                .mt(px(12.))
+                                .flex()
+                                .gap(px(8.))
+                                .when(!disabled, |bar| {
+                                    bar.child({
                                         // The emoji picker writes into this view's field, as it does for an edit box.
                                         let field = composer;
                                         gpui::div()
@@ -1396,9 +1428,10 @@ impl Root {
                                             .items_center()
                                             .justify_center()
                                             .child(icon("apps", 20., "--interactive-text-default")),
-                                    ),
-                            )
-                        }),
+                                    )
+                                })
+                                .children(send),
+                        ),
                 );
         Some((rows.into_any_element(), composer_bar.into_any_element()))
     }
@@ -1632,13 +1665,14 @@ impl Root {
     }
 
     /// The start of a thread (`container_w6h4R2` with `iconWrapper_ii8eNV`, design/dom/channel/thread-view): a 64px
-    /// circle on `--background-mod-strong` holding the 32px thread icon, the name (32px / 40px bold, 8px under it) and
-    /// "Started by" with the owner's name in semibold.
+    /// circle on `--background-mod-strong` holding the 32px thread icon, the name (32px / 40px bold, `margin: 8px 0`)
+    /// and "Started by" (`sO` of module 891522, 2px under it) with the owner's name in semibold and their role colour
+    /// (`iH`).
     pub(super) fn thread_welcome(&self, thread: &dc_state::Thread) -> AnyElement {
         let owner = thread
             .owner_id
             .and_then(|owner| self.stores.users.get(&owner))
-            .map(|user| user.display_name().to_owned());
+            .map(|user| (user.id, self.role_named(user, self.guild_display_name(user))));
         gpui::div()
             .pt(px(16.))
             .px(px(16.))
@@ -1655,15 +1689,16 @@ impl Root {
             )
             .child(
                 gpui::div()
-                    .mt(px(8.))
+                    .my(px(8.))
                     .text_size(px(32.))
                     .line_height(px(40.))
                     .font_weight(FontWeight(700.))
                     .text_color(color("--text-strong"))
                     .child(thread.name.clone()),
             )
-            .children(owner.map(|owner| {
+            .children(owner.map(|(id, owner)| {
                 gpui::div()
+                    .mb(px(2.))
                     .flex()
                     .text_size(px(16.))
                     .line_height(px(20.))
@@ -1672,7 +1707,7 @@ impl Root {
                     .child(
                         gpui::div()
                             .font_weight(FontWeight(600.))
-                            .text_color(color("--text-strong"))
+                            .text_color(self.guild_author_color(id, "--text-strong"))
                             .child(owner),
                     )
             }))
@@ -1952,7 +1987,11 @@ mod send_tests {
         });
         cx.update(|window, cx| window.focus(&composer.read(cx).focus_handle(cx), cx));
         cx.run_until_parked();
-        cx.simulate_keystrokes("ctrl-z");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
         composer.read_with(cx, |editor, _| {
             assert_eq!(
                 (editor.text(), editor.collapsed_caret()),

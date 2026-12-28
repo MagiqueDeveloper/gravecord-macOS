@@ -365,6 +365,10 @@ impl Root {
     /// `CHANNEL_LOCAL_ACK` (module 334738 `fb`, which Escape's last stage sends whether or not anything is unread):
     /// the open channel's NEW line goes.
     pub(super) fn clear_new_line(&mut self) {
+        // Module 92960 `b(c)` sends it for the thread beside the chat too.
+        if let Some(thread) = self.thread_side.as_ref().map(|side| side.channel) {
+            self.set_side_unread_line(thread, None);
+        }
         if self.divider_after().is_none() {
             return;
         }
@@ -387,6 +391,7 @@ impl Root {
             self.keys.pending_live_read = None;
             self.keys.read_waits_at = None;
         }
+        self.set_side_unread_line(channel, None);
         if self.unread_from.is_some_and(|(open, _)| open == channel) {
             self.unread_from = None;
             self.unread_stale = false;
@@ -422,17 +427,18 @@ impl Root {
         self.divider_after() != Some(line)
     }
 
-    /// Module 218461 `MESSAGE_ACK` (`eZ`) for the open channel from another session: a manual ack puts the NEW line
+    /// Module 218461 `MESSAGE_ACK` (`eZ`) for the open channel or a thread beside it from another session: a manual ack puts the NEW line
     /// after it (`rebuildChannelState`), any other one takes it away (a local `ack`). `acked_before` is the channel's
     /// ack before the event; the echo of this session's own ack leaves it as it was and changes nothing.
     pub(super) fn open_channel_acked(&mut self, channel: Id, acked_before: Option<Id>) {
-        if self.channel != Some(channel) {
-            return;
-        }
         let Some(state) = self.stores.read_states.states.get(&channel).copied() else {
             return;
         };
         if acked_before == Some(state.acked) {
+            return;
+        }
+        self.set_side_unread_line(channel, state.manual.then_some(state.acked));
+        if self.channel != Some(channel) {
             return;
         }
         self.unread_from = state.manual.then_some((channel, state.acked));

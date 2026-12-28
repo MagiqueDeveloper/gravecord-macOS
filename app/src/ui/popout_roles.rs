@@ -1,5 +1,5 @@
-//! The role list of a profile popout (module 166005 `Ql`, styles module 434367): a chip per role with a remove button,
-//! and the add button that opens the Add Role picker (module 465738: a search field over the roles the account may
+//! The add button after the roles of a profile (module 166005, styles module 434367; the chips are in
+//! `profile_other.rs`) and the Add Role picker it opens (module 465738: a search field over the roles the account may
 //! give). Giving or taking a role writes the member's whole role list, `PATCH /guilds/:g/members/:u` (module 727419
 //! `updateMemberRoles`). Frames: menus2/self-popout-add-role.
 
@@ -24,13 +24,12 @@ pub(super) struct Picker {
     _blur: Subscription,
 }
 
-/// A role the picker or the list shows.
+/// A role the picker shows.
 #[derive(Clone)]
 struct Entry {
     id: Id,
     name: String,
     color: u32,
-    removable: bool,
 }
 
 /// The member's role list after `role` is given (`i.includes(e)||(i=[...i,e])`).
@@ -107,52 +106,6 @@ fn picker_position(anchor: [f32; 4], viewport: [f32; 2], height: f32) -> [f32; 2
 }
 
 impl Root {
-    /// The roles of `user` in `guild`, highest first, the way the list orders them, each with whether this account
-    /// may take it (`X.wO` and not managed, with Manage Roles; a linked-account role only from oneself).
-    fn popout_role_entries(&self, guild: Id, user: Id) -> Vec<Entry> {
-        let Some(known) = self.stores.guild(guild) else {
-            return Vec::new();
-        };
-        let Some(member) = self.stores.members.get(guild, user) else {
-            return Vec::new();
-        };
-        let me = self.stores.current_user.as_ref().map(|me| me.id);
-        let manage = self.my_permission(guild, None, permissions::MANAGE_ROLES);
-        let mut roles: Vec<Id> = member
-            .roles
-            .iter()
-            .copied()
-            .filter(|id| *id != guild && known.roles.contains_key(id))
-            .collect();
-        roles.sort_by_key(|id| {
-            let role = known.role_info.get(id).copied().unwrap_or_default();
-            (role.guild_connection, std::cmp::Reverse(role.position), *id)
-        });
-        roles
-            .into_iter()
-            .map(|id| {
-                let info = known.role_info.get(&id).copied().unwrap_or_default();
-                let removable = !info.guild_connection
-                    && manage
-                    && !info.managed
-                    && me.is_some_and(|me| {
-                        permissions::role_is_higher(known, me, &known.my_roles, id)
-                    });
-                Entry {
-                    id,
-                    name: known.roles.get(&id).cloned().unwrap_or_default(),
-                    color: info.color,
-                    removable,
-                }
-            })
-            .collect()
-    }
-
-    /// Whether the account may give roles to `user` here (`canAddRoles`: Manage Roles).
-    fn popout_can_add_roles(&self, guild: Id) -> bool {
-        self.my_permission(guild, None, permissions::MANAGE_ROLES)
-    }
-
     /// The roles the picker offers (`roleFilter` `A`): not @everyone, not managed, below the account's top role, not
     /// held yet, and matching what was typed; highest first.
     fn picker_entries(stores: &dc_state::Stores, guild: Id, user: Id, typed: &str) -> Vec<Entry> {
@@ -185,137 +138,9 @@ impl Root {
                     id,
                     color: known.role_info.get(&id).map_or(0, |info| info.color),
                     name,
-                    removable: false,
                 })
             })
             .collect()
-    }
-
-    /// The chips and the add button (`roleListContainer_xL50-d`): none for a person without roles when the account
-    /// cannot give any.
-    pub(super) fn popout_roles(
-        &self,
-        guild: Id,
-        user: Id,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let entries = self.popout_role_entries(guild, user);
-        let can_add = self.popout_can_add_roles(guild);
-        if entries.is_empty() && !can_add {
-            return None;
-        }
-        let none = entries.is_empty();
-        let mut row = div()
-            .id("popout-roles")
-            .relative()
-            .mt(px(2.))
-            .min_h(px(24.))
-            .flex()
-            .flex_wrap()
-            .gap(px(4.))
-            .child(self.anchor_probe("popout-roles"));
-        for entry in entries {
-            let tint = if entry.color == 0 {
-                color("--primary-300")
-            } else {
-                rgb(entry.color)
-            };
-            let role = entry.id;
-            let role_name = entry.name.clone();
-            row = row.child(
-                div()
-                    .id(gpui::SharedString::from(format!("popout-role-chip-{role}")))
-                    .aria_label(role_name.clone())
-                    .h(px(24.))
-                    .max_w_full()
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    // Module 166005 `K` / 417454 `b_`: the chip's `dev-context` menu (Copy Role ID `sMsaLg`).
-                    .on_mouse_up(
-                        gpui::MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                            if this.open_role_chip_menu(role, event.position, cx) {
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .child(
-                        match self
-                            .stores
-                            .guild(guild)
-                            .and_then(|known| known.role_colors_of(entry.id))
-                        {
-                            // `roleCircle`: the gradient on the circle's own box (module 545442 `R`).
-                            Some(colors) => {
-                                div().ml(px(6.)).mr(px(4.)).size(px(12.)).flex_none().child(
-                                    gpui::img(super::role_gradient::circle(&colors, 12, 1.))
-                                        .size(px(12.)),
-                                )
-                            }
-                            None => div()
-                                .ml(px(6.))
-                                .mr(px(4.))
-                                .size(px(12.))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(tint),
-                        },
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(color("--text-default"))
-                            .child(entry.name.clone()),
-                    )
-                    // `.roleIcon_xL50-d`: 12px, 4px after the name.
-                    .children(self.stores.guild(guild).and_then(|known| {
-                        self.role_icon_art(known, entry.id, 12.)
-                            .map(|art| div().flex_none().ml(px(4.)).child(art))
-                    }))
-                    .when(entry.removable, |chip| {
-                        chip.child(
-                            div()
-                                .id(gpui::SharedString::from(format!(
-                                    "popout-role-remove-{role}"
-                                )))
-                                .aria_label(dc_intl::format(
-                                    "QrxwhY",
-                                    &[("roleName", dc_intl::Arg::Str(role_name.as_str().into()))],
-                                ))
-                                .flex_none()
-                                .w(px(23.))
-                                .h(px(24.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .child(icon(
-                                    "sb_close",
-                                    12.,
-                                    if remove_icon_is_dark(entry.color) {
-                                        "--primary-630"
-                                    } else {
-                                        "--interactive-icon-default"
-                                    },
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_member_role(guild, user, role, cx);
-                                })),
-                        )
-                    })
-                    .when(!entry.removable, |chip| chip.child(div().w(px(8.)))),
-            );
-        }
-        if can_add {
-            row = row.child(self.profile_role_add_button(guild, user, none, cx));
-        }
-        Some(row.into_any_element())
     }
 
     /// `addButton_xL50-d` / `showLabel_xL50-d` of 166005: an empty list shows the label without a chip border.
@@ -785,16 +610,6 @@ pub(super) struct RoleOverflowPopout {
     pub anchor: gpui::Bounds<gpui::Pixels>,
 }
 
-/// Module `417454` (`m.OK(m.LX(color)) < 0.3`): returns `true` when the role color dot is bright
-/// enough that the hover remove `X` icon should use dark `--primary-630` instead of white.
-pub(crate) fn remove_icon_is_dark(rgb: u32) -> bool {
-    let r = ((rgb >> 16) & 0xff) as f32 / 255.0;
-    let g = ((rgb >> 8) & 0xff) as f32 / 255.0;
-    let b = (rgb & 0xff) as f32 / 255.0;
-    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    lum >= 0.7
-}
-
 /// Module `417454.Ay` (`wrap == false`): computes how many role pills fit on a single row before
 /// overflowing into the `34px` `+N` overflow pill.
 #[allow(dead_code)]
@@ -919,11 +734,9 @@ mod tests {
     }
 
     #[test]
-    fn member_roles_list_overflow_contrast_and_intl_match_module_417454() {
+    fn member_roles_list_overflow_and_intl_match_module_417454() {
         assert_eq!(visible_role_count(&[40., 50., 60.], 200.), 3);
         assert_eq!(visible_role_count(&[60., 60., 60., 60.], 180.), 2);
-        assert!(remove_icon_is_dark(0xffffff));
-        assert!(!remove_icon_is_dark(0x1e1f22));
         assert_eq!(
             dc_intl::format("PCs0oo", &[("numRoles", 0.0.into())]),
             "No Roles"

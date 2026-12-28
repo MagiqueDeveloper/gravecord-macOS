@@ -49,16 +49,15 @@ impl ProfileFetches {
         if have && read.is_some_and(|read| read.ended_ms > 0) && !stale {
             return false;
         }
-        self.reads.insert(
-            route.to_owned(),
-            Read {
-                user,
-                in_flight: true,
-                ended_ms: ended,
-                status: read.map_or(0, |read| read.status),
-            },
-        );
+        self.started(user, route);
         true
+    }
+
+    /// `USER_PROFILE_FETCH_START`: `route` (a read of `user`) is under way.
+    fn started(&mut self, user: Id, route: &str) {
+        let read = self.reads.entry(route.to_owned()).or_default();
+        read.user = user;
+        read.in_flight = true;
     }
 
     /// The servers the reads of `user` under way ask about (`guild_id`), each once.
@@ -76,6 +75,13 @@ impl ProfileFetches {
         guilds.sort_unstable();
         guilds.dedup();
         guilds
+    }
+
+    /// The profile of `user`, or of everybody, is read again the next time it is asked for, and an answer still under
+    /// way no longer fills a server member (`ed` and `ea` of module 851767: `fetchStartedAt` and `fetchEndedAt` are 0).
+    fn forget(&mut self, user: Option<Id>) {
+        self.reads
+            .retain(|_, read| user.is_some_and(|user| user != read.user));
     }
 
     /// `USER_PROFILE_FETCH_SUCCESS` / `_FAILURE`: the reads of `user` under way have ended, with `status` (0 for a
@@ -116,6 +122,29 @@ impl Root {
             .is_some_and(|body| body["fetch_failed"] != true);
         if self.profile_fetches.start(user, &route, have, now_ms()) {
             let _ = self.requests.send(Request::Fetch { key, route });
+        }
+    }
+
+    /// Reads `user`'s profile with `route` however fresh the one known is.
+    pub(super) fn read_user_profile(&mut self, user: Id, route: String) {
+        self.profile_fetches.started(user, &route);
+        let _ = self.requests.send(Request::Fetch {
+            key: format!("profile:{user}"),
+            route,
+        });
+    }
+
+    /// Somebody joined or left a server, or a server went: their mutual servers are not what was read
+    /// (`GUILD_MEMBER_ADD`, `GUILD_MEMBER_REMOVE` and `GUILD_DELETE` of module 851767).
+    pub(super) fn profile_reads_event(&mut self, name: &str, data: &serde_json::Value) {
+        match name {
+            "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {
+                if let Some(user) = data["user"]["id"].as_str().and_then(|id| id.parse().ok()) {
+                    self.profile_fetches.forget(Some(user));
+                }
+            }
+            "GUILD_DELETE" => self.profile_fetches.forget(None),
+            _ => {}
         }
     }
 
@@ -185,6 +214,21 @@ mod tests {
         assert_eq!(member_guild(&reads.guilds_asked(7), &named), Some(9));
         reads.ended(7, 0, 2_000);
         assert!(reads.guilds_asked(7).is_empty());
+    }
+
+    #[test]
+    fn a_member_who_joined_or_left_is_read_again_within_the_minute() {
+        let mut reads = ProfileFetches::default();
+        for user in [7, 8] {
+            assert!(reads.start(user, &format!("/users/{user}/profile"), false, 1_000));
+            reads.ended(user, 0, 2_000);
+        }
+        reads.forget(Some(7));
+        assert!(reads.start(7, "/users/7/profile", true, 3_000));
+        assert!(!reads.start(8, "/users/8/profile", true, 3_000));
+        reads.forget(None);
+        assert!(reads.guilds_asked(7).is_empty());
+        assert!(reads.start(8, "/users/8/profile", true, 3_000));
     }
 
     #[test]

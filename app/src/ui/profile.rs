@@ -795,7 +795,7 @@ impl Root {
             .children(self.checkpoint_user_profile_popout_card(&palette, cx))
             .children(
                 self.guild
-                    .and_then(|guild| self.popout_roles(guild, user.id, cx)),
+                    .and_then(|guild| self.profile_role_chips_for(guild, user.id, palette.text, cx)),
             )
             .children(self.song_spotlight_profile_section(user.id, false, cx));
         let primary_fg = palette.token("--control-primary-text-default");

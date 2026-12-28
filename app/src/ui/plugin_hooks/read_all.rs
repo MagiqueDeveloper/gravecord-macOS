@@ -52,7 +52,7 @@ impl Root {
             .flex_none()
             .size(px(40.))
             .rounded(px(12.))
-            .bg(color("--background-mod-subtle"))
+            .bg(color(super::super::motion::rail::tile_token()))
             .hover(|style| style.bg(color("--background-brand")))
             .rule(super::super::motion::Rule::CircleIconButton)
             .flex()

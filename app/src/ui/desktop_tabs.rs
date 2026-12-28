@@ -32,7 +32,7 @@ pub(crate) struct ChannelTabsState {
 
 pub(super) struct Tab {
     pub(super) id: u64,
-    route: Route,
+    pub(super) route: Route,
     pub(super) pinned: bool,
     // The selected tab lends its history to Root. A pinned tab also keeps
     // a snapshot, in case a navigation forks it before the next render.
@@ -550,6 +550,34 @@ impl Root {
         if (event.modifiers.control || event.modifiers.platform) && self.native_tabs_enabled() {
             window.prevent_default();
         }
+    }
+
+    /// Makes the middle button on `row` open its channel in a tab behind the open one (`onAuxClick` of the channel, DM,
+    /// thread and server rows, module 753502, as Ctrl+Click does). The press starts no autoscroll there (its `q`).
+    pub(super) fn middle_click_tab<E: gpui::StatefulInteractiveElement>(
+        row: E,
+        guild: Option<Id>,
+        channel: Option<Id>,
+        cx: &Context<Self>,
+    ) -> E {
+        row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(Self::keep_input_for_background_tab),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, _, window, cx| {
+                if this.native_tabs_enabled() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }),
+        )
+        .on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            if event.is_middle_click() {
+                this.background_tab(guild, channel, cx);
+            }
+        }))
     }
 
     pub(super) fn background_tab(

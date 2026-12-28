@@ -679,6 +679,27 @@ fn cover_with(
     )
 }
 
+/// The corners the gradient of a cover at `bounds` is drawn with. gpui rounds the part of a picture that lies inside
+/// it, and the gradient ends at the window's edges: a card that ran past the window's bottom was rounded there, and
+/// its layer showed black in the two gaps. A corner loses as much of its radius as its sides reach past the window.
+fn corners_in_window(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    window: gpui::Size<gpui::Pixels>,
+    corners: gpui::Corners<gpui::Pixels>,
+) -> gpui::Corners<gpui::Pixels> {
+    let none = px(0.);
+    let left = (-bounds.left()).max(none);
+    let top = (-bounds.top()).max(none);
+    let right = (bounds.right() - window.width).max(none);
+    let bottom = (bounds.bottom() - window.height).max(none);
+    gpui::Corners {
+        top_left: (corners.top_left - left.max(top)).max(none),
+        top_right: (corners.top_right - right.max(top)).max(none),
+        bottom_right: (corners.bottom_right - right.max(bottom)).max(none),
+        bottom_left: (corners.bottom_left - left.max(bottom)).max(none),
+    }
+}
+
 fn cover_corners(
     corners: gpui::Corners<gpui::Pixels>,
     outset: f32,
@@ -699,7 +720,7 @@ fn cover_corners(
                 let _ = window.paint_image(
                     bounds,
                     gpui::Bounds::new(gpui::point(px(0.), px(0.)), size),
-                    corners,
+                    corners_in_window(bounds, size, corners),
                     picture,
                     0,
                     false,
@@ -1069,11 +1090,6 @@ const TEXT_AMOUNT: f32 = 38.;
 /// `--custom-theme-border-color-amount: 5%` of a custom theme (module 162772 `u`).
 const CUSTOM_BORDER_AMOUNT: f32 = 5.;
 
-/// The border tokens every theme block writes as
-/// `color-mix(in oklab, <token> 100%, <base colour> var(--custom-theme-border-color-amount, var(--custom-theme-base-color-amount)))`
-/// (stylesheet 952007); the mix keeps the token's own alpha.
-const BORDER_TOKENS: [&str; 3] = ["--app-frame-border", "--border-muted", "--border-subtle"];
-
 /// The mix of the active theme, made once per theme.
 fn active_mix(swatch: &'static Swatch) -> std::rc::Rc<ThemeMix> {
     thread_local! {
@@ -1098,7 +1114,7 @@ fn mixed(name: &str, swatch: &'static Swatch) -> Option<Rgba> {
     } else {
         (tokens::BASE_DARK, tokens::TEXT_DARK)
     };
-    if BORDER_TOKENS.contains(&name) {
+    if tokens::BORDER.binary_search(&name).is_ok() {
         let mix = active_mix(swatch);
         return Some(mix_oklab(
             rgba(theme().color(name)),
@@ -1106,7 +1122,7 @@ fn mixed(name: &str, swatch: &'static Swatch) -> Option<Rgba> {
             mix.border_amount,
         ));
     }
-    let is_base = base.binary_search(&name).is_ok();
+    let is_base = base.binary_search(&name).is_ok() || tokens::TRANSLUCENT.binary_search(&name).is_ok();
     if !is_base && text.binary_search(&name).is_err() {
         return None;
     }
@@ -1751,13 +1767,50 @@ mod tests {
     }
 
     #[test]
+    fn a_translucent_token_takes_the_base_colour_and_keeps_its_alpha() {
+        // `.mentioned_SY_P2T` under a violet dark theme: `color-mix(in oklab, <yellow at 0.0392> 100%, <base at 0.0392>
+        // 50%)` is a dim brown, not the plain palette's yellow.
+        use super::super::theme_mix_tokens::{BORDER, TRANSLUCENT};
+        for name in [
+            "--message-mentioned-background-default",
+            "--message-mentioned-background-hover",
+            "--interactive-background-hover",
+            "--message-background-hover",
+        ] {
+            assert!(TRANSLUCENT.contains(&name), "{name}");
+        }
+        assert!(BORDER.contains(&"--border-normal") && !TRANSLUCENT.contains(&"--border-normal"));
+        let base: Rgba = Hsla { h: 248. / 360., s: 1., l: 0.05, a: 1. }.into();
+        let mixed = mix_oklab(rgba(0xf8a3000a), base, 50.);
+        assert_eq!(u32::from(mixed) >> 8, 0x986732);
+        assert_eq!(u32::from(mixed) & 0xff, 0x0a);
+    }
+
+    #[test]
     fn the_token_lists_are_sorted_for_the_search() {
         use super::super::theme_mix_tokens::*;
-        for list in [BASE_DARK, TEXT_DARK, BASE_LIGHT, TEXT_LIGHT] {
+        for list in [BASE_DARK, TEXT_DARK, BASE_LIGHT, TEXT_LIGHT, BORDER, TRANSLUCENT] {
             assert!(list.windows(2).all(|pair| pair[0] < pair[1]));
         }
         assert!(BASE_DARK.contains(&"--modal-background"));
         assert!(TEXT_DARK.contains(&"--icon-default"));
+    }
+
+    #[test]
+    fn a_cover_cut_off_by_the_window_is_not_rounded_at_the_cut() {
+        let window = gpui::size(px(800.), px(600.));
+        let at = |x: f32, y: f32| {
+            let bounds =
+                gpui::Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(300.), px(100.)));
+            let of = corners_in_window(bounds, window, gpui::Corners::all(px(11.)));
+            [of.top_left, of.top_right, of.bottom_right, of.bottom_left].map(f32::from)
+        };
+        assert_eq!(at(20., 40.), [11.; 4]);
+        assert_eq!(at(20., 500.), [11.; 4]);
+        assert_eq!(at(20., 560.), [11., 11., 0., 0.]);
+        assert_eq!(at(20., 504.), [11., 11., 7., 7.]);
+        assert_eq!(at(-40., 40.), [0., 11., 11., 0.]);
+        assert_eq!(at(600., -20.), [0., 0., 0., 11.]);
     }
 
     #[test]
@@ -2017,6 +2070,20 @@ mod tests {
         assert_ne!(color(token), default_darker);
         reset_for_login();
         set_theme(Theme::Darker);
+    }
+
+    /// The chat under a full profile does not show through the window of somebody without profile colours.
+    #[test]
+    fn the_full_profile_window_is_opaque_under_a_colour_theme() {
+        let _guard = HIGH_CONTRAST_TEST_LOCK.lock().unwrap();
+        let _themes = crate::themes::test_theme_lock();
+        crate::ui::leave_login_theme();
+        show_preset(Some(0));
+        let layer = color("--background-base-lower");
+        let window = crate::ui::full_profile::plain_modal_fill();
+        reset_for_login();
+        assert!(layer.a < 1.);
+        assert_eq!(window.a, 1.);
     }
 
     static HIGH_CONTRAST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

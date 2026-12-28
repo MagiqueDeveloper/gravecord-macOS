@@ -61,6 +61,11 @@ pub(super) enum Body {
         locked: bool,
         members: Vec<Id>,
     },
+    /// Not in the pinned client: WhosWatching's list of who watches the stream (`plugin_hooks/whos_watching.rs`).
+    Spectators {
+        guild: Option<Id>,
+        viewers: Vec<Id>,
+    },
     /// Module 683063 `u` with a server's 24px icon as its asset and no body (`richTooltipContent_xlDuA-`: 8px by
     /// 12px inside, the icon 8px before a `body-sm/medium` title, up to 272px wide): the voice invite card's channel.
     GuildTitle {
@@ -1132,6 +1137,9 @@ impl Root {
                     )
                     .into_any_element()
             }
+            Body::Spectators { guild, viewers } => frame()
+                .child(self.spectators_body(*guild, viewers))
+                .into_any_element(),
             Body::GuildTitle { guild, title } => {
                 let picture = self.images.get(&format!("guild:{guild}")).cloned();
                 let acronym = self

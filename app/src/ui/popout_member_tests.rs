@@ -87,6 +87,88 @@ fn the_popouts_own_read_fills_the_member() {
     });
 }
 
+#[test]
+fn somebody_who_left_is_not_a_member_again_in_their_profile() {
+    with_window(|cx| {
+        let (root, mut queue, cx) = root(cx);
+        open_popout(&root, cx);
+        let profile = |mutual: serde_json::Value| Update::Fetched {
+            key: format!("profile:{MEMBER}"),
+            body: json!({
+                "user": {"id": MEMBER.to_string(), "username": "someone"},
+                "user_profile": {"bio": ""},
+                "guild_member": {
+                    "user": {"id": MEMBER.to_string(), "username": "someone"},
+                    "nick": "Nick", "roles": [ROLE.to_string()]
+                },
+                "guild_member_profile": null,
+                "mutual_guilds": mutual
+            }),
+        };
+        let mut reads = || {
+            std::iter::from_fn(|| queue.try_recv())
+                .filter(|request| {
+                    matches!(request, crate::net::Request::Fetch { key, .. }
+                        if *key == format!("profile:{MEMBER}"))
+                })
+                .count()
+        };
+        root.update(cx, |root, cx| {
+            root.update(profile(json!([{"id": GUILD.to_string()}])), cx);
+            assert!(root.stores.members.get(GUILD, MEMBER).is_some());
+            reads();
+            root.update(
+                Update::Dispatch {
+                    name: "GUILD_MEMBER_REMOVE".to_owned(),
+                    data: json!({"guild_id": GUILD.to_string(),
+                                 "user": {"id": MEMBER.to_string(), "username": "someone"}}),
+                },
+                cx,
+            );
+            root.flush_held_updates(cx);
+            assert!(root.stores.members.get(GUILD, MEMBER).is_none());
+            // The popout opened again within the minute of the last read reads the mutual servers again.
+            root.open_profile(MEMBER, gpui::Bounds::default(), false, cx);
+            assert_eq!(reads(), 1);
+            // The full profile's own read fills the member, as the popout's does.
+            root.open_full_profile_modal(MEMBER, cx);
+            assert_eq!(reads(), 1);
+            root.update(profile(json!([])), cx);
+            assert!(root.stores.members.get(GUILD, MEMBER).is_some());
+            // They leave while it is read: the answer on its way does not make them a member again.
+            root.open_full_profile_modal(MEMBER, cx);
+            let left = json!({"guild_id": GUILD.to_string(),
+                              "user": {"id": MEMBER.to_string(), "username": "someone"}});
+            root.stores.dispatch("GUILD_MEMBER_REMOVE", &left);
+            root.profile_reads_event("GUILD_MEMBER_REMOVE", &left);
+            root.update(profile(json!([])), cx);
+            assert!(root.stores.members.get(GUILD, MEMBER).is_none());
+        });
+    });
+}
+
+/// The own popout lists the roles as everybody's does, in the colours of the profile.
+#[test]
+fn the_own_popout_draws_the_same_role_chips() {
+    with_window(|cx| {
+        let (root, _queue, cx) = root(cx);
+        open_popout(&root, cx);
+        root.update(cx, |root, cx| {
+            let me = root.stores.current_user.as_ref().unwrap().id;
+            root.stores.dispatch(
+                "GUILD_MEMBER_ADD",
+                &json!({"guild_id": GUILD.to_string(), "roles": [ROLE.to_string()],
+                        "user": {"id": me.to_string(), "username": "me"}}),
+            );
+            root.open_profile(me, gpui::Bounds::default(), false, cx);
+        });
+        passes(cx, Duration::from_secs(1));
+        root.update(cx, |root, _| {
+            assert!(root.tip_anchors.borrow().contains_key(format!("profile-role-{ROLE}").as_str()));
+        });
+    });
+}
+
 fn mod_view_button(root: &Root) -> Option<gpui::Point<gpui::Pixels>> {
     root.tip_anchors
         .borrow()

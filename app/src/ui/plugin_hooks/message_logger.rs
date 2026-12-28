@@ -989,14 +989,16 @@ impl Root {
         (pieces, links, covered)
     }
 
-    /// `parseEditContent`: a version's text, with its diff against `next` when diffs are drawn.
+    /// `parseEditContent`: a version's text, with its diff against `next` when diffs are drawn. `edited` marks an
+    /// earlier version: dimmed, and ending with "(edited)" (`Timestamp isEdited`: the full time in its tooltip), in the
+    /// text, so it wraps with it.
     fn message_logger_version(
         &self,
         message: &Message,
         content: &str,
         next: Option<&str>,
         diffs: bool,
-        dim: bool,
+        edited: Option<DateTime<Utc>>,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::AnyElement {
         use gpui::prelude::FluentBuilder as _;
@@ -1005,6 +1007,7 @@ impl Root {
         let line = (size * 1.375).round();
         let emoji = (22. * size / 16.).round();
         let light = super::super::theme() == dc_tokens::Theme::Light;
+        let dim = edited.is_some();
         // `.messagelogger-edited`: `brightness(80%)` on dark themes, half opacity on the light one.
         let shade = |tint: gpui::Hsla| {
             if dim && !light {
@@ -1041,6 +1044,7 @@ impl Root {
             _ => vec![vec![(Part::Unchanged, content.to_owned())]],
         };
         let root = cx.weak_entity();
+        let last = lines.len().saturating_sub(1);
         div()
             .when(dim && light, |this| this.opacity(0.5))
             .flex()
@@ -1063,9 +1067,39 @@ impl Root {
                     links.extend(more_links);
                     covered.extend(more_covered);
                 }
+                let mut tips = vec![None; pieces.len()];
+                if let Some(at) = edited.filter(|_| line_at == last) {
+                    self.append_content_marks(
+                        &mut pieces,
+                        &mut tips,
+                        &[("(edited)".to_owned(), Some(at), true)],
+                        size,
+                        emoji,
+                    );
+                }
                 let root = root.clone();
+                let hovering = root.clone();
+                let name = format!(
+                    "ml-edited-{}-{}",
+                    message.id,
+                    logged_block(content, line_at, 0)
+                );
                 crate::inline::inline(pieces, px(line))
                     .direction(crate::inline::Direction::AutoLeft)
+                    .on_piece_hover(move |over, window, cx| {
+                        let tip = over.and_then(|(piece, bounds)| {
+                            Some((piece, tips.get(piece)?.clone()?, bounds))
+                        });
+                        let _ = hovering.update(cx, |this, cx| {
+                            this.message_tip(
+                                name.clone(),
+                                window.window_handle().window_id(),
+                                tip,
+                                window.mouse_position(),
+                                cx,
+                            );
+                        });
+                    })
                     .on_piece_click(move |piece, _, cx| {
                         if let Some(spoiler) = covered.get(piece).copied().flatten() {
                             let _ = root.update(cx, |this, cx| this.reveal_spoiler(spoiler, cx));
@@ -1096,18 +1130,6 @@ impl Root {
             let original = &history[0];
             let parts = diff(&original.content, &message.content);
             let shown = view(&parts, true);
-            let body = if shown.is_empty() {
-                self.message_logger_version(message, &original.content, None, false, true, cx)
-            } else {
-                self.message_logger_version(
-                    message,
-                    &original.content,
-                    Some(&message.content),
-                    true,
-                    true,
-                    cx,
-                )
-            };
             let first = LOGGED.with(|logged| {
                 logged
                     .borrow()
@@ -1116,7 +1138,15 @@ impl Root {
                     .copied()
                     .unwrap_or(message.timestamp)
             });
-            return Some(self.message_logger_marked(message.id, 0, body, first, cx));
+            let lost = !shown.is_empty();
+            return Some(self.message_logger_version(
+                message,
+                &original.content,
+                lost.then_some(message.content.as_str()),
+                lost,
+                Some(first),
+                cx,
+            ));
         }
         if !settings.inline_edits {
             return None;
@@ -1125,43 +1155,16 @@ impl Root {
             let next = history
                 .get(index + 1)
                 .map_or(message.content.as_str(), |next| next.content.as_str());
-            let body =
-                self.message_logger_version(message, &edit.content, Some(next), diffs, true, cx);
-            self.message_logger_marked(message.id, index, body, edit.at, cx)
+            self.message_logger_version(
+                message,
+                &edit.content,
+                Some(next),
+                diffs,
+                Some(edit.at),
+                cx,
+            )
         });
         Some(div().flex().flex_col().children(rows).into_any_element())
-    }
-
-    /// A version with its " (edited)" mark (`Timestamp isEdited`: the full time in its tooltip).
-    fn message_logger_marked(
-        &self,
-        message: Id,
-        index: usize,
-        body: gpui::AnyElement,
-        at: DateTime<Utc>,
-        cx: &mut gpui::Context<Self>,
-    ) -> gpui::AnyElement {
-        use gpui::{InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px};
-        let mark = div()
-            .id(SharedString::from(format!("ml-edited-{message}-{index}")))
-            .text_size(px(10.))
-            .line_height(px(22.))
-            .text_color(super::super::color("--chat-text-muted"))
-            // `" (" + MESSAGE_EDITED + ")"`, as the row's own mark reads.
-            .child(" (edited)");
-        let tip = super::super::message_tips::edited_tip(at);
-        div()
-            .flex()
-            .flex_wrap()
-            .items_end()
-            .child(body)
-            .child(match tip {
-                Some(tip) => self
-                    .with_tip(format!("ml-edited-tip-{message}-{index}"), tip, mark, cx)
-                    .into_any_element(),
-                None => mark.into_any_element(),
-            })
-            .into_any_element()
     }
 
     /// The content in the aggregated diff view: the current text with what it added (`customRenderedContent`).
@@ -1301,7 +1304,7 @@ impl Root {
         let content = contents.get(tab).cloned().unwrap_or_default();
         let next = (show && tab != last).then(|| contents[last].clone());
         let shown =
-            self.message_logger_version(&message, &content, next.as_deref(), show, false, cx);
+            self.message_logger_version(&message, &content, next.as_deref(), show, None, cx);
         let switch = div()
             .id("ml-show-diff")
             .w_full()

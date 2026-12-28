@@ -102,7 +102,7 @@ impl Root {
                 .bg(super::motion::rail::tile_background(
                     &row_key,
                     selected,
-                    "--background-mod-subtle",
+                    super::motion::rail::tile_token(),
                 ))
                 .text_size(px(18.))
                 .line_height(px(21.6))

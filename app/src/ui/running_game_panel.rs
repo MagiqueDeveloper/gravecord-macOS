@@ -108,6 +108,7 @@ impl Root {
             }
         };
         let picture = self.whos_watching_icon(viewers, picture, cx);
+        let whos_watching = viewers.and_then(|viewers| self.whos_watching_panel(viewers, cx));
         let keys = self.clips.panel_keys();
         let show_clips = self.clips_enabled()
             && (self.clips_decoupled_enabled() || self.own_stream_active())
@@ -184,6 +185,39 @@ impl Root {
                 .text_color(color("--text-subtle"))
                 .children(parts)
         });
+        let row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .child(div().size(px(32.)).flex_none().child(picture))
+            .child(
+                div()
+                    .ml(px(8.))
+                    .min_w(px(0.))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(16.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-default"))
+                            .child(game.name.unwrap_or_else(|| dc_intl::tr("Unknown").into())),
+                    )
+                    .children(hint),
+            )
+            .child(
+                div()
+                    .ml(px(4.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(clip_button)
+                    .child(button),
+            );
         Some(
             div()
                 .id("running-game-panel")
@@ -195,37 +229,8 @@ impl Root {
                 .bg(color("--background-surface-high"))
                 .border_b_1()
                 .border_color(color("--border-muted"))
-                .flex()
-                .items_center()
-                .child(div().size(px(32.)).flex_none().child(picture))
-                .child(
-                    div()
-                        .ml(px(8.))
-                        .min_w(px(0.))
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(16.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-default"))
-                                .child(game.name.unwrap_or_else(|| dc_intl::tr("Unknown").into())),
-                        )
-                        .children(hint),
-                )
-                .child(
-                    div()
-                        .ml(px(4.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .children(clip_button)
-                        .child(button),
-                )
+                .child(row)
+                .children(whos_watching)
                 .into_any_element(),
         )
     }

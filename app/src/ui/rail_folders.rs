@@ -1277,7 +1277,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
+                .bg(tint.map_or_else(|| color(motion::rail::tile_token()), |tint| {
                     if solid { tint } else { with_alpha(tint, 0.4) }
                 }))
                 .child(
@@ -1292,7 +1292,7 @@ impl Root {
                 .p(px(4.))
                 .rounded(px(folder_outer_radius))
                 // `color-mix(in srgb, var(--custom-folder-color), transparent 60%)`.
-                .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
+                .bg(tint.map_or_else(|| color(motion::rail::tile_token()), |tint| {
                     with_alpha(tint, 0.4)
                 }))
                 .child(preview)

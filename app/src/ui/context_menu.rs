@@ -5514,6 +5514,17 @@ impl Root {
         tidy(out)
     }
 
+    /// Where the row named `label` is in the open menu.
+    #[cfg(all(test, feature = "capture"))]
+    pub(super) fn context_row_index(&self, label: &str) -> Option<usize> {
+        self.context
+            .open
+            .as_ref()?
+            .items
+            .iter()
+            .position(|entry| matches!(entry, Entry::Row(row) if row.label == label))
+    }
+
     /// Marks the next `open_context_menu` as opened from a person's row in a voice channel's list.
     pub(super) fn context_voice_row(&mut self) {
         self.context.voice_row = true;
@@ -11051,6 +11062,14 @@ impl Root {
                 if matches!(act, Act::ServerSettings) && matches!(target, Target::Guild(_)) {
                     this.close_context_menu(cx);
                     this.run_context(act, target, window, cx);
+                    cx.notify();
+                    return;
+                }
+                // The row itself mutes until turned back on (`action` of `mute-guild`, module 507238, and `mute-channel`,
+                // 57907 and 995102); its submenu has the durations.
+                if act == Act::Mute {
+                    this.close_context_menu(cx);
+                    this.run_context_sub(act, target, MUTE_FOR.len() - 1, cx);
                     cx.notify();
                     return;
                 }

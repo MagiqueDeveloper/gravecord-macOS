@@ -1267,10 +1267,7 @@ impl Root {
             .bg(color("--background-surface-higher"))
             .cursor_pointer()
             .flex()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(Self::keep_input_for_background_tab),
-            )
+            .map(|row| Self::middle_click_tab(row, self.guild_of_channel(id), Some(id), cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let mods = event.modifiers();
                 if (mods.control || mods.platform)

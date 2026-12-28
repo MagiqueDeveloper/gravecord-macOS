@@ -1745,7 +1745,7 @@ impl Root {
             .relative()
             .children(super::settings::client_theme::high_cover(11.))
             .cursor_pointer()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::keep_input_for_background_tab))
+            .map(|row| Self::middle_click_tab(row, guild, Some(id), cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let mods = event.modifiers();
                 if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
@@ -2255,10 +2255,7 @@ impl Root {
             .children(super::settings::client_theme::high_cover(11.))
             .overflow_hidden()
             .cursor_pointer()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(Self::keep_input_for_background_tab),
-            )
+            .map(|row| Self::middle_click_tab(row, guild, Some(id), cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let mods = event.modifiers();
                 if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
