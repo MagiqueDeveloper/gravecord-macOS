@@ -10,7 +10,8 @@ permissions:
 
 concurrency:
   group: nightly-macos
-  cancel-in-progress: true
+  # Let an in-flight asset replacement finish.
+  cancel-in-progress: false
 
 jobs:
   nightly:
@@ -19,24 +20,12 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_BUILD_JOBS: "3"
       GRAVECORD_DIST_DIR: ${{ github.workspace }}/gravecord-dist
+      GRAVECORD_UPDATE_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Prepare release signing key
-        env:
-          GRAVECORD_RELEASE_KEY: ${{ secrets.GRAVECORD_RELEASE_KEY }}
-        run: |
-          if [ -z "$GRAVECORD_RELEASE_KEY" ]; then
-            echo "::error::Add the 64-hex-digit Ed25519 seed (gravecord-release-ed25519.seed) as the GRAVECORD_RELEASE_KEY repository secret."
-            exit 1
-          fi
-          RELEASE_KEYS="$RUNNER_TEMP/gravecord-release-keys"
-          echo "GRAVECORD_RELEASE_KEYS=$RELEASE_KEYS" >> "$GITHUB_ENV"
-          mkdir -p "$RELEASE_KEYS"
-          chmod 700 "$RELEASE_KEYS"
-          printf '%s' "$GRAVECORD_RELEASE_KEY" > "$RELEASE_KEYS/gravecord-release-ed25519.seed"
-          chmod 600 "$RELEASE_KEYS/gravecord-release-ed25519.seed"
+          persist-credentials: false
       - name: Prepare native tools
         run: |
           test "$(uname -m)" = arm64
@@ -49,32 +38,42 @@ jobs:
           git -C vendor/zed checkout --detach FETCH_HEAD
           git -C vendor/zed apply ../../patches/gpui.patch
       - name: Package rolling nightly arm64 app
-        run: cargo xtask package-macos --channel nightly
+        id: package
+        env:
+          GRAVECORD_RELEASE_KEY: ${{ github.ref == 'refs/heads/main' && secrets.GRAVECORD_RELEASE_KEY || '' }}
+        run: |
+          GRAVECORD_RELEASE_KEYS=$(mktemp -d "$RUNNER_TEMP/gravecord-release-keys.XXXXXX")
+          export GRAVECORD_RELEASE_KEYS
+          trap 'rm -rf "$GRAVECORD_RELEASE_KEYS"' EXIT
+          if [[ -z "$GRAVECORD_RELEASE_KEY" ]]; then
+            echo "::warning::Publishing requires main and the GRAVECORD_RELEASE_KEY secret. Building a test artifact with a temporary key."
+            echo "No release will be published. Nightly updates require the matching GRAVECORD_RELEASE_KEY signing seed on main." >> "$GITHUB_STEP_SUMMARY"
+            cargo xtask package-macos --channel nightly --allow-dirty
+          else
+            # Require a clean checkout and a seed matching the committed public key.
+            (
+              umask 077
+              printf '%s' "$GRAVECORD_RELEASE_KEY" > "$GRAVECORD_RELEASE_KEYS/gravecord-release-ed25519.seed"
+            )
+            unset GRAVECORD_RELEASE_KEY
+            cargo xtask package-macos --channel nightly
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check packaged resources and text rendering
         run: |
           "$GRAVECORD_DIST_DIR/nightly/macos/release-aarch64/gravecord.app/Contents/MacOS/gravecord" --check-macos-bundle
+      - name: Upload nightly test artifact
+        if: steps.package.outputs.publish != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gravecord-macos-nightly-test
+          path: gravecord-dist/nightly/macos/gravecord-aarch64-macos.zip
+          if-no-files-found: error
+          retention-days: 7
       - name: Publish rolling nightly pre-release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VERSION="$(tr -d '\r\n' < "$GRAVECORD_DIST_DIR/nightly/macos/version.txt")"
-          ARCHIVE="$GRAVECORD_DIST_DIR/nightly/macos/gravecord-aarch64-macos.zip"
-          COMMIT="$(git rev-parse --short HEAD)"
-          NOTES="Rolling macOS Apple Silicon nightly build \`$VERSION\` from commit \`$COMMIT\`."
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release edit nightly \
-              --prerelease \
-              --target main \
-              --title "$VERSION" \
-              --notes "$NOTES"
-            gh release upload nightly "$ARCHIVE" --clobber
-          else
-            gh release create nightly "$ARCHIVE" \
-              --prerelease \
-              --target main \
-              --title "$VERSION" \
-              --notes "$NOTES"
-          fi
-      - name: Clean up release key
-        if: always()
-        run: rm -rf "$GRAVECORD_RELEASE_KEYS"
+        if: github.ref == 'refs/heads/main' && steps.package.outputs.publish == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const publish = require('./.github/scripts/publish-nightly.cjs')
+            await publish({ github, context })
