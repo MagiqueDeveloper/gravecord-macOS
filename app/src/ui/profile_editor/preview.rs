@@ -432,6 +432,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(rgba(0xffffffff))
@@ -467,7 +468,7 @@ impl Root {
         };
         let avatar_opts = crate::ui::member_avatars::AvatarOptions {
             guild: open_guild,
-            status: &self.stores.status,
+            status: self.live_status(),
             size: avatar_kind,
             probe: false,
             hovered: true,
@@ -894,6 +895,7 @@ impl Root {
             };
             div()
                 .id("profile-editor-pronouns-preview")
+                .min_w_0()
                 .track_focus(&pronouns_focus)
                 .cursor_text()
                 .on_mouse_down(
@@ -992,21 +994,16 @@ impl Root {
         let sec_border = palette.token("--control-secondary-border-default");
         let sec_fg = palette.token("--control-secondary-text-default");
         let upsell_card = upsell.then(|| {
-            div()
+            upsell_box()
                 .w(px(width - 2. * pad))
-                .h(px(86.))
                 .rounded(px(crate::ui::theme_radius(8.)))
                 .border_2()
                 .border_color(rgba(0x8a6ff0ff))
                 .bg(palette.token("--background-surface-highest"))
-                .p(px(10.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
                 .child(
                     div()
                         .flex()
-                        .child(div().flex_1().child(tinted_text(
+                        .child(div().min_w_0().flex_1().child(tinted_text(
                             dc_intl::tr("Amp up your profile"),
                             14.,
                             18.,
@@ -1030,6 +1027,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_wrap()
                         .flex()
                         .gap(px(8.))
                         .child(
@@ -1859,6 +1857,7 @@ impl Root {
         };
         let buttons = if nitro {
             div()
+                .flex_wrap()
                 .flex()
                 .gap(px(8.))
                 .child(
@@ -1904,6 +1903,7 @@ impl Root {
                 )
         } else {
             div()
+                .flex_wrap()
                 .flex()
                 .gap(px(8.))
                 .child(
@@ -1969,6 +1969,8 @@ impl Root {
                 .items_center()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .flex_1()
                         .child(text(message, 14., 18., 400., message_token)),
                 )
@@ -2061,6 +2063,43 @@ pub(in crate::ui) fn random_prompt() -> &'static str {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.subsec_nanos());
     PROMPTS[nanos as usize % PROMPTS.len()]
+}
+
+/// The upsell's box: 86px with its buttons in one row, as high as they need in two. The card's column is lower than
+/// what is in it, so the box must not give up height.
+fn upsell_box() -> gpui::Div {
+    div()
+        .flex_none()
+        .min_h(px(86.))
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod upsell_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn the_upsell_keeps_its_height_in_a_low_column(cx: &mut gpui::TestAppContext) {
+        for (inside, height) in [(62., 86.), (102., 122.)] {
+            let (_, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .h(px(60.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        upsell_box()
+                            .debug_selector(|| "upsell".into())
+                            .child(div().h(px(inside)).child("1")),
+                    )
+                    .into_any_element()
+            });
+            let upsell = cx.debug_bounds("upsell").expect("the upsell");
+            assert_eq!(upsell.size.height, px(height));
+        }
+    }
 }
 
 #[cfg(test)]

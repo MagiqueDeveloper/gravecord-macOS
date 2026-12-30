@@ -359,7 +359,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--white"))
-                            .child(name),
+                            .child(div().min_w_0().truncate().child(name)),
                     ),
             );
         }
@@ -1286,7 +1286,7 @@ impl Root {
 
 /// Paints the part of a square of `radius` at `corner` that lies outside the quarter circle bulging toward
 /// `corner + sign * radius` (the SVG fillets' cubic, `C3.58172 0 0 3.58172 0 8`).
-fn paint_corner_cut(
+pub(in crate::ui) fn paint_corner_cut(
     window: &mut Window,
     corner: (f32, f32),
     sign: (f32, f32),

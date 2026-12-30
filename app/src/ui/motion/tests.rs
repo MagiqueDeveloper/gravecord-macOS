@@ -857,6 +857,17 @@ fn an_animation_in_a_region_marks_only_that_region_active() {
     leave_view();
 }
 
+/// A capture build names the line that reads a moving value, not the helper that computes it.
+#[cfg(feature = "capture")]
+#[test]
+fn what_moves_is_counted_under_the_line_that_reads_it() {
+    with(|motion| *motion = Motion::default());
+    let line = line!() + 1;
+    value_from(key(&"named"), 0., 1., css(200., Ease::Linear));
+    let name = format!("moves@tests.rs:{line}");
+    assert_eq!(crate::perf::tallies().get(name.as_str()), Some(&1));
+}
+
 /// A button's hover colour runs while the button is painted, after the render of its view ended: it redraws that view,
 /// not the window.
 #[test]
@@ -1081,9 +1092,9 @@ fn the_emoji_button_of_the_main_view_grows_without_the_regions() {
     set_main_view(root);
     begin_frame(false);
     begin_view(root);
-    composer::emoji_button(false);
-    set_hover(composer::hover_key(), true);
-    composer::emoji_button(false);
+    composer::emoji_button_at("composer-emoji", false);
+    set_hover(composer::hover_key_at("composer-emoji"), true);
+    composer::emoji_button_at("composer-emoji", false);
     with(|motion| {
         assert!(motion.local_views.contains(&root), "it moves");
         assert!(!motion.active_views.contains(&root) && !motion.active);

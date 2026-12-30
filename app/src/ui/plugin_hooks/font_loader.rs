@@ -280,6 +280,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(11.))
                             .text_color(color(if is_selected {
                                 "--status-positive"

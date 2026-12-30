@@ -669,14 +669,27 @@ struct Motion {
     reduced_override: Option<bool>,
     /// Frames requested because something was moving, over the process's life.
     requested: u64,
+    /// The line outside this module's helpers that is reading or changing a value.
+    #[cfg(feature = "capture")]
+    site: Option<&'static std::panic::Location<'static>>,
 }
 
 thread_local! {
     static MOTION: RefCell<Motion> = RefCell::new(Motion::default());
 }
 
+#[cfg_attr(feature = "capture", track_caller)]
 fn with<R>(f: impl FnOnce(&mut Motion) -> R) -> R {
-    MOTION.with(|motion| f(&mut motion.borrow_mut()))
+    #[cfg(feature = "capture")]
+    let site = std::panic::Location::caller();
+    MOTION.with(|motion| {
+        let mut motion = motion.borrow_mut();
+        #[cfg(feature = "capture")]
+        {
+            motion.site = Some(site);
+        }
+        f(&mut motion)
+    })
 }
 
 impl Motion {
@@ -710,7 +723,8 @@ struct ViewFrames {
 
 impl Motion {
     /// Records that something on screen is still moving, for the view being built, or for every view when no view is
-    /// being built (the caller then draws somewhere this module cannot tell).
+    /// being built (the caller then draws somewhere this module cannot tell). A capture build counts it under the
+    /// line that asked for the animated value.
     fn mark_active(&mut self) {
         if self.own_layer {
             return self.mark_local();
@@ -718,6 +732,10 @@ impl Motion {
         if self.unseen {
             self.unseen_moved = true;
             return;
+        }
+        #[cfg(feature = "capture")]
+        if let Some(site) = self.site {
+            crate::perf::tally_at("moves", site);
         }
         if let Some(view) = self.painting.filter(|_| self.frozen.is_none()) {
             if self.views.contains_key(&view) {
@@ -741,6 +759,10 @@ impl Motion {
         if self.unseen {
             self.unseen_moved = true;
             return;
+        }
+        #[cfg(feature = "capture")]
+        if let Some(site) = self.site {
+            crate::perf::tally_at("moves", site);
         }
         match self.view {
             Some(view) => {
@@ -942,6 +964,7 @@ pub fn is_active() -> bool {
 
 /// The value for `target` under a CSS transition, starting at `initial` the first time the key is seen. Every
 /// later change of the target starts from the value that is on screen.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn animate_from(key: u64, initial: V4, target: V4, css: Css) -> V4 {
     with(|motion| {
         let now = motion.now();
@@ -1002,16 +1025,19 @@ pub fn animate_from(key: u64, initial: V4, target: V4, css: Css) -> V4 {
 }
 
 /// `animate_from` that starts at the target the first time (a CSS transition does not run on first style).
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn animate(key: u64, target: V4, css: Css) -> V4 {
     animate_from(key, target, target, css)
 }
 
 /// One number under a CSS transition.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn value(key: u64, target: f32, css: Css) -> f32 {
     animate(key, [target as f64, 0., 0., 0.], css)[0] as f32
 }
 
 /// One number under a CSS transition that runs from `initial` the first time (an enter).
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn value_from(key: u64, initial: f32, target: f32, css: Css) -> f32 {
     animate_from(
         key,
@@ -1050,6 +1076,7 @@ fn from_premultiplied(value: V4) -> Rgba {
 }
 
 /// A colour under a CSS transition. Colours interpolate in premultiplied sRGB, as CSS specifies.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn color(key: u64, target: Rgba, css: Css) -> Rgba {
     from_premultiplied(animate(key, premultiplied(target), css))
 }
@@ -1060,6 +1087,7 @@ pub fn color(key: u64, target: Rgba, css: Css) -> Rgba {
 
 /// The position of the spring under `key`, which starts at `initial` when the key is new and moves toward
 /// `target`.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn spring_from(key: u64, initial: f32, target: f32, config: SpringConfig) -> f32 {
     with(|motion| {
         let now = motion.now();
@@ -1092,6 +1120,7 @@ pub fn spring_value(key: u64, target: f32, config: SpringConfig) -> f32 {
 }
 
 /// The position of a layer-stack spring under `key` (see `RnSpring`).
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn rn_spring_from(key: u64, initial: f32, target: f32, tension: f64, friction: f64) -> f32 {
     with(|motion| {
         let now = motion.now();
@@ -1119,12 +1148,14 @@ pub fn rn_spring_from(key: u64, initial: f32, target: f32, tension: f64, frictio
 
 /// A value that runs from `initial` to `target` once when the key is first seen after a gap of at least one frame
 /// (an element that mounts), and stays there while it is drawn every frame. `drive` says how it moves.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn enter(key: u64, drive: Drive) -> f32 {
     enter_between(key, 0., 1., drive)
 }
 
 /// `enter` between any two values. The target may change while the element stays mounted (an exit): the value then
 /// retargets from where it is, keeping its velocity.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn enter_between(key: u64, from: f32, to: f32, drive: Drive) -> f32 {
     let remounted = with(|motion| {
         let seen = motion
@@ -1605,6 +1636,7 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 
 /// Milliseconds since the control under `key` changed to `on`, while that is less than `within_ms`; `None` at rest.
 /// The first state a key is seen in is its rest state, so nothing animates when a control first appears.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn toggled(key: u64, on: bool, within_ms: f64) -> Option<f64> {
     with(|motion| {
         let now = motion.now();
@@ -1671,6 +1703,7 @@ pub(in crate::ui) fn effective_focus(focused: bool, visible: bool, always: bool)
 }
 
 /// Asks for a frame after this one: something that never settles (a looping animation) is on screen.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn keep_animating() {
     with(|motion| motion.mark_active());
 }
@@ -1730,6 +1763,7 @@ pub fn set_main_view(view: gpui::EntityId) {
 
 /// As [`keep_animating`], for a looping animation that the view being built draws by itself and that changes
 /// nothing another view reads (the typing dots). In the main view this redraws the main view alone, not every region.
+#[cfg_attr(feature = "capture", track_caller)]
 pub fn keep_animating_here() {
     with(|motion| motion.mark_local());
 }

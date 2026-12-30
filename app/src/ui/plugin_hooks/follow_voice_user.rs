@@ -75,22 +75,14 @@ impl Root {
         {
             self.followed_voice_user = None;
         } else {
-            let current = self.followed_channel_for(user);
+            // `lastChannelId` starts as no channel: the friend's next voice state is followed even in the channel they
+            // are in already.
             self.followed_voice_user = Some(FollowedTarget {
                 user_id: user,
-                last_channel_id: current,
+                last_channel_id: None,
             });
         }
         cx.notify();
-    }
-
-    fn followed_channel_for(&self, user: Id) -> Option<Id> {
-        for guild in &self.stores.guilds {
-            if let Some(ch) = self.voice_channel_of(guild.id, user) {
-                return Some(ch);
-            }
-        }
-        self.voice_channel_of(0, user)
     }
 
     pub(in crate::ui) fn follow_voice_user_observe(
@@ -162,5 +154,37 @@ mod tests {
                 leave_when_user_leaves: true,
             })
         );
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root;
+    use super::*;
+    use serde_json::json;
+
+    /// A friend who is in a channel already is followed there with their next voice state.
+    #[test]
+    fn a_friend_already_in_voice_is_joined_on_their_next_change() {
+        test_root::run(ID, |root, cx| {
+            root.stores.dispatch(
+                "VOICE_STATE_UPDATE",
+                &json!({"guild_id": "40", "channel_id": "42", "user_id": "20", "session_id": "v"}),
+            );
+            let target = Target::User {
+                user: 20,
+                guild: Some(40),
+            };
+            root.follow_voice_user_toggle(target, cx);
+            assert_eq!(
+                root.followed_voice_user,
+                Some(FollowedTarget {
+                    user_id: 20,
+                    last_channel_id: None,
+                })
+            );
+            root.follow_voice_user_toggle(target, cx);
+            assert_eq!(root.followed_voice_user, None);
+        });
     }
 }

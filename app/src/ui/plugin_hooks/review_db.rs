@@ -126,6 +126,7 @@ fn ensure_input_editor(cx: &mut Context<Root>, target_name: &str) -> Entity<Edit
         let ph = format!("Review @{target_name}...");
         let ed = cx.new(|cx| {
             let mut e = Editor::new(editor_style(), cx);
+            e.set_keeps_text(true);
             e.set_single_line(true);
             e.set_placeholder(ph);
             e
@@ -569,6 +570,7 @@ impl Root {
                             .gap(px(6.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
@@ -1090,6 +1092,7 @@ impl Root {
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(12.))
                                         .text_color(color("--text-default"))
                                         .child(format!("{uname} ({uid})")),

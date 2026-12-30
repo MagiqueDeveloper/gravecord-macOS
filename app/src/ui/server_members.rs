@@ -9,18 +9,17 @@
 //! the server's invites and the Other Join Methods view, which narrow the search by `source_invite_code` /
 //! `join_source_type` (module 406318's search state, sent by module 636496).
 //! Member Since, Joined Discord, Roles and Signals open their menus of module 920360 (`member_filters.rs`).
-//! Not drawn yet: Add Roles, Open Mod View and More Options.
+//! The table itself is `members_table.rs`, Select by List `members_list.rs`; the Members view shows both too.
 
-use super::member_filters::FilterMenu;
 use super::motion::{PopKind, PopSide, Popout as _};
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::ui::settings::client_theme::solid;
-use dc_state::{Id, RoleInfo, User, permissions};
+use dc_state::{Guild, Id, RoleInfo, User, permissions};
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, SharedString, Subscription,
-    deferred, div, img, prelude::*, px, rgba,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, ScrollHandle, SharedString,
+    Subscription, deferred, div, img, prelude::*, px, rgba,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +38,8 @@ const MODERATION_FEATURE: &str = "ENABLED_MODERATION_EXPERIENCE_FOR_NON_COMMUNIT
 const PAGE_SIZE: u64 = 250;
 /// Module 749060 / 233693 `MO`: member safety table page-size choices.
 pub(super) const PAGE_SIZES: [u64; 4] = [12, 25, 50, 100];
+/// The experiment of module 633340: selecting anybody, and Select by List.
+pub(super) const BULK_ACTIONS: &str = "2026-10-guild-bulk-role-actions";
 const PRUNE_PREFIX: &str = "guild-members-search:prune:";
 /// The Sort menu (`design/dom/menus/members-sort-darker-cozy.json`) with module 70738's orders.
 const SORTS: [(&str, u64); 4] = [
@@ -59,6 +60,8 @@ pub(super) struct BulkBanModal {
     pub(super) delete_seconds: i64,
     pub(super) reason_idx: usize,
     pub(super) submitting: bool,
+    /// The members of the request that is out.
+    asked: usize,
 }
 
 impl Default for BulkBanModal {
@@ -67,6 +70,7 @@ impl Default for BulkBanModal {
             delete_seconds: 3600,
             reason_idx: 0,
             submitting: false,
+            asked: 0,
         }
     }
 }
@@ -116,7 +120,7 @@ pub(crate) struct MembersState {
     cursor_before: Option<Value>,
     cursor_after: Option<Value>,
     page_size_open: bool,
-    loading: bool,
+    pub(super) loading: bool,
     /// Module 856768 / 587426: selected actionable member IDs for bulk moderation actions.
     pub(super) selected_user_ids: HashSet<Id>,
     /// Module 856768 / 333179: active Bulk Ban confirmation modal.
@@ -127,6 +131,12 @@ pub(crate) struct MembersState {
     /// Module 406318's date, role and safety filters, and the column menu open over the table.
     pub(super) filters: super::member_filters::Filters,
     pub(super) filter_menu: Option<super::member_filters::MenuState>,
+    /// The row the pointer is on: no line is drawn over or under it.
+    pub(super) hovered: Option<Id>,
+    /// The Members view's own scroller.
+    pub(super) page_scroll: ScrollHandle,
+    /// The Select by List dialog.
+    pub(super) list: Option<super::members_list::SelectByList>,
     _events: Subscription,
     _join_events: Subscription,
 }
@@ -164,6 +174,14 @@ impl JoinFilter {
             Self::default()
         } else {
             Self { code: None, kind }
+        }
+    }
+
+    /// A click on a row's join method: an invite sets its code and its type, any other source only the type.
+    pub(super) fn source(kind: u64, code: Option<&str>) -> Self {
+        Self {
+            code: code.filter(|_| kind == 5).map(str::to_owned),
+            kind: Some(kind),
         }
     }
 
@@ -327,40 +345,72 @@ pub(super) struct MemberSignals {
     pub quarantined: bool,
 }
 
-/// Module 920360 (`e7`): resolves a member's highest non-`@everyone` role `(name, color)` and count of additional roles.
-fn member_role_summary(
+impl MemberSignals {
+    /// How many icons the Signals cell shows.
+    pub(super) fn count(self) -> usize {
+        [
+            self.unusual_dm,
+            self.timed_out,
+            self.spammer,
+            self.quarantined,
+        ]
+        .into_iter()
+        .filter(|on| *on)
+        .count()
+    }
+}
+
+/// Module 920360 (`e6`): a member's highest role other than `@everyone`, and how many more they have.
+pub(super) fn member_role_summary(
     guild: Id,
     guild_roles: &HashMap<Id, String>,
     role_info: &HashMap<Id, RoleInfo>,
     role_ids: &[Id],
-) -> (Option<(String, u32)>, usize) {
-    let mut best: Option<(i64, Id, String, u32)> = None;
+) -> (Option<Id>, usize) {
+    let mut best: Option<(i64, Id)> = None;
     let mut matched = 0usize;
     for &rid in role_ids {
-        if rid == guild {
+        if rid == guild || !guild_roles.contains_key(&rid) {
             continue;
         }
-        let Some(name) = guild_roles.get(&rid) else {
-            continue;
-        };
         matched += 1;
-        let info = role_info.get(&rid).copied().unwrap_or_default();
-        let take = match &best {
-            None => true,
-            Some((best_pos, best_id, _, _)) => {
-                info.position > *best_pos || (info.position == *best_pos && rid < *best_id)
-            }
-        };
-        if take {
-            best = Some((info.position, rid, name.clone(), info.color));
+        let position = role_info.get(&rid).map_or(0, |info| info.position);
+        if best.is_none_or(|(best_position, best_id)| {
+            position > best_position || (position == best_position && rid < best_id)
+        }) {
+            best = Some((position, rid));
         }
     }
-    let highest = best.map(|(_, _, name, color)| (name, color));
-    (highest, matched.saturating_sub(1))
+    (best.map(|(_, rid)| rid), matched.saturating_sub(1))
+}
+
+/// The roles of a member of the search.
+pub(super) fn listed_roles(entry: &Value) -> Vec<Id> {
+    entry["member"]["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|role| role.as_str()?.parse().ok())
+        .collect()
+}
+
+/// Whether the account may prune the server (`dQ` of module 134413): administrators alone where the server asks for
+/// it, else those who may manage it and kick.
+fn may_prune(guild: &Guild, rights: u64) -> bool {
+    let needed = if guild
+        .features
+        .iter()
+        .any(|feature| feature == "PRUNE_REQUIRES_ADMIN")
+    {
+        permissions::ADMINISTRATOR
+    } else {
+        permissions::MANAGE_GUILD | permissions::KICK_MEMBERS
+    };
+    rights & needed == needed
 }
 
 /// Module 920360 (`e9`): safety signals displayed in the Signals column.
-fn member_safety_signals(entry: &Value, now_secs: i64) -> MemberSignals {
+pub(super) fn member_safety_signals(entry: &Value, now_secs: i64) -> MemberSignals {
     let parse_ts = |s: Option<&str>| -> Option<i64> {
         s.and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
             .map(|dt| dt.timestamp())
@@ -474,7 +524,7 @@ impl Root {
         let Some(state) = self.members_state_mut() else {
             return false;
         };
-        if state.bulk_ban.take().is_some() {
+        if state.bulk_ban.take().is_some() || state.list.take().is_some() {
             return true;
         }
         if let Some(prune) = state.prune.as_mut() {
@@ -578,6 +628,9 @@ impl Root {
             bulk_demo_override: false,
             filters: Default::default(),
             filter_menu: None,
+            hovered: None,
+            page_scroll: ScrollHandle::new(),
+            list: None,
             _events: events,
             _join_events: join_events,
         }
@@ -742,7 +795,12 @@ impl Root {
 
     /// A row of the menu was picked: the filter is stored and the search goes out. Radio items stay open (module
     /// 165862's `radio` rows get no `onClose`); `D` returns to the main view, and the box follows the stored code.
-    fn pick_join_filter(&mut self, guild: Id, filter: JoinFilter, cx: &mut Context<Self>) {
+    pub(super) fn pick_join_filter(
+        &mut self,
+        guild: Id,
+        filter: JoinFilter,
+        cx: &mut Context<Self>,
+    ) {
         let Some(state) = self.members_state_mut() else {
             return;
         };
@@ -799,6 +857,10 @@ impl Root {
         let Some(rest) = key.strip_prefix(MEMBERS_PREFIX) else {
             return;
         };
+        if key.starts_with(super::members_list::PREFIX) {
+            self.members_list_fetched(key, cx);
+            return;
+        }
         if key.starts_with(INVITES_PREFIX) {
             let codes = self.fetched.get(key).map(invite_codes).unwrap_or_default();
             if let Some(state) = self.members_state_mut() {
@@ -941,7 +1003,8 @@ impl Root {
         if report["ok"] == true {
             let count = self
                 .members_state()
-                .map_or(0, |st| st.selected_user_ids.len());
+                .and_then(|st| st.bulk_ban.as_ref())
+                .map_or(0, |modal| modal.asked);
             if let Some(st) = self.members_state_mut() {
                 st.selected_user_ids.clear();
                 st.bulk_ban = None;
@@ -1005,304 +1068,31 @@ impl Root {
         let Some(state) = self.members_state() else {
             return div().into_any_element();
         };
-        let report = self.fetched.get(&format!("{MEMBERS_PREFIX}{guild}"));
-        let indexing = report.is_none_or(|report| report["status"] == 202);
-        // `R` of module 920360 in the table body: `SUCCESS_STILL_INDEXING` says the server is being indexed,
-        // `SUCCESS_EMPTY` (a search that found nobody) shows the picture over its line.
-        let members: Vec<Value> = report
-            .and_then(|report| report["body"]["members"].as_array().cloned())
-            .unwrap_or_default();
-        let no_results = no_results_of(report, members.is_empty());
-        let total = report
-            .and_then(|report| report["body"]["total_result_count"].as_u64())
-            .unwrap_or(members.len() as u64);
-        let now = chrono::Utc::now().timestamp();
         let on = state
             .features
             .as_ref()
             .is_some_and(|features| features.iter().any(|feature| feature == MODERATION_FEATURE));
-        let column = |width: f32| div().w(px(width)).flex_none().px(px(8.));
-        let head = |text: &'static str| {
+        let community = self
+            .stores
+            .guild(guild)
+            .is_some_and(|known| known.features.iter().any(|feature| feature == "COMMUNITY"));
+        // While the server lists its members page, the table is there and a notice is here.
+        let card = if on {
+            self.members_moved_notice(guild, cx)
+        } else {
             div()
-                .text_size(px(14.))
-                .line_height(px(18.))
-                .font_weight(FontWeight(600.))
-                .text_color(color("--text-strong"))
-                .child(text)
-        };
-        let box_mark = |ticked: bool, disabled: bool| {
-            div()
-                .size(px(20.))
-                .rounded(px(4.))
-                .border_1()
-                .when(ticked, |this| {
-                    this.border_color(color("--control-primary-background-default"))
-                        .bg(color("--control-primary-background-default"))
-                })
-                .when(!ticked, |this| {
-                    this.border_color(gpui::rgba(0x97979fa3))
-                        .bg(gpui::rgba(0x00000014))
-                })
-                .when(disabled, |this| this.opacity(0.45))
+                .rounded(px(12.))
+                .bg(solid("--background-base-lower"))
                 .flex()
-                .items_center()
-                .justify_center()
-                .when(ticked, |this| {
-                    this.child(icon("checkbox_check", 16., "--white"))
-                })
+                .flex_col()
+                .child(self.members_card_header(guild, cx))
+                .child(self.members_card_table(guild, true, cx))
+                .into_any_element()
         };
-        let guild_data = self.stores.guild(guild);
-        let owner = guild_data.and_then(|g| g.owner_id);
-        let guild_roles = guild_data.map(|g| &g.roles);
-        let guild_role_info = guild_data.map(|g| &g.role_info);
-        let can_manage_guild = self.my_permission(guild, None, MANAGE_GUILD);
-        let me = self.stores.me().map(|u| u.id);
-        let page_size = state.page_size.max(1) as usize;
-        let chunk_size = (state.page_size.saturating_mul(5)).max(PAGE_SIZE) as usize;
-        let global_skip = (state.current_page.saturating_sub(1) as usize).saturating_mul(page_size);
-        let skip = global_skip.saturating_sub(state.chunk_index.saturating_mul(chunk_size));
-        let visible_actionable: Vec<Id> = members
-            .iter()
-            .skip(skip)
-            .take(page_size)
-            .filter_map(|entry| entry["member"]["user"]["id"].as_str()?.parse::<Id>().ok())
-            .filter(|uid| Some(*uid) != owner && Some(*uid) != me)
-            .collect();
-        let all_visible_selected = !visible_actionable.is_empty()
-            && visible_actionable
-                .iter()
-                .all(|uid| state.selected_user_ids.contains(uid));
-        let rows: Vec<AnyElement> = members
-            .iter()
-            .skip(skip)
-            .take(page_size)
-            .map(|entry| {
-                let member = &entry["member"];
-                let user = User::from_value(&member["user"]);
-                let picture = user
-                    .as_ref()
-                    .and_then(|user| self.images.get(&avatar_source(user).0).cloned());
-                let id = member["user"]["id"].as_str().unwrap_or_default();
-                let uid_opt = id.parse::<Id>().ok();
-                let actionable = uid_opt.is_some_and(|uid| Some(uid) != owner && Some(uid) != me);
-                let checked = uid_opt.is_some_and(|uid| state.selected_user_ids.contains(&uid));
-                let joined_server = member["joined_at"]
-                    .as_str()
-                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                    .map_or(0, |at| at.timestamp());
-                let created = id
-                    .parse::<u64>()
-                    .map_or(0, |id| ((id >> 22) as i64 + 1_420_070_400_000) / 1000);
-                let nick = member["nick"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let name = nick.unwrap_or_else(|| {
-                    user.as_ref()
-                        .map(|user| self.concealed_display_name(user).0)
-                        .unwrap_or_default()
-                });
-                let username = user
-                    .as_ref()
-                    .map(|user| self.profile_username(user).0)
-                    .unwrap_or_default();
-                let cell = |text: String| {
-                    div()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--text-default"))
-                        .child(text)
-                };
-                let role_ids: Vec<Id> = member["roles"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str()?.parse::<Id>().ok())
-                    .collect();
-                let (highest_role, extra_roles) =
-                    if let (Some(roles), Some(info)) = (guild_roles, guild_role_info) {
-                        member_role_summary(guild, roles, info, &role_ids)
-                    } else {
-                        (None, 0)
-                    };
-                let signals = member_safety_signals(entry, now);
-                div()
-                    .id(SharedString::from(format!("server-member-{id}")))
-                    .h(px(43.))
-                    .rounded(px(4.))
-                    .hover(|style| style.bg(color("--background-mod-subtle")))
-                    .flex()
-                    .items_center()
-                    .child(
-                        column(36.).child(
-                            div()
-                                .id(SharedString::from(format!("server-member-chk-{id}")))
-                                .when(actionable, |d| d.cursor_pointer())
-                                .child(box_mark(checked, !actionable))
-                                .when(actionable, |d| {
-                                    d.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(uid) = uid_opt
-                                            && let Some(st) = this.members_state_mut()
-                                        {
-                                            if !st.selected_user_ids.remove(&uid) {
-                                                st.selected_user_ids.insert(uid);
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .w(px(195.))
-                            .flex_none()
-                            .pl(px(4.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().size(px(32.)).flex_none().rounded_full().children(
-                                picture.map(|picture| img(picture).size(px(32.)).rounded_full()),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .line_height(px(18.))
-                                            .font_weight(FontWeight(600.))
-                                            .text_color(color("--text-strong"))
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .font_weight(FontWeight(500.))
-                                            .text_color(color("--text-default"))
-                                            .child(username),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .flex_none()
-                            .pl(px(4.))
-                            .child(cell(from_now(now - joined_server))),
-                    )
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .flex_none()
-                            .pl(px(4.))
-                            .child(cell(from_now(now - created))),
-                    )
-                    .when(can_manage_guild, |row| {
-                        row.child(
-                            div()
-                                .w(px(100.))
-                                .flex_none()
-                                .pl(px(4.))
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-muted"))
-                                .child(join_method(entry)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .w(px(190.))
-                            .flex_none()
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .overflow_hidden()
-                            .when_some(highest_role, |col, (rname, rcolor)| {
-                                col.child(
-                                    div()
-                                        .max_w(px(136.))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(4.))
-                                        .bg(color("--background-surface-higher"))
-                                        .border_1()
-                                        .border_color(color("--border-subtle"))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .child(div().size(px(8.)).flex_none().rounded_full().bg(
-                                            if rcolor != 0 {
-                                                gpui::rgb(rcolor)
-                                            } else {
-                                                color("--text-muted")
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .font_weight(FontWeight(500.))
-                                                .text_color(color("--text-strong"))
-                                                .child(rname),
-                                        ),
-                                )
-                            })
-                            .when(extra_roles > 0, |col| {
-                                col.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .py(px(2.))
-                                        .rounded(px(4.))
-                                        .bg(color("--background-surface-higher"))
-                                        .border_1()
-                                        .border_color(color("--border-subtle"))
-                                        .text_size(px(11.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(color("--text-muted"))
-                                        .child(format!("+{extra_roles}")),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .flex_none()
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .when(signals.unusual_dm, |row| {
-                                row.child(icon("warning_triangle", 16., "--text-muted"))
-                            })
-                            .when(signals.timed_out, |row| {
-                                row.child(icon("webhook_clock", 16., "--text-feedback-critical"))
-                            })
-                            .when(signals.spammer, |row| {
-                                row.child(icon("safety_warning", 16., "--text-feedback-critical"))
-                            })
-                            .when(signals.quarantined, |row| {
-                                row.child(icon("menu_flag", 16., "--text-muted"))
-                            }),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        // `contentColumnDefault_jnk11m` at 1000: 40px in on the left only (`header_mg3aTC` and `tableContainer_mg3aTC`
-        // are 960 wide from there).
+        // `contentColumnDefault_jnk11m settingsContent_mg3aTC`: from 760 to 1200, 40px in on the left only.
         div()
-            .min_w(px(1000.))
+            .min_w(px(760.))
+            .max_w(px(1200.))
             .w_full()
             .flex_none()
             .pl(px(40.))
@@ -1322,9 +1112,11 @@ impl Root {
             .child(
                 div()
                     .p(px(8.))
-                    .child(
+                    // A Community server's row is always there.
+                    .when(!community, |this| this.child(
                         div()
                             .mt(px(16.))
+                            .mb(px(24.))
                             .flex()
                             .justify_between()
                             .child(
@@ -1352,112 +1144,253 @@ impl Root {
                                     .child(super::create_channel::switch(on))
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_moderation_list(guild, cx))),
                             ),
-                    )
-                    .child(
-                        div()
-                            .mt(px(24.))
-                            .rounded(px(12.))
-                            .bg(solid("--background-base-lower"))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .h(px(48.))
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(div().flex_1().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child("Recent Members"))
-                                    .child(
-                                        div()
-                                            .w(px(250.))
-                                            .h(px(32.))
-                                            .rounded(px(8.))
-                                            .border_1()
-                                            .border_color(color("--input-border-default"))
-                                            .bg(color("--input-background-default"))
-                                            // `sm_0PLWhS`: the 22px icon box 4px in (11px glass), the input 4px after it.
-                                            .pl(px(4.)).cursor_text().on_mouse_down(gpui::MouseButton::Left,crate::editor::Editor::focus_on_padding(&state.search,cx))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .child(
-                                                div()
-                                                    .size(px(22.))
-                                                    .flex_none()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icon("picker_search", 11., "--input-text-default")),
-                                            )
-                                            .child(div().flex_1().min_w(px(0.)).child(state.search.clone())),
-                                    )
-                                    .child(self.members_sort_button(cx))
-                                    .child(self.members_prune_button(guild, cx)),
-                            )
-                            .child(
-                                div()
-                                    .border_t_1()
-                                    .border_color(color("--border-subtle"))
-                                    .px(px(8.))
-                                    .pb(px(8.))
-                                    .child(
-                                        // `tableHeaderCellContainer_JHplLf`: 8px above and 16px below the cells.
-                                        div()
-                                            .h(px(60.))
-                                            .pt(px(8.))
-                                            .pb(px(16.))
-                                            .flex()
-                                            .items_center()
-                                            .child(
-                                                column(36.).child(
-                                                    div()
-                                                        .id("server-members-select-all")
-                                                        .when(!visible_actionable.is_empty(), |d| {
-                                                            d.cursor_pointer()
-                                                        })
-                                                        .child(box_mark(
-                                                            all_visible_selected,
-                                                            visible_actionable.is_empty(),
-                                                        ))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let Some(st) = this.members_state_mut()
-                                                            else {
-                                                                return;
-                                                            };
-                                                            if all_visible_selected {
-                                                                for uid in &visible_actionable {
-                                                                    st.selected_user_ids.remove(uid);
-                                                                }
-                                                            } else {
-                                                                for uid in &visible_actionable {
-                                                                    st.selected_user_ids.insert(*uid);
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                            )
-                                            .child(column(195.).child(head("Name")))
-                                            .child(column(100.).child(self.members_filter_header(guild, FilterMenu::Joined, "xcKP1P", cx)))
-                                            .child(column(100.).child(self.members_filter_header(guild, FilterMenu::Account, "sPph4O", cx)))
-                                            .when(can_manage_guild, |h| {
-                                                h.child(column(100.).child(self.members_join_header(guild, cx)))
-                                            })
-                                            .child(column(190.).child(self.members_filter_header(guild, FilterMenu::Roles, "2SZsWX", cx)))
-                                            .child(column(100.).child(self.members_filter_header(guild, FilterMenu::Signals, "7V3759", cx))),
-                                    )
-                                    .children(no_results)
-                                    .children(rows),
-                            )
-                            .when(!indexing, |this| {
-                                this.child(self.member_safety_pagination_footer(guild, total, cx))
-                            }),
-                    ),
+                    ))
+                    .child(card),
             )
-            .children(self.member_safety_bulk_bar(guild, cx))
             .children(self.member_safety_bulk_ban_modal(guild, cx))
             .into_any_element()
+    }
+
+    /// `movedTable_mg3aTC`: the picture of an empty search over a line whose link opens the Members view.
+    fn members_moved_notice(&self, guild: Id, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .rounded(px(12.))
+            .bg(solid("--background-base-lower"))
+            .h(px(300.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .text_color(color("--text-muted"))
+            .child(img("icons/members_no_results.svg").w(px(188.)).h(px(90.)))
+            .child(
+                div()
+                    .flex()
+                    .children(dc_intl::format_runs("Bf6yxB", &[]).into_iter().map(
+                        |(text, tag)| {
+                            if tag.is_none() {
+                                return div().whitespace_nowrap().child(text).into_any_element();
+                            }
+                            div()
+                                .id("server-members-moved")
+                                .text_color(color("--text-link"))
+                                .cursor_pointer()
+                                .hover(|style| style.underline())
+                                .child(text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.server_settings = None;
+                                    this.open_member_view(guild, cx);
+                                }))
+                                .into_any_element()
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// The bar over the table (module 749872, `searchHeaderContainer_JVBo8P`): what is listed, the search, Sort, Select
+    /// by List and Prune.
+    pub(super) fn members_card_header(&self, guild: Id, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.members_state() else {
+            return div().into_any_element();
+        };
+        // `hasDefaultSearchStateByGuildId`.
+        let recent = state.sort == 1
+            && !state.join.filtered()
+            && state.filters == Default::default()
+            && state.search.read(cx).text().is_empty();
+        let list = self.members_list_offered(guild);
+        div()
+            .h(px(48.))
+            .flex_none()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(16.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-strong"))
+                    .child(dc_intl::t(if recent { "y12ALM" } else { "BUqwK8" })),
+            )
+            .child(
+                div()
+                    .w(px(250.))
+                    .h(px(32.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--input-border-default"))
+                    .bg(color("--input-background-default"))
+                    // `sm_0PLWhS`: the 22px icon box 4px in (11px glass), the input 4px after it.
+                    .pl(px(4.))
+                    .cursor_text()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        Editor::focus_on_padding(&state.search, cx),
+                    )
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("picker_search", 11., "--input-text-default")),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).child(state.search.clone())),
+            )
+            .child(self.members_sort_button(cx))
+            .when(list, |this| this.child(self.members_list_button(cx)))
+            .when(self.can_prune(guild), |this| {
+                this.child(self.members_prune_button(guild, cx))
+            })
+            .into_any_element()
+    }
+
+    /// The table with what an empty or a still-indexing search shows, and the footer under it.
+    pub(super) fn members_card_table(
+        &self,
+        guild: Id,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let report = self.fetched.get(&format!("{MEMBERS_PREFIX}{guild}"));
+        let indexing = report.is_none_or(|report| report["status"] == 202);
+        let listed = report
+            .and_then(|report| report["body"]["members"].as_array())
+            .map_or(0, Vec::len);
+        let total = report
+            .and_then(|report| report["body"]["total_result_count"].as_u64())
+            .unwrap_or(listed as u64);
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(color("--border-subtle"))
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .child(self.members_table(guild, compact, cx))
+                    // `R` of module 920360 in the table body: `SUCCESS_STILL_INDEXING` says the server is being
+                    // indexed, `SUCCESS_EMPTY` (a search that found nobody) shows the picture over its line.
+                    .children(no_results_of(report, listed == 0)),
+            )
+            .when(!indexing, |this| {
+                this.child(self.member_safety_pagination_footer(guild, total, cx))
+            })
+            .into_any_element()
+    }
+
+    /// The members of the page that shows, out of those the last search brought.
+    pub(super) fn listed_members(&self, guild: Id) -> &[Value] {
+        let Some(state) = self.members_state() else {
+            return &[];
+        };
+        let members = self
+            .fetched
+            .get(&format!("{MEMBERS_PREFIX}{guild}"))
+            .and_then(|report| report["body"]["members"].as_array())
+            .map_or(&[][..], Vec::as_slice);
+        let size = state.page_size.max(1) as usize;
+        let chunk = (state.page_size.saturating_mul(5)).max(PAGE_SIZE) as usize;
+        let before = (state.current_page.saturating_sub(1) as usize).saturating_mul(size);
+        let from = before
+            .saturating_sub(state.chunk_index.saturating_mul(chunk))
+            .min(members.len());
+        &members[from..members.len().min(from + size)]
+    }
+
+    /// Puts members of the page into the member store, which menus, Mod View and the role boxes read; tells which of
+    /// them it did not have.
+    pub(super) fn know_listed_members(&mut self, guild: Id, ids: &[Id]) -> Vec<Id> {
+        let missing: Vec<(Id, Value)> = self
+            .listed_members(guild)
+            .iter()
+            .filter_map(|entry| {
+                let id: Id = entry["member"]["user"]["id"].as_str()?.parse().ok()?;
+                (ids.contains(&id) && self.stores.members.get(guild, id).is_none())
+                    .then(|| (id, entry["member"].clone()))
+            })
+            .collect();
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let (ids, members): (Vec<Id>, Vec<Value>) = missing.into_iter().unzip();
+        self.stores.dispatch(
+            "GUILD_MEMBERS_CHUNK",
+            &serde_json::json!({"guild_id": guild.to_string(), "members": members}),
+        );
+        ids
+    }
+
+    /// The same for one member something opens for, who is then also asked for: the search's index may be behind.
+    pub(super) fn know_listed_member(&mut self, guild: Id, id: Id) {
+        let missing = self.know_listed_members(guild, &[id]);
+        if !missing.is_empty() {
+            let _ = self.requests.send(Request::GuildMembers {
+                guilds: vec![guild],
+                query: String::new(),
+                limit: 0,
+                user_ids: missing,
+            });
+        }
+    }
+
+    /// `canPrune` (module 134413 `dQ`).
+    fn can_prune(&self, guild: Id) -> bool {
+        self.stores
+            .guild(guild)
+            .zip(self.stores.me())
+            .is_some_and(|(known, me)| may_prune(known, permissions::guild_permissions(known, me)))
+    }
+
+    /// `canSelectAnyMember` (module 134413 `lN`): with bulk role, kick and timeout actions a row can be selected
+    /// whatever its rank.
+    pub(super) fn can_select_any_member(&self, guild: Id) -> bool {
+        let may = |bits: u64| self.my_permission(guild, None, bits);
+        self.guild_experiment_on(BULK_ACTIONS, guild)
+            && (may(permissions::MANAGE_ROLES)
+                || may(MANAGE_GUILD | permissions::KICK_MEMBERS)
+                || may(MANAGE_GUILD | permissions::MODERATE_MEMBERS))
+    }
+
+    /// `canAccessBulkActions`.
+    pub(super) fn can_bulk_act(&self, guild: Id) -> bool {
+        self.can_bulk_ban(guild) || self.can_select_any_member(guild)
+    }
+
+    /// Whether the box of somebody with these roles can be ticked.
+    pub(super) fn can_select_member(&self, guild: Id, id: Id, roles: &[Id]) -> bool {
+        self.can_select_any_member(guild)
+            || self.can_bulk_ban(guild)
+                && self.stores.me().map(|me| me.id) != Some(id)
+                && self.outranks_roles(guild, id, roles)
+    }
+
+    /// The selected members the account may ban; those it may not are selected for the other actions only.
+    pub(super) fn bannable_selection(&self, guild: Id) -> Vec<Id> {
+        let me = self.stores.me().map(|me| me.id);
+        let Some(state) = self.members_state() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<Id> = state
+            .selected_user_ids
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != me && self.outranks(guild, *id))
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Module 856768 / `134413.vA`: bulk moderation requires `MANAGE_GUILD` + `BAN_MEMBERS` (or `ADMINISTRATOR`).
@@ -1481,9 +1414,11 @@ impl Root {
     ) -> Option<AnyElement> {
         let state = self.members_state()?;
         let count = state.selected_user_ids.len();
-        if count == 0 || (!state.bulk_demo_override && !self.can_bulk_ban(guild)) {
+        if count == 0 || (!state.bulk_demo_override && !self.can_bulk_act(guild)) {
             return None;
         }
+        let ban = state.bulk_demo_override || self.can_bulk_ban(guild);
+        let bannable = !self.bannable_selection(guild).is_empty();
         let selected_label = dc_intl::format("TstoSZ", &[("count", (count as f64).into())]);
         let bar = div()
             .id("member-safety-bulk-bar")
@@ -1541,48 +1476,52 @@ impl Root {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("member-safety-bulk-ban")
-                    .h(px(36.))
-                    .px(px(14.))
-                    .rounded(px(8.))
-                    .bg(color("--control-critical-primary-background-default"))
-                    .hover(|s| s.bg(color("--control-critical-primary-background-hover")))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon("oauth_entry_hammer", 18., "--white"))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
-                            .child(dc_intl::t("2a50fF")),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(st) = this.members_state_mut() {
-                            st.bulk_ban = Some(BulkBanModal::default());
-                        }
-                        cx.notify();
-                    })),
-            );
+            .when(ban, |this| {
+                this.child(
+                    div()
+                        .id("member-safety-bulk-ban")
+                        .h(px(36.))
+                        .px(px(14.))
+                        .rounded(px(8.))
+                        .bg(color("--control-critical-primary-background-default"))
+                        .when(!bannable, |this| this.opacity(0.5))
+                        .when(bannable, |this| {
+                            this.hover(|s| {
+                                s.bg(color("--control-critical-primary-background-hover"))
+                            })
+                            .cursor_pointer()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon("oauth_entry_hammer", 18., "--white"))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--white"))
+                                .child(dc_intl::t("2a50fF")),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(st) = this.members_state_mut().filter(|_| bannable) {
+                                st.bulk_ban = Some(BulkBanModal::default());
+                            }
+                            cx.notify();
+                        })),
+                )
+            });
         Some(
-            deferred(
-                div()
-                    .id("member-safety-bulk-bar-anchor")
-                    .absolute()
-                    .bottom(px(20.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(bar),
-            )
-            .with_priority(3)
-            .into_any_element(),
+            div()
+                .id("member-safety-bulk-bar-anchor")
+                .absolute()
+                .bottom(px(20.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(bar)
+                .into_any_element(),
         )
     }
 
@@ -1594,7 +1533,7 @@ impl Root {
     ) -> Option<AnyElement> {
         let state = self.members_state()?;
         let modal = state.bulk_ban.as_ref()?;
-        let count = state.selected_user_ids.len();
+        let count = self.bannable_selection(guild).len();
         if count == 0 {
             return None;
         }
@@ -1752,7 +1691,8 @@ impl Root {
                             .text_color(color("--white"))
                             .child(dc_intl::t("5MBJ5M"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let ids: Vec<Id> = {
+                                let ids = this.bannable_selection(guild);
+                                {
                                     let Some(st) = this.members_state_mut() else {
                                         return;
                                     };
@@ -1763,8 +1703,8 @@ impl Root {
                                         return;
                                     }
                                     modal.submitting = true;
-                                    st.selected_user_ids.iter().copied().collect()
-                                };
+                                    modal.asked = ids.len();
+                                }
                                 let reason_key = BULK_BAN_REASONS
                                     .get(reason_idx)
                                     .copied()
@@ -1838,6 +1778,20 @@ impl Root {
     }
 }
 
+/// "Showing 12 members" and where its count is, which is bold (`GZpwME`, whose tag is a plain `<strong>`).
+fn showing_members(count: u64) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut line = String::new();
+    let mut bold = Vec::new();
+    for (text, tag) in dc_intl::format_runs("GZpwME", &[("count", (count as f64).into())]) {
+        let from = line.len();
+        line.push_str(&text);
+        if tag.is_some() {
+            bold.push(from..line.len());
+        }
+    }
+    (line, bold)
+}
+
 /// Module 749060 / 233693: recalculates current page when `pageSize` changes:
 /// `Math.max(Math.ceil(oldPageSize / newPageSize * currentPage), 1)`.
 pub(super) fn recalculate_page_for_size(old_size: u64, new_size: u64, current_page: u64) -> u64 {
@@ -1893,7 +1847,7 @@ impl Root {
         let show_paginator = total > page_size || loading;
 
         let left: AnyElement = if !show_selector {
-            let text = dc_intl::t!("GZpwME", count = total).replace("**", "");
+            let (line, bold) = showing_members(total);
             div()
                 .flex()
                 .items_center()
@@ -1901,13 +1855,21 @@ impl Root {
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-muted"))
-                .child(text)
+                .child(
+                    gpui::StyledText::new(line).with_highlights(bold.into_iter().map(|at| {
+                        let bold = gpui::HighlightStyle {
+                            font_weight: Some(FontWeight(600.)),
+                            ..Default::default()
+                        };
+                        (at, bold)
+                    })),
+                )
                 .into_any_element()
         } else {
             let count_str = if loading {
                 "...".to_owned()
             } else {
-                total.to_string()
+                dc_intl::number(total as f64)
             };
             let members_of =
                 dc_intl::format("RNDnQ/", &[("count", dc_intl::Arg::Str(count_str.into()))])
@@ -1916,7 +1878,7 @@ impl Root {
                 .id("member-safety-page-size")
                 .relative()
                 .flex_none()
-                .min_w(px(72.))
+                .min_w(px(96.))
                 .h(px(32.))
                 .px(px(10.))
                 .rounded(px(8.))
@@ -2143,7 +2105,6 @@ impl Root {
         });
 
         div()
-            .min_h(px(48.))
             .px(px(16.))
             .border_t_1()
             .border_color(color("--border-subtle"))
@@ -3001,24 +2962,6 @@ impl Root {
     }
 }
 
-/// The Join Method cell (`CI` in module 11541): the member's `join_source_type`, and for a vanity URL its code.
-fn join_method(entry: &Value) -> String {
-    match entry["join_source_type"].as_u64() {
-        Some(1) => "Bot Invite".to_owned(),
-        Some(2) => "Integration".to_owned(),
-        Some(3) => "Server Discovery".to_owned(),
-        Some(4) => "Student Hub".to_owned(),
-        Some(5) => "Server Invite".to_owned(),
-        Some(6) => match entry["source_invite_code"].as_str() {
-            Some(code) => format!("{code} (Vanity)"),
-            None => "Vanity URL".to_owned(),
-        },
-        Some(7) => "Manual Verification".to_owned(),
-        Some(8) => "Linked Channel".to_owned(),
-        _ => "Unknown".to_owned(),
-    }
-}
-
 impl Root {
     pub(super) fn close_server_prune_role_select(&mut self) -> bool {
         if let Some(prune) = self
@@ -3197,18 +3140,38 @@ mod tests {
     }
 
     #[test]
-    fn the_join_method_reads_the_join_source() {
-        use serde_json::json;
+    fn the_footer_has_its_count_in_bold() {
+        let (line, bold) = showing_members(2);
+        assert_eq!(line, "Showing 2 members");
+        assert_eq!(bold, vec![8..9]);
+        let (line, bold) = showing_members(1);
         assert_eq!(
-            join_method(&json!({"join_source_type": 5})),
-            "Server Invite"
+            (line.as_str(), &line[bold[0].clone()]),
+            ("Showing 1 member", "1")
         );
-        assert_eq!(
-            join_method(&json!({"join_source_type": 6, "source_invite_code": "gf"})),
-            "gf (Vanity)"
-        );
-        assert_eq!(join_method(&json!({"join_source_type": 6})), "Vanity URL");
-        assert_eq!(join_method(&json!({})), "Unknown");
+    }
+
+    #[test]
+    fn pruning_needs_the_rights_the_server_asks_for() {
+        let mut guild = Guild::default();
+        let manage = permissions::MANAGE_GUILD;
+        assert!(may_prune(&guild, manage | permissions::KICK_MEMBERS));
+        assert!(!may_prune(&guild, permissions::KICK_MEMBERS));
+        assert!(!may_prune(&guild, manage));
+        guild.features = vec!["PRUNE_REQUIRES_ADMIN".to_owned()];
+        assert!(!may_prune(&guild, manage | permissions::KICK_MEMBERS));
+        assert!(may_prune(&guild, permissions::ADMINISTRATOR));
+    }
+
+    #[test]
+    fn a_rows_join_method_filters_by_what_it_shows() {
+        let filter = |code: Option<&str>, kind| JoinFilter {
+            code: code.map(str::to_owned),
+            kind: Some(kind),
+        };
+        assert_eq!(JoinFilter::source(5, Some("abc")), filter(Some("abc"), 5));
+        assert_eq!(JoinFilter::source(6, Some("gf")), filter(None, 6));
+        assert_eq!(JoinFilter::source(3, None), filter(None, 3));
     }
 
     #[test]
@@ -3298,7 +3261,7 @@ mod tests {
         );
 
         let (best, extra) = member_role_summary(10, &guild_roles, &role_info, &[10, 11, 12]);
-        assert_eq!(best, Some(("Moderator".to_owned(), 0xE74C3C)));
+        assert_eq!(best, Some(12));
         assert_eq!(extra, 1);
 
         let (empty_role, empty_extra) = member_role_summary(10, &guild_roles, &role_info, &[10]);

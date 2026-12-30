@@ -1255,9 +1255,13 @@ fn run(
             state
                 .codec_failure
                 .store(codec_to_u8(failed) + 1, Ordering::Release);
-            state
-                .requested_codec
-                .store(codec_to_u8(VideoCodec::H264), Ordering::Release);
+            // Another codec asked for in the meantime is the one to open next.
+            let _ = state.requested_codec.compare_exchange(
+                codec_to_u8(failed),
+                codec_to_u8(VideoCodec::H264),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             state
                 .active_codec
                 .store(codec_to_u8(VideoCodec::H264), Ordering::Release);

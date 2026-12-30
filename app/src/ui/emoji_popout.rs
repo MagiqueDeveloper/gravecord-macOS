@@ -440,12 +440,14 @@ impl Root {
                         .gap(px(8.))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .child(super::icon("nitro_wheel", 16., "--text-default"))
                                 .child(
                                     text(14., 18., 500., "--text-default")
+                                        .min_w_0()
                                         .child(dc_intl::t("leUgZw")),
                                 ),
                         )
@@ -703,8 +705,10 @@ impl Root {
             );
             if expanded {
                 let tiles = others(&guild.emojis, emoji);
-                section =
-                    section.child(div().mt(px(4.)).flex().flex_wrap().items_center().children(
+                section = section.child(
+                    super::tile_rows::tile_rows(
+                        7,
+                        0.,
                         tiles.into_iter().map(|other| {
                             let picture = (self.pref_on("animate_emojis", true)
                                 && !super::motion::reduced())
@@ -735,7 +739,9 @@ impl Root {
                                 cx,
                             )
                         }),
-                    ));
+                    )
+                    .mt(px(4.)),
+                );
             }
         }
         section.into_any_element()

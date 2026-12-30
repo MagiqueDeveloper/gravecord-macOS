@@ -88,6 +88,8 @@ pub struct Media {
     pub width: u32,
     pub height: u32,
     pub content_type: Option<String>,
+    /// `flags`; `IS_ANIMATED` (1, module 731068 `e5`) marks a moving picture.
+    pub flags: u64,
     /// The ThumbHash drawn while the picture loads.
     pub placeholder: Option<String>,
 }
@@ -100,6 +102,7 @@ impl Media {
             width: value["width"].as_u64().unwrap_or(0) as u32,
             height: value["height"].as_u64().unwrap_or(0) as u32,
             content_type: text(&value["content_type"]),
+            flags: value["flags"].as_u64().unwrap_or(0),
             placeholder: crate::placeholder(value),
         }
     }
@@ -107,6 +110,17 @@ impl Media {
     /// The address a picture is fetched from: the proxy copy when there is one.
     pub fn source(&self) -> &str {
         self.proxy_url.as_deref().unwrap_or(&self.url)
+    }
+
+    /// Whether the picture moves (`isAnimated` of module 619517): its flag says so, or its address ends in `.gif`.
+    pub fn is_animated(&self) -> bool {
+        let original = if self.url.is_empty() { self.source() } else { &self.url };
+        self.flags & 1 != 0
+            || original
+                .split(['?', '#'])
+                .next()
+                .and_then(|path| path.rsplit_once('.'))
+                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("gif"))
     }
 }
 

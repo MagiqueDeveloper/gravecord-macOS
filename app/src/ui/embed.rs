@@ -561,6 +561,16 @@ impl Root {
                     if weight >= 700. {
                         piece.font.weight = FontWeight(weight);
                     }
+                    // A mention, date or spoiler takes the content area of 14px text here, on the embed's own line.
+                    if size == 14.
+                        && !span.style.code
+                        && !matches!(span.kind, Kind::Sound { .. })
+                        && let Some(chip) = piece.boxed.take()
+                    {
+                        let mut chip = super::preview_box(chip);
+                        chip.text_line_height = px(line);
+                        piece.boxed = Some(chip);
+                    }
                     piece
                 })
                 .collect()
@@ -771,12 +781,7 @@ impl Root {
                         number,
                         spans,
                     } => {
-                        let no_bullets = super::plugin_hooks::equi_tweaks::no_bullet_points();
-                        let indent = if no_bullets {
-                            0.
-                        } else {
-                            16. * (f32::from(depth) + 1.)
-                        };
+                        let indent = 16. * (f32::from(depth) + 1.);
                         let mt = if index == 0 { 0. } else { 4. };
                         let marker_color = color("--channels-default");
                         let marker = match number {
@@ -808,7 +813,7 @@ impl Root {
                             .mt(px(mt))
                             .ml(px(indent))
                             .min_h(px(line))
-                            .when(!no_bullets, |d| d.child(marker))
+                            .child(marker)
                             .child(
                                 self.embed_inline_block(&spans, base, size, 400., line, block_key),
                             )
@@ -1699,7 +1704,7 @@ impl Root {
                 .justify_center()
                 .when(playable, |this| {
                     this.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(self.on_row(cx, move |this, _, _, cx| {
                             this.follow_link(&target, &target, cx);
                         }))
                 })
@@ -1756,7 +1761,7 @@ impl Root {
                                 .when(playable, |this| {
                                     this.cursor_pointer()
                                         .hover(|style| style.opacity(1.))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(self.on_row(cx, move |this, _, _, cx| {
                                             this.follow_link(&open, &open, cx);
                                         }))
                                 })
@@ -2101,7 +2106,9 @@ impl Root {
                             ));
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.follow_link(&url, &url, cx)))
+                    .on_click(
+                        self.on_row(cx, move |this, _, _, cx| this.follow_link(&url, &url, cx)),
+                    )
                     .into_any_element()
             }
             None => base.into_any_element(),
@@ -2346,7 +2353,7 @@ impl Root {
                         .cursor_pointer()
                         .hover(|style| style.underline())
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.follow_link(&url, &url, cx)),
+                            self.on_row(cx, move |this, _, _, cx| this.follow_link(&url, &url, cx)),
                         )
                         .into_any_element()
                 } else {
@@ -2416,7 +2423,7 @@ impl Root {
                                     visible,
                                 )
                             } else {
-                                div().child(field.name.clone()).into_any_element()
+                                div().min_w_0().child(field.name.clone()).into_any_element()
                             };
                             let value = if embed.kind == "rich" {
                                 self.embed_text(

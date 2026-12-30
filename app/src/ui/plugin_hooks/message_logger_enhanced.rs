@@ -1495,7 +1495,7 @@ impl Root {
                         color("--interactive-text-default")
                     })
                     .hover(|style| style.bg(color("--background-mod-subtle")))
-                    .child(label)
+                    .child(div().min_w_0().truncate().child(label))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         KEPT.with(|kept| {
                             if let Some(view) = kept.borrow_mut().view.as_mut() {

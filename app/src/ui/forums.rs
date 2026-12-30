@@ -545,6 +545,8 @@ fn measure_label(window: &mut Window, text: &str, size: f32, weight: f32) -> f32
         return 0.;
     }
     let mut font = gpui::font(super::ui_font());
+    // The families the root's text style falls back to: letters gg sans has not are as wide as they are drawn.
+    font.fallbacks = Some(crate::intl::font_fallbacks());
     font.weight = FontWeight(weight);
     font.features = super::kerning();
     font.letter_spacing = super::ui_letter_spacing();
@@ -978,6 +980,7 @@ impl Root {
         });
         let body = cx.new(|cx| {
             let mut editor = Editor::new(super::message_box_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder("Enter a message...".into());
             editor.set_markdown_preview(true);
             editor.set_max_height(px(360.));
@@ -1956,9 +1959,17 @@ impl Root {
                                             .into_any_element(),
                                             None => match self.role_gradient_of(&m.author) {
                                                 Some(colors) => div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .child(super::role_gradient::name(name, colors))
                                                     .into_any_element(),
-                                                None => div().child(name).into_any_element(),
+                                                None => {
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(name)
+                                                        .into_any_element()
+                                                }
                                             },
                                         };
                                         let (text, runs) = self.post_preview_text(&m.content);
@@ -1978,6 +1989,7 @@ impl Root {
                                                     .font_weight(FontWeight(600.))
                                                     .child(
                                                         div()
+                                                            .min_w_0()
                                                             .id(SharedString::from(format!(
                                                                 "{author_anchor}-name"
                                                             )))
@@ -2176,7 +2188,7 @@ impl Root {
                         .text_size(px(11.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-muted"))
-                        .child(dc_intl::t("FlNoSV"))
+                        .child(div().max_w_full().text_center().child(dc_intl::t("FlNoSV")))
                         .into_any_element(),
                 )
             } else {
@@ -3273,6 +3285,7 @@ impl Root {
             ))
             .child(
                 div()
+                    .min_w_0()
                     .ml(px(9.))
                     .text_size(px(16.))
                     .line_height(px(20.))
@@ -3791,7 +3804,7 @@ impl Root {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(color("--text-default"))
-                        .child(search_status)
+                        .child(div().min_w_0().truncate().child(search_status))
                         .child(
                             div()
                                 .id("forum-clear-search")
@@ -4130,7 +4143,13 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(div().whitespace_nowrap().child(all_label))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .whitespace_nowrap()
+                                        .child(all_label),
+                                )
                                 .child(chevron(view.menu == Some("tags")).flex_none())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(v) = this.forums.get_mut(&id) {
@@ -4424,7 +4443,7 @@ impl Root {
                                         row.cursor_pointer()
                                             .hover(|s| s.bg(color("--background-mod-subtle")))
                                     })
-                                    .child(div().flex_1().child(label))
+                                    .child(div().min_w_0().flex_1().child(label))
                                     .when(action.is_some() && index != last, |row| {
                                         row.child(super::settings::radio_dot(selected))
                                     })
@@ -4549,7 +4568,7 @@ impl Root {
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-default"))
                                         .children(tag.emoji_name.clone().filter(|e| !e.is_empty()))
-                                        .child(tag.name.clone())
+                                        .child(div().min_w_0().truncate().child(tag.name.clone()))
                                         .on_mouse_up(
                                             gpui::MouseButton::Right,
                                             cx.listener(

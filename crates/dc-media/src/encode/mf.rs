@@ -145,6 +145,12 @@ pub(super) struct Encoder {
     provides_samples: bool,
     uses_d3d11: bool,
     clips_preset: bool,
+    /// A live session on an Intel encoder ([`apply_intel_live`]).
+    intel_live: bool,
+    /// The rate in force, as bits for each picture at the configured frame rate, and whether the pictures follow it.
+    per_picture: f64,
+    fps: u32,
+    watch: RateWatch,
     max_bytes: usize,
     max_buffer_bytes: usize,
     size: usize,
@@ -424,6 +430,108 @@ unsafe fn apply_codec_api(
     }
 }
 
+/// The rate control of a live session on an Intel encoder, as Chromium sets it
+/// (`MediaFoundationVideoEncodeAccelerator::SetEncoderModes`): constant rate, one temporal layer said outright, the
+/// mean rate, the group of pictures, low latency, and the screen scenario. It gives no peak rate and no buffer size: an
+/// encoder that got them took every later rate change without an error and kept the rate it was opened at.
+unsafe fn apply_intel_live(codec: &ICodecAPI, config: Config, gop_override: Option<u32>) {
+    let set = |key: &GUID, value: VARIANT| {
+        // SAFETY: codec property setters on the owning Media Foundation thread.
+        let _ = unsafe { codec.SetValue(key, &value) };
+    };
+    set(
+        &CODECAPI_AVEncCommonRateControlMode,
+        VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+    );
+    set(
+        &CODECAPI_AVEncVideoTemporalLayerCount,
+        VARIANT::from(1_u32),
+    );
+    set(
+        &CODECAPI_AVEncCommonMeanBitRate,
+        VARIANT::from(config.bitrate),
+    );
+    let gop = gop_override.unwrap_or_else(|| config.gop());
+    if gop != 0 {
+        set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(gop));
+    }
+    set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true));
+    if config.content == super::Content::Screen {
+        set(
+            &CODECAPI_AVScenarioInfo,
+            VARIANT::from(eAVScenarioInfo_DisplayRemoting.0 as u32),
+        );
+    }
+}
+
+/// Whether an encoder spends what it is told to. Some take a new rate without an error and keep the one they were
+/// opened at, which shows in the size of their pictures.
+#[derive(Clone, Copy, Debug)]
+struct RateWatch {
+    /// Bits a picture gets at the rate the encoder was opened with.
+    opened: f64,
+    /// Over the running window: pictures, their bits, and the bits they should have had.
+    pictures: u32,
+    bits: f64,
+    wanted: f64,
+    /// Windows in a row that came out at the opened rate though another was wanted.
+    strikes: u32,
+    /// Whether pictures smaller than wanted count too. A picture often needs less than it may have, so only an encoder
+    /// known to keep its rate is judged by that; one that spends more than it is told is judged always.
+    small_counts: bool,
+}
+
+impl RateWatch {
+    const WINDOW: u32 = 60;
+    /// How far the wanted rate has to be from the opened one to tell them apart, and how near the pictures have to come
+    /// to the opened one. Pictures that need fewer bits than they may have can land there by chance, hence three
+    /// windows in a row.
+    const APART: f64 = 1.4;
+    const NEAR: f64 = 0.12;
+
+    fn new(bitrate: u32, fps: u32, small_counts: bool) -> Self {
+        Self {
+            small_counts,
+            opened: f64::from(bitrate) / f64::from(fps.max(1)),
+            pictures: 0,
+            bits: 0.,
+            wanted: 0.,
+            strikes: 0,
+        }
+    }
+
+    /// Takes a picture of `bytes` made while `wanted` bits a picture were asked for. Keyframes have a size of their own.
+    fn picture(&mut self, bytes: usize, keyframe: bool, wanted: f64) {
+        if keyframe {
+            return;
+        }
+        self.pictures += 1;
+        self.bits += bytes as f64 * 8.;
+        self.wanted += wanted;
+        if self.pictures < Self::WINDOW {
+            return;
+        }
+        let (got, wanted) = (
+            self.bits / f64::from(self.pictures),
+            self.wanted / f64::from(self.pictures),
+        );
+        let apart = self.small_counts && wanted > self.opened * Self::APART
+            || wanted * Self::APART < self.opened;
+        let as_opened = (got / self.opened - 1.).abs() < Self::NEAR;
+        *self = Self {
+            pictures: 0,
+            bits: 0.,
+            wanted: 0.,
+            strikes: if apart && as_opened { self.strikes + 1 } else { 0 },
+            ..*self
+        };
+    }
+
+    fn ignores(&self) -> bool {
+        self.strikes >= 3
+    }
+}
+
 unsafe fn read_codec_u32(codec: &ICodecAPI, key: &GUID) -> Option<u32> {
     // SAFETY: read-only `ICodecAPI::GetValue` on the owning thread.
     let val = unsafe { codec.GetValue(key) }.ok()?;
@@ -654,6 +762,9 @@ impl Encoder {
         // SAFETY: Media Foundation owns returned COM objects; `guard` detaches any bound D3D11 manager and shuts down
         // the transform on early error before `_activate` and `_runtime` drop.
         unsafe {
+            let intel_live = !clips_preset
+                && friendly_name(&activate)
+                    .is_some_and(|name| friendly_name_matches_vendor(&name, PCI_VENDOR_INTEL));
             let activate = Activated(activate);
             let transform: IMFTransform = activate
                 .0
@@ -692,15 +803,20 @@ impl Encoder {
             let bt709 = bt709_override
                 .unwrap_or_else(|| uses_d3d11 && crate::picture::is_hd_bt709(config.height));
             let codec: ICodecAPI = transform.cast().map_err(|e| unavailable("codec api", e))?;
-            let (quality_ok, used_vbr) =
-                apply_codec_api(&codec, config, gop_override, clips_preset);
-            tracing::debug!(
-                accepted = quality_ok,
-                clips_preset,
-                used_vbr,
-                bt709,
-                "hardware H.264 encoder codec API configured (pre-negotiation)"
-            );
+            if intel_live {
+                apply_intel_live(&codec, config, gop_override);
+            } else {
+                let (quality_ok, used_vbr) =
+                    apply_codec_api(&codec, config, gop_override, clips_preset);
+                tracing::debug!(
+                    codec = config.codec.label(),
+                    accepted = quality_ok,
+                    clips_preset,
+                    used_vbr,
+                    bt709,
+                    "hardware video encoder codec API configured (pre-negotiation)"
+                );
+            }
 
             let subtype = codec_subtype(config.codec)?;
             // An encoder that refuses `High` falls back to `Main`; HEVC and AV1 fall back to omitting the explicit
@@ -781,13 +897,18 @@ impl Encoder {
 
             // Re-apply and read back `ICodecAPI` rate-control properties AFTER media-type negotiation because hardware
             // MFTs (e.g. `nvEncMFTH264`) can reset or ignore pre-negotiation settings on both live and Clips sessions.
-            let (post_q, post_vbr) =
-                apply_codec_api(&codec, config, gop_override, clips_preset);
+            // Not on Intel, where Chromium sets nothing once the types are chosen.
+            let (post_q, post_vbr) = if intel_live {
+                (false, false)
+            } else {
+                apply_codec_api(&codec, config, gop_override, clips_preset)
+            };
             let rb = readback_codec_api(&codec);
             tracing::debug!(
                 codec = config.codec.label(),
                 clips_preset,
                 content = ?config.content,
+                intel_live,
                 negotiated_profile = ?negotiated_profile,
                 bt709,
                 post_q,
@@ -853,6 +974,10 @@ impl Encoder {
                 provides_samples,
                 uses_d3d11,
                 clips_preset,
+                intel_live,
+                per_picture: f64::from(config.bitrate) / f64::from(config.fps),
+                fps: config.fps,
+                watch: RateWatch::new(config.bitrate, config.fps, intel_live),
                 size: config.width as usize * config.height as usize * 3 / 2,
                 input_pool: if uses_d3d11 {
                     Vec::new()
@@ -870,9 +995,26 @@ impl Encoder {
         }
     }
 
+    /// The rate it was opened at, in bits a second.
+    pub(super) fn opened_bitrate(&self) -> u32 {
+        (self.watch.opened * f64::from(self.fps)).round() as u32
+    }
+
+    /// Whether the encoder takes rate changes without following them ([`RateWatch`]).
+    pub(super) fn ignores_rate(&self) -> bool {
+        self.watch.ignores()
+    }
+
     pub(super) fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        self.per_picture = f64::from(bitrate) / f64::from(self.fps);
         // SAFETY: dynamic codec control stays on the encoder's owning thread.
         unsafe {
+            if self.intel_live {
+                return self
+                    .codec
+                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate))
+                    .map_err(|e| failed("set bitrate", e));
+            }
             let max_bps = if self.clips_preset {
                 clips_max_bitrate(bitrate)
             } else {
@@ -1095,18 +1237,24 @@ impl Encoder {
             // SAFETY: `MF_EVENT_FLAG_NO_WAIT` drains already-queued async MFT events without blocking.
             match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(event) => unsafe {
-                    if event
-                        .GetStatus()
-                        .map_err(|e| failed("event status", e))?
-                        .is_err()
-                    {
-                        return Err(Error::failed("hardware H.264 encoder reported an error"));
+                    let label = self.video_codec.label();
+                    let status = event.GetStatus().map_err(|e| failed("event status", e))?;
+                    if status.is_err() {
+                        return Err(Error::failed(format!(
+                            "hardware {label} encoder reported an error ({:#010x})",
+                            status.0
+                        )));
                     }
                     match event.GetType().map_err(|e| failed("event type", e))? as i32 {
                         kind if kind == METransformNeedInput.0 => self.need_input += 1,
                         kind if kind == METransformHaveOutput.0 => self.have_output += 1,
                         kind if kind == MEError.0 => {
-                            return Err(Error::failed("hardware H.264 encoder failed"));
+                            // The status is a success code here; what went wrong is at best in the value.
+                            let value = event.GetValue().map(|value| value.to_string());
+                            return Err(Error::failed(format!(
+                                "hardware {label} encoder raised an error event (status {:#010x}, value {value:?})",
+                                status.0
+                            )));
                         }
                         _ => {}
                     }
@@ -1122,7 +1270,11 @@ impl Encoder {
         while self.have_output > 0 {
             self.have_output -= 1;
             match self.take_output_once()? {
-                OutputStep::Ready(output) => self.pending_outputs.push_back(output),
+                OutputStep::Ready(output) => {
+                    self.watch
+                        .picture(output.data.len(), output.keyframe, self.per_picture);
+                    self.pending_outputs.push_back(output);
+                }
                 OutputStep::Oversized => {
                     tracing::warn!(
                         "hardware H.264 picture exceeded {} byte limit; dropping and requesting keyframe",
@@ -1771,6 +1923,48 @@ fn sample_bytes(sample: &IMFSample, max_bytes: usize) -> Result<SampleRead> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minute of 24 pictures a second from an encoder opened at 1.92 Mb/s for 60: `spends` gives the bits of a
+    /// picture for the rate it is told.
+    fn watched(told: impl Fn(u32) -> f64, spends: impl Fn(f64) -> f64) -> bool {
+        watched_as(true, told, spends)
+    }
+
+    fn watched_as(
+        small_counts: bool,
+        told: impl Fn(u32) -> f64,
+        spends: impl Fn(f64) -> f64,
+    ) -> bool {
+        let mut watch = RateWatch::new(1_920_000, 60, small_counts);
+        for picture in 0..24 * 60 {
+            let told = told(picture) / 60.;
+            let bits = spends(told) * if picture % 2 == 0 { 0.8 } else { 1.2 };
+            // Keyframes have a size of their own and say nothing.
+            watch.picture((bits * 12. / 8.) as usize, true, told);
+            watch.picture((bits / 8.) as usize, false, told);
+        }
+        watch.ignores()
+    }
+
+    #[test]
+    fn an_encoder_that_keeps_its_first_rate_is_found_out() {
+        // As a Quick Sync HEVC session did for 21 minutes: 32 kbit a picture whatever it was told.
+        assert!(watched(|_| 5_000_000., |_| 32_000.));
+        assert!(watched(|_| 600_000., |_| 32_000.));
+        // The rate moves all the time, as the bandwidth estimate does.
+        assert!(watched(
+            |p| 3_000_000. + f64::from(p % 50) * 40_000.,
+            |_| 32_000.
+        ));
+        // It follows; it was never told another rate; the picture needs less than it may have.
+        assert!(!watched(|_| 5_000_000., |told| told));
+        assert!(!watched(|_| 1_920_000., |_| 32_000.));
+        assert!(!watched(|_| 2_200_000., |_| 32_000.));
+        assert!(!watched(|_| 5_000_000., |_| 12_000.));
+        // Another make's pictures may need just what the opened rate gave them; too many bits are plain.
+        assert!(!watched_as(false, |_| 5_000_000., |_| 32_000.));
+        assert!(watched_as(false, |_| 600_000., |_| 32_000.));
+    }
 
     /// Synthetic memory only: no transform, GPU or device is touched.
     #[test]

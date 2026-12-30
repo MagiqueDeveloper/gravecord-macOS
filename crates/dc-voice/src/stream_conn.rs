@@ -15,9 +15,9 @@ use crate::{
     },
     rtp::{self, Mode, Transport},
     session::{
-        DISCOVERY_RETRY, DISCOVERY_TIMEOUT, HELLO_TIMEOUT, MAX_RESUMES, NEGOTIATION, OpenedSocket,
-        PEER_GRACE, RENEGOTIATION, RESUME_WINDOW, Socket, UDP_KEEPALIVE, UdpFailures,
-        close_code_is_resumable, log_ws_close, log_ws_stage_err, log_ws_stage_ok, open_with_stages,
+        DISCOVERY_TIMEOUT, HELLO_TIMEOUT, MAX_RESUMES, NEGOTIATION, OpenedSocket, PEER_GRACE,
+        RENEGOTIATION, RESUME_WINDOW, Socket, UDP_KEEPALIVE, UdpFailures, close_code_is_resumable,
+        discovery_retry, log_ws_close, log_ws_stage_err, log_ws_stage_ok, open_with_stages,
         rebind_udp, refuse, sanitized_ws_error, send_or_resume, text, text_or_resume,
         transient_receive, ws_resume_backoff,
     },
@@ -1421,6 +1421,56 @@ fn sync_stream_qos(
     }
 }
 
+/// The longest a stream's start waits for [`dc_media::check_hardware_encoders`].
+const ENCODER_CHECK: Duration = Duration::from_secs(2);
+
+/// Starts the capture of `source` off the async threads, encoding as `codec` from `bitrate` (its own start rate when
+/// `None`). The guard holds the clip buffer's tap of an H.264 stream.
+fn spawn_capture(
+    source: StreamSource,
+    codec: VideoCodec,
+    bitrate: Option<u32>,
+    frames: &mpsc::Sender<CapturedFrame>,
+    audio: &mpsc::Sender<AudioChunk>,
+    dropped: &Arc<AtomicBool>,
+    session: &str,
+    #[cfg(target_os = "macos")] events: mpsc::UnboundedSender<StreamEvent>,
+) -> (
+    tokio::task::JoinHandle<Result<Capture, &'static str>>,
+    Option<dc_clips::TapGuard>,
+) {
+    let (frames, audio, dropped) = (frames.clone(), audio.clone(), dropped.clone());
+    let tap = (codec == VideoCodec::H264).then(|| dc_clips::recorder().attach_stream());
+    let guard = tap.clone().map(dc_clips::TapGuard);
+    #[cfg(feature = "sim")]
+    let simulated = crate::sim::active().then(|| crate::sim::plan(session));
+    #[cfg(not(feature = "sim"))]
+    let _ = session;
+    debug!(
+        source = source.kind_label(),
+        codec = codec.wire_name(),
+        "stream capture starting"
+    );
+    let task = tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "sim")]
+        if let Some(plan) = simulated {
+            return start_simulated_capture(plan, source, frames, audio, dropped);
+        }
+        start_capture(
+            source,
+            codec,
+            bitrate,
+            frames,
+            audio,
+            tap,
+            dropped,
+            #[cfg(target_os = "macos")]
+            &events,
+        )
+    });
+    (task, guard)
+}
+
 pub(crate) async fn run(
     join: StreamJoin,
     mut source: Option<StreamSource>,
@@ -1457,7 +1507,57 @@ pub(crate) async fn run(
         session_id: &session_id,
         token: &token,
     };
-    let opened = open_with_stages("stream", &url).await?;
+    let started_at = Instant::now();
+    let hardware = !matches!(source, Some(StreamSource::Synthetic { .. }));
+    let mut overrides = source_overrides(source.as_ref());
+    // Encoded pictures waiting for the pacer. From `HOLD_AT` waiting the capture skips pictures before encoding them;
+    // only a full queue drops an encoded one, and that costs a keyframe.
+    let (mut frame_send, mut frames) = mpsc::channel::<CapturedFrame>(FRAME_QUEUE);
+    let mut dropped = Arc::new(AtomicBool::new(false));
+    let (mut audio_send, mut sound) = mpsc::channel::<AudioChunk>(AUDIO_QUEUE);
+    // The encoder check, the capture and its encoder take about as long to start as the connection: all start now.
+    // Nothing the capture makes leaves before the connection is secure.
+    let prepare = async {
+        let mut checked = true;
+        if sending && hardware {
+            // Offering a codec whose encoder does not open costs the stream seconds: the server picks it first.
+            let check = tokio::task::spawn_blocking(dc_media::check_hardware_encoders);
+            checked = timeout(ENCODER_CHECK, check).await.is_ok();
+        }
+        let mut codecs = CodecTable::build(
+            dc_media::video_capabilities(),
+            signal::disabled_encode_codecs(),
+            hardware,
+        );
+        if !checked {
+            warn!("the video encoders took too long to check; this stream goes out as H.264");
+            codecs.disable_encode(VideoCodec::H265);
+            codecs.disable_encode(VideoCodec::Av1);
+        }
+        let codec = codecs.preferred_encode_codec();
+        let capture = source.clone().filter(|_| sending).map(|source| {
+            spawn_capture(
+                source,
+                codec,
+                None,
+                &frame_send,
+                &audio_send,
+                &dropped,
+                &join.session_id,
+                #[cfg(target_os = "macos")]
+                events.clone(),
+            )
+        });
+        (codecs, codec, capture)
+    };
+    let (opened, (mut codecs, mut active_outbound_codec, first_capture)) =
+        tokio::join!(open_with_stages("stream", &url), prepare);
+    let opened = opened?;
+    // The clip buffer's tap while this sender runs; dropping it, on any exit, frees the buffer.
+    let (mut capture_task, mut _clip_guard) = match first_capture {
+        Some((task, guard)) => (Some(task), guard),
+        None => (None, None),
+    };
     let mut ws: Option<Socket> = Some(opened.ws);
     let mut ws_resume_task: Option<tokio::task::JoinHandle<Result<OpenedSocket, &'static str>>> =
         None;
@@ -1519,23 +1619,18 @@ pub(crate) async fn run(
     let mut clients = std::collections::BTreeSet::new();
 
     // Sender state.
-    // Encoded pictures waiting for the pacer. From `HOLD_AT` waiting the capture skips pictures before encoding them;
-    // only a full queue drops an encoded one, and that costs a keyframe.
-    let (mut frame_send, mut frames) = mpsc::channel::<CapturedFrame>(FRAME_QUEUE);
-    let mut dropped = Arc::new(AtomicBool::new(false));
-    let (mut audio_send, mut sound) = mpsc::channel::<AudioChunk>(AUDIO_QUEUE);
     let mut capture: Option<Capture> = None;
     let mut capture_epoch = 0;
     let mut capture_stop: Option<CaptureStop> = None;
-    let mut capture_task: Option<tokio::task::JoinHandle<Result<Capture, &'static str>>> = None;
-    // The clip buffer's tap while this sender runs; dropping it, on any exit, frees the buffer.
-    let mut _clip_guard: Option<dc_clips::TapGuard> = None;
+    // The capture that just became ready has not been told the stream's codec yet.
+    let mut codec_unsynced = false;
+    // Pictures may leave: the connection is secure and the source announced.
+    let mut media_open = false;
     // When a keyframe was last asked for the clip buffer's cut points.
     let mut clip_keyframe_asked: Option<Instant> = None;
     // One picture in this many the capture drops for the sender's congestion window.
     let mut cwnd_drop: Option<u32> = None;
     let mut sender: Option<VideoSender> = None;
-    let mut overrides = source_overrides(source.as_ref());
     // The server's keyframe interval (op 4 or 14) or plugin override, applied to the sender when it starts.
     let mut keyframe_interval = overrides.keyframe_interval_ms.unwrap_or(0);
     let mut announced = false;
@@ -1576,14 +1671,6 @@ pub(crate) async fn run(
     // Whether the capture hands its pictures to the owner's tile itself.
     let mut shown_locally = false;
     let mut last_local_preview = controls.borrow().local_preview;
-
-    let allow_hw_codecs = !matches!(source, Some(StreamSource::Synthetic { .. }));
-    let mut codecs = CodecTable::build(
-        dc_media::video_capabilities(),
-        signal::disabled_encode_codecs(),
-        allow_hw_codecs,
-    );
-    let mut active_outbound_codec = codecs.preferred_encode_codec();
 
     // Watcher state.
     let mut receivers = Receivers::with_codecs(codecs.clone());
@@ -1757,6 +1844,10 @@ pub(crate) async fn run(
                         awaiting_keyframe = false;
                         if !live_announced {
                             live_announced = true;
+                            debug!(
+                                after_ms = started_at.elapsed().as_millis() as u64,
+                                "stream live: its first keyframe left"
+                            );
                             let _ = events.send(StreamEvent::Live { privacy_code: dave.session.voice_privacy_code().map(str::to_owned) });
                         }
                     }
@@ -1874,7 +1965,8 @@ pub(crate) async fn run(
                     }
                     if now >= discovery_retry_at && let Some(socket) = &udp {
                         udp_failures.send_best_effort(socket, &rtp::discovery_request(ssrc));
-                        discovery_retry_at = now + DISCOVERY_RETRY;
+                        discovery_retry_at =
+                            now + discovery_retry(now.saturating_duration_since(discovery_started));
                     }
                 }
                 if !discovering && now >= next_udp_ping && let Some(socket) = &udp {
@@ -1954,7 +2046,7 @@ pub(crate) async fn run(
                             let limits = started.effective_limits(source);
                             sent_dims = Some((limits.width, limits.height));
                         }
-                        started.set_codec(active_outbound_codec);
+                        codec_unsynced = true;
                         shown_locally = started.show_locally(hub.clone(), owner);
                         last_local_preview = controls.borrow().local_preview;
                         started.set_local_preview_enabled(last_local_preview);
@@ -2041,44 +2133,23 @@ pub(crate) async fn run(
                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(limits))))).await?;
                         announce_update_pending = false;
                     }
-                    // Capture starts once the connection is secured or waiting; the blocking start runs off the loop.
+                    // A new source's capture; the first one started before the connection.
                     if (enabled || waiting) && capture.is_none() && capture_task.is_none()
                         && capture_stop.is_none() && let Some(source) = source.clone()
                     {
-                        let (frames, audio, dropped) = (frame_send.clone(), audio_send.clone(), dropped.clone());
-                        let initial_bitrate = pending_capture_bitrate.take();
-                        let initial_codec = active_outbound_codec;
-                        let tap = (initial_codec == VideoCodec::H264)
-                            .then(|| dc_clips::recorder().attach_stream());
-                        _clip_guard = tap.clone().map(dc_clips::TapGuard);
-                        #[cfg(feature = "sim")]
-                        let simulated = crate::sim::active().then(|| crate::sim::plan(&join.session_id));
-                        #[cfg(target_os = "macos")]
-                        let capture_events = events.clone();
-                        debug!(
-                            source = source.kind_label(),
-                            codec = initial_codec.wire_name(),
-                            enabled,
-                            waiting,
-                            "stream capture starting"
+                        let (task, guard) = spawn_capture(
+                            source,
+                            active_outbound_codec,
+                            pending_capture_bitrate.take(),
+                            &frame_send,
+                            &audio_send,
+                            &dropped,
+                            &join.session_id,
+                            #[cfg(target_os = "macos")]
+                            events.clone(),
                         );
-                        capture_task = Some(tokio::task::spawn_blocking(move || {
-                            #[cfg(feature = "sim")]
-                            if let Some(plan) = simulated {
-                                return start_simulated_capture(plan, source, frames, audio, dropped);
-                            }
-                            start_capture(
-                                source,
-                                initial_codec,
-                                initial_bitrate,
-                                frames,
-                                audio,
-                                tap,
-                                dropped,
-                                #[cfg(target_os = "macos")]
-                                &capture_events,
-                            )
-                        }));
+                        capture_task = Some(task);
+                        _clip_guard = guard;
                     }
                     if let Some(capture) = &capture {
                         let want_local = controls.borrow().local_preview;
@@ -2092,19 +2163,22 @@ pub(crate) async fn run(
                                 "hardware encoder failed at runtime; falling back to H264"
                             );
                             codecs.disable_encode(failed);
-                            active_outbound_codec = VideoCodec::H264;
-                            if let Some(h264) = codecs.entry_for(VideoCodec::H264)
-                                && let Some(sender) = sender.as_mut()
-                            {
-                                sender.set_codec(
-                                    VideoCodec::H264,
-                                    h264.payload_type,
-                                    h264.rtx_payload_type,
-                                );
+                            // The server may have chosen another codec in the meantime; that one goes on.
+                            if active_outbound_codec == failed {
+                                active_outbound_codec = VideoCodec::H264;
+                                if let Some(h264) = codecs.entry_for(VideoCodec::H264)
+                                    && let Some(sender) = sender.as_mut()
+                                {
+                                    sender.set_codec(
+                                        VideoCodec::H264,
+                                        h264.payload_type,
+                                        h264.rtx_payload_type,
+                                    );
+                                }
+                                while frames.try_recv().is_ok() {}
+                                awaiting_keyframe = true;
+                                sent_keyframe = false;
                             }
-                            while frames.try_recv().is_ok() {}
-                            awaiting_keyframe = true;
-                            sent_keyframe = false;
                             if ws.is_some() && transport.is_some() && !resuming {
                                 text_or_resume(
                                     &mut ws,
@@ -2115,6 +2189,12 @@ pub(crate) async fn run(
                                 .await?;
                             }
                         }
+                    }
+                    // After a failure was taken: told the old choice first, a capture whose codec had just failed would
+                    // go back to it.
+                    if codec_unsynced && let Some(capture) = &capture {
+                        codec_unsynced = false;
+                        capture.set_codec(active_outbound_codec);
                     }
                     if let Some(capture) = &capture && let Some(reason) = capture.end_reason() {
                         debug!(?reason, "stream capture ended");
@@ -2158,6 +2238,27 @@ pub(crate) async fn run(
                         announced = true;
                         debug!("stream source announced");
                     }
+                    let open = secure && announced && transport.is_some() && !discovering;
+                    if !open {
+                        // Pictures of a capture that runs ahead of the connection reach nobody, and those behind them
+                        // need a new keyframe.
+                        while frames.try_recv().is_ok() {
+                            awaiting_keyframe = true;
+                            sent_keyframe = false;
+                        }
+                        if !sent_keyframe {
+                            while sound.try_recv().is_ok() {}
+                            pending_audio.clear();
+                        }
+                    } else if !media_open
+                        && awaiting_keyframe
+                        && !sent_keyframe
+                        && let Some(capture) = &capture
+                    {
+                        send_watch.forced(Force::Secured);
+                        capture.force_keyframe();
+                    }
+                    media_open = open;
                     if !secure && let Some(sender) = sender.as_mut() {
                         sender.clear();
                         awaiting_keyframe = true;
@@ -3163,7 +3264,7 @@ pub(crate) async fn run(
                                 );
                                 discovering = true;
                                 discovery_started = Instant::now();
-                                discovery_retry_at = discovery_started + DISCOVERY_RETRY;
+                                discovery_retry_at = discovery_started + discovery_retry(Duration::ZERO);
                                 discovery_deadline = discovery_started + DISCOVERY_TIMEOUT;
                             }
                             Some(VoiceOp::SelectProtocolAck) => {
@@ -3381,6 +3482,9 @@ pub(crate) async fn run(
                                     }
                                 }
                                 // A new viewer needs a keyframe to start from.
+                                if let Some(sender) = sender.as_mut() {
+                                    sender.expect_recovery();
+                                }
                                 if let Some(capture) = &capture {
                                     send_watch.forced(Force::NewViewer);
                                     capture.force_keyframe();
@@ -3754,6 +3858,7 @@ enum Force {
     Awaiting,
     Escalated,
     Unsecure,
+    Secured,
     PacerRefused,
     PacerStalled,
     QueueFull,

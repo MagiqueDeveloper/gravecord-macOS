@@ -223,12 +223,16 @@ fn only_an_optional_choice_can_be_cleared() {
         click("modal-choice-0,0-1", cx);
         click("modal-choice-1,0-1", cx);
         cx.executor().advance_clock(Duration::from_millis(300));
+        // The row opens and shuts by the real clock.
+        std::thread::sleep(Duration::from_millis(250));
         root.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(shown(cx), 32.);
         assert!(cx.debug_bounds("modal-radio-clear-1,0").is_none());
         click("modal-radio-clear", cx);
         cx.executor().advance_clock(Duration::from_millis(300));
+        // The row opens and shuts by the real clock.
+        std::thread::sleep(Duration::from_millis(250));
         root.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(shown(cx), 0.);
@@ -312,7 +316,11 @@ fn the_keyboard_chooses_and_submits() {
         press("space", cx);
         press("enter", cx);
         assert!(posted(&mut queue).is_empty());
-        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
         assert_eq!(
             answers(&posted(&mut queue)[0]),
             [

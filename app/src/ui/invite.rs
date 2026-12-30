@@ -936,6 +936,8 @@ impl Root {
                         .child(self.invite_role_dot(role))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--control-secondary-text-default"))
@@ -943,6 +945,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .id(SharedString::from(format!("invite-tag-{role}")))
                                 .size(px(18.))
                                 .rounded(px(4.))
@@ -1164,6 +1167,8 @@ impl Root {
                             .items_center()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .flex_1()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
@@ -1244,6 +1249,7 @@ impl Root {
                                 .items_center()
                                 .child(
                                     div()
+                                        .flex_none()
                                         .w(px(32.))
                                         .mr(px(4.))
                                         .flex()
@@ -1252,6 +1258,8 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .flex_1()
                                         .text_size(px(16.))
                                         .line_height(px(20.))
@@ -1450,6 +1458,8 @@ impl Root {
             .items_center()
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .flex_1()
                     .pl(px(10.))
                     .line_height(px(20.))
@@ -1530,6 +1540,7 @@ impl Root {
                                 .child(super::server_onboarding::checkbox(never_expires, false))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .text_color(color("--text-default"))
@@ -1727,10 +1738,15 @@ impl Root {
                                 .flex()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
-                                .child(div().text_color(color("--text-muted")).child(format!(
-                                    "{}\u{a0}",
-                                    expiry_line(invite.max_age, invite.max_uses)
-                                )))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_color(color("--text-muted"))
+                                        .child(format!(
+                                            "{}\u{a0}",
+                                            expiry_line(invite.max_age, invite.max_uses)
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .id("invite-edit-link")
@@ -1767,7 +1783,7 @@ impl Root {
                         .items_center()
                         .gap(px(4.))
                         .child(icon("voice_channel", 16., "--text-subtle"))
-                        .child(channel_name),
+                        .child(div().min_w_0().child(channel_name)),
                 )
                 .child(
                     div()
@@ -1782,14 +1798,14 @@ impl Root {
                 .items_center()
                 .gap(px(4.))
                 .child(icon("voice_channel", 16., "--text-subtle"))
-                .child(channel_name)
+                .child(div().min_w_0().child(channel_name))
                 .into_any_element(),
             InviteTarget::Stage => div()
                 .flex()
                 .items_center()
                 .gap(px(4.))
                 .child(icon("stage_channel", 16., "--text-subtle"))
-                .child(channel_name)
+                .child(div().min_w_0().child(channel_name))
                 .into_any_element(),
             InviteTarget::Event { .. } => div()
                 .text_color(color("--text-subtle"))
@@ -1804,7 +1820,7 @@ impl Root {
                     16.,
                     "--text-subtle",
                 )))
-                .child(channel_name)
+                .child(div().min_w_0().child(channel_name))
                 .into_any_element(),
         };
         Some(modal::render(
@@ -1855,6 +1871,8 @@ impl Root {
                 ))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(13.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--control-secondary-text-default"))

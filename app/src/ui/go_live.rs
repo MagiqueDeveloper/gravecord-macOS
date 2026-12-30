@@ -1447,6 +1447,10 @@ impl Root {
         let account = self.stream_account();
         self.go_live = Some(State::new(generation, account));
         self.go_live_refresh(generation, cx);
+        // The start of the stream waits for this answer; it is ready long before a source is chosen.
+        #[cfg(not(any(test, feature = "capture")))]
+        cx.background_spawn(async { dc_media::check_hardware_encoders() })
+            .detach();
         cx.notify();
     }
 
@@ -2564,7 +2568,7 @@ impl Root {
                         color("--interactive-text-default")
                     })
                 })
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         // `tI`: shown while HD is out of reach. It always reads SD; HD opens the upsell, and closing that closes the
         // picker.
@@ -2771,15 +2775,14 @@ impl Root {
                         Step::Chosen(_) => self.go_live_chosen(state, (fit_width, fit_height), cx),
                     }
                 }
-                Content::Cards => div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .content_start()
-                    .gap_x(px(16.))
-                    .gap_y(px(24.))
-                    .children(cards)
-                    .into_any_element(),
+                Content::Cards => {
+                    // Less the border, `content_oszuaw`'s padding and the gutter.
+                    let columns = super::tile_rows::columns_in(fit_width - 66., 439., 16.);
+                    super::tile_rows::tile_rows(columns, 16., cards)
+                        .w_full()
+                        .gap(px(24.))
+                        .into_any_element()
+                }
             }
         };
 
@@ -3098,7 +3101,7 @@ impl Root {
                                         20.,
                                         "--interactive-icon-default",
                                     ))
-                                    .child(source.name.clone()),
+                                    .child(div().min_w_0().child(source.name.clone())),
                             )
                             .child(
                                 div()
@@ -4462,7 +4465,7 @@ pub(super) fn premium_label(text: String) -> AnyElement {
         .items_center()
         .gap(px(4.))
         .mr(px(32.))
-        .child(text)
+        .child(div().min_w_0().child(text))
         .child(
             svg()
                 .path("icons/nitro_wheel.svg")
@@ -4591,9 +4594,23 @@ pub(super) fn caret_row(
     cx: &mut Context<Root>,
     run: impl Fn(&mut Root, bool, &mut Context<Root>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    caret_row_with(id, label, None, open, tint, cx, run)
+}
+
+/// [`caret_row`] with a subtext under its label: 52px, more when the subtext wraps (`white-space: normal`).
+pub(super) fn caret_row_with(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    subtext: Option<String>,
+    open: bool,
+    tint: Tint,
+    cx: &mut Context<Root>,
+    run: impl Fn(&mut Root, bool, &mut Context<Root>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
     let run = std::rc::Rc::new(run);
     let hovered = run.clone();
     item(id, 36., tint)
+        .when(subtext.is_some(), |this| this.h_auto().min_h(px(52.)))
         .when(open, |this| {
             this.bg(tint("--interactive-background-hover"))
                 .rounded(px(4.))
@@ -4612,7 +4629,7 @@ pub(super) fn caret_row(
                 .whitespace_nowrap()
                 .child(SharedString::from(label.to_owned()))
                 .into_any_element(),
-            None,
+            subtext,
             tint,
         ))
         .child(

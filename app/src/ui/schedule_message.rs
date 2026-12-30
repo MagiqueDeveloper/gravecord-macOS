@@ -278,6 +278,7 @@ impl Root {
             cx.notify();
         });
         self.schedule.submenu = false;
+        self.layer_views.schedule = self.view();
         self.schedule.modal = Some(Modal {
             channel,
             editing_id: None,
@@ -303,7 +304,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_schedule_modal(value, window, cx);
+        self.in_view(self.layer_views.poll, |this| {
+            this.open_schedule_modal(value, window, cx);
+        });
         if let Some(modal) = self.schedule.modal.as_mut() {
             modal.for_poll = true;
             modal.clearable = value.is_some();
@@ -341,6 +344,7 @@ impl Root {
             cx.notify();
         });
         self.schedule.submenu = false;
+        self.layer_views.schedule = self.view();
         self.schedule.modal = Some(Modal {
             channel: 0,
             editing_id: Some(id),
@@ -539,7 +543,7 @@ impl Root {
             .into_iter()
             .map(|(label, when)| {
                 row(SharedString::from(format!("schedule-quick-{label}")), label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.schedule_quick(when, cx)))
+                    .on_click(self.on_view(cx, move |this, _, _, cx| this.schedule_quick(when, cx)))
                     .into_any_element()
             })
             .collect();
@@ -552,7 +556,7 @@ impl Root {
         );
         rows.push(
             row("schedule-custom".into(), "Custom...")
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(self.on_view(cx, |this, _, window, cx| {
                     this.plus_menu = false;
                     this.open_schedule_modal(None, window, cx);
                 }))
@@ -870,13 +874,13 @@ impl Root {
                                 .justify_center()
                                 .cursor_pointer()
                                 .child(icon("reply_close", 16., "--interactive-text-default"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.on_view(cx, move |this, _, _, cx| {
                                     this.stores.scheduled_drafts.clear(channel);
                                     cx.stop_propagation();
                                     cx.notify();
                                 })),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(self.on_view(cx, |this, _, window, cx| {
                             this.edit_schedule(window, cx);
                         })),
                 )
@@ -1395,11 +1399,13 @@ impl Root {
         }
         // The message goes back to the composer, as a failed send keeps its draft.
         if let Some(pending) = pending {
-            let empty = self.composer.read(cx).text().is_empty();
-            if empty && Some(pending.channel) == self.channel {
-                self.composer
-                    .update(cx, |composer, _| composer.set_text(&pending.content));
-            }
+            self.in_chat_of(pending.channel, |this| {
+                let empty = this.composer.read(cx).text().is_empty();
+                if empty && Some(pending.channel) == this.channel {
+                    this.composer
+                        .update(cx, |composer, _| composer.set_text(&pending.content));
+                }
+            });
         }
         // `vh` of module 859403: over the limit with Nitro -> "Oops! Limit reached." alert;
         // without Nitro (`upgradable`) -> upsell modal 853861 ("Get up to 25 scheduled messages").

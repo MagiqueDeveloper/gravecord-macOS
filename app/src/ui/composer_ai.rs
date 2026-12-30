@@ -50,6 +50,8 @@ pub(super) struct TransformEditor {
 #[derive(Default)]
 pub(super) struct ComposerAi {
     pub busy: Option<Busy>,
+    /// The chat beside the main one whose text is being worked on.
+    pub view: Option<super::thread_side::SideKind>,
     pub manage_open: bool,
     pub editor: Option<TransformEditor>,
 }
@@ -141,6 +143,7 @@ impl Root {
         };
         self.show_app_toast_owned(toast, cx);
         self.composer_ai.busy = Some(busy);
+        self.composer_ai.view = self.view();
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("{KEY_PREFIX}{key}")),
             method: reqwest::Method::POST,
@@ -204,8 +207,11 @@ impl Root {
             && let Some(content) = body["body"]["content"].as_str()
         {
             let content = content.to_owned();
-            self.composer
-                .update(cx, |composer, cx| composer.insert(&content, cx));
+            let view = self.composer_ai.view;
+            self.in_view(view, |this| {
+                this.composer
+                    .update(cx, |composer, cx| composer.insert(&content, cx));
+            });
             let done = match busy {
                 Some(Busy::Grammar) => "Grammar Fixed".to_owned(),
                 Some(Busy::Translate(name)) => format!("Translated to {name}"),

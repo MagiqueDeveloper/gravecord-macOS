@@ -1,14 +1,28 @@
 //! IgnoreCalls (Equicord `src/equicordplugins/ignoreCalls`, GPL-3.0-or-later):
-//! adds Ignore Calls to user/DM menus and suppresses incoming call cards and ring audio.
+//! the menus of a person and of a group DM end with "Temporarily Ignore Calls" (until the app closes) and
+//! "Permanently Ignore Calls" (kept in the setting); an ignored call shows no card and makes no sound. The card of any
+//! other call gets an "Ignore" button, which ends the ring here. The caller is told nothing in any of these.
 
-use super::super::Root;
 use super::super::context_menu::{Act, Entry, Row, Target};
+use super::super::incoming_call::BUTTON_FILL;
+use super::super::motion::{Props, Transitions as _};
+use super::super::tooltip::{Side, Tip};
+use super::super::{Root, color, icon};
 use crate::plugins::State;
 use dc_state::Id;
+use gpui::{AnyElement, Context, div, prelude::*, px};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 const ID: &str = "IgnoreCalls";
+
+thread_local! {
+    /// Whose calls are ignored until the app closes (`ignoredChannelIds`), by the same ids as the setting.
+    static FOR_NOW: RefCell<HashSet<Id>> = RefCell::default();
+    /// The calls whose ring the card's button ended, by channel.
+    static ENDED: RefCell<HashSet<Id>> = RefCell::default();
+}
 
 /// Parses comma/whitespace-separated user or DM channel IDs.
 pub(super) fn parse_ids(raw: &str) -> HashSet<Id> {
@@ -52,14 +66,61 @@ impl Root {
             return false;
         };
         crate::plugins::note(ID);
-        if ignored.contains(&channel) {
+        if ENDED.with_borrow(|ended| ended.contains(&channel)) {
             return true;
         }
-        if sender.is_some_and(|user| ignored.contains(&user)) {
-            return true;
+        let has = |id: Id| ignored.contains(&id) || FOR_NOW.with_borrow(|ids| ids.contains(&id));
+        has(channel) || sender.is_some_and(has) || self.dm_user(channel).is_some_and(has)
+    }
+
+    /// A ring that is over is no longer kept as ended, so the next one shows its card.
+    pub(in crate::ui) fn ignore_calls_forget_ended(&self) {
+        ENDED.with_borrow_mut(|ended| {
+            ended.retain(|channel| self.stores.calls.is_incoming_call(*channel));
+        });
+    }
+
+    /// The card's "Ignore" button (`renderIgnore`).
+    pub(in crate::ui) fn ignore_call_button(
+        &self,
+        channel: Id,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        current()?;
+        let button = div()
+            .id(gpui::SharedString::from(format!(
+                "incoming-ignore-{channel}"
+            )))
+            .w(px(50.))
+            .h(px(50.))
+            .rounded(px(12.))
+            .bg(color("--control-primary-background-default"))
+            .hover(|style| style.bg(color("--control-primary-background-hover")))
+            .active(|style| style.bg(color("--control-primary-background-active")))
+            .transition(Props::BACKGROUND, BUTTON_FILL)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(icon("plugin_uvs_deaf", 20., "--control-primary-text-default"));
+        if !live {
+            return Some(button.into_any_element());
         }
-        self.dm_user(channel)
-            .is_some_and(|user| ignored.contains(&user))
+        Some(
+            self.with_tip(
+                format!("incoming-ignore-{channel}"),
+                Tip::text("Ignore", Side::Top),
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.tip = None;
+                    ENDED.with_borrow_mut(|ended| ended.insert(channel));
+                    this.ring_reconcile(cx);
+                    cx.notify();
+                })),
+                cx,
+            )
+            .into_any_element(),
+        )
     }
 
     fn ignore_calls_key(&self, target: Target) -> Option<(Id, Option<Id>)> {
@@ -94,8 +155,8 @@ impl Root {
         }
     }
 
-    /// Inserts "Ignore Calls" / "Unignore Calls" onto user and DM context menus when enabled.
-    pub(in crate::ui) fn with_ignore_calls_row(
+    /// The two check rows, a group of their own at the end of the menu.
+    pub(in crate::ui) fn with_ignore_calls_rows(
         &self,
         mut items: Vec<Entry>,
         target: Target,
@@ -105,25 +166,35 @@ impl Root {
             return items;
         };
         crate::plugins::note(ID);
-        let is_ignored = ignored.contains(&key) || channel.is_some_and(|ch| ignored.contains(&ch));
-        let mut row = Row::new(
-            Act::PluginIgnoreCalls,
-            if is_ignored {
-                "Unignore Calls"
-            } else {
-                "Ignore Calls"
-            },
-        );
-        row.check = Some(is_ignored);
-        let insert_at = items
-            .iter()
-            .position(|entry| matches!(entry, Entry::Row(row) if matches!(row.act, Act::Mute | Act::CloseDm)))
-            .unwrap_or(items.len());
-        items.insert(insert_at, Entry::Row(row));
+        let among =
+            |ids: &HashSet<Id>| ids.contains(&key) || channel.is_some_and(|ch| ids.contains(&ch));
+        let mut for_now = Row::new(Act::PluginIgnoreCallsForNow, "Temporarily Ignore Calls");
+        for_now.check = Some(FOR_NOW.with_borrow(among));
+        let mut always = Row::new(Act::PluginIgnoreCalls, "Permanently Ignore Calls");
+        always.check = Some(among(&ignored));
+        items.push(Entry::Separator);
+        items.push(Entry::Row(for_now));
+        items.push(Entry::Row(always));
         items
     }
 
-    /// Toggles `target`'s user or DM channel in `permanentlyIgnoredUsers` and stops any active ring.
+    /// "Temporarily Ignore Calls": on or off until the app closes.
+    pub(in crate::ui) fn ignore_calls_for_now(&mut self, target: Target, cx: &mut Context<Self>) {
+        let Some((key, channel)) = self.ignore_calls_key(target) else {
+            return;
+        };
+        FOR_NOW.with_borrow_mut(|ids| {
+            let before = ids.len();
+            ids.retain(|id| *id != key && Some(*id) != channel);
+            if ids.len() == before {
+                ids.insert(key);
+            }
+        });
+        self.ring_reconcile(cx);
+        cx.notify();
+    }
+
+    /// Toggles `target`'s user or DM channel in `permanentlyIgnoredUsers`.
     pub(in crate::ui) fn ignore_calls_toggle(
         &mut self,
         target: Target,
@@ -132,7 +203,6 @@ impl Root {
         let Some((key, channel)) = self.ignore_calls_key(target) else {
             return;
         };
-        let mut now_ignored = false;
         crate::plugins::update(|state| {
             let mut list: Vec<Id> = state
                 .value(ID, "permanentlyIgnoredUsers")
@@ -149,7 +219,6 @@ impl Root {
                 list.retain(|&id| id != key && channel != Some(id));
             } else {
                 list.push(key);
-                now_ignored = true;
             }
             state.set_value(
                 ID,
@@ -157,12 +226,6 @@ impl Root {
                 &Value::from(format_ids(&list)),
             );
         });
-        if now_ignored
-            && let Some(ch) = channel
-            && self.stores.calls.is_incoming_call(ch)
-        {
-            self.stop_ringing(ch, None);
-        }
         self.ring_reconcile(cx);
         cx.notify();
     }
@@ -181,5 +244,49 @@ mod tests {
         let ids = read_in(&state).unwrap();
         assert!(ids.contains(&123));
         assert!(ids.contains(&456));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::*;
+
+    fn checks(root: &Root, target: Target) -> Vec<(String, Option<bool>)> {
+        root.with_ignore_calls_rows(Vec::new(), target)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Entry::Row(row) => Some((row.label.to_string(), row.check)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn calls_are_ignored_for_now_for_good_or_once() {
+        super::super::test_root::run(ID, |root, cx| {
+            let rows = |for_now, always| {
+                vec![
+                    ("Temporarily Ignore Calls".to_owned(), Some(for_now)),
+                    ("Permanently Ignore Calls".to_owned(), Some(always)),
+                ]
+            };
+            assert_eq!(checks(root, Target::Dm(30)), rows(false, false));
+            root.ignore_calls_for_now(Target::Dm(30), cx);
+            assert_eq!(checks(root, Target::Dm(30)), rows(true, false));
+            assert!(root.call_ignored(30, None));
+            // Nothing is kept for it.
+            assert_eq!(current(), Some(HashSet::new()));
+            root.ignore_calls_for_now(Target::Dm(30), cx);
+            assert!(!root.call_ignored(30, None));
+            root.ignore_calls_toggle(Target::Dm(32), cx);
+            assert_eq!(checks(root, Target::Dm(32)), rows(false, true));
+            assert!(root.call_ignored(32, Some(21)));
+            assert!(!root.call_ignored(31, Some(21)));
+            // The card's button: this ring only.
+            ENDED.with_borrow_mut(|ended| ended.insert(31));
+            assert!(root.call_ignored(31, Some(21)));
+            root.ignore_calls_forget_ended();
+            assert!(!root.call_ignored(31, Some(21)));
+        });
     }
 }

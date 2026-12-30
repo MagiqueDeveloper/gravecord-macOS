@@ -1170,7 +1170,10 @@ impl Root {
         // of it is presented then (`memory_release`).
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         let client_inactive = client_unfocused(cx);
-        let pause_own = client_inactive && pause_own_preview_unfocused();
+        // Not in the pinned client: NeverPausePreviews keeps the account's own preview playing.
+        let pause_own = client_inactive
+            && pause_own_preview_unfocused()
+            && !crate::plugin_on!("NeverPausePreviews");
         let overlay_keys = self.overlay_video_keys();
         let pause_all = !self.call_popped_out()
             && overlay_keys.is_empty()

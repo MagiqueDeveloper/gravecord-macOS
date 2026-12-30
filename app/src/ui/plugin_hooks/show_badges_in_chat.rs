@@ -229,6 +229,8 @@ impl Root {
                 .justify_between()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(14.))
                         .text_color(color("--text-strong"))
                         .child(format!("{title} (order {pos})")),

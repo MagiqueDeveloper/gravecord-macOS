@@ -732,8 +732,8 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color(text))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| match bar {
+                            .child(div().min_w_0().truncate().child(label))
+                            .on_click(self.on_view(cx, move |this, _, _, cx| match bar {
                                 PendingBar::Complete => this.open_screening(cx),
                                 PendingBar::Submitted => this.ask_withdraw_application(cx),
                                 PendingBar::Rejected => this.show_application_denied(cx),
@@ -1096,7 +1096,7 @@ impl Root {
                                             box_.child(icon("checkbox_check", 18., "--white"))
                                         }),
                                 )
-                                .child(dc_intl::t("2EXfGJ")),
+                                .child(div().min_w_0().child(dc_intl::t("2EXfGJ"))),
                         )
                     })
             });

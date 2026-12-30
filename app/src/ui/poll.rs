@@ -428,7 +428,7 @@ impl Root {
                     div()
                         .id(SharedString::from(format!("poll-view-{id}")))
                         .flex_none()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(self.on_row(cx, move |this, _, _, cx| {
                             this.jump_to_message_id(channel, poll, true, Some(id));
                             cx.notify();
                         }))
@@ -636,6 +636,7 @@ impl Root {
             )
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-muted"))
@@ -756,7 +757,7 @@ impl Root {
                 .items_center()
                 .gap(px(8.))
                 .whitespace_nowrap()
-                .child(label)
+                .child(div().min_w_0().child(label))
                 .child(
                     div()
                         .text_size(px(16.))

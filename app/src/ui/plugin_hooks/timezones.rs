@@ -300,6 +300,7 @@ impl Root {
         });
         let search = cx.new(|cx| {
             let mut e = Editor::new(editor_style(), cx);
+            e.set_keeps_text(true);
             e.set_single_line(true);
             e.set_placeholder("Filter IANA timezone or type UTC+2...".to_owned());
             if let Some(ref cur) = current {
@@ -429,7 +430,7 @@ impl Root {
                                             })
                                             .text_size(px(13.))
                                             .text_color(color("--text-strong"))
-                                            .child(label)
+                                            .child(div().min_w_0().truncate().child(label))
                                             .on_click(cx.listener(move |_, _, _, cx| {
                                                 STATE.with(|cell| {
                                                     if let Some(d) =

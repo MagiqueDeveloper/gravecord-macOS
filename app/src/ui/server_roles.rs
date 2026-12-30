@@ -4,7 +4,6 @@
 //! role is selected. Measured in `design/dom/settings/guild-roles-darker-cozy.json`.
 
 use super::{Root, color, icon};
-use crate::net::Request;
 use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px};
@@ -22,17 +21,16 @@ impl Root {
 
     /// `createRole` with no name or colour given.
     pub(super) fn create_role(&mut self, guild: Id) {
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{ROLE_CREATED_PREFIX}{guild}")),
-            method: reqwest::Method::POST,
-            route: format!("/guilds/{guild}/roles"),
-            body: Some(serde_json::json!({
+        self.create_once(
+            format!("{ROLE_CREATED_PREFIX}{guild}"),
+            format!("/guilds/{guild}/roles"),
+            serde_json::json!({
                 "name": "new role",
                 "color": 0,
                 "colors": {"primary_color": 0, "secondary_color": null, "tertiary_color": null},
                 "permissions": "0",
-            })),
-        });
+            }),
+        );
     }
 
     /// The created role becomes the one being edited (`GUILD_SETTINGS_ROLE_SELECT`).

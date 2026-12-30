@@ -179,6 +179,33 @@ impl ComposerDraft {
         self.pending_files_by_channel.entry(channel).or_default()
     }
 
+    /// Gives what waits here for `channel` (its reply, files and sticker) to the composer `to` keeps, as the channel's
+    /// chat moves between the main one and a view beside it: the stores (853145, 102077's uploads) know channels only.
+    pub(super) fn hand_over(&mut self, channel: Id, to: &mut Self) {
+        if let Some(reply) = self.replies.parked.remove(&channel) {
+            to.replies.user = to.replies.user.or(self.replies.user);
+            to.replies.parked.insert(channel, reply);
+        }
+        let files = self.pending_files_by_channel.remove(&channel);
+        let sticker = self.staged_stickers_by_channel.remove(&channel);
+        if files.is_none() && sticker.is_none() {
+            return;
+        }
+        if let Some(files) = files {
+            to.pending_files_by_channel.insert(channel, files);
+        }
+        if let Some(sticker) = sticker {
+            to.staged_stickers_by_channel.insert(channel, sticker);
+        }
+        // A composer already on the channel looks again.
+        if to
+            .attachments_synced
+            .is_some_and(|(open, _)| open == Some(channel))
+        {
+            to.attachments_synced = None;
+        }
+    }
+
     #[cfg(feature = "capture")]
     pub(super) fn clear_attachments(&mut self) {
         self.replies = PendingReplies::default();
@@ -374,9 +401,12 @@ impl Root {
             None => self.save_current_draft(cx),
             Some(_) if self.composer_draft.pending.is_some() => {}
             Some(wait) => {
+                let view = self.view();
                 self.composer_draft.pending = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(wait).await;
-                    let _ = this.update(cx, |this, cx| this.save_current_draft(cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.in_view(view, |this| this.save_current_draft(cx));
+                    });
                 }));
             }
         }
@@ -387,6 +417,23 @@ impl Root {
         if self.draft_owner().is_some() {
             self.save_current_draft(cx);
         }
+    }
+
+    /// The box goes away with its chat (`componentWillUnmount` of module 84046): its text is saved at once, and its
+    /// reply, files and sticker wait for the channel.
+    pub(super) fn leave_draft(&mut self) {
+        if let Some(channel) = self.draft_owner() {
+            let text = std::mem::take(&mut self.composer_draft.last_text);
+            self.composer_draft.synced = None;
+            self.composer_draft.pending = None;
+            self.stores
+                .drafts
+                .save(channel, &text, DraftType::ChannelMessage, None, now_ms());
+            self.persist_drafts();
+        }
+        let channel = self.channel.take();
+        self.sync_channel_attachments();
+        self.channel = channel;
     }
 
     /// Channels with a draft, newest first (`getRecentlyEditedDrafts`).

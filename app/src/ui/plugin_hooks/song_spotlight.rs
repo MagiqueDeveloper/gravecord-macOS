@@ -1058,6 +1058,7 @@ impl Root {
             .gap(px(12.))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.))

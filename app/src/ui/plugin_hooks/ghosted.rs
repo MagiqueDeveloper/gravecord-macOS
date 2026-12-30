@@ -2,14 +2,15 @@
 //! tracks unanswered DMs, renders the server-rail indicator & DM row badge,
 //! and opens the ghosted conversations modal.
 
+use super::super::motion::Transitions as _;
 use super::super::tooltip::{Body, Tip};
-use super::super::{Root, color, icon};
+use super::super::{Root, color, icon, modal};
 use crate::plugins::State;
 use crate::plugins::ghosted::{DmCandidate, Rules, is_dm_ghosted, parse_exempted_channels};
 use dc_state::Id;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, deferred, div, prelude::*, px, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::*, px, rgba, svg,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -95,10 +96,6 @@ fn ensure_unghosted<R>(f: impl FnOnce(&mut HashSet<u64>) -> R) -> R {
 
 pub(in crate::ui) fn is_modal_open() -> bool {
     GHOST.with(|c| c.borrow().modal_open)
-}
-
-pub(in crate::ui) fn open_modal() {
-    GHOST.with(|c| c.borrow_mut().modal_open = true);
 }
 
 pub(in crate::ui) fn close_modal() -> bool {
@@ -193,13 +190,24 @@ impl Root {
         let mut out = Vec::new();
         for ch in &self.stores.private_channels {
             if self.is_dm_ghosted_here(ch.id) {
-                out.push((ch.id, self.private_channel_name(ch)));
+                let name = if ch.kind == 3 {
+                    ch.name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| "Unnamed Group".to_owned())
+                } else {
+                    self.stores
+                        .dm_recipient(ch)
+                        .map_or_else(|| "Unknown User".to_owned(), |user| user.username.clone())
+                };
+                out.push((ch.id, name));
             }
         }
         out
     }
 
-    /// Server-rail counter pill shown when Ghosted `showIndicator` is active.
+    /// The ghost tile at the top of the server list with the number of conversations (`ServerListItem`), with
+    /// `showIndicator` and while there is one.
     pub(in crate::ui) fn ghosted_rail_indicator(
         &self,
         cx: &mut Context<Self>,
@@ -208,76 +216,94 @@ impl Root {
         if !cfg.show_indicator {
             return None;
         }
-        let count = self.ghosted_dm_channels().len();
-        if count == 0 {
+        let ghosted = self.ghosted_dm_channels();
+        if ghosted.is_empty() {
             return None;
         }
-        let tip = if count == 1 {
-            "1 Ghosted DM".to_owned()
-        } else {
-            format!("{count} Ghosted DMs")
-        };
-        let label = format!("{count} Boo");
+        let names: Vec<String> = ghosted.iter().map(|(_, name)| name.clone()).collect();
+        let tile = div()
+            .id("ghosted-rail-btn")
+            .flex_none()
+            .size(px(40.))
+            .rounded(px(12.))
+            .bg(color(super::super::motion::rail::tile_token()))
+            .hover(|style| style.bg(color("--background-brand")))
+            .rule(super::super::motion::Rule::CircleIconButton)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| this.ghosted_open(cx)))
+            .child(icon("plugin_ghost", 24., "--text-default"));
         Some(
-            self.with_tip(
-                "ghosted-indicator",
-                Tip::rail(Body::Heading(tip.into())),
-                div()
-                    .id("ghosted-rail-btn")
-                    .w(px(40.))
-                    .h(px(24.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .bg(rgba(0xff80_0033))
-                    .border_1()
-                    .border_color(rgba(0xff80_00aa))
-                    .hover(|s| s.bg(rgba(0xff80_0055)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|_this, _, _, cx| {
-                        GHOST.with(|c| {
-                            let mut st = c.borrow_mut();
-                            st.modal_open = !st.modal_open;
-                        });
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight(700.))
-                            .text_color(rgba(0xffa6_4dff))
-                            .child(label),
-                    ),
-                cx,
-            )
-            .into_any_element(),
+            div()
+                .relative()
+                .flex_none()
+                .map(|row| {
+                    if super::super::horizontal_rail().is_some() {
+                        row.size(px(40.))
+                    } else {
+                        row.w(px(self.rail_width())).h(px(40.))
+                    }
+                })
+                .flex()
+                .justify_center()
+                .child(self.with_tip(
+                    "ghosted-indicator",
+                    Tip::rail(Body::Heading(indicator_tip(&names).into())),
+                    tile,
+                    cx,
+                ))
+                .children(super::super::unread_badges::animated_rail_number(
+                    super::super::motion::key(&"ghosted-rail-badge"),
+                    names.len() as u64,
+                    false,
+                    None,
+                ))
+                .into_any_element(),
         )
     }
 
-    /// Ghost icon shown on unanswered DM rows when `showDmIcons` is enabled.
+    /// The ghost on the row of an unanswered conversation, with `showDmIcons`: orange when the message asks something.
     pub(in crate::ui) fn ghosted_dm_badge(&self, channel_id: Id) -> Option<AnyElement> {
         let cfg = config()?;
         if !cfg.show_dm_icons || !self.is_dm_ghosted_here(channel_id) {
             return None;
         }
+        let asks = self
+            .stores
+            .messages
+            .get(&channel_id)
+            .and_then(|list| list.last())
+            .is_some_and(|message| message.content.contains('?'));
         Some(
             div()
                 .ml(px(4.))
                 .flex_none()
-                .px(px(4.))
-                .h(px(16.))
-                .rounded(px(4.))
-                .bg(rgba(0xff80_0028))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.))
-                .font_weight(FontWeight(700.))
-                .text_color(rgba(0xff99_33ff))
-                .child("Boo")
+                .child(
+                    svg()
+                        .path("icons/plugin_ghost.svg")
+                        .size(px(24.))
+                        .flex_none()
+                        .text_color(if asks {
+                            rgba(0xff80_00ff)
+                        } else {
+                            color("--text-default")
+                        }),
+                )
                 .into_any_element(),
         )
+    }
+
+    /// Opens the "Ghosted Users" dialog.
+    pub(in crate::ui) fn ghosted_open(&mut self, cx: &mut Context<Self>) {
+        for (id, _) in self.ghosted_dm_channels() {
+            for (key, url) in self.rail_dm_pictures(id) {
+                self.request_image(key, url);
+            }
+        }
+        GHOST.with(|c| c.borrow_mut().modal_open = true);
+        cx.notify();
     }
 
     pub(in crate::ui) fn ghosted_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -285,183 +311,131 @@ impl Root {
             return None;
         }
         let list = self.ghosted_dm_channels();
-        Some(
-            deferred(
+        let count = list.len();
+        let all: Vec<Id> = list.iter().map(|(id, _)| *id).collect();
+        let rows = list.into_iter().filter_map(|(id, name)| {
+            let channel = self.stores.private_channels.iter().find(|c| c.id == id)?;
+            let date = self
+                .stores
+                .messages
+                .get(&id)
+                .and_then(|messages| messages.last())
+                .map(|message| message_date(&message.timestamp.with_timezone(&chrono::Local)));
+            Some(
                 div()
-                    .id("ghosted-modal-backdrop")
-                    .occlude()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(rgba(0x0000_0099))
+                    .id(SharedString::from(format!("ghosted-row-{id}")))
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(crate::ui::settings::client_theme::solid(
+                        "--background-base-lower",
+                    ))
+                    .hover(|style| style.bg(color("--background-mod-subtle")))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _, _, cx| {
-                            close_modal();
-                            cx.notify();
-                        }),
-                    )
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close_modal();
+                        this.select_home(Some(id));
+                        cx.notify();
+                    }))
+                    .child(self.rail_dm_art(channel, false))
                     .child(
                         div()
-                            .id("ghosted-modal-card")
-                            .occlude()
-                            .w(px(440.))
-                            .max_h(px(520.))
-                            .rounded(px(12.))
-                            .bg(color("--modal-background"))
-                            .border_1()
-                            .border_color(color("--border-subtle"))
+                            .flex_1()
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .p(px(16.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(color("--border-subtle"))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight(700.))
-                                            .text_color(color("--text-strong"))
-                                            .child(format!("Ghosted DMs ({})", list.len())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .children((!list.is_empty()).then(|| {
-                                                let clear_ids: Vec<Id> =
-                                                    list.iter().map(|(id, _)| *id).collect();
-                                                super::action_chip(
-                                                    "ghosted-clear-all",
-                                                    "Clear All",
-                                                    false,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |_this, _, _, cx| {
-                                                    ensure_unghosted(|set| {
-                                                        set.extend(clear_ids.iter().copied());
-                                                        save_unghosted(set);
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                            }))
-                                            .child(
-                                                div()
-                                                    .id("ghosted-close")
-                                                    .size(px(28.))
-                                                    .rounded(px(6.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(color("--background-mod-subtle"))
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                                        close_modal();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(icon(
-                                                        "modal_close",
-                                                        16.,
-                                                        "--interactive-icon-default",
-                                                    )),
-                                            ),
-                                    ),
+                                    .truncate()
+                                    .text_size(px(16.))
+                                    .line_height(px(20.))
+                                    .text_color(color("--text-default"))
+                                    .child(name),
                             )
-                            .child(
+                            .children(date.map(|date| {
                                 div()
-                                    .id("ghosted-modal-scroll")
-                                    .overflow_y_scroll()
-                                    .p(px(12.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .when(list.is_empty(), |this| {
-                                        this.child(
-                                            div()
-                                                .py(px(24.))
-                                                .text_center()
-                                                .text_size(px(13.))
-                                                .text_color(color("--text-muted"))
-                                                .child("No ghosted conversations right now."),
-                                        )
-                                    })
-                                    .children(list.into_iter().map(|(ch_id, name)| {
-                                        div()
-                                            .id(SharedString::from(format!("ghosted-row-{ch_id}")))
-                                            .px(px(10.))
-                                            .py(px(8.))
-                                            .rounded(px(8.))
-                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight(500.))
-                                                    .text_color(color("--text-default"))
-                                                    .truncate()
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.))
-                                                    .child(
-                                                        super::action_chip(
-                                                            SharedString::from(format!(
-                                                                "ghosted-jump-{ch_id}"
-                                                            )),
-                                                            "Open",
-                                                            true,
-                                                            false,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                close_modal();
-                                                                this.select_home(Some(ch_id));
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        super::action_chip(
-                                                            SharedString::from(format!(
-                                                                "ghosted-unghost-{ch_id}"
-                                                            )),
-                                                            "Dismiss",
-                                                            false,
-                                                            false,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.unghost_dm(ch_id, cx);
-                                                            },
-                                                        )),
-                                                    ),
-                                            )
-                                    })),
-                            ),
-                    ),
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(color("--text-muted"))
+                                    .child(date)
+                            })),
+                    )
+                    .child(
+                        super::action_chip(
+                            SharedString::from(format!("ghosted-unghost-{id}")),
+                            "Clear",
+                            false,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.unghost_dm(id, cx);
+                        })),
+                    )
+                    .into_any_element(),
             )
-            .with_priority(18)
-            .into_any_element(),
-        )
+        });
+        let body = if count == 0 {
+            div()
+                .py(px(16.))
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .text_color(color("--text-default"))
+                .child("No ghosts here!")
+        } else {
+            div()
+                .py(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(rows)
+        };
+        let clear_all = (count > 0).then(|| {
+            modal::button(
+                "ghosted-clear-all",
+                "Clear All",
+                modal::Tone::Primary,
+                move |_, _, cx| {
+                    ensure_unghosted(|set| {
+                        set.extend(all.iter().copied());
+                        save_unghosted(set);
+                    });
+                    cx.notify();
+                },
+            )
+        });
+        let spec = modal::Spec {
+            id: "ghosted-modal",
+            title: format!("Ghosted Users ({count})").into(),
+            subtitle: None,
+            body: Some(body.into_any_element()),
+            buttons: clear_all.into_iter().collect(),
+            close: Box::new(|_: &mut Root, _, cx| {
+                close_modal();
+                cx.notify();
+            }),
+        };
+        Some(modal::render(spec, cx))
     }
+}
+
+/// The tile's tooltip (`getTooltipText`): up to five names, else how many.
+fn indicator_tip(names: &[String]) -> String {
+    if names.len() <= 5 {
+        names.join(", ")
+    } else {
+        format!("{} Ghosted Users", names.len())
+    }
+}
+
+/// `formatMessageDate`: MM/DD/YY.
+fn message_date<T: chrono::TimeZone<Offset: std::fmt::Display>>(
+    time: &chrono::DateTime<T>,
+) -> String {
+    time.format("%m/%d/%y").to_string()
 }
 
 #[cfg(test)]
@@ -487,5 +461,15 @@ mod tests {
         assert!(cfg2.ignore_group_dms);
         assert_eq!(cfg2.exempted_raw, "111,222");
         assert_eq!(cfg2.max_inactive_ms, 86_400_000);
+    }
+
+    #[test]
+    fn the_tile_names_five_and_counts_more() {
+        let names = |count: usize| -> Vec<String> { (0..count).map(|n| format!("p{n}")).collect() };
+        assert_eq!(indicator_tip(&names(2)), "p0, p1");
+        assert_eq!(indicator_tip(&names(5)), "p0, p1, p2, p3, p4");
+        assert_eq!(indicator_tip(&names(6)), "6 Ghosted Users");
+        let time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(message_date(&time), "11/14/23");
     }
 }

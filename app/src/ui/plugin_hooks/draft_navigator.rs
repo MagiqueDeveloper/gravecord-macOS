@@ -146,6 +146,7 @@ impl Root {
             style.line_height = 20.;
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
+            editor.set_keeps_text(true);
             editor.set_single_line(true);
             editor.set_placeholder("Search channels, servers, or draft text".to_owned());
             editor
@@ -311,6 +312,7 @@ impl Root {
                                     .gap(px(8.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
@@ -318,6 +320,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(12.))
                                             .text_color(color("--text-muted"))
                                             .child(entry.location.clone()),

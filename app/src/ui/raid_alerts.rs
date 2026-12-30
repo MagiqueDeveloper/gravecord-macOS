@@ -590,7 +590,7 @@ impl Root {
                 } else {
                     color("--text-default")
                 })
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(m) = this.security_actions_modal.as_mut() {
                         m.duration_hours = hours;
@@ -646,11 +646,11 @@ impl Root {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(4.))
-                                    .child(if invites_disabled {
+                                    .child(div().min_w_0().child(if invites_disabled {
                                         dc_intl::t("9GPbsV")
                                     } else {
                                         dc_intl::t("qPJkZh")
-                                    })
+                                    }))
                                     .children(pause_forever_link),
                             ),
                     )

@@ -644,6 +644,7 @@ impl Root {
                                 .child(
                                     details().child(title_text(track.clone())).child(
                                         div()
+                                            .min_w_0()
                                             .mt(px(2.))
                                             .font_weight(FontWeight(500.))
                                             .child(dc_intl::t("84qx9r")),
@@ -1088,11 +1089,13 @@ impl Root {
                             .py(px(10.))
                             .bg(rgba(0x00000033))
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
                                     .child(if *expired {
@@ -1104,6 +1107,8 @@ impl Root {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
+                                    .min_w_0()
                                     .items_center()
                                     .gap(px(8.))
                                     .when(*expired && *can_cloud_try, |row| {
@@ -1156,7 +1161,7 @@ impl Root {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--control-primary-text-default"))
-                                            .child(label)
+                                            .child(div().min_w_0().truncate().child(label))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.put_app_toast(label.to_owned(), true, cx);
                                             }))
@@ -1762,7 +1767,8 @@ impl Root {
                     div()
                         .id(format!("activity-invite-btn-{prefix}-{idx}"))
                         .flex_none()
-                        .w(px(72.))
+                        .min_w(px(72.))
+                        .px(px(8.))
                         .h(px(32.))
                         .rounded(px(6.))
                         .border_1()

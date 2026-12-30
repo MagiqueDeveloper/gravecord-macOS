@@ -276,6 +276,27 @@ fn load_from(
     cache_path: impl Fn(&str) -> Option<std::path::PathBuf>,
     fetch_all: impl FnOnce(&[&'static str]) -> Result<Vec<Fetched>, String>,
 ) -> Result<(), String> {
+    dc_intl::install(
+        code,
+        &catalogs_from(code, cache_path, fetch_all)?
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The catalogs of `code` as [`load`] installs them, for the harness's `locale widest`.
+#[cfg(feature = "capture")]
+pub(crate) fn catalogs(code: &str) -> Result<Vec<String>, String> {
+    catalogs_from(code, cache_path, fetch_all)
+}
+
+/// The catalogs' JSON, module 802249's first.
+fn catalogs_from(
+    code: &str,
+    cache_path: impl Fn(&str) -> Option<std::path::PathBuf>,
+    fetch_all: impl FnOnce(&[&'static str]) -> Result<Vec<Fetched>, String>,
+) -> Result<Vec<String>, String> {
     let files: Vec<&'static str> = dc_intl::chunk_files(code).collect();
     if files.is_empty() {
         return Err(format!("no catalog chunk for {code}"));
@@ -310,7 +331,6 @@ fn load_from(
             }
         }
     }
-    let have: Vec<&str> = jsons.iter().flatten().map(String::as_str).collect();
     // Without the main catalog (module 802249's, the first) the locale stays en-US.
     if jsons[0].is_none() {
         return Err(format!(
@@ -319,7 +339,7 @@ fn load_from(
             files.len()
         ));
     }
-    dc_intl::install(code, &have)
+    Ok(jsons.into_iter().flatten().collect())
 }
 
 /// A chunk file and its catalog's JSON, or why it could not be had.

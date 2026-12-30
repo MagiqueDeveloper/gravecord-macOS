@@ -137,9 +137,10 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().size(px(12.)).rounded_full().bg(dot_color))
+            .child(div().flex_none().size(px(12.)).rounded_full().bg(dot_color))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(15.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
@@ -229,6 +230,7 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(12.))
                                         .text_color(color("--text-muted"))
                                         .child(format!("@{}", user.username)),

@@ -238,6 +238,7 @@ impl Root {
         if gift {
             let filter_editor = cx.new(|cx| {
                 let mut editor = Editor::new(editor_style(), cx);
+                editor.set_keeps_text(true);
                 editor.set_scrolling_single_line();
                 editor.set_placeholder(dc_intl::t("R0vK0N").to_owned());
                 editor
@@ -255,6 +256,7 @@ impl Root {
                 let mut style = editor_style();
                 style.text = "--text-strong".into();
                 let mut editor = Editor::new(style, cx);
+                editor.set_keeps_text(true);
                 editor.set_max_height(px(92.));
                 editor.set_max_utf16(GIFT_MESSAGE_LIMIT);
                 editor.set_text(dc_intl::t("ZkOo1U"));

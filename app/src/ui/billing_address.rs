@@ -1000,9 +1000,14 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(text(18., 22., 700., "--text-strong").child(dc_intl::t("onRIxS")))
+                        .child(
+                            text(18., 22., 700., "--text-strong")
+                                .min_w_0()
+                                .child(dc_intl::t("onRIxS")),
+                        )
                         .child(
                             div()
+                                .flex_none()
                                 .id("billing-receipt-close")
                                 .size(px(28.))
                                 .rounded(px(6.))
@@ -1185,6 +1190,7 @@ impl Root {
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(px(480.))
+            .max_h_full()
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
@@ -1193,6 +1199,7 @@ impl Root {
             .flex_col()
             .child(
                 div()
+                    .flex_none()
                     .px(px(20.))
                     .pt(px(18.))
                     .pb(px(12.))
@@ -1219,6 +1226,9 @@ impl Root {
             )
             .child(
                 div()
+                    .id("billing-address-body")
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px(px(20.))
                     .pb(px(16.))
                     .flex()
@@ -1282,6 +1292,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_none()
                     .px(px(20.))
                     .py(px(14.))
                     .border_t_1()

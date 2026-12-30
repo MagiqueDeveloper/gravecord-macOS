@@ -382,21 +382,43 @@ fn effect_name(effect: u32) -> &'static str {
     }
 }
 
-fn swatch_fill(colors: &[u32]) -> Div {
+/// The colours of a swatch (`swatch`: `--radius-sm`), its own corners round inside the 2px ring of a `ringed` one: a
+/// clip cuts corners square.
+fn swatch_fill(colors: &[u32], ringed: bool) -> Div {
     let paint = |value: u32| rgba((value << 8) | 0xff);
+    let corner = px(crate::ui::theme_radius(if ringed { 6. } else { 8. }));
+    let fill = div().size_full().rounded(corner);
     match colors {
-        [] => div().size_full(),
-        [one] => div().size_full().bg(paint(*one)),
-        [a, b] => div().size_full().bg(linear_gradient(
+        [] => fill,
+        [one] => fill.bg(paint(*one)),
+        [a, b] => fill.bg(linear_gradient(
             90.,
             linear_color_stop(paint(*a), 0.),
             linear_color_stop(paint(*b), 1.),
         )),
-        many => div().size_full().flex().children(
-            many.iter()
-                .map(|value| div().flex_1().h_full().bg(paint(*value))),
-        ),
+        many => fill.flex().children(many.iter().enumerate().map(|(index, value)| {
+            div()
+                .flex_1()
+                .h_full()
+                .bg(paint(*value))
+                .when(index == 0, |part| part.rounded_l(corner))
+                .when(index + 1 == many.len(), |part| part.rounded_r(corner))
+        })),
     }
+}
+
+/// The height of the dialog's content: the left column with every row (`contentContainer` of module 473865).
+const CONTENT_HEIGHT: f32 = 632.;
+/// The buttons under it: a 1px line and 24px around 40px buttons.
+const FOOTER_HEIGHT: f32 = 89.;
+
+/// The dialog in a window `window` large: 834px of content in 1px borders, as high as its content, at least 400px, 24px
+/// from the window's top and foot. What does not fit is scrolled to, both columns together.
+fn dialog_size(window: (f32, f32)) -> (f32, f32) {
+    (
+        836_f32.min(window.0),
+        (CONTENT_HEIGHT + FOOTER_HEIGHT + 2.).min((window.1 - 48.).max(400.)),
+    )
 }
 
 impl Root {
@@ -520,11 +542,8 @@ impl Root {
 
         let colors_row = self.styles_color_row(effect, &colors, cx);
         let left = div()
-            .id("styles-scroll")
-            .track_scroll(&scroll)
-            .overflow_y_scroll()
+            .parity("profile-editor-styles-options")
             .w(px(424.))
-            .h(px(581.))
             .flex_none()
             .pl(px(24.))
             .pt(px(24.))
@@ -583,8 +602,8 @@ impl Root {
             },
         );
         let _ = premium;
-        let modal_w = 836_f32.min((self.viewport.0 - 48.).max(320.));
-        let modal_h = 672_f32.min((self.viewport.1 - 64.).max(320.));
+        let (modal_w, modal_h) = dialog_size(self.viewport);
+        let scrolls = modal_h - 2. - FOOTER_HEIGHT < CONTENT_HEIGHT;
         let modal_box = div()
             .parity("profile-editor-styles")
             .id("profile-editor-styles")
@@ -596,27 +615,49 @@ impl Root {
             .rounded(px(crate::ui::theme_radius(12.)))
             .overflow_hidden()
             .bg(solid("--background-surface-high"))
+            .border_1()
+            .border_color(color("--border-normal"))
             .flex()
             .flex_col()
             .child(
                 div()
-                    .flex()
+                    .relative()
+                    .w_full()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_hidden()
-                    .child(left)
-                    .child(preview),
+                    .child(
+                        div()
+                            .id("styles-scroll")
+                            .parity("profile-editor-styles-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            // The gutter of the thin scroll bar.
+                            .when(scrolls, |this| this.pr(px(8.)))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_h(px(CONTENT_HEIGHT))
+                                    .flex()
+                                    .child(left)
+                                    .child(preview),
+                            ),
+                    )
+                    .when(scrolls, |this| {
+                        this.child(crate::ui::discover::gutter_scrollbar(scroll))
+                    }),
             )
             .child(
                 div()
-                    .h(px(91.))
+                    .border_t_1()
+                    .border_color(color("--border-subtle"))
                     .flex_none()
                     .pr(px(24.))
                     .pt(px(24.))
                     .flex()
                     .flex_row_reverse()
                     .gap(px(8.))
-                    .h(px(89.))
+                    .h(px(FOOTER_HEIGHT))
                     .child(
                         div()
                             .w(px(139.))
@@ -726,7 +767,7 @@ impl Root {
             }));
         let handles = matches!(count, 2 | 5);
         if is_custom || handles {
-            custom = custom.child(swatch_fill(&current));
+            custom = custom.child(swatch_fill(&current, is_custom));
         }
         if handles {
             // The colour handles of the gradient and prism swatches.
@@ -793,7 +834,7 @@ impl Root {
                         this.border_2().border_color(color("--border-focus"))
                     })
                     .cursor_pointer()
-                    .child(swatch_fill(&paint))
+                    .child(swatch_fill(&paint, selected))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.profile_editor_styles_set_colors(set.clone(), cx);
                     })),
@@ -1030,9 +1071,8 @@ impl Root {
         };
         div()
             .parity("profile-editor-styles-preview")
-            .w(px(402.))
-            .h_full()
-            .flex_none()
+            .flex_1()
+            .min_w(px(0.))
             .rounded_tr(px(crate::ui::theme_radius(12.)))
             .bg(solid("--background-base-lower"))
             .overflow_hidden()
@@ -1239,6 +1279,14 @@ impl Root {
 mod tests {
     use super::*;
     use dc_state::display_name_styles::Font;
+
+    #[test]
+    fn the_dialog_is_as_high_as_its_content_and_scrolls_in_a_small_window() {
+        assert_eq!(dialog_size((1510., 900.)), (836., 723.));
+        // 581px of the 632px of content show over the buttons.
+        assert_eq!(dialog_size((1280., 720.)), (836., 672.));
+        assert_eq!(dialog_size((800., 360.)), (800., 400.));
+    }
 
     #[test]
     fn grid_ids_are_the_editor_tables() {

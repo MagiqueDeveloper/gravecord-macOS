@@ -618,7 +618,7 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--white"))
                             .child(icon("nitro_wheel", 16., "--white"))
-                            .child(cta_label)
+                            .child(div().min_w_0().truncate().child(cta_label))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sticker_upsell = None;
                                 this.open_purchase(false, cx);

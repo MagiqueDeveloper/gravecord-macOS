@@ -101,6 +101,7 @@ pub(super) fn failure_line(message: Option<&str>, _reason: Option<u64>) -> AnyEl
         )
         .child(
             div()
+                .min_w_0()
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-feedback-critical"))
@@ -157,13 +158,13 @@ fn find_message(
 }
 
 impl Root {
-    /// A message whose components can be used: in the open channel or in the thread of the side panel, where the
-    /// official client's buttons and selects work as well.
+    /// A message whose components can be used: in the open channel or in a chat beside it, where the official client's
+    /// buttons and selects work as well.
     fn message_by_id(&self, id: Id) -> Option<Message> {
-        let side = self.thread_side.as_ref().map(|side| side.channel);
+        let beside = self.side_views().map(|side| side.channel);
         find_message(
             &self.stores.messages,
-            self.channel.into_iter().chain(side),
+            self.main_channel().into_iter().chain(beside),
             id,
         )
         .cloned()
@@ -357,20 +358,24 @@ impl Root {
                     .and_then(|id| id.parse::<Id>().ok())
                 {
                     self.invalidate_command_index(Some(guild), None, None);
-                    if self.guild == Some(guild)
-                        && (self.slash.list.is_some() || self.slash.launcher.is_some())
-                    {
-                        self.request_command_index();
-                    }
+                    self.each_chat(|this| {
+                        if this.guild == Some(guild)
+                            && (this.slash.list.is_some() || this.slash.launcher.is_some())
+                        {
+                            this.request_command_index();
+                        }
+                    });
                     self.load_command_mentions();
                 }
             }
             "USER_APPLICATION_UPDATE" | "USER_APPLICATION_REMOVE" => {
                 // Module 264322 `Q`: user-installed app added, updated, or removed.
                 self.invalidate_user_command_index();
-                if self.slash.list.is_some() || self.slash.launcher.is_some() {
-                    self.request_user_command_index();
-                }
+                self.each_chat(|this| {
+                    if this.slash.list.is_some() || this.slash.launcher.is_some() {
+                        this.request_user_command_index();
+                    }
+                });
                 self.load_command_mentions();
                 cx.notify();
             }
@@ -380,7 +385,7 @@ impl Root {
                 }
             }
             "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => {
-                self.slash_autocomplete_response(data, cx);
+                self.each_chat(|this| this.slash_autocomplete_response(data, cx));
             }
             _ => {}
         }

@@ -719,6 +719,23 @@ impl gpui::Render for DragLabel {
     }
 }
 
+/// The glyph of a channel's type, a thread's or a post's for one of those.
+pub(super) fn channel_glyph(guild: &dc_state::Guild, channel: Id) -> &'static str {
+    use dc_state::ChannelKind;
+    if guild.threads.iter().any(|thread| thread.id == channel) {
+        return "cp_thread";
+    }
+    let found = guild.channels.iter().find(|known| known.id == channel);
+    match found.map(|known| known.kind) {
+        Some(ChannelKind::Voice) => "clips_voice_on",
+        Some(ChannelKind::Other(5)) => "announcement_channel",
+        Some(ChannelKind::Other(13)) => "stage_channel",
+        Some(ChannelKind::Other(15)) => "forum_channel",
+        Some(ChannelKind::Other(16)) => "media_channel",
+        _ => "header_hash",
+    }
+}
+
 fn duration_text(seconds: u64) -> String {
     if seconds >= 3600 {
         format!(
@@ -774,19 +791,10 @@ impl Root {
                 if compact && !in_voice {
                     return (name, server());
                 }
-                let type_icon = if thread.is_some() {
-                    "cp_thread"
-                } else if in_voice || found.is_some_and(|c| c.kind == dc_state::ChannelKind::Voice)
-                {
+                let type_icon = if in_voice && thread.is_none() {
                     "clips_voice_on"
                 } else {
-                    match found.map(|c| c.kind) {
-                        Some(dc_state::ChannelKind::Other(5)) => "announcement_channel",
-                        Some(dc_state::ChannelKind::Other(13)) => "stage_channel",
-                        Some(dc_state::ChannelKind::Other(15)) => "forum_channel",
-                        Some(dc_state::ChannelKind::Other(16)) => "media_channel",
-                        _ => "header_hash",
-                    }
+                    channel_glyph(g, channel)
                 };
                 let glyph = icon(
                     type_icon,

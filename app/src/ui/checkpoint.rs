@@ -3308,6 +3308,7 @@ fn lab_stat_block(cp: &CheckpointState) -> AnyElement {
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -3395,6 +3396,26 @@ fn checkpoint_screen(viewport_w: f32) -> gpui::Div {
         .px(px(screen_inline_padding(viewport_w)))
 }
 
+/// The words beside the server cards. A title of one word keeps to one line, as a browser does not break words, and the
+/// cards give it the room.
+fn servers_column(title: &str) -> gpui::Div {
+    div()
+        .flex_1()
+        .when(title.contains(' '), |column| column.min_w_0().max_w(px(510.)))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+}
+
+/// The size of the title beside the server cards: `clamp(44px, 8vw, 84px)`, less for a long word that would leave the
+/// cards under 300px, where the counts of the first one are cut. A capital of the display face is up to .85em wide.
+fn servers_title_size(title: &str, viewport_w: f32) -> f32 {
+    let row = (viewport_w - 2. * screen_inline_padding(viewport_w)).min(1152.);
+    let longest = title.split_whitespace().map(|word| word.chars().count()).max();
+    let room = (row - 80. - 300.) / (0.85 * longest.unwrap_or(1).max(1) as f32);
+    (viewport_w * 0.08).clamp(44., 84.).min(room.max(44.))
+}
+
 /// Official `iy`: md icon and a heading-lg/semibold label at weight 800, uppercase, in the primary colour.
 fn stat_label(icon_name: &str, text: &str, primary: u32) -> gpui::Div {
     div()
@@ -3405,6 +3426,7 @@ fn stat_label(icon_name: &str, text: &str, primary: u32) -> gpui::Div {
         .child(icon(icon_name, 24., rgba(primary)))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(20.))
                 .line_height(px(20.))
                 .font_weight(FontWeight::EXTRA_BOLD)
@@ -4041,11 +4063,12 @@ fn emoji_cube_canvas(
                 .justify_center()
                 .size(px(72.))
                 .when_some(emoji_img, |d, im| {
-                    d.child(img(im).size(px(64.)).object_fit(ObjectFit::Contain))
+                    d.child(img(im).flex_none().size(px(64.)).object_fit(ObjectFit::Contain))
                 })
                 .when(!emoji_label.is_empty(), |d| {
                     d.child(
                         div()
+                            .min_w_0()
                             .text_size(px(46.))
                             .line_height(px(52.))
                             .text_color(rgba(0xffffffff))
@@ -7882,7 +7905,10 @@ impl Root {
         let primary = CYAN_PRIMARY;
         let personal = cp.stats.has_guilds();
         let guilds: &[CheckpointGuild] = if personal { &cp.stats.guilds } else { &cp.stats.global.guilds };
-        let title = display_title(cp_str("F0fkrh"), self.viewport.0, primary);
+        let size = px(servers_title_size(cp_str("F0fkrh"), self.viewport.0));
+        let title = display_title(cp_str("F0fkrh"), self.viewport.0, primary)
+            .text_size(size)
+            .line_height(size);
         let heading = if personal {
             div()
                 .flex()
@@ -7916,14 +7942,9 @@ impl Root {
                     .justify_between()
                     .gap(px(80.))
                     .child(
-                        div()
-                            .flex_1()
-                            .max_w(px(510.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
+                        servers_column(cp_str("F0fkrh"))
                             .child(heading)
-                            .child(stat_description(text, primary, false)),
+                            .child(stat_description(text, primary, false).max_w(px(510.))),
                     )
                     .child(
                         div()
@@ -8898,7 +8919,12 @@ impl Root {
                                     .hover(|s| s.bg(rgba(0x34e2f133)))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::BOLD)
-                                    .child(tab.label().to_uppercase())
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(tab.label().to_uppercase()),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(cp) = this.checkpoint_2026.as_mut() {
                                             cp.active_finalize_tab = tab;
@@ -9014,6 +9040,7 @@ impl Root {
                 .when(self.images.get(&thumb_key(kind, opt.id)).is_none(), |d| {
                     d.child(
                         div()
+                            .min_w_0()
                             .text_center()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -9093,6 +9120,7 @@ impl Root {
                         .gap(px(10.))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -9243,7 +9271,11 @@ impl Root {
                                         })),
                                 )
                             })
-                            .child(div().flex().flex_wrap().gap(px(16.)).children(tiles)),
+                            .child(super::tile_rows::tile_rows(
+                                super::tile_rows::columns_in(picker_w, 72., 16.),
+                                16.,
+                                tiles,
+                            )),
                     )
                     .child(details_box),
             );
@@ -10059,6 +10091,43 @@ impl Root {
                 self.open_checkpoint_with_body(&body, cx);
                 "checkpoint opened (home)".to_owned()
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod servers_title_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_title_is_smaller_only_where_it_would_squeeze_the_cards() {
+        for (title, viewport, size) in [("Servers", 940., 75.2), ("Servers", 1280., 84.), ("Sunucular", 1280., 84.)] {
+            let drawn = servers_title_size(title, viewport);
+            assert!((drawn - size).abs() < 0.01, "{title} {viewport}: {drawn}");
+        }
+        let narrow = servers_title_size("Sunucular", 940.);
+        assert!((44. ..66.).contains(&narrow), "{narrow}");
+    }
+
+    #[gpui::test]
+    fn a_title_of_one_word_gets_its_width_from_the_cards(cx: &mut gpui::TestAppContext) {
+        // 1152px at most: 460px of cards, 80px between, the rest for the words.
+        for (title, wide, words) in [("ONE", 300., 612.), ("ONE", 640., 640.), ("TWO WORDS", 640., 510.)] {
+            let (_, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .w(px(1152.))
+                    .flex()
+                    .gap(px(80.))
+                    .child(
+                        servers_column(title)
+                            .debug_selector(|| "words".into())
+                            .child(div().w(px(wide)).child(title)),
+                    )
+                    .child(div().flex_1().min_w_0().max_w(px(460.)).h(px(20.)))
+                    .into_any_element()
+            });
+            let column = cx.debug_bounds("words").expect("the words");
+            assert_eq!(column.size.width, px(words), "{title} {wide}");
         }
     }
 }

@@ -197,7 +197,10 @@ impl Root {
     }
 
     pub(super) fn toggle_plus_menu(&mut self, cx: &mut Context<Self>) {
-        self.plus_menu = !self.plus_menu;
+        let view = self.view();
+        // The button of another chat moves the menu there.
+        self.plus_menu = !self.plus_menu || self.layer_views.plus != view;
+        self.layer_views.plus = view;
         self.schedule.submenu = false;
         cx.notify();
     }
@@ -318,6 +321,7 @@ impl Root {
             self.answer_editor(cx, &mut events),
         ];
         window.focus(&question.read(cx).focus_handle(cx), cx);
+        self.layer_views.poll = self.view();
         self.poll = Some(PollForm {
             question,
             answers,
@@ -389,6 +393,10 @@ impl Root {
     }
 
     pub(super) fn post_poll(&mut self, cx: &mut Context<Self>) {
+        self.in_view(self.layer_views.poll, |this| this.post_poll_here(cx));
+    }
+
+    fn post_poll_here(&mut self, cx: &mut Context<Self>) {
         let (Some(channel), Some(form)) = (self.channel, self.poll.as_mut()) else {
             return;
         };
@@ -435,7 +443,11 @@ impl Root {
     /// message request's panel, which sits on the window's right edge. A drawn composer says it itself, since a voice
     /// channel's chat sits at the right of the call.
     pub(super) fn composer_column_left(&self) -> f32 {
-        let composer = self.tip_anchors.borrow().get("composer-box").copied();
+        let composer = self
+            .tip_anchors
+            .borrow()
+            .get(self.view_key("composer-box"))
+            .copied();
         if let Some(composer) = composer {
             column_left_of(f32::from(composer.left()), self.ui_density().space_xs())
         } else if self.message_requests_active() && self.channel.is_some() {
@@ -570,7 +582,7 @@ impl Root {
                     this.child(icon("pm_chevron", 20., "--interactive-icon-default"))
                 })
                 // The submenu follows the pointer: the Schedule Message row opens it, any other row closes it.
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                .on_hover(self.on_view(cx, move |this, hovered: &bool, _, cx| {
                     let open = !disabled && entry == Some(Plus::Schedule);
                     if *hovered && this.schedule.submenu != open {
                         this.schedule.submenu = open;
@@ -578,7 +590,7 @@ impl Root {
                     }
                 }))
                 .when(!disabled, |this| {
-                    this.on_click(cx.listener(move |this, _, window, cx| {
+                    this.on_click(self.on_view(cx, move |this, _, window, cx| {
                         match entry {
                             Some(entry) => this.run_plus(entry, window, cx),
                             None => this.plus_menu = false,
@@ -741,7 +753,7 @@ impl Root {
             .size_full()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     if this.press_outside(super::keyboard::Layer::PlusMenu, cx) {
                         cx.stop_propagation();
                     }
@@ -749,7 +761,7 @@ impl Root {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     if this.press_outside(super::keyboard::Layer::PlusMenu, cx) {
                         cx.stop_propagation();
                     }
@@ -757,7 +769,7 @@ impl Root {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     this.press_outside(super::keyboard::Layer::PlusMenu, cx);
                 }),
             )
@@ -857,7 +869,8 @@ impl Root {
                             .cursor_pointer()
                             .text_color(color("--interactive-text-default"))
                             .hover(|this| this.text_color(color("--interactive-text-active")))
-                            .on_click(cx.listener(
+                            .on_click(self.on_view(
+                                cx,
                                 move |this, event: &gpui::ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.open_picker(
@@ -870,7 +883,7 @@ impl Root {
                             ))
                             .on_mouse_up(
                                 MouseButton::Right,
-                                cx.listener(move |this, _, _, cx| {
+                                self.on_view(cx, move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_poll_answer_emoji(index, None, cx);
                                 }),
@@ -898,7 +911,7 @@ impl Root {
                                 .justify_center()
                                 .cursor_pointer()
                                 .child(icon("ob_trash", 16., "--icon-strong"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.on_view(cx, move |this, _, _, cx| {
                                     this.remove_poll_answer(index, cx)
                                 })),
                         )
@@ -929,7 +942,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down_out(cx.listener(
+                    .on_mouse_down_out(self.on_view(
+                        cx,
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
                             if poll_trigger_bounds.is_none_or(|b| !b.contains(&event.position))
                                 && let Some(form) = this.poll.as_mut()
@@ -952,8 +966,8 @@ impl Root {
                             .hover(|this| this.bg(color("--background-mod-subtle")))
                             .text_size(px(14.))
                             .text_color(color("--text-default"))
-                            .child(dc_intl::tr(text))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .child(div().min_w_0().truncate().child(dc_intl::tr(text)))
+                            .on_click(self.on_view(cx, move |this, _, _, cx| {
                                 if let Some(form) = this.poll.as_mut() {
                                     form.duration = hours;
                                     form.duration_open = false;
@@ -1015,7 +1029,7 @@ impl Root {
                             .text_color(color("--control-secondary-text-default"))
                             .child(icon("plus_small", 16., "--control-secondary-text-default"))
                             .child(dc_intl::tr("Add another answer"))
-                            .on_click(cx.listener(|this, _, _, cx| this.add_poll_answer(cx))),
+                            .on_click(self.on_view(cx, |this, _, _, cx| this.add_poll_answer(cx))),
                     ),
                 )
             })
@@ -1040,17 +1054,18 @@ impl Root {
                             .cursor_pointer()
                             .text_size(px(16.))
                             .text_color(color("--text-strong"))
-                            .child(div().flex_1().child(duration_label))
+                            .child(div().min_w_0().truncate().flex_1().child(duration_label))
                             // `.chevronButton_vWC4bk`: 36px wide with `padding-inline: 0 var(--space-4)`.
                             .child(
                                 div()
+                                    .flex_none()
                                     .w(px(36.))
                                     .pr(px(4.))
                                     .flex()
                                     .justify_center()
                                     .child(icon("select_chevron", 20., "--icon-strong")),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(self.on_view(cx, |this, _, _, cx| {
                                 if let Some(form) = this.poll.as_mut() {
                                     form.duration_open = !form.duration_open;
                                 }
@@ -1068,6 +1083,7 @@ impl Root {
             .cursor_pointer()
             .child(
                 div()
+                    .flex_none()
                     .size(px(20.))
                     .rounded(px(4.))
                     .border_2()
@@ -1086,12 +1102,13 @@ impl Root {
             )
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
                     .child(dc_intl::tr("Allow Multiple Answers")),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(self.on_view(cx, |this, _, _, cx| {
                 if let Some(form) = this.poll.as_mut() {
                     form.multiple = !form.multiple;
                 }

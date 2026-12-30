@@ -2,14 +2,14 @@
 //! talks to them through the same command and event channels as the Windows host.
 
 use super::{
-    ACTIVITY_RELAY_URL, CAPTCHA_URL, Command, Error, HostEvent, Page, Placement, Px, RELAY_SCRIPT,
-    Rgb, STILL_EVERY, Shown, StillSlot, TRANSPARENT_STYLE_SCRIPT, Waker, WebHost, layout,
-    player_url, relay_event, youtube,
+    ACTIVITY_RELAY_URL, CAPTCHA_URL, Command, Error, HostEvent, KeyPress, Page, Placement, Px,
+    RELAY_SCRIPT, Rgb, STILL_EVERY, Shown, StillSlot, TRANSPARENT_STYLE_SCRIPT, Waker, WebHost,
+    layout, player_url, relay_event, youtube,
 };
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{
-    MainThreadMarker,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, Weak},
 };
 use objc2_app_kit::{
@@ -67,7 +67,41 @@ impl Wake {
 }
 
 /// AppKit clips the webview to this subview, leaving the original web page at its full size.
-struct ClipView(Retained<NSView>);
+struct ClipView(Retained<GravecordClipView>);
+
+define_class!(
+    // SAFETY: The view and all its hit testing are confined to the AppKit main thread.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = std::cell::Cell<bool>]
+    struct GravecordClipView;
+
+    impl GravecordClipView {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            if self.ivars().get() {
+                None
+            } else {
+                // SAFETY: Forward NSView's hitTest: with the original point.
+                unsafe { msg_send![super(self), hitTest: point] }
+            }
+        }
+    }
+);
+
+pub(super) fn bring_to_front(window: &impl HasWindowHandle) {
+    if MainThreadMarker::new().is_some()
+        && let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        // SAFETY: The caller lends its live AppKit view on the main thread.
+        let parent = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        if let Some(window) = parent.window() {
+            window.makeKeyAndOrderFront(None);
+            window.makeFirstResponder(Some(parent));
+        }
+    }
+}
 
 impl HasWindowHandle for ClipView {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
@@ -83,32 +117,84 @@ impl Drop for ClipView {
     }
 }
 
-/// A click in a YouTube iframe moves the first responder into WebKit. Handle Escape locally
-/// in that view, so the page cannot synthesize it and the next keystroke goes back to GPUI.
-struct PlayerEscape(Retained<objc2::runtime::AnyObject>);
+/// Only native key presses with focus inside this WebKit view can reach GPUI.
+struct PageKeys(Retained<objc2::runtime::AnyObject>);
 
-impl PlayerEscape {
+fn activity_key(event: &NSEvent) -> Option<KeyPress> {
+    let flags = event.modifierFlags();
+    let platform = flags.contains(NSEventModifierFlags::Command);
+    let ctrl = flags.contains(NSEventModifierFlags::Control);
+    let alt = flags.contains(NSEventModifierFlags::Option);
+    if !platform && !ctrl && !alt {
+        return None;
+    }
+    let key = match event.keyCode() {
+        0x30 => "tab".to_owned(),
+        0x7b => "left".to_owned(),
+        0x7c => "right".to_owned(),
+        0x7d => "down".to_owned(),
+        0x7e => "up".to_owned(),
+        0x74 => "pageup".to_owned(),
+        0x79 => "pagedown".to_owned(),
+        // Option with a printable key belongs to text input in the page.
+        _ if alt && !ctrl && !platform => return None,
+        _ => {
+            // Keep Shift in the modifiers, so Command-Shift-] uses the same key as Command-].
+            let text = event
+                .charactersByApplyingModifiers(flags & NSEventModifierFlags::Command)?
+                .to_string();
+            let mut chars = text.chars();
+            let ch = chars.next()?;
+            if ch.is_control() || chars.next().is_some() {
+                return None;
+            }
+            ch.to_ascii_lowercase().to_string()
+        }
+    };
+    Some(KeyPress {
+        platform,
+        ctrl,
+        alt,
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        key,
+    })
+}
+
+impl PageKeys {
     fn install(
         clip: &NSView,
         parent: &NSView,
         sender: std::sync::mpsc::Sender<HostEvent>,
+        shortcut: Option<fn(&KeyPress) -> bool>,
     ) -> Option<Self> {
         let clip = Weak::new(clip);
         let parent = Weak::new(parent);
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
             // SAFETY: AppKit supplies a live key-down event for the duration of the callback.
             let key = unsafe { event.as_ref() };
-            const ESCAPE: u16 = 0x35;
-            if key.keyCode() == ESCAPE
+            let Some(clip) = clip.load() else {
+                return event.as_ptr();
+            };
+            let Some(window) = clip.window() else {
+                return event.as_ptr();
+            };
+            if window.windowNumber() != key.windowNumber() || !owns_focus(&clip, &window) {
+                return event.as_ptr();
+            }
+            if let Some(shortcut) = shortcut {
+                if let Some(press) = activity_key(key).filter(shortcut) {
+                    if !key.isARepeat() {
+                        let _ = sender.send(HostEvent::Shortcut(press));
+                    }
+                    return std::ptr::null_mut();
+                }
+            } else if key.keyCode() == 0x35
                 && !key.modifierFlags().intersects(
                     NSEventModifierFlags::Control
                         | NSEventModifierFlags::Option
                         | NSEventModifierFlags::Command,
                 )
-                && let (Some(clip), Some(parent)) = (clip.load(), parent.load())
-                && let Some(window) = clip.window()
-                && window.windowNumber() == key.windowNumber()
-                && owns_focus(&clip, &window)
+                && let Some(parent) = parent.load()
             {
                 window.makeFirstResponder(Some(&parent));
                 let _ = sender.send(HostEvent::Escape);
@@ -124,7 +210,7 @@ impl PlayerEscape {
     }
 }
 
-impl Drop for PlayerEscape {
+impl Drop for PageKeys {
     fn drop(&mut self) {
         // SAFETY: this token belongs to the local monitor installed above, removed exactly once.
         unsafe { NSEvent::removeMonitor(&self.0) };
@@ -139,7 +225,7 @@ fn owns_focus(clip: &NSView, window: &objc2_app_kit::NSWindow) -> bool {
 }
 
 struct Surface {
-    _player_escape: Option<PlayerEscape>,
+    _page_keys: Option<PageKeys>,
     view: WebView,
     clip: ClipView,
     parent: Weak<NSView>,
@@ -189,7 +275,9 @@ pub(super) fn start(
     if parent.window().is_none() {
         return Err(Error::NoHandle);
     }
-    let clip = ClipView(NSView::initWithFrame(mtm.alloc(), NSRect::default()));
+    let view = GravecordClipView::alloc(mtm).set_ivars(std::cell::Cell::new(false));
+    // SAFETY: Initialize the freshly allocated NSView subclass on the main thread.
+    let clip = ClipView(unsafe { msg_send![super(view), initWithFrame: NSRect::default()] });
     clip.0.setWantsLayer(true);
     clip.0.setClipsToBounds(true);
     clip.0.setAutoresizesSubviews(false);
@@ -226,10 +314,13 @@ pub(super) fn start(
         builder = builder.with_background_color((r, g, b, 255));
     }
     let mut local_page = None;
-    let player_escape = match &page {
+    let page_keys = match &page {
         Page::Framed {
             script: Some(_), ..
-        } => PlayerEscape::install(&clip.0, parent, sender.clone()),
+        } => PageKeys::install(&clip.0, parent, sender.clone(), None),
+        Page::ActivityRelay { shortcut, .. } => {
+            PageKeys::install(&clip.0, parent, sender.clone(), Some(*shortcut))
+        }
         _ => None,
     };
     let is_relay = matches!(&page, Page::ActivityRelay { .. });
@@ -243,7 +334,7 @@ pub(super) fn start(
     let captures_stills = matches!(&page, Page::Url { .. } | Page::Framed { .. });
     let mut youtube_policy = youtube::YoutubeEmbedPolicy::default();
     builder = match page {
-        Page::ActivityRelay { html, youtube } => {
+        Page::ActivityRelay { html, youtube, .. } => {
             // Discord's Embedded App SDK accepts this origin, and its iframe sends only the origin as the referrer.
             local_page = Some((ACTIVITY_RELAY_URL.to_owned(), html));
             youtube_policy = youtube;
@@ -331,7 +422,7 @@ pub(super) fn start(
         surfaces.insert(
             id,
             Surface {
-                _player_escape: player_escape,
+                _page_keys: page_keys,
                 view,
                 clip,
                 parent: Weak::new(parent),
@@ -424,6 +515,12 @@ impl Surface {
                 }
                 Ok(Command::Place(placement)) => self.placement = placement,
                 Ok(Command::Visible(visible)) => self.wanted = visible,
+                Ok(Command::ClickThrough(through)) => {
+                    self.clip.0.ivars().set(through);
+                    if through {
+                        self.restore_parent_focus();
+                    }
+                }
                 Ok(Command::Still) => self.capture(),
                 Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => break,

@@ -458,6 +458,8 @@ impl Root {
                         .text_color(color("--text-strong"))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_weight(FontWeight(600.))
                                 .child(dc_intl::t("LhlgY9")),
                         )
@@ -470,6 +472,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
@@ -477,7 +480,7 @@ impl Root {
                                 .line_height(px(16.))
                                 .text_color(color("--text-default"))
                                 .child(icon("circle_info", 12., "--text-default"))
-                                .child(dc_intl::t("znhX2R")),
+                                .child(div().min_w_0().child(dc_intl::t("znhX2R"))),
                         )
                         .child(
                             header_button(
@@ -670,8 +673,8 @@ fn role_pill(guild: &Guild, role: Id) -> AnyElement {
         .gap(px(4.))
         .text_size(px(14.))
         .line_height(px(20.))
-        .child(div().size(px(8.)).rounded_full().bg(role_dot(guild, role)))
-        .child(SharedString::from(name))
+        .child(div().flex_none().size(px(8.)).rounded_full().bg(role_dot(guild, role)))
+        .child(div().min_w_0().child(SharedString::from(name)))
         .into_any_element()
 }
 

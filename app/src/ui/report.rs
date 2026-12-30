@@ -571,12 +571,13 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        div().size(px(40.)).rounded_full().children(
+                        div().flex_none().size(px(40.)).rounded_full().children(
                             picture.map(|picture| img(picture).size(px(40.)).rounded_full()),
                         ),
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
@@ -631,6 +632,7 @@ impl Root {
                     .gap(px(8.))
                     .child(
                         div()
+                            .min_w_0()
                             .flex_1()
                             .my(px(8.))
                             .text_size(px(16.))
@@ -836,12 +838,15 @@ impl Root {
                         })
                         .child(
                             div()
+                                .flex_none()
                                 .size(px(4.))
                                 .rounded(px(2.))
                                 .bg(color("--background-brand")),
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .ml(px(8.))
                                 .text_size(px(16.))
                                 .line_height(px(20.))
@@ -887,6 +892,7 @@ impl Root {
                 .gap(px(16.))
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .flex()
                         .flex_col()

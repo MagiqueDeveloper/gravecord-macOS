@@ -346,6 +346,7 @@ impl Root {
                                                             .gap(px(8.))
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
                                                                     .text_size(px(13.))
                                                                     .font_weight(FontWeight(600.))
                                                                     .text_color(color(
@@ -437,6 +438,7 @@ impl Root {
                             // Footer actions
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(14.))
                                     .bg(color("--background-base-lower"))

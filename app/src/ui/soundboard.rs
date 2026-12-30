@@ -974,6 +974,24 @@ impl Board {
         changed
     }
 
+    /// Everything asked for has arrived.
+    pub(super) fn loaded(&self) -> bool {
+        !self.defaults.is_empty()
+            && self
+                .requested
+                .iter()
+                .all(|guild| self.guilds.contains_key(guild))
+    }
+
+    /// The defaults, then every server's sounds, the oldest server first.
+    pub(super) fn all(&self) -> impl Iterator<Item = &Sound> {
+        let mut guilds: Vec<_> = self.guilds.iter().collect();
+        guilds.sort_by_key(|(guild, _)| **guild);
+        self.defaults
+            .iter()
+            .chain(guilds.into_iter().flat_map(|(_, sounds)| sounds))
+    }
+
     fn replace(&mut self, guild: Id, mut sounds: Vec<Sound>) {
         sort(&mut sounds);
         self.guilds.insert(guild, sounds);
@@ -1111,6 +1129,23 @@ impl Root {
         }
     }
 
+    /// A right click on the soundboard button of the voice panel or the call bar (modules 375341 `gF` and 533978).
+    pub(super) fn open_soundboard_button_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(call) = self.call.as_ref() else {
+            return;
+        };
+        let guild = Some(call.guild).filter(|guild| *guild != 0);
+        self.open_context_menu(
+            super::context_menu::Target::SoundboardButton(guild),
+            at,
+            cx,
+        );
+    }
+
     /// The call picker's top left corner in the window: over the call bar's button (module 533978: the picker
     /// `Popout` of module 265872, `position: "top"`, `spacing: 16`, inverted and nudged into the window as module
     /// 623646 places it) when it came from there, or beside the panel otherwise.
@@ -1186,7 +1221,7 @@ impl Root {
     }
 
     /// The defaults, and every server's sounds once per session (op 31).
-    fn soundboard_request(&mut self) {
+    pub(super) fn soundboard_request(&mut self) {
         self.soundboard_request_defaults();
         let missing: Vec<Id> = self
             .stores
@@ -1474,7 +1509,7 @@ impl Root {
         self.soundboard.stop_all();
     }
 
-    fn soundboard_ctx(&self) -> Ctx {
+    pub(super) fn soundboard_ctx(&self) -> Ctx {
         let Some(call) = self.call.as_ref() else {
             return Ctx::default();
         };
@@ -1648,8 +1683,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(500.))
                             .text_color(onyx("--text-strong"))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
+                            .truncate()
                             .child(sound.name.clone()),
                     ),
             )
@@ -1831,6 +1865,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -1933,7 +1968,7 @@ impl Root {
                             ]
                         } else {
                             seg.split_inclusive(' ')
-                                .map(|tok| div().child(tok.to_owned()).into_any_element())
+                                .map(|tok| super::dm::line_word(tok.to_owned()).into_any_element())
                                 .collect()
                         }
                     })),
@@ -2779,10 +2814,6 @@ impl Root {
     /// 48px taller.
     fn soundboard_menu(&self, gift: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
         let is_gift = gift.is_some();
-        let value = super::menu_slider::amplitude_to_perceptual(
-            super::settings::soundboard_volume() / 100.,
-            100,
-        );
         div()
             .id("soundboard-menu")
             .absolute()
@@ -2792,7 +2823,7 @@ impl Root {
             } else {
                 MENU_TOP
             }))
-            .w(px(MENU_WIDTH))
+            .min_w(px(MENU_WIDTH))
             .h(px(MENU_HEIGHT))
             .p(px(1.))
             .rounded(px(8.))
@@ -2806,31 +2837,47 @@ impl Root {
             }])
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().p(px(8.)).child(self.menu_slider_row(
-                super::menu_slider::MenuSliderConfig {
-                    id: if is_gift {
-                        "gift-soundboard-slider".into()
-                    } else {
-                        "soundboard-slider".into()
-                    },
-                    label: dc_intl::t!("kbFsAD").to_owned(),
-                    min: 0,
-                    max: 100,
-                    value,
-                    palette: super::menu_slider::ThemePalette::Default,
-                    format: super::menu_slider::percent_format(),
-                    on_change: std::rc::Rc::new(|this, pct, cx| {
-                        // 507773: `iy(w(position))`, the volume unrounded.
-                        let volume = (super::menu_slider::perceptual_to_amplitude(pct, 100) * 100.)
-                            .clamp(0., 100.);
-                        super::settings::set_soundboard_volume(volume);
-                        this.soundboard_volume_moved();
-                        cx.notify();
-                    }),
+            .child(div().p(px(8.)).child(self.soundboard_volume_slider(
+                if is_gift {
+                    "gift-soundboard-slider"
+                } else {
+                    "soundboard-slider"
                 },
+                dc_intl::t!("kbFsAD").to_owned(),
                 cx,
             )))
             .into_any_element()
+    }
+
+    /// The volume of the sounds others play, as a menu's slider (`iy(w(position))` of module 507773, unrounded).
+    pub(super) fn soundboard_volume_slider(
+        &self,
+        id: &'static str,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.menu_slider_row(
+            super::menu_slider::MenuSliderConfig {
+                id: id.into(),
+                label,
+                min: 0,
+                max: 100,
+                value: super::menu_slider::amplitude_to_perceptual(
+                    super::settings::soundboard_volume() / 100.,
+                    100,
+                ),
+                palette: super::menu_slider::ThemePalette::Default,
+                format: super::menu_slider::percent_format(),
+                on_change: std::rc::Rc::new(|this, pct, cx| {
+                    let volume = (super::menu_slider::perceptual_to_amplitude(pct, 100) * 100.)
+                        .clamp(0., 100.);
+                    super::settings::set_soundboard_volume(volume);
+                    this.soundboard_volume_moved();
+                    cx.notify();
+                }),
+            },
+            cx,
+        )
     }
 
     /// The Nitro notice over the list (module 916885): a gradient border, the close, the title, the text and the button.
@@ -2906,6 +2953,8 @@ impl Root {
                                             .child(icon("sb_nitro_wheel", 18., "--text-strong"))
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(14.))
                                                     .line_height(px(18.))
                                                     .font_weight(FontWeight(600.))
@@ -3058,7 +3107,7 @@ impl Root {
                 cx.notify();
             }))
             .children(icon_view)
-            .child(div().mx(px(4.)).child(section.title.clone()))
+            .child(div().min_w_0().mx(px(4.)).child(section.title.clone()))
             .when(!searching, |this| {
                 this.child(
                     svg()
@@ -3261,11 +3310,21 @@ impl Root {
     /// `audio/ogg` ogg, anything else fails), and a save dialog takes `{id}.{ext}`; any failure shows Sound Download
     /// Failed. The fetch and the write run off the UI thread.
     pub(super) fn download_sound(&mut self, sound: &Sound, cx: &mut Context<Self>) {
-        if sound.id.is_empty() || !sound.id.bytes().all(|byte| byte.is_ascii_digit()) {
+        self.download_sound_as(&sound.id, None, cx);
+    }
+
+    /// [`Self::download_sound`] of the sound with `id`, offered as `name` when there is one.
+    pub(super) fn download_sound_as(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
             return;
         }
-        let url = format!("{CDN}{}", sound.id);
-        let id = sound.id.clone();
+        let url = format!("{CDN}{id}");
+        let id = id.to_owned();
         let (sender, fetched) = tokio::sync::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("gravecord-sound-download".into())
@@ -3298,7 +3357,7 @@ impl Root {
                 .or_else(|| std::env::var_os("HOME"))
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default();
-            let name = format!("{id}.{extension}");
+            let name = name.unwrap_or_else(|| format!("{id}.{extension}"));
             let Ok(chosen) =
                 this.update(cx, |_, cx| cx.prompt_for_new_path(&directory, Some(&name)))
             else {

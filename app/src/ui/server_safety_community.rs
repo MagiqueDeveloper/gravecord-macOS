@@ -292,6 +292,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(px(16.))
@@ -530,6 +531,8 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(if name.is_some() {
@@ -613,7 +616,7 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--interactive-text-default"))
             .child(icon(glyph, size, "--interactive-text-default"))
-            .child(text)
+            .child(div().min_w_0().child(text))
     }
 
     /// `u3` and the rest of `u5`'s DM list.
@@ -1163,13 +1166,21 @@ fn risky_table(header: &'static str, names: &[&'static str], warning: bool) -> g
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().size(px(6.)).rounded_full().bg(if warning {
-                        color("--status-warning")
-                    } else {
-                        color("--background-mod-normal")
-                    }))
                     .child(
                         div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if warning {
+                                color("--status-warning")
+                            } else {
+                                color("--background-mod-normal")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(if warning {

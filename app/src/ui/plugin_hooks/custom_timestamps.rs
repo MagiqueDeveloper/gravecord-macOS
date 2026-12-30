@@ -137,6 +137,7 @@ fn format_editor(cx: &mut Context<Root>, index: usize, current: &str) -> Entity<
         style.line_height = 20.;
         style.placeholder = "--input-placeholder-text-default".into();
         let mut ed = Editor::new(style, cx);
+        ed.set_keeps_text(true);
         ed.set_single_line(true);
         ed.set_text(&initial);
         ed
@@ -179,6 +180,7 @@ impl Root {
                     .text_size(px(12.))
                     .child(
                         div()
+                            .min_w_0()
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
                             .child(format!("{label}: {cozy}")),

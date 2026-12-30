@@ -274,6 +274,18 @@ impl Root {
         self.follow_link_inner(url, "", false, cx);
     }
 
+    /// Opens a link that has a page or a modal in the app. False for any other.
+    fn open_link_in_app(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        // Not in the pinned client: OpenInApp takes a link of an app first (`plugin_hooks/open_in_app.rs`).
+        // A game or App Directory link opens its modal or page (module 697794, `coded_link_cards.rs`).
+        // An app or bot install link (`oauth2/authorize`) opens the consent modal in the app.
+        // A `discord://` link, or a discord.com link to a place of the app, opens there and never in a browser.
+        self.open_in_app(url, cx)
+            || self.open_coded_link_click(url, cx)
+            || self.open_oauth_link(url, cx)
+            || self.open_deep_link(url, cx)
+    }
+
     fn follow_link_inner(
         &mut self,
         url: &str,
@@ -281,20 +293,8 @@ impl Root {
         allow_bare_trust: bool,
         cx: &mut Context<Self>,
     ) {
-        // Not in the pinned client: OpenInApp takes a link of an app first (`plugin_hooks/open_in_app.rs`).
-        if self.open_in_app(url, cx) {
-            return;
-        }
-        // A game or App Directory link opens its modal or page (module 697794, `coded_link_cards.rs`).
-        if self.open_coded_link_click(url, cx) {
-            return;
-        }
-        // An app or bot install link (`oauth2/authorize`) opens the consent modal in the app.
-        if self.open_oauth_link(url, cx) {
-            return;
-        }
-        // A `discord://` link, or a discord.com link to a place of the app, opens there and never in a browser.
-        if self.open_deep_link(url, cx) {
+        // What opens in the app takes the chat's place, whichever chat the link is in.
+        if self.in_main(|this| this.open_link_in_app(url, cx)) {
             return;
         }
         // A link to a message of Discord (`/channels/<guild>/<channel>/<message>`) is a route of this client: it
@@ -454,6 +454,8 @@ impl Root {
                             .flex()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .flex_1()
                                     .text_size(px(20.))
                                     .line_height(px(24.))
@@ -463,6 +465,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("leaving-close")
                                     .mt(px(-16.))
                                     .mr(px(-16.))
@@ -586,6 +589,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .mt(px(8.))
                     .pt(px(16.))
                     .px(px(24.))

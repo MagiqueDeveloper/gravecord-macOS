@@ -390,6 +390,10 @@ pub struct MessageFields {
     pub interaction_data: Option<Box<InteractionData>>,
     /// `interaction_metadata.ephemerality_reason`: why an app's answer reached only this account (module 376767).
     pub ephemerality_reason: Option<u64>,
+    /// Who ran the command this message answers (`interaction_metadata.user`), when its app is installed to that
+    /// person's account and not to the server: `authorizing_integration_owners` has `USER_INSTALL` (1) alone. That
+    /// person may delete the answer (`canDeleteOwnMessage`, module 383233).
+    pub own_app_user: Option<Id>,
     /// `thread`: the thread the message started, as the message carries it (the channel store keeps it).
     pub thread: Option<crate::Thread>,
     /// `poll`: the question text and the answers, as (text, votes).
@@ -919,6 +923,10 @@ impl MessageExtra {
                 .and_then(InteractionData::from_value)
                 .map(Box::new),
             ephemerality_reason: value["interaction_metadata"]["ephemerality_reason"].as_u64(),
+            own_app_user: value["interaction_metadata"]["authorizing_integration_owners"]
+                .as_object()
+                .filter(|owners| owners.len() == 1 && owners.contains_key("1"))
+                .and_then(|_| id(&value["interaction_metadata"]["user"]["id"])),
             thread: crate::Thread::from_value(&value["thread"]),
             poll: value["poll"]
                 .is_object()

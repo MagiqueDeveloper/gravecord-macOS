@@ -129,7 +129,10 @@ pub fn public_context(context: Value) -> Value {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub id: String,
+    /// The account's name there, empty while only an answer without it came.
+    pub name: String,
     pub show_activity: bool,
+    pub revoked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1118,9 +1121,20 @@ impl SpotifyStore {
             .flatten()
             .filter(|value| value["type"] == "spotify")
             .filter_map(|value| {
+                let id = value["id"].as_str()?.to_owned();
+                // A list this app put together itself has neither the name nor the state of the link.
+                let known = self.accounts.iter().find(|known| known.id == id);
                 Some(Account {
-                    id: value["id"].as_str()?.to_owned(),
+                    name: value["name"]
+                        .as_str()
+                        .or_else(|| Some(known?.name.as_str()))
+                        .unwrap_or_default()
+                        .to_owned(),
                     show_activity: value["show_activity"].as_bool().unwrap_or(false),
+                    revoked: value["revoked"]
+                        .as_bool()
+                        .unwrap_or_else(|| known.is_some_and(|known| known.revoked)),
+                    id,
                 })
             })
             .collect();
@@ -3157,15 +3171,21 @@ mod tests {
         stores.dispatch(
             "READY",
             &json!({"user":{"id":"1","username":"fixture"},
-            "connected_accounts":[{"id":"a","type":"spotify","show_activity":true}]}),
+            "connected_accounts":[{"id":"a","type":"spotify","name":"A","show_activity":true}]}),
         );
-        assert_eq!(
-            stores.spotify.accounts(),
-            &[Account {
-                id: "a".into(),
-                show_activity: true
-            }]
+        let account = |show_activity| Account {
+            id: "a".into(),
+            name: "A".into(),
+            show_activity,
+            revoked: false,
+        };
+        assert_eq!(stores.spotify.accounts(), &[account(true)]);
+        // The list the player's side sends has no names: the known one stays.
+        stores.dispatch(
+            "USER_CONNECTIONS_UPDATE",
+            &json!({"local":true,"accounts":[{"id":"a","type":"spotify","show_activity":false}]}),
         );
+        assert_eq!(stores.spotify.accounts(), &[account(false)]);
         assert!(!stores.spotify.has_connected_account());
         stores.dispatch("SPOTIFY_ACCOUNT_ACCESS_TOKEN", &json!({"accountId":"a"}));
         assert!(stores.spotify.has_connected_account());

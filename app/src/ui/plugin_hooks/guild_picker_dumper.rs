@@ -1,9 +1,9 @@
 //! GuildPickerDumper (`src/equicordplugins/guildPickerDumper/index.tsx`, GPL-3.0-or-later):
-//! exports a server's emojis and stickers as `.zip` archives into Downloads via `Request::DownloadAll`.
+//! exports a server's emojis and stickers as `.zip` archives into Downloads via `Request::DownloadAll`, each file named
+//! `<name>_<id>` and asked for in its largest size.
 
 use super::super::Root;
 use crate::net::Request;
-use crate::plugins::zip::unique_filenames;
 use dc_state::Id;
 use gpui::Context;
 use serde_json::Value;
@@ -36,19 +36,32 @@ pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(read_in)
 }
 
-fn sticker_url_and_ext(id: Id, format_type: u64) -> (String, &'static str) {
-    let ext = match format_type {
-        1 | 2 => "png",
-        3 => "json",
-        4 => "gif",
-        _ => "png",
+/// An emoji's sources and its name in the archive.
+fn emoji_file(id: Id, name: &str, animated: bool) -> (Vec<String>, String) {
+    let ext = if animated { "gif" } else { "png" };
+    (
+        vec![format!(
+            "https://cdn.discordapp.com/emojis/{id}.{ext}?size=512&quality=lossless"
+        )],
+        format!("{}_{id}.{ext}", sanitize_filename(name)),
+    )
+}
+
+/// A sticker's sources and its name in the archive: an APNG is a `.png` on the server, or a GIF where that fails.
+fn sticker_file(id: Id, name: &str, format_type: u64) -> (Vec<String>, String) {
+    let picture = |ext: &str| {
+        format!("https://media.discordapp.net/stickers/{id}.{ext}?size=4096&lossless=true")
     };
-    let url = if format_type == 3 {
-        format!("https://discord.com/stickers/{id}.json")
-    } else {
-        format!("https://media.discordapp.net/stickers/{id}.{ext}?size=320")
+    let (urls, ext) = match format_type {
+        2 => (vec![picture("png"), picture("gif")], "apng"),
+        3 => (
+            vec![format!("https://discord.com/stickers/{id}.json")],
+            "json",
+        ),
+        4 => (vec![picture("gif")], "gif"),
+        _ => (vec![picture("png")], "png"),
     };
-    (url, ext)
+    (urls, format!("{}_{id}.{ext}", sanitize_filename(name)))
 }
 
 impl Root {
@@ -60,29 +73,10 @@ impl Root {
             self.put_app_toast("This server has no custom emojis.".to_owned(), false, cx);
             return;
         }
-        let raw_names: Vec<String> = guild
-            .emojis
-            .iter()
-            .map(|e| {
-                let ext = if e.animated { "gif" } else { "png" };
-                format!("{}.{ext}", sanitize_filename(&e.name))
-            })
-            .collect();
-        let names = unique_filenames(&raw_names);
         let files: Vec<(Vec<String>, String)> = guild
             .emojis
             .iter()
-            .zip(names)
-            .map(|(e, filename)| {
-                let ext = if e.animated { "gif" } else { "png" };
-                (
-                    vec![format!(
-                        "https://cdn.discordapp.com/emojis/{}.{ext}?size=512&quality=lossless",
-                        e.id
-                    )],
-                    filename,
-                )
-            })
+            .map(|emoji| emoji_file(emoji.id, &emoji.name, emoji.animated))
             .collect();
         let archive = format!("{}-emojis.zip", sanitize_filename(&guild.name));
         self.put_app_toast(
@@ -109,21 +103,9 @@ impl Root {
             self.put_app_toast("This server has no custom stickers.".to_owned(), false, cx);
             return;
         }
-        let raw_names: Vec<String> = stickers
-            .iter()
-            .map(|s| {
-                let (_, ext) = sticker_url_and_ext(s.id, s.format_type);
-                format!("{}.{ext}", sanitize_filename(&s.name))
-            })
-            .collect();
-        let names = unique_filenames(&raw_names);
         let files: Vec<(Vec<String>, String)> = stickers
             .iter()
-            .zip(names)
-            .map(|(s, filename)| {
-                let (url, _) = sticker_url_and_ext(s.id, s.format_type);
-                (vec![url], filename)
-            })
+            .map(|sticker| sticker_file(sticker.id, &sticker.name, sticker.format_type))
             .collect();
         let archive = format!("{}-stickers.zip", sanitize_filename(&guild.name));
         self.put_app_toast(
@@ -171,13 +153,23 @@ mod tests {
     use crate::plugins::State;
 
     #[test]
-    fn off_state_and_sticker_formats_work() {
+    fn off_state_and_file_names_and_sizes_follow_the_original() {
         let mut state = State::default();
         assert!(!state.is_on(ID));
         state.set_enabled(ID, true);
         assert!(state.is_on(ID));
-        assert_eq!(sticker_url_and_ext(42, 3).1, "json");
-        assert_eq!(sticker_url_and_ext(42, 4).1, "gif");
-        assert_eq!(sticker_url_and_ext(42, 1).1, "png");
+        assert_eq!(emoji_file(7, "a:b", true).1, "a_b_7.gif");
+        let (urls, name) = sticker_file(42, "wave", 2);
+        assert_eq!(name, "wave_42.apng");
+        assert_eq!(
+            urls,
+            [
+                "https://media.discordapp.net/stickers/42.png?size=4096&lossless=true",
+                "https://media.discordapp.net/stickers/42.gif?size=4096&lossless=true",
+            ]
+        );
+        assert_eq!(sticker_file(42, "wave", 1).1, "wave_42.png");
+        assert_eq!(sticker_file(42, "wave", 3).1, "wave_42.json");
+        assert_eq!(sticker_file(42, "wave", 4).1, "wave_42.gif");
     }
 }

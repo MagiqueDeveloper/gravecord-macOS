@@ -2,10 +2,10 @@
 //! of, your group DMs and your friends and incoming requests are kept per account (`relationship-notifier-*-<id>` in the
 //! plugins' storage); when one goes without you having left it, a notification ("Relationship Notifier") says so: "X
 //! removed you as a friend.", "A friend request from X has been removed.", "You were removed from the server X.",
-//! "You were removed from the group X." (a click on a person's opens their profile). At sign-in (`CONNECTION_OPEN`,
+//! "You were removed from the group X.", "You lost the role(s) "A" in X" (a click on a person's opens their profile). At sign-in (`CONNECTION_OPEN`,
 //! and 5 s after the plugin is turned on) what went while you were away is told with `offlineRemovals`: "You are no
 //! longer in the group/server X.", "You are no longer friends with X.", "Friend request from X has been revoked.".
-//! Leaving a server, a group or removing a friend yourself says nothing. `notices` also shows the notice bar with
+//! Leaving a server, a group, removing a friend or taking off a role yourself says nothing. `notices` also shows the notice bar with
 //! "OK". Each kind has its switch. Not part of the pinned client.
 
 use super::super::Root;
@@ -15,6 +15,7 @@ use dc_state::{Id, User};
 use gpui::Context;
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Duration;
 
 const ID: &str = "RelationshipNotifier";
@@ -32,6 +33,7 @@ struct Settings {
     requests: bool,
     servers: bool,
     groups: bool,
+    roles: bool,
 }
 
 fn settings_of(state: &State) -> Option<Settings> {
@@ -46,6 +48,7 @@ fn settings_of(state: &State) -> Option<Settings> {
         requests: flag("friendRequestCancels"),
         servers: flag("servers"),
         groups: flag("groups"),
+        roles: flag("roles"),
     })
 }
 
@@ -74,6 +77,11 @@ struct Memory {
     removed_friend: Option<Id>,
     removed_guild: Option<Id>,
     removed_group: Option<Id>,
+    /// The account and its roles in each server as last seen (`guild.roles`).
+    me: Option<Id>,
+    roles: HashMap<Id, Vec<Id>>,
+    /// `manuallyRemovedRoles`: the server and the role.
+    removed_roles: Vec<(Id, Id)>,
     /// The plugin was seen on (its `start`).
     started: bool,
     /// The lists changed since they were last written; a write is on its way.
@@ -273,15 +281,26 @@ impl Root {
         friends: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.me().is_none() {
+        let Some(me) = self.me() else {
             return;
-        }
+        };
+        let new_roles = guilds.then(|| {
+            self.stores
+                .guilds
+                .iter()
+                .map(|guild| (guild.id, guild.my_roles.clone()))
+                .collect()
+        });
         let new_guilds = guilds.then(|| self.relationship_guilds());
         let new_groups = groups.then(|| self.relationship_groups());
         let new_people = friends.then(|| self.relationship_people());
         let schedule = MEMORY.with(|memory| {
             let mut memory = memory.borrow_mut();
             let mut changed = false;
+            memory.me = Some(me);
+            if let Some(roles) = new_roles {
+                memory.roles = roles;
+            }
             if let Some(list) = new_guilds {
                 changed |= memory.guilds != list;
                 memory.guilds = list;
@@ -441,6 +460,58 @@ impl Root {
         true
     }
 
+    /// `onGuildMemberUpdate`: the roles you had in the server and have no more.
+    fn relationship_member_updated(
+        &mut self,
+        settings: Settings,
+        data: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let id = |value: &Value| value.as_str().and_then(|id| id.parse::<Id>().ok());
+        let (Some(guild), Some(roles)) = (id(&data["guild_id"]), data["roles"].as_array()) else {
+            return;
+        };
+        if self.me().is_none() || id(&data["user"]["id"]) != self.me() {
+            return;
+        }
+        let roles: Vec<Id> = roles.iter().filter_map(id).collect();
+        let Some(guild) = self.stores.guild(guild) else {
+            return;
+        };
+        let lost = MEMORY.with_borrow_mut(|memory| {
+            let old = memory.roles.insert(guild.id, roles.clone());
+            let mut lost = old.unwrap_or_default();
+            lost.retain(|role| !roles.contains(role));
+            lost.retain(|role| {
+                let yours = (guild.id, *role);
+                let before = memory.removed_roles.len();
+                memory.removed_roles.retain(|removed| *removed != yours);
+                memory.removed_roles.len() == before
+            });
+            lost
+        });
+        if lost.is_empty() {
+            return;
+        }
+        let names: Vec<String> = lost
+            .iter()
+            .map(|role| match guild.roles.get(role) {
+                Some(name) => format!("\"{name}\""),
+                None => format!("\"{role}\""),
+            })
+            .collect();
+        let text = format!(
+            "You lost the role(s) {} in {}",
+            names.join(", "),
+            guild.name
+        );
+        let icon = guild
+            .icon
+            .as_ref()
+            .map(|hash| format!("https://cdn.discordapp.com/icons/{}/{hash}.png", guild.id));
+        self.relationship_notify(settings, text, icon, Action::None, cx);
+    }
+
     /// The plugin's flux handlers and its `start`.
     pub(in crate::ui) fn relationship_notifier_dispatch(
         &mut self,
@@ -490,6 +561,9 @@ impl Root {
                     let text = format!("You were removed from the server {}.", kept.name);
                     self.relationship_notify(settings, text, kept.icon, Action::None, cx);
                 }
+            }
+            "GUILD_MEMBER_UPDATE" if settings.roles => {
+                self.relationship_member_updated(settings, data, cx);
             }
             "CHANNEL_CREATE" => self.relationship_sync(false, true, false, cx),
             "CHANNEL_DELETE" => {
@@ -571,6 +645,29 @@ pub(in crate::ui) fn relationship_removed_by_you(
     });
 }
 
+/// `updateMemberRoles` of your own: the roles of `user` in `guild` that `kept` leaves out go without a word when they
+/// are yours.
+pub(in crate::ui) fn relationship_roles_set(guild: Id, user: Id, kept: &Value) {
+    if current().is_none() {
+        return;
+    }
+    MEMORY.with_borrow_mut(|memory| {
+        if memory.me != Some(user) {
+            return;
+        }
+        let kept = ids_from_value(kept);
+        let gone = memory
+            .roles
+            .get(&guild)
+            .into_iter()
+            .flatten()
+            .filter(|role| !kept.contains(role))
+            .map(|role| (guild, *role))
+            .collect::<Vec<_>>();
+        memory.removed_roles.extend(gone);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +712,36 @@ mod tests {
         state.set_enabled(ID, true);
         let settings = settings_of(&state).unwrap();
         assert!(!settings.notices && settings.offline && settings.friends && settings.requests);
-        assert!(settings.servers && settings.groups);
+        assert!(settings.servers && settings.groups && settings.roles);
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn a_role_taken_from_you_is_told() {
+        use super::super::test_root::{ME, run};
+        run(ID, |root, cx| {
+            crate::plugins::update_on_this_thread(|state| {
+                state.set_value(ID, "notices", &Value::Bool(true));
+            });
+            root.notification_focused = true;
+            if let Some(guild) = root.stores.guilds.iter_mut().find(|guild| guild.id == 40) {
+                guild.roles.insert(50, "Mod".to_owned());
+                guild.my_roles = vec![50, 51, 52];
+            }
+            root.relationship_sync(true, false, false, cx);
+            let update = |user: Id, roles: &[&str]| {
+                json!({"guild_id": "40", "user": {"id": user.to_string()}, "roles": roles})
+            };
+            let mut roles = |root: &mut Root, user: Id, roles: &[&str]| {
+                root.relationship_notifier_dispatch("GUILD_MEMBER_UPDATE", &update(user, roles), cx);
+            };
+            // Somebody else's roles, and one you took off yourself, say nothing.
+            roles(root, 20, &[]);
+            relationship_roles_set(40, ME, &json!(["50", "51"]));
+            roles(root, ME, &["50", "51"]);
+            assert!(!root.plugin_notice_queued("You lost the role(s) \"52\" in Guild"));
+            roles(root, ME, &[]);
+            assert!(root.plugin_notice_queued("You lost the role(s) \"Mod\", \"51\" in Guild"));
+        });
     }
 }

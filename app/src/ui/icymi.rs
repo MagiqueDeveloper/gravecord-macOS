@@ -235,6 +235,7 @@ impl Root {
                     .gap(px(12.))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -494,6 +495,7 @@ impl Root {
                                             ))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(14.))
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(color("--text-strong"))
@@ -542,6 +544,7 @@ impl Root {
                                             .gap(px(6.))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(color("--text-strong"))
@@ -588,6 +591,7 @@ impl Root {
                     .size_full()
                     .bg(rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {

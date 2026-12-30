@@ -5,6 +5,16 @@ use std::ops::Range;
 
 pub const ID: &str = "EquiTweaks";
 
+/// `textProcessing`: a backslash before the marker of a list item, `/(^|\n)(\s*)([*+-])\s+/g`.
+pub fn escape_bullets(text: &str) -> String {
+    static MARKER: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(^|\n)(\s*)([*+-])\s+").ok());
+    match MARKER.as_ref() {
+        Some(marker) => marker.replace_all(text, r"$1$2\$3 ").into_owned(),
+        None => text.to_owned(),
+    }
+}
+
 pub fn is_word_boundary_char(ch: char) -> bool {
     matches!(
         ch,
@@ -68,6 +78,14 @@ mod tests {
         assert_eq!(trailing_word_range("https://example.com", 19), None);
         assert_eq!(trailing_word_range("<@1234>", 7), None);
         assert_eq!(trailing_word_range("a", 1), None);
+    }
+
+    #[test]
+    fn list_markers_are_escaped() {
+        assert_eq!(
+            escape_bullets("- one\n  *  two\n+ three\nfour - five\n-six"),
+            "\\- one\n  \\* two\n\\+ three\nfour - five\n-six"
+        );
     }
 
     #[test]

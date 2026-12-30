@@ -19,6 +19,9 @@ fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
         .create(name)
 }
 
+/// The pause before an instance that could not be made or connected is tried again.
+const RETRY: Duration = Duration::from_millis(250);
+
 /// Creates the first free pipe and starts its accept loop.
 pub fn bind(
     shared: Arc<Shared>,
@@ -45,14 +48,23 @@ async fn accept_loop(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut clients = JoinSet::new();
-    loop {
+    'accept: loop {
         tokio::select! {
             connected = listener.connect() => {
                 if connected.is_err() {
-                    break;
+                    // This client is lost; the instance is freed for the next one and the server goes on.
+                    let _ = listener.disconnect();
+                    tokio::time::sleep(RETRY).await;
+                    continue;
                 }
                 // The next instance is created before the connected one is handed over, so the name is never free.
-                let Ok(next) = create(&name, false) else { break };
+                let next = loop {
+                    match create(&name, false) {
+                        Ok(next) => break next,
+                        Err(_) if *stop.borrow() => break 'accept,
+                        Err(_) => tokio::time::sleep(RETRY).await,
+                    }
+                };
                 let client = std::mem::replace(&mut listener, next);
                 let shared = shared.clone();
                 let stop = stop.clone();

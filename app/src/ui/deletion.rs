@@ -53,8 +53,9 @@ impl Root {
         }
         // ChannelSectionStore: the thread beside closes. ChannelSettingsStore: the channel's settings close.
         if self.thread_side.as_ref().is_some_and(|side| gone(side.channel)) {
-            self.thread_side = None;
+            self.forget_thread_side();
         }
+        self.sidebar_chats_lost(gone, cx);
         if self
             .channel_settings
             .as_ref()

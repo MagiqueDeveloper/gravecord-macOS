@@ -442,6 +442,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_wrap()
                                 .mt(px(16.))
                                 .w_full()
                                 .flex()
@@ -821,7 +822,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child(dc_intl::t("MAhAp6"))
+                                    .child(div().min_w_0().child(dc_intl::t("MAhAp6")))
                                     .child(icon("shop_arrow_right", 14., "--text-muted"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(m) = this.safety_tools.as_mut() {
@@ -1020,6 +1021,7 @@ impl Root {
                 .inset_0()
                 .bg(rgba(0x000000b3))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.close_safety_tools(cx)))
@@ -1048,6 +1050,8 @@ impl Root {
                                 .justify_center()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .text_center()
                                         .text_size(px(22.))
                                         .line_height(px(28.))
                                         .font_weight(FontWeight(600.))

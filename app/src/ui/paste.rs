@@ -242,6 +242,10 @@ impl Root {
         item: &ClipboardItem,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Not in the pinned client: AddAttachments (`plugin_hooks/add_attachments.rs`).
+        if self.add_attachments_paste(item, cx) {
+            return true;
+        }
         if super::plugin_hooks::better_image_editor::on()
             && let Some(purpose) = self
                 .image_crop
@@ -302,6 +306,7 @@ impl Root {
         if text.chars().count() <= self.max_message_length() {
             return false;
         }
+        self.layer_views.too_long = self.view();
         self.too_long = Some(text.to_owned());
         let held = text.to_owned();
         self.composer
@@ -312,6 +317,12 @@ impl Root {
 
     /// "Upload as File": the text goes up as `message.txt` and the field empties.
     pub(super) fn upload_text_as_file(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.in_view(self.layer_views.too_long, |this| {
+            this.upload_text_here(text, cx);
+        });
+    }
+
+    fn upload_text_here(&mut self, text: &str, cx: &mut Context<Self>) {
         self.too_long = None;
         if let Some(dir) = scratch_dir() {
             let path = dir.join(LONG_MESSAGE_FILE);
@@ -412,7 +423,7 @@ impl Root {
                             .cursor_pointer()
                             .text_color(color("--text-link"))
                             .child("and more with Discord Nitro!")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(self.on_view(cx, |this, _, _, cx| {
                                 this.too_long = None;
                                 this.open_nitro(cx);
                             })),

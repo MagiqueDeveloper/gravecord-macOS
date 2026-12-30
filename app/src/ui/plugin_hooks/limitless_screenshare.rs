@@ -320,6 +320,7 @@ impl Root {
         let make = |resolution: bool, cx: &mut Context<Self>| {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::super::editor_style(), cx);
+                editor.set_keeps_text(true);
                 editor.set_single_line(true);
                 editor
             });
@@ -400,6 +401,7 @@ impl Root {
                         .border_color(color("--border-subtle"))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-default"))
@@ -407,6 +409,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .id(SharedString::from(format!(
                                     "limitless-delete-{kind}-{index}"
                                 )))

@@ -1007,8 +1007,10 @@ impl Root {
             );
             if expanded {
                 let hovered = open.hovered;
-                section =
-                    section.child(div().mt(px(4.)).flex().flex_wrap().items_center().children(
+                section = section.child(
+                    super::tile_rows::tile_rows(
+                        7,
+                        0.,
                         others.into_iter().map(|other| {
                             let id = other.id;
                             let dim = hovered.is_some_and(|hovered| hovered != id);
@@ -1034,7 +1036,9 @@ impl Root {
                                 cx,
                             )
                         }),
-                    ));
+                    )
+                    .mt(px(4.)),
+                );
             }
         }
         section.into_any_element()

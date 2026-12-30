@@ -246,6 +246,39 @@ pub fn block_scope(block: u32) -> u8 {
     }
 }
 
+/// The surface of the message rows of SidebarChat's panel, and of its windows. The other rows have surface 0.
+pub const SIDEBAR_SURFACE: u8 = 1;
+pub const WINDOW_SURFACE: u8 = 2;
+/// A message id leaves its two highest bits free until 2050.
+const SURFACE_SHIFT: u32 = 62;
+
+thread_local! {
+    static SURFACE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `draw`, which makes message rows, with their text on `surface`: a chat that shows the messages another one
+/// shows too has a selection of its own.
+pub fn on_surface<R>(surface: u8, draw: impl FnOnce() -> R) -> R {
+    let before = SURFACE.replace(surface);
+    let out = draw();
+    SURFACE.set(before);
+    out
+}
+
+/// `message` as the text of its row is keyed on the surface being drawn.
+pub fn surface_message(message: u64) -> u64 {
+    message ^ (u64::from(SURFACE.get()) << SURFACE_SHIFT)
+}
+
+/// The surface of a message's text ([`on_surface`]).
+fn message_surface((message, block): (u64, u32)) -> u8 {
+    if block_scope(block) == 0 {
+        (message >> SURFACE_SHIFT) as u8
+    } else {
+        0
+    }
+}
+
 /// A text file's lines are one document each: a drag stays in the file it started in. So does a profile's text, on
 /// the surface it started on.
 fn same_document(anchor: (u64, u32), key: (u64, u32)) -> bool {
@@ -468,8 +501,14 @@ impl Selection {
         self.anchor.is_some_and(|a| block_scope(a.key.1) == 0 && self.side_messages.contains(&a.key.0))
     }
 
+    /// The surface the selection started on ([`on_surface`]).
+    pub fn surface(&self) -> u8 {
+        self.anchor.map_or(0, |anchor| message_surface(anchor.key))
+    }
+
     fn shares_surface(&self, anchor: (u64, u32), key: (u64, u32)) -> bool {
         same_document(anchor, key)
+            && message_surface(anchor) == message_surface(key)
             && (block_scope(anchor.1) != 0
                 || self.side_messages.contains(&anchor.0) == self.side_messages.contains(&key.0))
     }
@@ -478,8 +517,9 @@ impl Selection {
         self.dragging
     }
 
-    /// A row margin can start a selection on that row. A floating toolbar
-    /// may cover a different row on the same timeline.
+    /// A row margin can start a selection on that row (`row`: its message, as
+    /// [`surface_message`] has it). A floating toolbar may cover a different
+    /// row on the same timeline.
     pub fn arm_chat_drag(&mut self, point: Point<Pixels>, row: u64) {
         self.arm_drag(point, row, false);
     }
@@ -944,6 +984,15 @@ pub fn snap_to_atoms((from, to): (usize, usize), atoms: &[(usize, usize)]) -> (u
     (from, to)
 }
 
+/// `key` on the surface being drawn: only the text of a message has a surface.
+fn surface_key(key: (u64, u32)) -> (u64, u32) {
+    if block_scope(key.1) == 0 {
+        (surface_message(key.0), key.1)
+    } else {
+        key
+    }
+}
+
 /// A selectable label whose glyphs are painted by a separate styled element.
 pub fn selectable_label(
     key: (u64, u32),
@@ -951,6 +1000,7 @@ pub fn selectable_label(
     selection: SharedSelection,
     tint: Hsla,
 ) -> impl IntoElement {
+    let key = surface_key(key);
     let text = Rc::new(text);
     gpui::canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -2310,7 +2360,7 @@ impl Inline {
         highlight: Hsla,
     ) -> Self {
         self.selectable = Some(Selectable {
-            key,
+            key: surface_key(key),
             selection,
             highlight,
         });
@@ -4735,6 +4785,23 @@ mod tests {
         // Inline code box opts into wrapping while mention pills stay atomic.
         assert!(crate::ui::inline_code_box().wrap);
         assert!(!crate::ui::pill(2., 3., "--mention-background").wrap);
+    }
+
+    #[test]
+    fn a_long_date_breaks_between_its_words() {
+        use super::{plan_wrapped_boxed_lines, words};
+        let date = "Monday, December 28, 2026 11:28 AM";
+        let parts: Vec<(usize, &str, Option<u8>)> = words(date)
+            .into_iter()
+            .map(|(at, word)| (at, word, None))
+            .collect();
+        // 7px a character in a field 150px wide, 4px of padding.
+        let measure = |text: &str| text.chars().count() as f32 * 7.;
+        let lines: Vec<&str> = plan_wrapped_boxed_lines(date, &parts, 0., 150., 4., measure)
+            .into_iter()
+            .map(|(_, start, end)| &date[start..end])
+            .collect();
+        assert_eq!(lines, vec!["Monday, December ", "28, 2026 11:28 AM"]);
     }
 
     /// A message laid out on one line the way `lay_out` places it: text at 10px a character, each emoji a 22px

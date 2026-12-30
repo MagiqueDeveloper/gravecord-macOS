@@ -605,6 +605,11 @@ impl Root {
                         }
                         for side in root.side_views_mut() {
                             updated |= apply(&mut side.draft.pending_files);
+                            if let Some(command) = side.writing.slash.pending.as_mut() {
+                                for (_, file) in &mut command.files {
+                                    updated |= apply(std::slice::from_mut(file));
+                                }
+                            }
                         }
                         for files in root.post_files_mut() {
                             updated |= apply(files);
@@ -812,6 +817,7 @@ impl Root {
         }
         let target_guild = self.guild;
         let target_user = self.stores.current_user.as_ref().map(|user| user.id);
+        let view = self.view();
         let picked = open(
             PathPromptOptions {
                 files: true,
@@ -825,7 +831,20 @@ impl Root {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.apply_picked_files(target_channel, target_guild, target_user, paths, cx);
+                    // A view that closed or shows another channel since has left its files to the channel's own.
+                    let view = view.filter(|kind| {
+                        this.side_view(*kind)
+                            .is_some_and(|side| side.channel == target_channel)
+                    });
+                    this.in_view(view, |this| {
+                        this.apply_picked_files(
+                            target_channel,
+                            target_guild,
+                            target_user,
+                            paths,
+                            cx,
+                        );
+                    });
                 });
             }
         })
@@ -908,7 +927,7 @@ impl Root {
                             .bg(color("--background-mod-subtle"))
                             .relative()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(self.on_view(cx, move |this, _, _, cx| {
                                 this.open_local_picture(
                                     format!("{index}-{}", filename_for_lightbox),
                                     preview_for_lightbox.clone(),
@@ -1073,12 +1092,15 @@ impl Root {
                                     },
                                     "--interactive-text-default",
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(pending) = this.pending_files.get_mut(index) {
-                                        pending.anonymise = Some(!on);
-                                    }
-                                    cx.notify();
-                                }))
+                                .on_click(self.on_view(
+                                    cx,
+                                    move |this, _, _, cx| {
+                                        if let Some(pending) = this.pending_files.get_mut(index) {
+                                            pending.anonymise = Some(!on);
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
                             }))
                             .child(
                                 self.with_tip(
@@ -1097,7 +1119,8 @@ impl Root {
                                         },
                                         "--interactive-text-default",
                                     )
-                                    .on_click(cx.listener(
+                                    .on_click(self.on_view(
+                                        cx,
                                         move |this, _, _, cx| {
                                             if let Some(pending) = this.pending_files.get_mut(index) {
                                                 pending.name = toggle_spoiler(&pending.name);
@@ -1120,7 +1143,8 @@ impl Root {
                                         "upload_modify",
                                         "--interactive-text-default",
                                     )
-                                    .on_click(cx.listener(
+                                    .on_click(self.on_view(
+                                        cx,
                                         move |this, _, window, cx| {
                                             this.open_modify_attachment(index, window, cx)
                                         },
@@ -1143,13 +1167,15 @@ impl Root {
                                                 "clips_pencil",
                                                 "--interactive-text-default",
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_remix_from_path(
-                                                    path_clone.clone(),
-                                                    Some(index),
-                                                    cx,
-                                                );
-                                            })),
+                                            .on_click(
+                                                self.on_view(cx, move |this, _, _, cx| {
+                                                    this.open_remix_from_path(
+                                                        path_clone.clone(),
+                                                        Some(index),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                             cx,
                                         )
                                     },
@@ -1168,7 +1194,8 @@ impl Root {
                                 "upload_remove",
                                 "--control-critical-secondary-text-default",
                             )
-                            .on_click(cx.listener(
+                            .on_click(self.on_view(
+                                cx,
                                 move |this, _, _, cx| {
                                     if let Some(option) = &removed_option {
                                         this.remove_command_file(option, cx);
@@ -1318,10 +1345,10 @@ impl Root {
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(color("--text-link")))
             .cursor_pointer()
             .flex()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(self.on_view(cx, move |this, _, _, cx| {
                 this.pick_command_file_with(&picked, super::native_dialog::open_paths_with, cx);
             }))
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+            .on_drop(self.on_view(cx, move |this, paths: &ExternalPaths, _, cx| {
                 this.drop_on_command_option(&dropped, paths, cx);
             }))
             // `commandOptionContainer_GdswDh`: 80% wide, centred.

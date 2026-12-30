@@ -527,8 +527,6 @@ impl Root {
                 let show_activity = modal.show_activity;
 
                 let left = div()
-                    .flex_1()
-                    .min_w_0()
                     .p(px(24.))
                     .flex()
                     .flex_col()
@@ -698,6 +696,7 @@ impl Root {
                                             }))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .flex()
                                                     .flex_col()
                                                     .child(
@@ -802,12 +801,14 @@ impl Root {
                                                             cx.notify();
                                                         }
                                                     }))
-                                                    .child(dc_intl::t("bN4m1G"))
-                                                    .child(if show_activity {
-                                                        "ON"
-                                                    } else {
-                                                        "OFF"
-                                                    }),
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .child(dc_intl::t("bN4m1G")),
+                                                    )
+                                                    .child(div().flex_none().child(
+                                                        if show_activity { "ON" } else { "OFF" },
+                                                    )),
                                             )
                                     }),
                             )
@@ -1035,7 +1036,14 @@ impl Root {
                     .overflow_hidden()
                     .flex()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(left)
+                    .child(
+                        div()
+                            .id("accept-invite-body")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .child(left),
+                    )
                     .when(has_splash, |row| {
                         row.child(
                             div()
@@ -1066,6 +1074,7 @@ impl Root {
                     .size_full()
                     .bg(rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {

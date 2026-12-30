@@ -187,11 +187,11 @@ pub(super) fn first_frame(bytes: &[u8], gif: bool) -> Option<Picture> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A two-frame GIF: red for 50 ms, then blue with no delay of its own.
-    fn two_frame_gif() -> Vec<u8> {
+    pub(in super::super) fn two_frame_gif() -> Vec<u8> {
         let mut out = Vec::new();
         {
             let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
@@ -240,7 +240,7 @@ mod tests {
     }
 
     /// An H.264 MP4 of flat 64x48 frames of these brightnesses, 1/30 s each, written by the clips' MP4 writer.
-    fn tiny_mp4(lumas: &[u8]) -> Vec<u8> {
+    pub(in super::super) fn tiny_mp4(lumas: &[u8]) -> Vec<u8> {
         use openh264::OpenH264API;
         use openh264::encoder::{Encoder, EncoderConfig};
         use openh264::formats::YUVSlices;

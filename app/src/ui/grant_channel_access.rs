@@ -359,6 +359,8 @@ impl Root {
                                                             ))
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
+                                                                    .truncate()
                                                                     .text_size(px(14.))
                                                                     .font_weight(FontWeight(500.))
                                                                     .text_color(color(
@@ -463,6 +465,7 @@ impl Root {
                                                                     )
                                                                     .child(
                                                                         div()
+                                                                            .min_w_0()
                                                                             .text_size(px(12.))
                                                                             .text_color(color(
                                                                                 "--text-muted",
@@ -498,6 +501,7 @@ impl Root {
                             // Footer
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(20.))
                                     .py(px(14.))
                                     .border_t_1()

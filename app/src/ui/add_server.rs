@@ -1,17 +1,22 @@
 //! The rail's Add a Server dialog, measured in `design/dom/modals/add-server*.json` and `join-server*.json`: Create Your
-//! Server (Create My Own and the templates), Tell Us More About Your Server, Customize Your Server and Join a Server.
-//! Creating posts `POST /guilds` as module 943457 `createGuildFromTemplate` does (`name`, `icon`, the template's
-//! channels, `system_channel_id`, `guild_template_code`); joining posts `POST /invites/{code}` as the invite card does.
-//! The template list and channel names are module 570465 with its en-US strings. Differences: School Club's example
-//! role is not sent. The icon upload is module 356343: the dashed ring with "Upload" until a picture is picked (the
-//! image input of module 946274: jpg, jpeg, jfif, png, gif, webp, avif, read as a data URL off the UI thread), then
-//! the picture in an 80px circle; the data URL goes in the create body's `icon`.
+//! Server (Create My Own and the templates), Tell Us More About Your Server, Customize Your Server and Join a Server
+//! (module 130565 with the slides 209322, 632656 and 424912), and a server template's own dialog (module 584265).
+//! The request that makes the server is in `create.rs`, its form in `form.rs`, the templates in `templates.rs`;
+//! joining posts `POST /invites/{code}` as the invite card does.
+
+pub(super) mod create;
+pub(super) mod form;
+pub(super) mod templates;
+#[cfg(all(test, feature = "capture"))]
+mod window_tests;
 
 use super::{Root, color, editor_style, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Posed as _;
+use create::Origin;
+use form::{GuildForm, sentence};
 use gpui::Focusable as _;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, ScrollHandle, SharedString, Subscription,
@@ -19,6 +24,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use templates::{CATEGORY, TEMPLATES, VOICE, create_body};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Step {
@@ -36,175 +42,24 @@ pub(crate) enum Step {
 }
 
 pub(crate) struct AddServer {
+    /// The dialog's number: a server made from it closes this dialog and no later one.
+    pub dialog: u64,
     pub step: Step,
     pub template: usize,
-    pub name: Entity<Editor>,
+    pub form: GuildForm,
     pub invite: Entity<Editor>,
     pub topic: Entity<Editor>,
     pub created_guild_id: Option<dc_state::Id>,
+    /// What the Join a Server step says under its field.
     pub error: Option<String>,
-    pub submitting: bool,
-    /// The picked icon: its data URL (`icon` of the create body) and the decoded picture.
-    pub icon: Option<(String, Arc<gpui::Image>)>,
     scroll: ScrollHandle,
     _events: Vec<Subscription>,
 }
 
-/// A guild template of module 570465: its code, label and channels `(id, parent, name, type)` (4 voice, 0 text,
-/// 4 is voice and 0 text in the API; categories are 4 and 2 here as `GUILD_CATEGORY` 4, `GUILD_VOICE` 2).
-pub(crate) struct Template {
-    pub id: &'static str,
-    pub code: &'static str,
-    pub label: &'static str,
-    pub icon: &'static str,
-    pub system: Option<&'static str>,
-    pub channels: &'static [(&'static str, Option<&'static str>, &'static str, u8)],
-}
-
-const CATEGORY: u8 = 4;
-const TEXT: u8 = 0;
-const VOICE: u8 = 2;
-
-pub(crate) const TEMPLATES: [Template; 7] = [
-    Template {
-        id: "CREATE",
-        code: "2TffvPucqHkN",
-        label: "Create My Own",
-        icon: "add_server_create_own",
-        system: None,
-        channels: &[],
-    },
-    Template {
-        id: "GAMING",
-        code: "hvtBQMfw6uSJ",
-        label: "Gaming",
-        icon: "add_server_gaming",
-        system: Some("01"),
-        channels: &[
-            ("00", None, "Text Channels", CATEGORY),
-            ("01", Some("00"), "general", TEXT),
-            ("02", Some("00"), "clips-and-highlights", TEXT),
-            ("10", None, "Voice Channels", CATEGORY),
-            ("11", Some("10"), "Lobby", VOICE),
-            ("12", Some("10"), "Gaming", VOICE),
-        ],
-    },
-    Template {
-        id: "FRIENDS",
-        code: "hgM48av5Q69A",
-        label: "Friends",
-        icon: "add_server_friends",
-        system: Some("01"),
-        channels: &[
-            ("00", None, "Text Channels", CATEGORY),
-            ("01", Some("00"), "general", TEXT),
-            ("02", Some("00"), "games", TEXT),
-            ("03", Some("00"), "music", TEXT),
-            ("10", None, "Voice Channels", CATEGORY),
-            ("11", Some("10"), "Lounge", VOICE),
-            ("12", Some("10"), "Stream Room", VOICE),
-        ],
-    },
-    Template {
-        id: "STUDY",
-        code: "FbwUwRp4j8Es",
-        label: "Study Group",
-        icon: "add_server_study",
-        system: Some("11"),
-        channels: &[
-            ("00", None, "Information", CATEGORY),
-            ("01", Some("00"), "welcome-and-rules", TEXT),
-            ("02", Some("00"), "notes-resources", TEXT),
-            ("10", None, "Text Channels", CATEGORY),
-            ("11", Some("10"), "general", TEXT),
-            ("12", Some("10"), "homework-help", TEXT),
-            ("13", Some("10"), "session-planning", TEXT),
-            ("14", Some("10"), "off-topic", TEXT),
-            ("20", None, "Voice Channels", CATEGORY),
-            ("21", Some("20"), "Lounge", VOICE),
-            ("22", Some("20"), "Study Room 1", VOICE),
-            ("23", Some("20"), "Study Room 2", VOICE),
-        ],
-    },
-    Template {
-        id: "SCHOOL_CLUB",
-        code: "Ctg7PUHcQmZu",
-        label: "School Club",
-        icon: "add_server_school",
-        system: Some("11"),
-        channels: &[
-            ("00", None, "Information", CATEGORY),
-            ("01", Some("00"), "welcome-and-rules", TEXT),
-            ("02", Some("00"), "announcements", TEXT),
-            ("03", Some("00"), "resources", TEXT),
-            ("10", None, "Text Channels", CATEGORY),
-            ("11", Some("10"), "general", TEXT),
-            ("12", Some("10"), "meeting-plans", TEXT),
-            ("13", Some("10"), "off-topic", TEXT),
-            ("20", None, "Voice Channels", CATEGORY),
-            ("21", Some("20"), "Lounge", VOICE),
-            ("22", Some("20"), "Meeting Room 1", VOICE),
-            ("23", Some("20"), "Meeting Room 2", VOICE),
-        ],
-    },
-    Template {
-        id: "LOCAL_COMMUNITY",
-        code: "64UDvRNCC52Y",
-        label: "Local Community",
-        icon: "add_server_local",
-        system: Some("11"),
-        channels: &[
-            ("00", None, "Information", CATEGORY),
-            ("01", Some("00"), "welcome-and-rules", TEXT),
-            ("02", Some("00"), "announcements", TEXT),
-            ("03", Some("00"), "resources", TEXT),
-            ("10", None, "Text Channels", CATEGORY),
-            ("11", Some("10"), "general", TEXT),
-            ("12", Some("10"), "meeting-plans", TEXT),
-            ("13", Some("10"), "off-topic", TEXT),
-            ("20", None, "Voice Channels", CATEGORY),
-            ("21", Some("20"), "Lounge", VOICE),
-            ("22", Some("20"), "Meeting Room", VOICE),
-        ],
-    },
-    Template {
-        id: "CREATORS",
-        code: "6exdzMgjZgah",
-        label: "Artists & Creators",
-        icon: "add_server_artists",
-        system: Some("11"),
-        channels: &[
-            ("00", None, "Information", CATEGORY),
-            ("01", Some("00"), "welcome-and-rules", TEXT),
-            ("02", Some("00"), "announcements", TEXT),
-            ("10", None, "Text Channels", CATEGORY),
-            ("11", Some("10"), "general", TEXT),
-            ("12", Some("10"), "events", TEXT),
-            ("13", Some("10"), "ideas-and-feedback", TEXT),
-            ("20", None, "Voice Channels", CATEGORY),
-            ("21", Some("20"), "Lounge", VOICE),
-            ("22", Some("20"), "Community Hangout", VOICE),
-            ("23", Some("20"), "Stream Room", VOICE),
-        ],
-    },
-];
-
-/// The `POST /guilds` body of `createGuildFromTemplate`.
-pub(crate) fn create_body(template: &Template, name: &str, icon: Option<&str>) -> Value {
-    let channels: Vec<Value> = template
-        .channels
-        .iter()
-        .map(|(id, parent, name, kind)| {
-            json!({"id": id, "parent_id": parent, "name": name, "type": kind})
-        })
-        .collect();
-    json!({
-        "name": name,
-        "icon": icon,
-        "channels": channels,
-        "system_channel_id": template.system,
-        "guild_template_code": template.code,
-    })
+/// `.5>Math.random()` of module 632656: which of the two purposes is first, one throw for the whole run.
+fn friends_first() -> bool {
+    static FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIRST.get_or_init(|| crate::storage::is_capture_run() || rand::random())
 }
 
 /// The invite code of what was typed: a bare code, `discord.gg/code` or an invite URL.
@@ -273,15 +128,16 @@ fn picture(bytes: &'static [u8]) -> Arc<gpui::Image> {
     ))
 }
 
-fn template_icon(name: &str) -> Arc<gpui::Image> {
+/// The picture of a row: a template's by its id, or one of the dialog's own.
+fn row_icon(name: &str) -> Arc<gpui::Image> {
     picture(match name {
-        "add_server_create_own" => include_bytes!("../../assets/icons/add_server_create_own.svg"),
-        "add_server_gaming" => include_bytes!("../../assets/icons/add_server_gaming.svg"),
-        "add_server_friends" => include_bytes!("../../assets/icons/add_server_friends.svg"),
-        "add_server_study" => include_bytes!("../../assets/icons/add_server_study.svg"),
-        "add_server_school" => include_bytes!("../../assets/icons/add_server_school.svg"),
-        "add_server_local" => include_bytes!("../../assets/icons/add_server_local.svg"),
-        "add_server_artists" => include_bytes!("../../assets/icons/add_server_artists.svg"),
+        "CREATE" => include_bytes!("../../assets/icons/add_server_create_own.svg"),
+        "GAMING" => include_bytes!("../../assets/icons/add_server_gaming.svg"),
+        "FRIENDS" => include_bytes!("../../assets/icons/add_server_friends.svg"),
+        "STUDY" => include_bytes!("../../assets/icons/add_server_study.svg"),
+        "SCHOOL_CLUB" => include_bytes!("../../assets/icons/add_server_school.svg"),
+        "LOCAL_COMMUNITY" => include_bytes!("../../assets/icons/add_server_local.svg"),
+        "CREATORS" => include_bytes!("../../assets/icons/add_server_artists.svg"),
         "add_server_friends_group" => {
             include_bytes!("../../assets/icons/add_server_friends_group.svg")
         }
@@ -294,26 +150,6 @@ fn template_icon(name: &str) -> Arc<gpui::Image> {
 
 fn muted_card() -> u32 {
     0x97979f14
-}
-
-/// `gA` of module 946274: the file types the image input takes.
-const ICON_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "jfif", "png", "gif", "webp", "avif"];
-
-/// `readAsDataURL` of the picked file (`p` of module 946274), with the type its extension names.
-pub(crate) fn icon_data_url(extension: &str, bytes: &[u8]) -> Option<String> {
-    use base64::Engine as _;
-    let mime = match extension.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" | "jfif" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        _ => return None,
-    };
-    Some(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
 }
 
 fn field_editor(
@@ -331,145 +167,11 @@ fn field_editor(
 }
 
 impl Root {
-    /// Module 356343 (`iconContainer_YUKqn_`, 80px): the picked icon in an 80px circle on `--background-mod-normal`
-    /// (`filledIcon_YUKqn_`, "Your icon"), else the dashed ring with its camera and "+" badge and "Upload"
-    /// (`uploadLabel_YUKqn_`: 44px from the top, centred, `body-xs/semibold`, the ring's own colour). A click opens the
-    /// file dialog (`aria-label` "Upload a Server Icon").
-    fn add_server_icon_control(&self, cx: &mut Context<Self>) -> AnyElement {
-        let picked = self
-            .add_server
-            .as_ref()
-            .and_then(|add| add.icon.as_ref())
-            .map(|(_, image)| image.clone());
-        div()
-            .id("add-server-icon")
-            .relative()
-            .size(px(80.))
-            .cursor_pointer()
-            .map(|control| match picked {
-                Some(image) => control.child(
-                    div()
-                        .size(px(80.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(color("--background-mod-normal"))
-                        // The `img` is sized to 80 by 80 with no `object-fit`: it fills the circle.
-                        .child(
-                            img(image)
-                                .size(px(80.))
-                                .rounded_full()
-                                .object_fit(gpui::ObjectFit::Fill),
-                        ),
-                ),
-                None => control
-                    .child(img(template_icon("add_server_upload")).size(px(80.)))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(44.))
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight(600.))
-                            // The ring's `currentColor` (`--text-muted` in the measured frame).
-                            .text_color(color("--text-muted"))
-                            .child(dc_intl::t("3UB9ad")),
-                    ),
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.pick_add_server_icon(cx)))
-            .into_any_element()
-    }
-
-    /// The file dialog of the image input; the file is read and decoded off the UI thread.
-    fn pick_add_server_icon(&mut self, cx: &mut Context<Self>) {
-        if crate::storage::is_capture_run() {
-            // A capture run never opens the dialog: `add-server-icon <path>` hands the file in.
-            return;
-        }
-        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.add_server_icon_file(path, cx));
-        })
-        .detach();
-    }
-
-    /// Reads the picked file in the background (`readAsDataURL`), then shows it once it decodes as a picture (an
-    /// unreadable one is dropped, as `onerror` does without `onChange`).
-    pub(crate) fn add_server_icon_file(
-        &mut self,
-        path: std::path::PathBuf,
-        cx: &mut Context<Self>,
-    ) {
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !ICON_EXTENSIONS.contains(&extension.as_str()) {
-            return;
-        }
-        let task = cx.background_executor().spawn(async move {
-            let bytes = std::fs::read(&path).ok()?;
-            let format = match extension.as_str() {
-                "jpg" | "jpeg" | "jfif" => gpui::ImageFormat::Jpeg,
-                "png" => gpui::ImageFormat::Png,
-                "gif" => gpui::ImageFormat::Gif,
-                "webp" => gpui::ImageFormat::Webp,
-                _ => return None,
-            };
-            // `h` of module 946274 loads the picture before `onChange`; one that does not load (an avif here: no
-            // decoder) takes `onerror`, the upload error.
-            image::load_from_memory(&bytes).ok()?;
-            let uri = icon_data_url(&extension, &bytes)?;
-            Some((uri, Arc::new(gpui::Image::from_bytes(format, bytes))))
-        });
-        cx.spawn(async move |this, cx| {
-            let picked = task.await;
-            let _ = this.update(cx, |this, cx| {
-                match picked {
-                    Some(picked) => {
-                        if let Some(add) = this.add_server.as_mut() {
-                            add.icon = Some(picked);
-                        }
-                    }
-                    // `handleFileError`: "Oops, something went wrong...", "Unable to process image".
-                    None => {
-                        this.upload_error = Some(super::upload_error::UploadError::Plain {
-                            title: dc_intl::t("0egKg3"),
-                            help: dc_intl::t("7PnXqu").to_owned(),
-                        })
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn open_add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let username = self
-            .stores
-            .current_user
-            .as_ref()
-            .map(|user| user.username.clone())
-            .unwrap_or_default();
+        let form = self.guild_form("", window, cx);
         let mut events = Vec::new();
-        let mut field = |placeholder: &str, text: &str, cx: &mut Context<Self>| {
-            let editor = cx.new(|cx| field_editor(placeholder, text, editor_style(), cx));
+        let mut field = |placeholder: &str, cx: &mut Context<Self>| {
+            let editor = cx.new(|cx| field_editor(placeholder, "", editor_style(), cx));
             events.push(cx.subscribe_in(
                 &editor,
                 window,
@@ -488,22 +190,20 @@ impl Root {
             ));
             editor
         };
-        let name = field("", &format!("{username}'s server"), cx);
-        let invite = field("https://discord.gg/hTKzmak", "", cx);
-        let topic = field(dc_intl::t("xGOYA8"), "", cx);
+        let invite = field("https://discord.gg/hTKzmak", cx);
+        let topic = field(dc_intl::t("xGOYA8"), cx);
         // GAP: module 109766's flow (`ea`) starts at the birthday step for an account without a date of birth, but
         // module 596339 opens that NUF modal only for an account with no servers outside the desktop app
         // (`!isPlatformEmbedded`), so the desktop rail never reaches it; only the harness (`birthday nuf`) shows it.
         self.add_server = Some(AddServer {
+            dialog: self.next_guild_form(),
             step: Step::Pick,
             template: 0,
-            name,
+            form,
             invite,
             topic,
             created_guild_id: None,
             error: None,
-            submitting: false,
-            icon: None,
             scroll: ScrollHandle::new(),
             _events: events,
         });
@@ -517,12 +217,20 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Module 430690 builds a step anew each time it comes up, so Customize Your Server starts with the suggested
+        // name and no picture. A server already on its way is not the step's (`create.rs`).
+        let form = (step == Step::Customize && self.add_server.is_some()).then(|| {
+            let name = self.guild_name_suggestion();
+            self.guild_form(&name, window, cx)
+        });
         if let Some(add) = self.add_server.as_mut() {
             add.step = step;
             add.error = None;
-            add.submitting = false;
+            if let Some(form) = form {
+                add.form = form;
+            }
             let target = match step {
-                Step::Customize => Some(add.name.clone()),
+                Step::Customize => Some(add.form.name.clone()),
                 Step::Join => Some(add.invite.clone()),
                 Step::ChannelPrompt => Some(add.topic.clone()),
                 _ => None,
@@ -552,30 +260,15 @@ impl Root {
         };
         match add.step {
             Step::Customize => {
-                if add.submitting {
-                    return;
-                }
-                let name = add.name.read(cx).text().trim().to_owned();
+                // Sent as typed, spaces and all: the server trims it or says what is wrong.
+                let name = add.form.name.read(cx).text().to_owned();
                 if name.is_empty() {
-                    if let Some(add) = self.add_server.as_mut() {
-                        add.error = Some("Server name is required.".to_owned());
-                    }
-                    cx.notify();
                     return;
                 }
-                let icon = add.icon.as_ref().map(|(uri, _)| uri.as_str());
-                let body = create_body(&TEMPLATES[add.template], &name, icon);
-                if let Some(add) = self.add_server.as_mut() {
-                    add.submitting = true;
-                    add.error = None;
-                }
-                let _ = self.requests.send(Request::Rest {
-                    key: Some(CREATE_GUILD_KEY.to_owned()),
-                    method: reqwest::Method::POST,
-                    route: "/guilds".to_owned(),
-                    body: Some(body),
-                });
-                cx.notify();
+                let icon = add.form.icon.as_ref().map(|(uri, _)| uri.as_str());
+                let body = create_body(&TEMPLATES[add.template], &name, icon, add.form.staff_only);
+                let (form, origin) = (add.form.id, Origin::Rail { dialog: add.dialog });
+                self.create_guild(form, origin, "/guilds".to_owned(), body, cx);
             }
             Step::Join => {
                 let text = add.invite.read(cx).text().to_owned();
@@ -639,7 +332,7 @@ impl Root {
             .id(id)
             .flex_none()
             .w(px(402.))
-            .h(px(54.))
+            .min_h(px(54.))
             .rounded(px(8.))
             .border_1()
             .border_color(rgba(0x97979f1f))
@@ -649,13 +342,14 @@ impl Root {
             .flex()
             .items_center()
             .child(
-                img(template_icon(symbol))
+                img(row_icon(symbol))
                     .flex_none()
                     .size(px(20.))
                     .mx(px(16.)),
             )
             .child(
                 div()
+                    .min_w_0()
                     .flex_1()
                     .text_size(px(16.))
                     .line_height(px(20.))
@@ -663,7 +357,7 @@ impl Root {
                     .child(label),
             )
             .child(
-                img(template_icon("add_server_arrow"))
+                img(row_icon("add_server_arrow"))
                     .flex_none()
                     .size(px(20.))
                     .mr(px(16.)),
@@ -689,7 +383,7 @@ impl Root {
             .items_center()
             .child(
                 div()
-                    .h(px(32.))
+                    .text_center()
                     .text_size(px(24.))
                     .line_height(px(32.))
                     .font_weight(FontWeight(700.))
@@ -724,7 +418,8 @@ impl Root {
             .into_any_element()
     }
 
-    fn subtitle(text: &'static str, size: f32, line: f32) -> AnyElement {
+    fn subtitle(text: impl Into<SharedString>, size: f32, line: f32) -> AnyElement {
+        let text: SharedString = text.into();
         div()
             .w_full()
             .text_center()
@@ -738,7 +433,8 @@ impl Root {
     fn add_text_button(
         id: &'static str,
         label: &'static str,
-        brand: bool,
+        size: f32,
+        tint: &'static str,
         cx: &mut Context<Self>,
         run: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
     ) -> AnyElement {
@@ -746,15 +442,12 @@ impl Root {
             .id(id)
             .cursor_pointer()
             .hover(|style| style.underline())
+            .debug_selector(|| id.to_owned())
             .letter_spacing(px(0.))
-            .text_size(px(if brand { 14. } else { 16. }))
-            .line_height(px(if brand { 18. } else { 20. }))
+            .text_size(px(size))
+            .line_height(px(size + 4.))
             .font_weight(FontWeight(500.))
-            .text_color(if brand {
-                color("--text-brand")
-            } else {
-                color("--text-strong")
-            })
+            .text_color(color(tint))
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
             .into_any_element()
@@ -790,50 +483,14 @@ impl Root {
             .into_any_element()
     }
 
-    fn field(
-        &self,
-        editor: Entity<Editor>,
-        has_error: bool,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let focused = editor.read(cx).focus_handle(cx).is_focused(window);
-        let bg = color(if has_error {
-            "--input-background-error-default"
-        } else {
-            "--input-background-default"
-        });
-        let border = color(if has_error {
-            "--input-border-error-default"
-        } else if focused {
-            "--input-border-active"
-        } else {
-            "--input-border-default"
-        });
-        div()
-            .h(px(40.))
-            .rounded(px(8.))
-            .bg(bg)
-            .when(focused, |box_| box_.border_2().px(px(11.)))
-            .when(!focused, |box_| box_.border_1().px(px(12.)))
-            .border_color(border)
-            .when(!focused && !has_error, |box_| {
-                box_.hover(|style| style.border_color(color("--input-border-hover")))
-            })
-            .flex()
-            .items_center()
-            .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(editor))
-            .into_any_element()
-    }
-
     pub(super) fn add_server_modal(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let add = self.add_server.as_ref()?;
-        let (name, invite, topic) = (add.name.clone(), add.invite.clone(), add.topic.clone());
-        let name_ready = !name.read(cx).text().trim().is_empty() && !add.submitting;
+        let (invite, topic) = (add.invite.clone(), add.topic.clone());
+        let name_ready = !add.form.name.read(cx).text().is_empty();
         let topic_nonempty = !topic.read(cx).text().trim().is_empty();
         let error = add.error.clone();
         let step = add.step;
@@ -849,19 +506,19 @@ impl Root {
                         rows.push(
                             div()
                                 .mt(px(8.))
-                                .h(px(19.))
+                                .min_h(px(19.))
                                 .text_size(px(14.))
                                 .line_height(px(18.67))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-default"))
-                                .child("Start from a template")
+                                .child(dc_intl::t("JGDkfg"))
                                 .into_any_element(),
                         );
                     }
                     rows.push(self.choice(
                         SharedString::from(format!("add-server-{}", template.id)),
-                        template.label,
-                        template.icon,
+                        dc_intl::t(template.label),
+                        template.id,
                         cx,
                         move |this, window, cx| {
                             if let Some(add) = this.add_server.as_mut() {
@@ -893,129 +550,60 @@ impl Root {
                     .child(super::settings::auto_scrollbar(scroll))
                     .into_any_element()
             }
-            Step::Purpose => div()
-                .w_full()
-                .px(px(16.))
-                .pb(px(8.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(self.choice(
-                    "add-server-friends-purpose".into(),
-                    "For me and my friends",
-                    "add_server_friends_group",
-                    cx,
-                    |this, window, cx| this.add_server_step(Step::Customize, window, cx),
-                ))
-                .child(self.choice(
-                    "add-server-community-purpose".into(),
-                    "For a club or community",
-                    "add_server_community",
-                    cx,
-                    |this, window, cx| this.add_server_step(Step::Customize, window, cx),
-                ))
-                .child(
-                    div()
-                        .mt(px(10.))
-                        .h(px(18.))
-                        .flex()
-                        .justify_center()
-                        .gap(px(4.))
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(color("--text-default"))
-                        .child("Not sure? You can")
-                        .child(
-                            div()
-                                .id("add-server-skip")
-                                .cursor_pointer()
-                                .text_color(color("--text-link"))
-                                .child("skip this question")
-                                .on_click(cx.listener(|this, _, window, cx| {
+            Step::Purpose => {
+                let mut purposes = [
+                    ("add-server-friends-purpose", "uE7zcu", "add_server_friends_group"),
+                    ("add-server-community-purpose", "h9Q1lG", "add_server_community"),
+                ];
+                if !friends_first() {
+                    purposes.reverse();
+                }
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .pb(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(purposes.map(|(id, label, symbol)| {
+                        self.choice(id.into(), dc_intl::t(label), symbol, cx, |this, window, cx| {
+                            this.add_server_step(Step::Customize, window, cx)
+                        })
+                    }))
+                    .child(
+                        div()
+                            .debug_selector(|| "add-server-skip".to_owned())
+                            .mt(px(10.))
+                            .text_center()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .text_color(color("--text-default"))
+                            .child(sentence(
+                                "add-server-skip",
+                                "SMc+Gz",
+                                &[],
+                                "$link",
+                                400.,
+                                cx,
+                                |this, window, cx| {
                                     this.add_server_step(Step::Customize, window, cx)
-                                })),
-                        )
-                        .child("for now."),
-                )
-                .into_any_element(),
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            }
             Step::Customize => div()
                 .w_full()
                 .px(px(24.))
                 .pt(px(8.))
                 .pb(px(16.))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(px(84.))
-                        .pt(px(4.))
-                        .flex()
-                        .justify_center()
-                        .child(self.add_server_icon_control(cx)),
-                )
-                .child(
-                    div()
-                        .mt(px(16.))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .h(px(20.))
-                                .flex()
-                                .text_size(px(16.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child("Server Name")
-                                .child(
-                                    div()
-                                        .ml(px(4.))
-                                        .text_color(color("--text-feedback-critical"))
-                                        .child("*"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .mt(px(8.))
-                                .child(self.field(name, error.is_some(), window, cx)),
-                        )
-                        .children(error.clone().map(|message| {
-                            div()
-                                .mt(px(8.))
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .text_color(color("--text-feedback-critical"))
-                                .child(message)
-                        }))
-                        .child(
-                            div()
-                                .mt(px(12.))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .text_color(color("--text-muted"))
-                                .child("By creating a server, you agree to Discord's ")
-                                .child(
-                                    div()
-                                        .id("add-server-guidelines")
-                                        .cursor_pointer()
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(color("--text-link"))
-                                        .hover(|s| s.underline())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.follow_link(
-                                                "https://discord.com/guidelines",
-                                                "Community Guidelines",
-                                                cx,
-                                            );
-                                        }))
-                                        .child("Community Guidelines"),
-                                )
-                                .child("."),
-                        ),
-                )
+                .child(self.guild_form_fields(
+                    &add.form,
+                    dc_intl::t("dBih7e"),
+                    true,
+                    window,
+                    cx,
+                ))
                 .into_any_element(),
             Step::Join => {
                 let sample = |index: usize, text: &'static str, cx: &mut Context<Self>| {
@@ -1034,7 +622,7 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-strong"))
-                        .child(text)
+                        .child(div().min_w_0().truncate().child(text))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(add) = this.add_server.as_mut() {
                                 add.error = None;
@@ -1116,7 +704,7 @@ impl Root {
                     .child(
                         div()
                             .id("add-server-discover")
-                            .h(px(76.))
+                            .min_h(px(76.))
                             .rounded(px(8.))
                             .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                             .hover(|style| style.bg(color("--interactive-background-hover")))
@@ -1126,7 +714,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .child(
-                                img(template_icon("add_server_discover"))
+                                img(row_icon("add_server_discover"))
                                     .flex_none()
                                     .size(px(40.))
                                     .mr(px(12.)),
@@ -1155,7 +743,7 @@ impl Root {
                                     ),
                             )
                             .child(
-                                img(template_icon("add_server_arrow"))
+                                img(row_icon("add_server_arrow"))
                                     .flex_none()
                                     .size(px(20.))
                                     .ml_auto()
@@ -1193,7 +781,7 @@ impl Root {
                         .bg(color("--input-background-default"))
                         .flex()
                         .items_center()
-                        .child(topic),
+                        .child(div().min_w_0().truncate().child(topic)),
                 )
                 .children(error.clone().map(|err| {
                     div()
@@ -1205,32 +793,21 @@ impl Root {
         };
         let header = match step {
             Step::Pick | Step::AgeGate => Self::add_header(
-                "Create Your Server",
-                Self::subtitle(
-                    "Your server is where you and your friends hang out. Make yours and start talking.",
-                    16.,
-                    20.,
-                ),
+                dc_intl::t("5HZu07"),
+                // The line break of the text is a space on the page.
+                Self::subtitle(dc_intl::t("wti/H4").replace('\n', " "), 16., 20.),
                 24.,
                 cx,
             ),
             Step::Purpose => Self::add_header(
-                "Tell Us More About Your Server",
-                Self::subtitle(
-                    "In order to help you with your setup, is your new server for just a few friends or a larger community?",
-                    16.,
-                    20.,
-                ),
+                dc_intl::t("f3MvGS"),
+                Self::subtitle(dc_intl::t("nOzc7w"), 16., 20.),
                 24.,
                 cx,
             ),
             Step::Customize => Self::add_header(
-                "Customize Your Server",
-                Self::subtitle(
-                    "Give your new server a personality with a name and an icon. You can always change it later.",
-                    16.,
-                    20.,
-                ),
+                dc_intl::t("2H6Nij"),
+                Self::subtitle(dc_intl::t("AAfVqR"), 16., 20.),
                 16.,
                 cx,
             ),
@@ -1256,13 +833,12 @@ impl Root {
                 .flex_col()
                 .child(
                     div()
-                        .h(px(24.))
                         .text_center()
                         .text_size(px(20.))
                         .line_height(px(24.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Have an invite already?"),
+                        .child(dc_intl::t("N+Mi/U")),
                 )
                 .child(
                     div()
@@ -1281,7 +857,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--control-secondary-text-default"))
-                        .child("Join a Server")
+                        .child(dc_intl::t("riOUtB"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.add_server_step(Step::Join, window, cx)
                         })),
@@ -1291,13 +867,14 @@ impl Root {
                 .flex_none()
                 .px(px(24.))
                 .py(px(16.))
-                .h(px(70.))
+                .min_h(px(70.))
                 .flex()
                 .items_center()
                 .child(Self::add_text_button(
                     "add-server-back",
-                    "Back",
-                    true,
+                    dc_intl::t("13/7kX"),
+                    14.,
+                    "--text-strong",
                     cx,
                     |this, window, cx| this.add_server_step(Step::Pick, window, cx),
                 ))
@@ -1306,51 +883,32 @@ impl Root {
                 .flex_none()
                 .px(px(24.))
                 .py(px(16.))
-                .h(px(72.))
+                .min_h(px(72.))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(Self::add_text_button(
                     "add-server-back",
-                    "Back",
-                    false,
+                    dc_intl::t("13/7kX"),
+                    16.,
+                    "--text-strong",
                     cx,
                     |this, window, cx| this.add_server_step(Step::Purpose, window, cx),
                 ))
-                .child(if name_ready {
-                    Self::add_primary(
-                        "add-server-create",
-                        "Create",
-                        100.,
-                        cx,
-                        |this, window, cx| this.add_server_submit(window, cx),
-                    )
-                } else {
-                    div()
-                        .id("add-server-create")
-                        .w(px(100.))
-                        .h(px(40.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgba(0xffffff14))
-                        .bg(color("--control-primary-background-default"))
-                        .opacity(0.5)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--control-primary-text-default"))
-                        .child("Create")
-                        .into_any_element()
-                })
+                .child(self.create_guild_button(
+                    "add-server-create",
+                    dc_intl::t("CumH4u"),
+                    name_ready,
+                    self.creating_guild(),
+                    cx,
+                    |this, window, cx| this.add_server_submit(window, cx),
+                ))
                 .into_any_element(),
             Step::Join => div()
                 .flex_none()
                 .px(px(24.))
                 .py(px(16.))
-                .h(px(72.))
+                .min_h(px(72.))
                 .bg(super::settings::client_theme::solid(
                     "--modal-footer-background",
                 ))
@@ -1360,39 +918,18 @@ impl Root {
                 .child(Self::add_text_button(
                     "add-server-back",
                     dc_intl::t("13/7kX"),
-                    true,
+                    14.,
+                    "--text-brand",
                     cx,
                     |this, window, cx| this.add_server_step(Step::Pick, window, cx),
                 ))
-                .child(if add.submitting {
-                    div()
-                        .id("add-server-join-go")
-                        .min_w(px(100.))
-                        .px(px(15.))
-                        .h(px(40.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgba(0xffffff14))
-                        .bg(color("--control-primary-background-default"))
-                        .opacity(0.5)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--control-primary-text-default"))
-                        .child(dc_intl::t("Ts/9Ac"))
-                        .into_any_element()
-                } else {
-                    Self::add_primary(
-                        "add-server-join-go",
-                        dc_intl::t("Ts/9Ac"),
-                        100.,
-                        cx,
-                        |this, window, cx| this.add_server_submit(window, cx),
-                    )
-                })
+                .child(Self::add_primary(
+                    "add-server-join-go",
+                    dc_intl::t("Ts/9Ac"),
+                    100.,
+                    cx,
+                    |this, window, cx| this.add_server_submit(window, cx),
+                ))
                 .into_any_element(),
             Step::ChannelPrompt => div()
                 .flex_none()
@@ -1722,35 +1259,19 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let code = code.trim().to_owned();
+        // `defaultName` of module 651539, with the account's username.
         let default_name = self
             .stores
             .current_user
             .as_ref()
-            .map(|u| {
-                let name = u
-                    .global_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&u.username);
-                dc_intl::format("Y6Qfju", &[("username", name.into())])
+            .map(|user| {
+                dc_intl::format(
+                    template_form_keys(&code).1,
+                    &[("username", user.username.as_str().into())],
+                )
             })
-            .unwrap_or_else(|| "My Server".to_owned());
-        let name_editor = cx.new(|cx| {
-            field_editor(dc_intl::t("dBih7e"), &default_name, editor_style(), cx)
-        });
-        let sub = cx.subscribe(&name_editor, |this, ed, ev: &EditorEvent, cx| {
-            if matches!(ev, EditorEvent::Edited) {
-                let text = ed.read(cx).text().to_owned();
-                if text.chars().count() > 100 {
-                    let clipped: String = text.chars().take(100).collect();
-                    ed.update(cx, |e, _| e.set_text(&clipped));
-                }
-                if let Some(modal) = this.template_accept.as_mut() {
-                    modal.error = None;
-                }
-                cx.notify();
-            }
-        });
+            .unwrap_or_default();
+        let form = self.guild_form(&default_name, window, cx);
         let _ = self.requests.send(Request::Fetch {
             key: format!("{TEMPLATE_FETCH_PREFIX}{code}"),
             route: format!("/guilds/templates/{code}"),
@@ -1758,14 +1279,15 @@ impl Root {
         self.template_accept = Some(TemplateAcceptModal {
             code,
             loading: true,
-            submitting: false,
             error: None,
             preview: None,
-            name: name_editor.clone(),
+            form,
             scroll: ScrollHandle::new(),
-            _sub: sub,
         });
-        name_editor.read(cx).focus_handle(cx).focus(window, cx);
+        if let Some(modal) = self.template_accept.as_ref() {
+            let name = modal.form.name.read(cx).focus_handle(cx);
+            window.focus(&name, cx);
+        }
         cx.notify();
     }
 
@@ -1793,96 +1315,29 @@ impl Root {
         }
     }
 
-    pub(super) fn template_accept_created(&mut self, key: &str, body: &Value) {
-        let Some(code) = key.strip_prefix(TEMPLATE_CREATE_PREFIX) else {
-            return;
-        };
-        if self.template_accept.as_ref().is_none_or(|m| m.code != code) {
-            return;
-        }
-        let (ok, payload) = super::accept_invite::unwrap_rest_envelope(body);
-        if ok
-            && let Some(gid) = payload["id"]
-                .as_str()
-                .and_then(|s| s.parse::<dc_state::Id>().ok())
-        {
-            self.template_accept = None;
-            if self.stores.guilds.iter().any(|g| g.id == gid) {
-                self.select(gid, None);
-            } else {
-                self.pending_join = Some(gid);
-            }
-        } else if let Some(modal) = self.template_accept.as_mut() {
-            modal.submitting = false;
-            modal.error = Some(
-                payload["message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Could not create server from template.")
-                    .to_owned(),
-            );
-        }
-    }
-
-    pub(super) fn add_server_created(&mut self, body: &Value, cx: &mut Context<Self>) {
-        if self.add_server.is_none() {
-            return;
-        }
-        let (ok, payload) = super::accept_invite::unwrap_rest_envelope(body);
-        if ok
-            && let Some(gid) = payload["id"]
-                .as_str()
-                .and_then(|s| s.parse::<dc_state::Id>().ok())
-        {
-            self.add_server = None;
-            if self.stores.guilds.iter().any(|g| g.id == gid) {
-                self.select(gid, None);
-            } else {
-                self.pending_join = Some(gid);
-            }
-        } else if let Some(add) = self.add_server.as_mut() {
-            add.submitting = false;
-            add.error = Some(
-                payload["message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Unable to create server.")
-                    .to_owned(),
-            );
-        }
-        cx.notify();
-    }
-
     fn submit_template_accept(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.template_accept.as_mut() else {
+        let Some(modal) = self.template_accept.as_ref() else {
             return;
         };
-        if modal.submitting {
-            return;
-        }
-        let name = modal.name.read(cx).text().trim().to_owned();
+        let name = modal.form.name.read(cx).text().to_owned();
         if name.is_empty() {
-            modal.error = Some("Server name is required.".to_owned());
-            cx.notify();
             return;
         }
-        let code = modal.code.clone();
-        modal.submitting = true;
-        modal.error = None;
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{TEMPLATE_CREATE_PREFIX}{code}")),
-            method: reqwest::Method::POST,
-            route: format!("/guilds/templates/{code}"),
-            body: Some(json!({
-                "name": name,
-                "icon": Value::Null,
-            })),
+        let body = json!({
+            "name": name,
+            "icon": modal.form.icon.as_ref().map(|(uri, _)| uri),
         });
-        cx.notify();
+        let route = format!("/guilds/templates/{}", modal.code);
+        let form = modal.form.id;
+        self.create_guild(form, Origin::Template, route, body, cx);
     }
 
     /// Module 584265 modal overlay renderer.
-    pub(super) fn template_accept_modal_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn template_accept_modal_layer(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let modal = self.template_accept.as_ref()?;
         let pose = crate::ui::motion::modal_pose("template-accept-modal");
         let preview = modal.preview.as_ref();
@@ -1893,10 +1348,7 @@ impl Root {
         let usage_copy = preview
             .map(|p| p.usage_copy_with_author(verified_author))
             .unwrap_or_default();
-        let guidelines_copy = dc_intl::format(
-            "2bprXx",
-            &[("guidelinesURL", "https://discord.com/guidelines".into())],
-        );
+        let name_ready = !modal.form.name.read(cx).text().is_empty();
 
         // Module 833397 (`GuildTemplateHeader` + `GuildTemplateUsagePill` + `CreatorBadge`):
         // 1) Error state -> `mDFGFj` ("Whoops...") + error subtitle
@@ -1997,6 +1449,7 @@ impl Root {
                         // `.usagePill_I_rpEd` (rounded 16px, 8px 16px padding, mt 16px, --background-base-lower)
                         // with optional verified FlowerStar + white check (`verifiedIcon_I_rpEd`).
                         div()
+                            .max_w_full()
                             .mt(px(16.))
                             .px(px(16.))
                             .py(px(8.))
@@ -2008,6 +1461,7 @@ impl Root {
                             .when(verified_author.is_some(), |pill| {
                                 pill.child(
                                     div()
+                                        .flex_none()
                                         .size(px(16.))
                                         .rounded_full()
                                         .bg(color("--status-positive"))
@@ -2019,6 +1473,7 @@ impl Root {
                             })
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-default"))
@@ -2037,60 +1492,16 @@ impl Root {
             .flex_col()
             .gap(px(14.))
             .child(header_833397)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight(700.))
-                            .text_color(color("--text-muted"))
-                            .child(dc_intl::t("dBih7e").to_uppercase()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(40.))
-                            .px(px(12.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(color("--input-border-default"))
-                            .bg(color("--input-background-default"))
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .child(modal.name.clone()),
-                            ),
-                    ),
-            )
-            .when_some(modal.error.clone(), |col, err| {
-                col.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(color("--text-feedback-critical"))
-                        .child(err),
-                )
-            })
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(color("--text-muted"))
-                    .child(guidelines_copy),
-            );
+            .child(self.guild_form_fields(
+                &modal.form,
+                dc_intl::t(template_form_keys(&modal.code).0),
+                false,
+                window,
+                cx,
+            ));
 
         let right_preview = div()
-            .w(px(280.))
-            .flex_none()
-            .border_l_1()
-            .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lower"))
+            .size_full()
             .p(px(20.))
             .flex()
             .flex_col()
@@ -2098,7 +1509,6 @@ impl Root {
             .id("template-accept-preview-scroll")
             .track_scroll(&modal.scroll)
             .overflow_y_scroll()
-            .max_h(px(420.))
             .when(modal.loading && preview.is_none(), |col| {
                 col.child(
                     div()
@@ -2135,6 +1545,7 @@ impl Root {
                                 .when(!is_cat, |row| row.child(icon(glyph, 14., "--icon-muted")))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(if is_cat { 11. } else { 13. }))
                                         .font_weight(FontWeight(if is_cat { 700. } else { 500. }))
                                         .text_color(color(if is_cat {
@@ -2181,9 +1592,16 @@ impl Root {
                                             .flex()
                                             .items_center()
                                             .gap(px(5.))
-                                            .child(div().size(px(8.)).rounded_full().bg(dot))
                                             .child(
                                                 div()
+                                                    .flex_none()
+                                                    .size(px(8.))
+                                                    .rounded_full()
+                                                    .bg(dot),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
                                                     .text_size(px(12.))
                                                     .text_color(color("--text-default"))
                                                     .child(role.name.clone()),
@@ -2241,7 +1659,24 @@ impl Root {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(div().flex().child(left_form).child(right_preview))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .child(left_form.debug_selector(|| "template-accept-form".to_owned()))
+                            // As high as the form beside it; a longer preview scrolls.
+                            .child(
+                                div()
+                                    .debug_selector(|| "template-accept-preview".to_owned())
+                                    .relative()
+                                    .w(px(280.))
+                                    .flex_none()
+                                    .border_l_1()
+                                    .border_color(color("--border-subtle"))
+                                    .bg(color("--background-base-lower"))
+                                    .child(div().absolute().inset_0().child(right_preview)),
+                            ),
+                    )
                     .child(
                         div()
                             .id("template-accept-close")
@@ -2288,28 +1723,14 @@ impl Root {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("template-accept-create")
-                                    .h(px(38.))
-                                    .px(px(20.))
-                                    .rounded(px(8.))
-                                    .bg(color("--brand-500"))
-                                    .hover(|s| s.bg(color("--brand-560")))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--white"))
-                                    .child(if modal.submitting {
-                                        "Creating..."
-                                    } else {
-                                        "Create"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_template_accept(cx);
-                                    })),
+                                self.create_guild_button(
+                                    "template-accept-create",
+                                    dc_intl::t("CumH4u"),
+                                    name_ready,
+                                    self.creating_guild(),
+                                    cx,
+                                    |this, _, cx| this.submit_template_accept(cx),
+                                ),
                             ),
                     ),
             );
@@ -2380,9 +1801,7 @@ impl Root {
     }
 }
 
-pub(super) const CREATE_GUILD_KEY: &str = "add-server:create-guild";
 pub(crate) const TEMPLATE_FETCH_PREFIX: &str = "guild-template:";
-pub(crate) const TEMPLATE_CREATE_PREFIX: &str = "guild-template-create:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TemplatePreviewChannel {
@@ -2521,6 +1940,21 @@ pub(crate) fn builtin_template_meta(code: &str) -> (&'static str, Option<&'stati
     }
 }
 
+/// Module 651539: the name field's label and the suggested name of a built-in template's dialog, as keys.
+fn template_form_keys(code: &str) -> (&'static str, &'static str) {
+    match code {
+        "fVfBazbqjhXg" => ("dqIIT8", "23nK4J"),
+        "64UDvRNCC52Y" => ("h92KNA", "m0gjgY"),
+        "6exdzMgjZgah" => ("qRmhxu", "odrS6x"),
+        "4sgbPdCjzAYU" => ("ywzcXf", "T1ocgk"),
+        "hgM48av5Q69A" => ("AERuYh", "MPaut5"),
+        "FbwUwRp4j8Es" => ("aEHEag", "jvVOeZ"),
+        "WYAQmEzjw3Pj" => ("k80WHf", "xhgNd0"),
+        "Ctg7PUHcQmZu" => ("dBih7e", "VlEPTN"),
+        _ => ("dBih7e", "Y6Qfju"),
+    }
+}
+
 /// Module 584265 exact channel sort key: `parent_id == null ? 1e4 * id : 1e4 * parent_id + id`.
 pub(crate) fn template_channel_sort_key(id: u64, parent_id: Option<u64>) -> u64 {
     match parent_id {
@@ -2532,51 +1966,16 @@ pub(crate) fn template_channel_sort_key(id: u64, parent_id: Option<u64>) -> u64 
 pub(crate) struct TemplateAcceptModal {
     pub code: String,
     pub loading: bool,
-    pub submitting: bool,
+    /// The template could not be read.
     pub error: Option<String>,
     pub preview: Option<GuildTemplatePreview>,
-    pub name: Entity<Editor>,
+    pub form: GuildForm,
     scroll: ScrollHandle,
-    _sub: Subscription,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn templates_become_the_guild_request_of_module_943457() {
-        let body = create_body(&TEMPLATES[0], "fixture throwaway", None);
-        assert_eq!(body["name"], "fixture throwaway");
-        assert_eq!(body["guild_template_code"], "2TffvPucqHkN");
-        assert_eq!(body["channels"], json!([]));
-        assert!(body["system_channel_id"].is_null());
-        assert!(body["icon"].is_null());
-        // Module 356343: a picked icon goes as the data URL the image input read.
-        let uri = icon_data_url("PNG", &[1, 2, 3]).unwrap();
-        assert_eq!(uri, "data:image/png;base64,AQID");
-        assert_eq!(
-            icon_data_url("jfif", &[0]).unwrap(),
-            "data:image/jpeg;base64,AA=="
-        );
-        assert!(icon_data_url("bmp", &[0]).is_none());
-        let with_icon = create_body(&TEMPLATES[0], "fixture throwaway", Some(&uri));
-        assert_eq!(with_icon["icon"], uri.as_str());
-        assert_eq!(dc_intl::t("3UB9ad"), "Upload");
-        assert_eq!(dc_intl::t("DWB2YZ"), "Upload a Server Icon");
-        let gaming = create_body(&TEMPLATES[1], "g", None);
-        assert_eq!(gaming["guild_template_code"], "hvtBQMfw6uSJ");
-        assert_eq!(gaming["system_channel_id"], "01");
-        let channels = gaming["channels"].as_array().unwrap();
-        assert_eq!(channels.len(), 6);
-        assert_eq!(
-            channels[1],
-            json!({"id": "01", "parent_id": "00", "name": "general", "type": 0})
-        );
-        assert!(channels[0]["parent_id"].is_null());
-        assert_eq!(channels[0]["type"], 4);
-        assert_eq!(channels[4]["type"], 2);
-    }
 
     #[test]
     fn invites_are_read_from_codes_and_links() {
@@ -2609,34 +2008,6 @@ mod tests {
         ] {
             assert!(dc_intl::has_key(k), "missing join-server key {k}");
         }
-    }
-
-    #[test]
-    fn school_club_template_has_unique_channel_ids() {
-        let club = TEMPLATES.iter().find(|t| t.id == "SCHOOL_CLUB").unwrap();
-        let mut seen = std::collections::HashSet::new();
-        for (id, _, _, _) in club.channels {
-            assert!(seen.insert(*id), "duplicate channel id {id} in SCHOOL_CLUB");
-        }
-        assert!(seen.contains("22"));
-        assert!(seen.contains("23"));
-    }
-
-    #[test]
-    fn the_list_keeps_the_official_order() {
-        let labels: Vec<&str> = TEMPLATES.iter().map(|template| template.label).collect();
-        assert_eq!(
-            labels,
-            [
-                "Create My Own",
-                "Gaming",
-                "Friends",
-                "Study Group",
-                "School Club",
-                "Local Community",
-                "Artists & Creators"
-            ]
-        );
     }
 
     #[test]
@@ -2689,6 +2060,15 @@ mod tests {
         );
         assert_eq!(builtin_template_meta("customCode").1, None);
         assert_eq!(builtin_template_meta("customCode").0, dc_intl::t("xr59t7"));
+        for code in [
+            "fVfBazbqjhXg", "64UDvRNCC52Y", "6exdzMgjZgah", "4sgbPdCjzAYU", "hgM48av5Q69A",
+            "FbwUwRp4j8Es", "WYAQmEzjw3Pj", "Ctg7PUHcQmZu", "customCode",
+        ] {
+            let (label, name) = template_form_keys(code);
+            assert!(dc_intl::has_key(label), "{code}: {label}");
+            let name = dc_intl::format(name, &[("username", "wumpus".into())]);
+            assert!(name.contains("wumpus"), "{code}: {name}");
+        }
     }
 
     #[test]

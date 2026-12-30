@@ -229,6 +229,7 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(20.))

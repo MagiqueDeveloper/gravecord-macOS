@@ -2350,6 +2350,7 @@ impl Root {
                             .child(icon("access_circle_plus", 20., "--blue-345"))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
@@ -2472,6 +2473,7 @@ impl Root {
             .items_center()
             .child(
                 div()
+                    .flex_none()
                     .size(px(16.))
                     .mr(px(4.))
                     .flex()
@@ -2481,6 +2483,8 @@ impl Root {
             )
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .font_weight(FontWeight(500.))
@@ -3403,6 +3407,8 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -3897,7 +3903,7 @@ impl Root {
             .cursor_pointer()
             .flex()
             .items_center()
-            .child(label)
+            .child(div().min_w_0().truncate().child(label))
             .child(
                 div()
                     .ml(px(4.))
@@ -3970,6 +3976,7 @@ impl Root {
                     )))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -4061,6 +4068,7 @@ impl Root {
             })
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
@@ -4170,6 +4178,8 @@ impl Root {
                                 )))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .font_weight(FontWeight(500.))
@@ -4830,6 +4840,8 @@ impl Root {
                     .items_center()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .flex_1()
                             .text_size(px(16.))
                             .line_height(px(20.))

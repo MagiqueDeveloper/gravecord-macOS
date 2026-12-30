@@ -672,6 +672,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(26.))
                             .font_weight(FontWeight(700.))
@@ -680,6 +681,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("claim-before-purchase-close")
                             .size(px(28.))
                             .rounded(px(6.))
@@ -727,6 +729,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .border_t_1()

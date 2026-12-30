@@ -263,6 +263,7 @@ impl Root {
                             .text_color(color("--text-strong"))
                             .children(header_runs.into_iter().map(|(chunk, hook)| {
                                 div()
+                                    .min_w_0()
                                     .when(hook.as_deref() == Some("classificationHook"), |d| {
                                         d.font_weight(FontWeight(700.))
                                     })

@@ -60,6 +60,30 @@ fn native_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
 }
 
+/// Gives a window that is dark whatever the theme is a dark title bar. Windows draws the bar in the colors of its own
+/// mode otherwise, white over a call.
+pub(in crate::ui) fn dark_title_bar(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        let Some(hwnd) = native_handle(window) else {
+            return;
+        };
+        let value = windows::core::BOOL::from(true);
+        // SAFETY: the handle belongs to this live window and the typed value remains alive for the synchronous DWM call.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                std::ptr::from_ref(&value).cast(),
+                size_of_val(&value) as u32,
+            )
+        };
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
 #[cfg(target_os = "windows")]
 fn clear_mica(window: &Window) {
     use windows::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DwmSetWindowAttribute};

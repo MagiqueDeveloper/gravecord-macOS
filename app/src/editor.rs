@@ -1121,13 +1121,14 @@ impl Editor {
         self.masked = on;
     }
 
-    /// Enter in a form field submits the form, not the text: the field keeps what was typed (a failed login keeps the
-    /// password), and the text does not travel through the event.
     /// Right-aligns the text of a one-line field (`text-align: end`).
     pub fn set_align_end(&mut self, on: bool) {
         self.align_end = on;
     }
 
+    /// Enter in a form field submits the form, not the text: the field keeps what was typed (a failed login keeps the
+    /// password), and the text does not travel through the event. Without this Enter empties the field and only the
+    /// event has the text, so every listener that matches `Submit(_)` needs it.
     pub fn set_keeps_text(&mut self, on: bool) {
         self.keeps_text = on;
     }

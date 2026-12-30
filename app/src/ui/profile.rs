@@ -103,7 +103,7 @@ impl Root {
         mention: Option<Id>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let anchors = self.tip_anchors.clone();
+        let anchors = self.keeps_anchor().then(|| self.tip_anchors.clone());
         let stored = SharedString::from(key.clone());
         let lookup = stored.clone();
         let trigger = div()
@@ -131,7 +131,7 @@ impl Root {
         trigger
             .on_mouse_up(
                 gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                self.on_row(cx, move |this, event: &gpui::MouseUpEvent, _, cx| {
                     let guild = this.guild;
                     this.open_context_menu(
                         super::context_menu::Target::User { user, guild },
@@ -145,7 +145,9 @@ impl Root {
             .child(
                 canvas(
                     move |bounds, _, _| {
-                        anchors.borrow_mut().insert(stored.clone(), bounds);
+                        if let Some(anchors) = &anchors {
+                            anchors.borrow_mut().insert(stored.clone(), bounds);
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -158,7 +160,7 @@ impl Root {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, _| this.press_profile(user)),
             )
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            .on_click(self.on_row(cx, move |this, event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if event.modifiers().shift
                     && let Some(channel) = mention
@@ -553,12 +555,10 @@ impl Root {
                     .top(px(53.))
                     .size(px(92.))
                     .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                    .bg(palette.top)
+                    .bg(palette.ring(palette.top))
                     .child(
                         div()
                             .size(px(92.))
-                            .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                            .bg(palette.overlay)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -579,7 +579,7 @@ impl Root {
                                     .child(self.profile_avatar_hoverable(
                                         &user,
                                         self.guild,
-                                        &self.stores.status,
+                                        self.live_status(),
                                         "self-popout-avatar",
                                         cx,
                                     ))
@@ -1084,8 +1084,8 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
             div()
                 .id(id)
                 .cursor_pointer()
-                .when(!modal, |button| button.flex_1())
-                .when(modal, |button| button.flex_none().px(px(11.)))
+                .when(!modal, |button| button.flex_1().min_w_0().px(px(4.)))
+                .when(modal, |button| button.flex_none().max_w_full().px(px(11.)))
                 .h(px(32.))
                 .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
@@ -1100,7 +1100,7 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
                 .font_weight(FontWeight(500.))
                 .text_color(color("--control-secondary-text-default"))
                 .child(icon(icon_name, 20., "--control-secondary-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.status_popout = None;
                     this.profile = None;
@@ -1127,12 +1127,13 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
         .child(
             div()
                 .mb(px(12.))
-                .h(px(18.))
+                .min_h(px(18.))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-strong"))
@@ -1154,6 +1155,7 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
         .child(
             div()
                 .flex()
+                .when(modal, |row| row.flex_wrap())
                 .gap(px(8.))
                 .child({
                     let (icon_name, label) = upsell_first_button(premium);

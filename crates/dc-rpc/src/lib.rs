@@ -1,15 +1,21 @@
 //! The local RPC server games talk to: the named pipe `\\.\pipe\discord-ipc-N` on Windows, the Unix socket
 //! `$XDG_RUNTIME_DIR/discord-ipc-N` elsewhere (the first free `N` of 0 to 9),
 //! the frame protocol, the handshake, `SET_ACTIVITY` and the removal of a client's activity when its pipe closes.
+//! A companion program the person authorized also gets the commands and events of `scope`, over the pipe or a
+//! loopback WebSocket (`web`).
 //! Follows the official client's RPC server (modules 998921, 223769, 596339, 90924, 913659) and the desktop side
 //! (`discord_rpc` `RPCIPC.js`). No UI: the host reads `Event`s and answers the REST questions through `Directory`.
 
 mod activity;
 mod commands;
+mod core;
 mod directory;
 mod frame;
+mod hub;
+pub mod payload;
 #[cfg(windows)]
 mod pipe;
+mod scope;
 mod session;
 #[cfg(unix)]
 mod socket;
@@ -17,8 +23,11 @@ mod validate;
 pub mod web;
 
 pub use activity::{Outcome, activity_flags, activity_join_dispatch_frame, flags};
+pub use core::Ask;
 pub use directory::{BoxFuture, Cache, Directory};
 pub use frame::{Decoder, FrameError, MAX_BUFFER, MAX_MESSAGE, Opcode, encode};
+pub use hub::{Answer, Hub};
+pub use scope::Topic;
 pub use session::{HANDSHAKE_TIMEOUT, serve};
 pub use validate::set_activity as validate_set_activity;
 
@@ -31,9 +40,21 @@ use tokio::sync::{mpsc, watch};
 
 /// The RPC error codes (`Lw`/`Lw6` in module 818348) the server answers with.
 pub mod codes {
+    pub const UNKNOWN_ERROR: i64 = 1000;
     pub const INVALID_PAYLOAD: i64 = 4000;
     pub const INVALID_COMMAND: i64 = 4002;
+    pub const INVALID_GUILD: i64 = 4003;
+    pub const INVALID_EVENT: i64 = 4004;
+    pub const INVALID_CHANNEL: i64 = 4005;
     pub const INVALID_PERMISSIONS: i64 = 4006;
+    pub const INVALID_CLIENTID: i64 = 4007;
+    pub const INVALID_TOKEN: i64 = 4009;
+    pub const INVALID_USER: i64 = 4010;
+    pub const INVALID_SOUND: i64 = 4018;
+    pub const OAUTH2_ERROR: i64 = 5000;
+    pub const SELECT_CHANNEL_TIMED_OUT: i64 = 5001;
+    pub const GET_GUILD_TIMED_OUT: i64 = 5002;
+    pub const SELECT_VOICE_FORCE_REQUIRED: i64 = 5003;
     pub const INVALID_ACTIVITY_SECRET: i64 = 5005;
 }
 
@@ -43,7 +64,10 @@ pub mod close_codes {
     pub const UNSUPPORTED: i64 = 1003;
     pub const ABNORMAL: i64 = 1006;
     pub const INVALID_CLIENTID: i64 = 4000;
+    pub const INVALID_ORIGIN: i64 = 4001;
+    pub const TOKEN_REVOKED: i64 = 4003;
     pub const INVALID_VERSION: i64 = 4004;
+    pub const INVALID_ENCODING: i64 = 4005;
 }
 
 /// An error the server answers a request with.
@@ -84,6 +108,12 @@ pub enum Event {
         target_message_id: Option<String>,
         guild_scheduled_event_id: Option<String>,
     },
+    /// A request that needs the app: it answers `id` through [`Hub::answer`].
+    Ask { id: u64, socket: u64, ask: Ask },
+    /// Nobody waits for the answer to `id` any more.
+    Withdrawn { id: u64 },
+    /// A subscription started. The app gives a topic that follows a state that state as it is now.
+    Subscribed { topic: Topic },
 }
 
 /// Limits of the server; `Config::default` is the official client's.
@@ -104,6 +134,8 @@ pub struct Config {
     /// Handshakes per application per `throttle_window` (`new RateLimiter(2, 60 s)`).
     pub throttle_capacity: u32,
     pub throttle_window: Duration,
+    /// How long a handshake waits for the answer about its application before it is refused.
+    pub application_timeout: Duration,
 }
 
 impl Default for Config {
@@ -116,6 +148,7 @@ impl Default for Config {
             handshake_timeout: HANDSHAKE_TIMEOUT,
             throttle_capacity: 2,
             throttle_window: Duration::from_secs(60),
+            application_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -175,10 +208,18 @@ pub fn sandbox_names() -> Vec<Vec<String>> {
     Vec::new()
 }
 
-/// Module 898467: a token bucket per client id. A handshake waits for a token instead of failing.
+/// The application whose handshakes get `UNTHROTTLED_CAPACITY` tokens (`h` in module 546983).
+const UNTHROTTLED_APPLICATION: &str = "207646673902501888";
+/// `new RateLimiter(60, 60 s)`, module 90924 `e2` with its second argument false.
+const UNTHROTTLED_CAPACITY: u32 = 60;
+/// Buckets held before the full ones, which say nothing a new bucket would not, are dropped.
+const MAX_BUCKETS: usize = 256;
+
+/// Module 898467: a token bucket per client id. A handshake waits for a token instead of failing. The token is
+/// taken when the wait ends, so one that is given up (the client left) costs the next handshake nothing.
 pub struct Throttle {
     capacity: u32,
-    interval: Duration,
+    window: Duration,
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
 }
 
@@ -186,27 +227,36 @@ impl Throttle {
     pub fn new(capacity: u32, window: Duration) -> Self {
         Self {
             capacity: capacity.max(1),
-            interval: window / capacity.max(1),
+            window,
             buckets: Mutex::new(HashMap::new()),
         }
     }
 
     pub async fn acquire(&self, key: &str) {
+        let capacity = if key == UNTHROTTLED_APPLICATION {
+            UNTHROTTLED_CAPACITY.max(self.capacity)
+        } else {
+            self.capacity
+        };
+        let interval = self.window / capacity;
+        let capacity = f64::from(capacity);
         loop {
             let wait = {
                 let mut buckets = self.buckets.lock().expect("throttle");
                 let now = Instant::now();
-                let capacity = f64::from(self.capacity);
+                if buckets.len() >= MAX_BUCKETS {
+                    let window = self.window;
+                    buckets.retain(|_, (_, at)| now.duration_since(*at) < window);
+                }
                 let bucket = buckets.entry(key.to_owned()).or_insert((capacity, now));
-                let refill =
-                    now.duration_since(bucket.1).as_secs_f64() / self.interval.as_secs_f64();
+                let refill = now.duration_since(bucket.1).as_secs_f64() / interval.as_secs_f64();
                 bucket.0 = (bucket.0 + refill).min(capacity);
                 bucket.1 = now;
                 if bucket.0 >= 1.0 {
                     bucket.0 -= 1.0;
                     return;
                 }
-                self.interval.mul_f64(1.0 - bucket.0)
+                interval.mul_f64(1.0 - bucket.0)
             };
             tokio::time::sleep(wait).await;
         }
@@ -215,6 +265,7 @@ impl Throttle {
 
 /// State shared by every connection of a server.
 pub struct Shared {
+    pub(crate) hub: Arc<Hub>,
     pub(crate) dir: Arc<dyn Directory>,
     pub(crate) cache: Cache,
     pub(crate) throttle: Throttle,
@@ -222,6 +273,8 @@ pub struct Shared {
     pub(crate) config: Config,
     pub(crate) next_socket: AtomicU64,
     pub(crate) active: AtomicUsize,
+    /// The same for web sockets.
+    pub(crate) active_web: AtomicUsize,
     pub(crate) clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -232,6 +285,7 @@ impl Shared {
         config: Config,
     ) -> Self {
         Self {
+            hub: Arc::default(),
             dir,
             cache: Cache::default(),
             throttle: Throttle::new(config.throttle_capacity, config.throttle_window),
@@ -240,12 +294,18 @@ impl Shared {
             // `_.uniqueId()` counts up from 1.
             next_socket: AtomicU64::new(1),
             active: AtomicUsize::new(0),
+            active_web: AtomicUsize::new(0),
             clock: Box::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |since| since.as_millis() as u64)
             }),
         }
+    }
+
+    /// Where the app answers questions and gives the events their data.
+    pub fn hub(&self) -> Arc<Hub> {
+        self.hub.clone()
     }
 
     pub(crate) fn emit(&self, event: Event) {
@@ -262,6 +322,7 @@ impl Shared {
 /// A running pipe server (with optional local browser WebSocket/HTTP listener).
 pub struct Server {
     name: String,
+    hub: Arc<Hub>,
     web_port: Option<u16>,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -281,6 +342,7 @@ impl Server {
         #[cfg(windows)]
         {
             let shared = Arc::new(Shared::new(dir, events, config));
+            let hub = shared.hub();
             let (stop, watcher) = watch::channel(false);
             let (name, task) = pipe::bind(shared.clone(), watcher.clone())?;
             let (web_port, web_task) = shared
@@ -291,6 +353,7 @@ impl Server {
                 .map_or((None, None), |(port, task)| (Some(port), Some(task)));
             Ok(Self {
                 name,
+                hub,
                 web_port,
                 stop,
                 task,
@@ -301,6 +364,7 @@ impl Server {
         #[cfg(unix)]
         {
             let shared = Arc::new(Shared::new(dir, events, config));
+            let hub = shared.hub();
             let (stop, watcher) = watch::channel(false);
             let (name, task) = socket::bind(shared.clone(), watcher.clone())?;
             // A sandbox folder that cannot be served (a Flatpak Discord serving it) leaves the main socket serving.
@@ -313,6 +377,7 @@ impl Server {
                 .map_or((None, None), |(port, task)| (Some(port), Some(task)));
             Ok(Self {
                 name,
+                hub,
                 web_port,
                 stop,
                 task,
@@ -333,6 +398,11 @@ impl Server {
     /// The pipe being served.
     pub fn pipe_name(&self) -> &str {
         &self.name
+    }
+
+    /// Where the app answers questions and gives the events their data.
+    pub fn hub(&self) -> Arc<Hub> {
+        self.hub.clone()
     }
 
     /// The local browser WebSocket/HTTP RPC port being served, if any.

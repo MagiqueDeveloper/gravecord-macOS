@@ -19,7 +19,7 @@ use dc_state::Id;
 use serde_json::{Value, json};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Bumped when the files change shape.
 const VERSION: u64 = 1;
@@ -59,7 +59,9 @@ impl Index {
 /// The pages folder and its index, read on first use.
 pub(crate) struct Shelf {
     dir: PathBuf,
-    index: Option<Index>,
+    index: Mutex<Option<Index>>,
+    /// Held while the files change, never while the index is all that is needed.
+    writing: Mutex<()>,
 }
 
 fn page_file(dir: &Path, channel: u64) -> PathBuf {
@@ -139,34 +141,40 @@ fn decode(compressed: &[u8], account: u64, channel: u64) -> Option<Value> {
 
 impl Shelf {
     pub(crate) fn new(dir: PathBuf) -> Self {
-        Self { dir, index: None }
+        Self {
+            dir,
+            index: Mutex::new(None),
+            writing: Mutex::new(()),
+        }
     }
 
-    /// The index, read from disk the first time. Files it does not name (left by a crash mid-write) are removed.
-    fn index(&mut self) -> &mut Index {
-        if self.index.is_none() {
-            let index = self.read_index().unwrap_or_default();
-            if let Ok(listing) = std::fs::read_dir(&self.dir) {
-                for file in listing.flatten() {
-                    let name = file.file_name();
-                    let name = name.to_string_lossy();
-                    if name == INDEX {
-                        continue;
-                    }
-                    let kept = name
-                        .strip_suffix(".json.zst")
-                        .and_then(|stem| stem.parse::<u64>().ok())
-                        .is_some_and(|channel| {
-                            index.entries.iter().any(|(known, _)| *known == channel)
-                        });
-                    if !kept {
-                        let _ = std::fs::remove_file(file.path());
-                    }
+    /// Runs `work` on the index, read from disk the first time. Opening a channel waits for this lock: nothing else
+    /// that touches the disk happens under it.
+    fn with_index<T>(&self, work: impl FnOnce(&mut Index) -> T) -> T {
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        work(index.get_or_insert_with(|| self.first_index()))
+    }
+
+    /// The index on the disk. Files it does not name (left by a crash mid-write) are removed.
+    fn first_index(&self) -> Index {
+        let index = self.read_index().unwrap_or_default();
+        if let Ok(listing) = std::fs::read_dir(&self.dir) {
+            for file in listing.flatten() {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if name == INDEX {
+                    continue;
+                }
+                let kept = name
+                    .strip_suffix(".json.zst")
+                    .and_then(|stem| stem.parse::<u64>().ok())
+                    .is_some_and(|channel| index.entries.iter().any(|(known, _)| *known == channel));
+                if !kept {
+                    let _ = std::fs::remove_file(file.path());
                 }
             }
-            self.index = Some(index);
         }
-        self.index.get_or_insert_with(Index::default)
+        index
     }
 
     fn read_index(&self) -> Option<Index> {
@@ -193,10 +201,7 @@ impl Shelf {
         Some(Index { account, entries })
     }
 
-    fn write_index(&self) {
-        let Some(index) = &self.index else {
-            return;
-        };
+    fn write_index(&self, index: &Index) {
         let entries: Vec<Value> = index
             .entries
             .iter()
@@ -209,104 +214,122 @@ impl Shelf {
         }
     }
 
+    /// The files are written by one thread at a time.
+    fn write_files(&self) -> MutexGuard<'_, ()> {
+        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Keeps `compressed` (from [`encode`]) as `account`'s newest page of `channel`, the most recently opened, and
     /// drops the least recently opened past the bounds. Another account's pages are removed first.
-    pub(crate) fn put(&mut self, account: u64, channel: u64, compressed: &[u8]) {
+    pub(crate) fn put(&self, account: u64, channel: u64, compressed: &[u8]) {
         if compressed.len() as u64 > MAX_TOTAL_BYTES {
             return;
         }
-        if self.index().account != account {
-            self.clear();
-            self.index().account = account;
+        let _writing = self.write_files();
+        let foreign = self.with_index(|index| {
+            let foreign = index.account != account;
+            if foreign {
+                *index = Index {
+                    account,
+                    entries: Vec::new(),
+                };
+            }
+            foreign
+        });
+        if foreign {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
         let _ = std::fs::create_dir_all(&self.dir);
         if !write_atomic(&page_file(&self.dir, channel), compressed) {
             return;
         }
-        let index = self.index();
-        index.entries.retain(|(known, _)| *known != channel);
-        index.entries.push((channel, compressed.len() as u64));
-        let mut dropped = Vec::new();
-        while index.entries.len() > MAX_CHANNELS
-            || (index.bytes() > MAX_TOTAL_BYTES && index.entries.len() > 1)
-        {
-            dropped.push(index.entries.remove(0).0);
-        }
+        let (dropped, index) = self.with_index(|index| {
+            index.entries.retain(|(known, _)| *known != channel);
+            index.entries.push((channel, compressed.len() as u64));
+            let mut dropped = Vec::new();
+            while index.entries.len() > MAX_CHANNELS
+                || (index.bytes() > MAX_TOTAL_BYTES && index.entries.len() > 1)
+            {
+                dropped.push(index.entries.remove(0).0);
+            }
+            (dropped, index.clone())
+        });
         for channel in dropped {
             let _ = std::fs::remove_file(page_file(&self.dir, channel));
         }
-        self.write_index();
+        self.write_index(&index);
     }
 
-    /// `account`'s kept page of `channel`, now the most recently opened.
-    pub(crate) fn get(&mut self, account: u64, channel: u64) -> Option<Value> {
-        let index = self.index();
-        if index.account != account {
+    /// `account`'s kept page of `channel`, now the most recently opened. Reads its file with no lock held: a page is
+    /// renamed into place whole, so what is there is the page the index knows or one its size gives away.
+    pub(crate) fn get(&self, account: u64, channel: u64) -> Option<Value> {
+        let bytes = self.with_index(|index| {
+            let kept = index.entries.iter().find(|(known, _)| *known == channel);
+            kept.filter(|_| index.account == account)
+                .map(|(_, bytes)| *bytes)
+        })?;
+        let compressed = std::fs::read(page_file(&self.dir, channel)).ok()?;
+        if compressed.len() as u64 != bytes {
             return None;
         }
-        let bytes = index
-            .entries
-            .iter()
-            .find(|(known, _)| *known == channel)
-            .map(|(_, bytes)| *bytes)?;
-        let path = page_file(&self.dir, channel);
-        if std::fs::metadata(&path).ok()?.len() != bytes {
-            return None;
-        }
-        let page = decode(&std::fs::read(path).ok()?, account, channel)?;
+        let page = decode(&compressed, account, channel)?;
         // The new order reaches the disk with the next page kept.
-        self.index().touch(channel);
+        self.with_index(|index| index.touch(channel));
         Some(page)
     }
 
     /// The channels `account` has a page kept of.
-    pub(crate) fn kept(&mut self, account: u64) -> Vec<u64> {
-        let index = self.index();
-        if index.account != account {
-            return Vec::new();
-        }
-        index.entries.iter().map(|(channel, _)| *channel).collect()
+    pub(crate) fn kept(&self, account: u64) -> Vec<u64> {
+        self.with_index(|index| {
+            if index.account != account {
+                return Vec::new();
+            }
+            index.entries.iter().map(|(channel, _)| *channel).collect()
+        })
     }
 
     /// Removes the page kept of `channel`.
-    pub(crate) fn remove(&mut self, channel: u64) {
-        let index = self.index();
-        let before = index.entries.len();
-        index.entries.retain(|(known, _)| *known != channel);
-        if index.entries.len() != before {
+    pub(crate) fn remove(&self, channel: u64) {
+        let _writing = self.write_files();
+        let index = self.with_index(|index| {
+            let before = index.entries.len();
+            index.entries.retain(|(known, _)| *known != channel);
+            (index.entries.len() != before).then(|| index.clone())
+        });
+        if let Some(index) = index {
             let _ = std::fs::remove_file(page_file(&self.dir, channel));
-            self.write_index();
+            self.write_index(&index);
         }
     }
 
     /// Removes every kept page.
-    pub(crate) fn clear(&mut self) {
+    fn clear(&self) {
+        let _writing = self.write_files();
+        self.with_index(|index| *index = Index::default());
         let _ = std::fs::remove_dir_all(&self.dir);
-        self.index = Some(Index::default());
     }
 
     #[cfg(test)]
-    fn channels(&mut self) -> Vec<u64> {
-        self.index()
-            .entries
-            .iter()
-            .map(|(channel, _)| *channel)
-            .collect()
+    fn channels(&self) -> Vec<u64> {
+        self.with_index(|index| index.entries.iter().map(|(channel, _)| *channel).collect())
     }
 }
 
-static SHELF: Mutex<Option<Shelf>> = Mutex::new(None);
+static SHELF: Mutex<Option<Arc<Shelf>>> = Mutex::new(None);
 
 /// Runs `work` on the shelf of the app's cache folder, when this run uses the cache.
-fn with_shelf<T>(work: impl FnOnce(&mut Shelf) -> T) -> Option<T> {
+fn with_shelf<T>(work: impl FnOnce(&Shelf) -> T) -> Option<T> {
     if !super::start_cache::enabled() {
         return None;
     }
-    let mut slot = SHELF.lock().ok()?;
-    if slot.is_none() {
-        *slot = Some(Shelf::new(crate::storage::cache_dir()?.join(DIR)));
-    }
-    slot.as_mut().map(work)
+    let shelf = {
+        let mut slot = SHELF.lock().ok()?;
+        if slot.is_none() {
+            *slot = Some(Arc::new(Shelf::new(crate::storage::cache_dir()?.join(DIR))));
+        }
+        slot.clone()?
+    };
+    Some(work(&shelf))
 }
 
 /// Keeps `page`, the server's newest page of `channel`, for its next open. Compressed and written off the UI thread.
@@ -325,6 +348,7 @@ pub(crate) fn save(account: Option<u64>, channel: u64, page: &Value) {
 /// The kept page of `channel`, when this run uses the cache and one was kept for `account`.
 pub(crate) fn load(account: Option<u64>, channel: u64) -> Option<Value> {
     let account = account?;
+    let _step = gpui::turns::step("kept page read", gpui::turns::Detail::None);
     with_shelf(|shelf| shelf.get(account, channel)).flatten()
 }
 
@@ -333,6 +357,7 @@ pub(crate) fn kept_channels(account: Option<u64>) -> Vec<u64> {
     let Some(account) = account else {
         return Vec::new();
     };
+    let _step = gpui::turns::step("kept pages listed", gpui::turns::Detail::None);
     with_shelf(|shelf| shelf.kept(account)).unwrap_or_default()
 }
 
@@ -346,8 +371,9 @@ pub(crate) fn remove(channel: u64) {
 
 /// Logging out removes every kept page.
 pub(crate) fn forget() {
-    if let Ok(mut slot) = SHELF.lock() {
-        *slot = None;
+    // A page being written is waited for, and goes with the others.
+    if let Some(shelf) = SHELF.lock().ok().and_then(|mut slot| slot.take()) {
+        shelf.clear();
     }
     if let Some(dir) = crate::storage::cache_dir() {
         let _ = std::fs::remove_dir_all(dir.join(DIR));
@@ -480,7 +506,7 @@ mod tests {
     #[test]
     fn a_kept_page_comes_back_only_for_its_account_and_channel() {
         let dir = temp_dir("roundtrip");
-        let mut shelf = Shelf::new(dir.clone());
+        let shelf = Shelf::new(dir.clone());
         let kept = encode(1, 10, &page(10, 100, 3)).unwrap();
         shelf.put(1, 10, &kept);
         let back = shelf.get(1, 10).unwrap();
@@ -491,7 +517,7 @@ mod tests {
         assert!(shelf.get(2, 10).is_none());
         assert!(shelf.get(1, 11).is_none());
         // A new run reads the same index from disk.
-        let mut again = Shelf::new(dir.clone());
+        let again = Shelf::new(dir.clone());
         assert!(again.get(1, 10).is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -509,7 +535,7 @@ mod tests {
     #[test]
     fn the_least_recently_opened_channels_go_past_the_channel_bound() {
         let dir = temp_dir("channels");
-        let mut shelf = Shelf::new(dir.clone());
+        let shelf = Shelf::new(dir.clone());
         for channel in 0..MAX_CHANNELS as u64 {
             shelf.put(
                 1,
@@ -533,7 +559,7 @@ mod tests {
     #[test]
     fn the_least_recently_opened_channels_go_past_the_byte_bound() {
         let dir = temp_dir("bytes");
-        let mut shelf = Shelf::new(dir.clone());
+        let shelf = Shelf::new(dir.clone());
         // Incompressible bytes stand in for pages, so a few of them reach the byte bound.
         let size = (MAX_TOTAL_BYTES / 3) as usize;
         let blob = |seed: u64| -> Vec<u8> {
@@ -552,7 +578,7 @@ mod tests {
         }
         let channels = shelf.channels();
         assert_eq!(channels, vec![2, 3, 4]);
-        assert!(shelf.index().bytes() <= MAX_TOTAL_BYTES);
+        assert!(shelf.with_index(|index| index.bytes()) <= MAX_TOTAL_BYTES);
         assert!(!page_file(&dir, 1).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -560,11 +586,11 @@ mod tests {
     #[test]
     fn another_accounts_pages_are_removed_and_strays_swept() {
         let dir = temp_dir("account");
-        let mut shelf = Shelf::new(dir.clone());
+        let shelf = Shelf::new(dir.clone());
         shelf.put(1, 10, &encode(1, 10, &page(10, 100, 2)).unwrap());
         // A file the index does not name, as a crash mid-write leaves.
         std::fs::write(dir.join("77.json.zst"), b"stray").unwrap();
-        let mut next_run = Shelf::new(dir.clone());
+        let next_run = Shelf::new(dir.clone());
         assert!(next_run.get(1, 10).is_some());
         assert!(!dir.join("77.json.zst").exists());
         next_run.put(2, 20, &encode(2, 20, &page(20, 100, 2)).unwrap());
@@ -574,10 +600,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A page that is being written, however long the disk takes, does not keep another one from being drawn.
+    #[test]
+    fn a_page_is_read_while_another_is_written() {
+        let dir = temp_dir("busy");
+        let shelf = Shelf::new(dir.clone());
+        shelf.put(1, 10, &encode(1, 10, &page(10, 100, 2)).unwrap());
+        let writing = shelf.write_files();
+        assert!(shelf.get(1, 10).is_some());
+        assert_eq!(shelf.kept(1), [10]);
+        drop(writing);
+        shelf.remove(10);
+        assert!(shelf.get(1, 10).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_damaged_or_foreign_file_is_never_drawn() {
         let dir = temp_dir("damaged");
-        let mut shelf = Shelf::new(dir.clone());
+        let shelf = Shelf::new(dir.clone());
         shelf.put(1, 10, &encode(1, 10, &page(10, 100, 2)).unwrap());
         // Same size, other bytes.
         let size = std::fs::metadata(page_file(&dir, 10)).unwrap().len() as usize;
@@ -597,7 +638,7 @@ mod tests {
     async fn a_kept_channel_is_drawn_before_its_page_lands() {
         use crate::net::warm_page_replay_tests::{client, serve_page};
         let dir = temp_dir("replay");
-        let mut shelf = Shelf::new(dir.clone());
+        let shelf = Shelf::new(dir.clone());
         shelf.put(1, 10, &encode(1, 10, &page(10, 100, 3)).unwrap());
         let live = page(10, 104, 6);
         let (origin, count, _) =

@@ -97,8 +97,9 @@ const ACTIVITY_TALL: f32 = 410.;
 /// `resizeHandle_69M0s9`: 20 px, 7 px outside the window.
 const HANDLE: f32 = 20.;
 const HANDLE_OUT: f32 = 7.;
-/// `timeout: 1800` of the idle wrapper.
+/// `timeout: 1800` of the idle wrapper, and the `2e3` of the activity's window (module 449571).
 const IDLE: Duration = Duration::from_millis(1800);
+const ACTIVITY_IDLE: Duration = Duration::from_millis(2000);
 /// `persistKey` of `PictureInPictureStore` (module 334463).
 pub(super) const STORE: &str = "PictureInPictureStore";
 
@@ -293,6 +294,14 @@ impl PipWindowKind {
         }
     }
 
+    /// How long the controls stay after the pointer stopped.
+    fn idle_after(self) -> Duration {
+        match self {
+            PipWindowKind::Video => IDLE,
+            PipWindowKind::Activity => ACTIVITY_IDLE,
+        }
+    }
+
     /// The key of its width in `pipWidths`: the official activity window keeps none.
     fn width_key(self) -> &'static str {
         match self {
@@ -451,24 +460,24 @@ impl Root {
                 && self.video_pip.selected == PipWindowKind::Activity)
     }
 
-    fn video_pip_idle(&self) -> bool {
+    pub(super) fn pip_idle(&self, kind: PipWindowKind) -> bool {
         self.video_pip
             .moved
-            .is_none_or(|moved| moved.elapsed() >= IDLE)
+            .is_none_or(|moved| moved.elapsed() >= kind.idle_after())
     }
 
-    /// The pointer moved over the window: the controls show, and fade 1.8 seconds later.
-    fn video_pip_moved(&mut self, cx: &mut Context<Self>) {
-        let was_idle = self.video_pip_idle();
+    /// The pointer moved over the window: the controls show, and fade [`PipWindowKind::idle_after`] later.
+    fn pip_moved(&mut self, kind: PipWindowKind, cx: &mut Context<Self>) {
+        let was_idle = self.pip_idle(kind);
         self.video_pip.moved = Some(Instant::now());
         if !self.video_pip.idle_check {
             self.video_pip.idle_check = true;
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(IDLE).await;
+                    cx.background_executor().timer(kind.idle_after()).await;
                     let again = this
                         .update(cx, |this, cx| {
-                            let waiting = !this.video_pip_idle();
+                            let waiting = !this.pip_idle(kind);
                             if !waiting {
                                 this.video_pip.idle_check = false;
                                 // Module 6155 `C`: closes the switcher menu when idle becomes true.
@@ -628,11 +637,12 @@ impl Root {
             return true;
         }
         let (size, _) = self.pip_rect(kind, max);
+        let headed = kind == PipWindowKind::Activity && self.activity_pip_interactive();
         let Some(drag) = self.video_pip.drag.as_mut() else {
             return false;
         };
         let dragging = drag.follow(pointer, size, max);
-        if kind == PipWindowKind::Activity {
+        if headed {
             // The open header stays inside the app's window too.
             drag.at.1 = drag.at.1.max(super::activity_host::HEADER_LIFT);
         }
@@ -677,7 +687,7 @@ impl Root {
         &self,
         id: &'static str,
         label: String,
-        margin: f32,
+        (margin, side): (f32, Side),
         child: AnyElement,
         run: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
         cx: &mut Context<Self>,
@@ -686,7 +696,7 @@ impl Root {
         // `currentColor`.
         self.with_tip(
             format!("{id}-tip"),
-            Tip::body(super::tooltip::Body::Text(label.into()), Side::Top),
+            Tip::body(super::tooltip::Body::Text(label.into()), side),
             div()
                 .id(id)
                 .debug_selector(move || id.to_owned())
@@ -859,7 +869,7 @@ impl Root {
                 .map(|known| known.name.clone())
                 .unwrap_or_default()
         };
-        let idle = self.video_pip_idle() && !self.video_pip.switcher;
+        let idle = self.pip_idle(PipWindowKind::Video) && !self.video_pip.switcher;
         let own_stream = on_screen == OnScreen::Stream(me);
         let size = window.viewport_size();
         let max = (f32::from(size.width), f32::from(size.height));
@@ -928,7 +938,7 @@ impl Root {
                 right.push(self.video_pip_button(
                     "video-pip-popout",
                     dc_intl::t("JzWezz").to_owned(),
-                    16.,
+                    (16., Side::Top),
                     popout_icon().into_any_element(),
                     |this, window, cx| {
                         if !this.call_popped_out() {
@@ -942,7 +952,7 @@ impl Root {
                 self.video_pip_button(
                     "video-pip-stop",
                     stop_label.to_owned(),
-                    16.,
+                    (16., Side::Top),
                     lottie_icon::icon(
                         "video-pip-stop-icon",
                         Anim::ScreenShare,
@@ -966,7 +976,7 @@ impl Root {
                 self.video_pip_button(
                     "video-pip-disconnect",
                     dc_intl::t("6vrfgt").to_owned(),
-                    16.,
+                    (16., Side::Top),
                     lottie_icon::icon(
                         "video-pip-disconnect-icon",
                         Anim::Disconnect,
@@ -1283,7 +1293,7 @@ impl Root {
             )
             .on_mouse_move(
                 cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                    this.video_pip_moved(cx);
+                    this.pip_moved(kind, cx);
                     if event.dragging() && this.pip_drag_to(kind, point(event.position), max) {
                         cx.notify();
                     }
@@ -1296,6 +1306,13 @@ impl Root {
                     cx.notify();
                 }),
             )
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                // `onMouseLeave` of module 449571: the activity's controls go at once.
+                if !over && kind == PipWindowKind::Activity {
+                    this.video_pip.moved = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
@@ -1373,7 +1390,7 @@ impl Root {
                 None => "pip hidden".to_owned(),
             },
             ["wake"] => {
-                self.video_pip_moved(cx);
+                self.pip_moved(PipWindowKind::Video, cx);
                 "controls shown".to_owned()
             }
             // `pip place <w> <h>`: the corner, the stored width and the window's rect in an app window that size.

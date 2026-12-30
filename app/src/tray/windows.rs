@@ -381,6 +381,8 @@ impl Native {
         if point.x == -1 && point.y == -1 && unsafe { GetCursorPos(&mut point) }.is_err() {
             return;
         }
+        // The menu takes messages itself until something is picked.
+        let _paused = gpui::turns::pause();
         let command = unsafe {
             let _ = SetForegroundWindow(owner);
             let command = TrackPopupMenu(

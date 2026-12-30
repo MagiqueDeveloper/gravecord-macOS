@@ -509,6 +509,7 @@ impl Root {
 
     /// Releases what the surfaces hold that no view is using.
     fn trim_memory(&mut self, cx: &mut gpui::App) {
+        let _step = gpui::turns::step("memory trim", gpui::turns::Detail::None);
         let empty = std::collections::HashSet::new();
         self.trim_memory_with(false, &empty, cx);
         #[cfg(windows)]
@@ -598,6 +599,7 @@ impl Root {
         extra_protected: &std::collections::HashSet<u64>,
         cx: &mut gpui::App,
     ) {
+        let _step = gpui::turns::step("trim pictures and stores", gpui::turns::Detail::None);
         let now = Instant::now();
         super::image_cache::sync_painted();
         self.sticker_ui.player.borrow_mut().trim_idle(now);
@@ -1094,7 +1096,6 @@ impl Root {
         let mut shown = std::collections::HashSet::new();
         shown.extend(self.channel);
         shown.extend(self.side_views().map(|side| side.channel));
-        shown.extend(super::plugin_hooks::sidebar_chat::shown_channels());
         shown
     }
 
@@ -1250,6 +1251,7 @@ struct IdleTrimState {
 /// Releases high-water GPUI arenas, spare and oversized rendered frame/layout buffers, glyph raster bounds,
 /// and idle platform GPU driver staging memory.
 pub(super) fn trim_gpui_buffers(cx: &mut gpui::App) {
+    let _step = gpui::turns::step("trim frame buffers", gpui::turns::Detail::None);
     cx.trim_frame_buffers();
 }
 
@@ -1968,10 +1970,20 @@ mod tests {
             ..Default::default()
         });
         state.owned_skus.insert("owned".to_owned());
+        state.collections = std::rc::Rc::new(vec![super::super::shop::data::Category::default()]);
+        state.catalog_page = 3;
+        state.catalog_shown = Some(3);
+        state.results = Some(vec!["drop".to_owned()]);
+        state.results_total = 40;
+        state.results_offset = 20;
 
         let keep = std::collections::HashSet::from(["keep".to_owned()]);
         state.release_idle_catalog(&keep);
         assert!(state.home.categories.is_empty());
+        assert!(state.collections.is_empty() && state.results.is_none());
+        // The catalog and the search start again at their first page.
+        assert_eq!((state.catalog_page, state.catalog_shown), (0, None));
+        assert_eq!((state.results_total, state.results_offset), (0, 0));
         assert!(state.products.contains_key("keep"));
         assert!(!state.products.contains_key("drop"));
         assert!(state.sku_batches.is_empty());

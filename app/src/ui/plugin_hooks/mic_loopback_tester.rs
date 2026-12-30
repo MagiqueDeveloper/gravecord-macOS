@@ -58,7 +58,7 @@ impl Root {
             .items_center()
             .justify_center()
             .hover(|s| s.bg(color("--background-mod-subtle")))
-            .child(icon("voice_panel_mic", 18., tint))
+            .child(icon("plugin_mic", 18., tint))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.tip = None;
                 let was_testing = this.voice_mic_testing();

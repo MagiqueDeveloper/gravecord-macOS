@@ -523,6 +523,62 @@ pub(in crate::ui) fn app_frame_layer() -> Option<Rgba> {
     ))
 }
 
+/// Which top corner of a surface is rounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum Side {
+    Left,
+    Right,
+}
+
+/// What shows outside a rounded top corner of a surface beside the app's frame: the frame, over whatever the surface or
+/// the window painted in that corner. The gradient changes too little over the corner's few pixels to be drawn there, so
+/// it is one colour. `None` while no colour theme is on.
+pub(in crate::ui) fn frame_corner(radius: f32, side: Side) -> Option<AnyElement> {
+    let swatch = active()?;
+    let frame = app_frame_layer()?;
+    let corner = gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let size = window.viewport_size();
+            let at = match side {
+                Side::Left => bounds.origin,
+                Side::Right => bounds.top_right(),
+            };
+            let behind = gradient_at(
+                swatch,
+                (f32::from(at.x), f32::from(at.y)),
+                (f32::from(size.width), f32::from(size.height)),
+            );
+            let sign = if side == Side::Left { 1. } else { -1. };
+            crate::ui::clips::paint_corner_cut(
+                window,
+                (f32::from(at.x), f32::from(at.y)),
+                (sign, 1.),
+                radius,
+                under_layer(behind, frame),
+            );
+        },
+    )
+    .absolute()
+    .top_0()
+    .size(px(radius));
+    Some(match side {
+        Side::Left => corner.left_0().into_any_element(),
+        Side::Right => corner.right_0().into_any_element(),
+    })
+}
+
+/// `behind` as it comes out under the translucent `layer`, opaque.
+fn under_layer(behind: [u8; 3], layer: Rgba) -> Rgba {
+    let mix = |behind: u8, over: f32| f32::from(behind) / 255. * (1. - layer.a) + over * layer.a;
+    Rgba {
+        r: mix(behind[0], layer.r),
+        g: mix(behind[1], layer.g),
+        b: mix(behind[2], layer.b),
+        a: 1.,
+    }
+}
+
 /// A header bar's background, `.themed_ybUK7Z` (436803): `--background-gradient-lower` in a dark theme,
 /// `--background-gradient-lowest` in a light one. Under `.custom-client-theme` (419070) both are the window's gradient
 /// under `0.51 + amount * 0.4 * 0.85`, darker than the chat surface below the header in a dark theme. Without a colour
@@ -1084,17 +1140,30 @@ pub(in crate::ui) fn gradient_pixels(swatch: &Swatch, width: u32, height: u32) -
     let Some(layer) = swatch.layers.last() else {
         return picture;
     };
-    let radians = layer.angle.to_radians();
-    let (dx, dy) = (radians.sin(), -radians.cos());
-    let (w, h) = (width as f32, height as f32);
-    let length = (w * dx).abs() + (h * dy).abs();
+    let along = along_gradient(layer.angle, width as f32, height as f32);
     for (x, y, pixel) in picture.enumerate_pixels_mut() {
-        let along =
-            ((x as f32 + 0.5 - w / 2.) * dx + (y as f32 + 0.5 - h / 2.) * dy) / length + 0.5;
-        let [r, g, b] = colour_at(layer.stops, along);
+        let [r, g, b] = colour_at(layer.stops, along(x as f32 + 0.5, y as f32 + 0.5));
         *pixel = image::Rgba([r, g, b, 255]);
     }
     picture
+}
+
+/// Where a point of a `w` by `h` box lies on the line of a CSS gradient of `angle` degrees, from 0 to 1.
+fn along_gradient(angle: f32, w: f32, h: f32) -> impl Fn(f32, f32) -> f32 {
+    let radians = angle.to_radians();
+    let (dx, dy) = (radians.sin(), -radians.cos());
+    let length = (w * dx).abs() + (h * dy).abs();
+    move |x, y| ((x - w / 2.) * dx + (y - h / 2.) * dy) / length + 0.5
+}
+
+/// The colour of the window's gradient at `at`.
+fn gradient_at(swatch: &Swatch, at: (f32, f32), window: (f32, f32)) -> [u8; 3] {
+    swatch.layers.last().map_or([0; 3], |layer| {
+        colour_at(
+            layer.stops,
+            along_gradient(layer.angle, window.0, window.1)(at.0, at.1),
+        )
+    })
 }
 
 fn colour_at(stops: &[(u32, f32)], at: f32) -> [u8; 3] {
@@ -2289,6 +2358,19 @@ mod tests {
         // The title bar is 0.70 (`higher`): (22, 12, 42).
         let frame = start.map(|channel| (channel as f32 * (1. - 0.70)).round() as u8);
         assert_eq!(frame, [22, 12, 42]);
+    }
+
+    #[test]
+    fn a_corner_takes_the_colour_the_window_has_there() {
+        let sunset = swatch("Sunset");
+        let picture = gradient_pixels(sunset, 400, 200);
+        for (x, y) in [(0, 0), (399, 0), (210, 37), (12, 199)] {
+            let [r, g, b] =
+                gradient_at(sunset, (x as f32 + 0.5, y as f32 + 0.5), (400., 200.));
+            assert_eq!(picture.get_pixel(x, y).0, [r, g, b, 255]);
+        }
+        let half = under_layer([200, 100, 0], layer(0.5, false));
+        assert!((half.r - 100. / 255.).abs() < 0.01 && half.a == 1.);
     }
 
     #[test]

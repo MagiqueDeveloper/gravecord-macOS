@@ -30,6 +30,15 @@ pub(super) fn ptt_sound(held: bool, push_to_talk: bool, muted: bool) -> Option<&
     (push_to_talk && !muted).then_some(if held { "ptt_start" } else { "ptt_stop" })
 }
 
+/// `Nd`: a Push to Mute key went down or up, in Voice Activity, while not muted.
+pub(super) fn temporary_mute_sound(
+    held: bool,
+    voice_activity: bool,
+    muted: bool,
+) -> Option<&'static str> {
+    (voice_activity && !muted).then_some(if held { "ptt_stop" } else { "ptt_start" })
+}
+
 /// A stage channel (type 13) has its own sounds; none of the join and leave ones play there (`np.Do`).
 const STAGE_VOICE: u64 = 13;
 
@@ -196,6 +205,10 @@ mod tests {
 
     #[test]
     fn push_to_talk_sounds_need_the_mode_and_an_open_mic() {
+        assert_eq!(temporary_mute_sound(true, true, false), Some("ptt_stop"));
+        assert_eq!(temporary_mute_sound(false, true, false), Some("ptt_start"));
+        assert_eq!(temporary_mute_sound(true, true, true), None);
+        assert_eq!(temporary_mute_sound(true, false, false), None);
         assert_eq!(ptt_sound(true, true, false), Some("ptt_start"));
         assert_eq!(ptt_sound(false, true, false), Some("ptt_stop"));
         assert_eq!(ptt_sound(true, false, false), None, "voice activity mode");

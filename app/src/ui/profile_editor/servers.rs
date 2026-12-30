@@ -480,7 +480,7 @@ impl Root {
                 16.,
                 "--control-connected-text-default",
             ))
-            .child(dc_intl::tr(cta.text))
+            .child(div().min_w_0().truncate().child(dc_intl::tr(cta.text)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if disabled {
                     return;
@@ -760,10 +760,11 @@ pub(super) fn nitro_label(title: &'static str, disabled: bool) -> Div {
         ("--text-strong", "--icon-default")
     };
     div()
+        .min_w_0()
         .flex()
         .items_center()
         .gap(px(4.))
-        .child(text(title, 14., 18., 500., tint))
+        .child(text(title, 14., 18., 500., tint).min_w_0())
         .child(icon("settings_nitro", 16., mark))
 }
 

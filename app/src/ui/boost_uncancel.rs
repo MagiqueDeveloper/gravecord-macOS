@@ -184,6 +184,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_wrap()
                         .px(px(24.))
                         .py(px(16.))
                         .bg(color("--background-base-lower"))

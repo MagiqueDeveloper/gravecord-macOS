@@ -5,9 +5,25 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-pub(crate) const DEFAULT_WIDTH: f32 = 340.0;
-pub(crate) const MIN_WIDTH: f32 = 240.0;
-pub(crate) const MAX_WIDTH: f32 = 620.0;
+/// The panel is a `MessageRequestSidebar`: `messageRequestSidebarWidth` of module 964404.
+pub(crate) const DEFAULT_WIDTH: f32 = 650.0;
+/// `minWidth` of module 812771.
+pub(crate) const MIN_WIDTH: f32 = 450.0;
+
+/// `maxWidth={~~(width * 0.31)}`, of the window's width.
+fn max_width(window: f32) -> f32 {
+    (window * 0.31).trunc()
+}
+
+/// Whether the panel is over the end of the page, without a resize handle, instead of beside it (module 743898).
+pub(crate) fn floats(window: f32) -> bool {
+    max_width(window) <= MIN_WIDTH
+}
+
+/// The width a panel of `width` has in a window (`clamp(width, minWidth, maxWidth)` of module 812771).
+pub(crate) fn shown_width(width: f32, window: f32) -> f32 {
+    clamp_width(width).min(max_width(window)).max(MIN_WIDTH)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SidebarChatState {
@@ -101,7 +117,7 @@ pub(crate) fn clamp_width(width: f32) -> f32 {
     if !width.is_finite() {
         return DEFAULT_WIDTH;
     }
-    width.clamp(MIN_WIDTH, MAX_WIDTH)
+    width.max(MIN_WIDTH)
 }
 
 pub(crate) fn current_channel(persist_sidebar: bool) -> Option<(Option<u64>, u64)> {
@@ -175,6 +191,15 @@ pub(crate) fn open_previous(
     Some((prev_g, prev_ch))
 }
 
+/// Whether a chat was open before the one that is, or before the panel closed.
+pub(crate) fn has_previous() -> bool {
+    let Ok(mut guard) = store().lock() else {
+        return false;
+    };
+    ensure_loaded(&mut guard);
+    guard.state.previous_channel_id.is_some()
+}
+
 pub(crate) fn set_width(width: f32, persist_sidebar: bool, persist_popouts: bool) {
     let Ok(mut guard) = store().lock() else {
         return;
@@ -215,6 +240,19 @@ pub(crate) fn persisted_popouts() -> Vec<u64> {
     guard.state.popout_channel_ids.clone()
 }
 
+/// Starts a window test from nothing saved but these popout windows.
+#[cfg(all(test, feature = "capture"))]
+pub(crate) fn start_with(popouts: &[u64]) {
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.loaded = true;
+    guard.state = SidebarChatState {
+        popout_channel_ids: popouts.to_vec(),
+        ..Default::default()
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,8 +260,19 @@ mod tests {
     #[test]
     fn clamp_width_handles_extremes_and_non_finite_values() {
         assert_eq!(clamp_width(100.0), MIN_WIDTH);
-        assert_eq!(clamp_width(999.0), MAX_WIDTH);
         assert_eq!(clamp_width(f32::NAN), DEFAULT_WIDTH);
-        assert_eq!(clamp_width(380.0), 380.0);
+        assert_eq!(clamp_width(f32::INFINITY), DEFAULT_WIDTH);
+        assert_eq!(clamp_width(480.0), 480.0);
+    }
+
+    #[test]
+    fn the_panel_takes_at_most_31_percent_of_the_window_and_floats_where_that_is_too_little() {
+        assert!(!floats(1920.0));
+        assert_eq!(shown_width(DEFAULT_WIDTH, 1920.0), 595.0);
+        assert_eq!(shown_width(500.0, 1920.0), 500.0);
+        // A width saved when the panel could be narrower.
+        assert_eq!(shown_width(340.0, 1920.0), MIN_WIDTH);
+        assert!(floats(1280.0));
+        assert_eq!(shown_width(DEFAULT_WIDTH, 1280.0), MIN_WIDTH);
     }
 }

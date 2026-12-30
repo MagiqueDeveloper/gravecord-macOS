@@ -552,6 +552,7 @@ impl Root {
                             .items_center()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))

@@ -745,6 +745,7 @@ impl Root {
                 .line_height(px(20.))
                 .child(
                     div()
+                        .min_w_0()
                         .text_color(color("--text-muted"))
                         .child(SharedString::from(dc_intl::t("O1iRT8"))),
                 )

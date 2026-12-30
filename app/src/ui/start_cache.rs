@@ -791,6 +791,7 @@ pub(crate) fn save_messages(
     let Some(list) = page.as_array() else {
         return;
     };
+    let _step = gpui::turns::step("messages kept for the start", gpui::turns::Detail::None);
     // The server answers newest first; the newest are the ones worth keeping.
     let kept: Vec<Value> = list.iter().take(MAX_MESSAGES).cloned().collect();
     let pictures: Vec<Value> = pictures

@@ -5,7 +5,7 @@ use super::super::{Root, color, editor_style};
 use super::plugin_modal;
 use crate::editor::{Editor, EditorEvent};
 use crate::plugins::State;
-use crate::plugins::custom_folder_icons::FolderIconsMap;
+use crate::plugins::custom_folder_icons::{FolderIconsMap, MAX_SIZE, MIN_SIZE, data_image};
 use gpui::{
     AnyElement, Context, Entity, Image, ImageFormat, ParentElement, PathPromptOptions,
     StatefulInteractiveElement, Styled, Subscription, div, prelude::*, px,
@@ -73,8 +73,28 @@ fn persist(map: &FolderIconsMap) {
     crate::storage::set(STORAGE_KEY, serde_json::Value::String(map.to_json_string()));
 }
 
+/// The icons an Equicord backup brought.
+pub(in crate::ui) fn import_icons(icons: &serde_json::Value) {
+    CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        ensure_loaded(&mut st);
+        st.map.import(icons);
+        persist(&st.map);
+    });
+}
+
 pub(in crate::ui) fn close_modal() -> bool {
     CACHE.with(|c| c.borrow_mut().dialog.take().is_some())
+}
+
+fn format_for_type(kind: &str) -> ImageFormat {
+    match kind {
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        "image/svg+xml" => ImageFormat::Svg,
+        _ => ImageFormat::Png,
+    }
 }
 
 fn format_for_path(path: &str) -> ImageFormat {
@@ -128,9 +148,14 @@ impl Root {
                 if let Some(cached) = st.local_images.get(&src) {
                     return cached.clone();
                 }
-                let loaded = std::fs::read(&src)
-                    .ok()
-                    .map(|bytes| Arc::new(Image::from_bytes(format_for_path(&src), bytes)));
+                let loaded = if src.starts_with("data:") {
+                    data_image(&src).map(|(kind, bytes)| (format_for_type(kind), bytes))
+                } else {
+                    std::fs::read(&src)
+                        .ok()
+                        .map(|bytes| (format_for_path(&src), bytes))
+                }
+                .map(|(format, bytes)| Arc::new(Image::from_bytes(format, bytes)));
                 st.local_images.insert(src, loaded.clone());
                 loaded
             })
@@ -153,6 +178,7 @@ impl Root {
         });
         let url_ed = cx.new(|cx| {
             let mut e = Editor::new(editor_style(), cx);
+            e.set_keeps_text(true);
             e.set_single_line(true);
             e.set_text(&existing_url);
             e.set_placeholder("Local file path or HTTPS image URL...".to_owned());
@@ -235,7 +261,7 @@ impl Root {
             let folder_id = dlg.folder_id;
             let card = plugin_modal::shell("custom-folder-icon-modal", 420.)
                 .child(plugin_modal::header(
-                    "Custom Folder Icon",
+                    "Set a New Icon.",
                     Some("Pick a local PNG/GIF/WebP or enter an image URL.".to_owned()),
                     cx.listener(|_, _, _, cx| {
                         close_modal();
@@ -297,8 +323,8 @@ impl Root {
                                                         {
                                                             d.size_pct = d
                                                                 .size_pct
-                                                                .saturating_sub(10)
-                                                                .max(20);
+                                                                .saturating_sub(5)
+                                                                .max(MIN_SIZE);
                                                         }
                                                     });
                                                     cx.notify();
@@ -311,7 +337,8 @@ impl Root {
                                                         if let Some(d) =
                                                             cell.borrow_mut().dialog.as_mut()
                                                         {
-                                                            d.size_pct = (d.size_pct + 10).min(100);
+                                                            d.size_pct =
+                                                                (d.size_pct + 5).min(MAX_SIZE);
                                                         }
                                                     });
                                                     cx.notify();

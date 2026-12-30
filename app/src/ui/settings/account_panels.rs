@@ -166,42 +166,32 @@ impl Root {
         else {
             return vec![value(dc_intl::tr("Loading...")).into_any_element()];
         };
-        self.better_sessions_sync_list(list);
-        let account_id = self
-            .stores
-            .current_user
-            .as_ref()
-            .map(|u| u.id.to_string())
-            .unwrap_or_default();
         let now = chrono::Utc::now().timestamp();
         let mut devices = devices_of(list, now);
         let current = take_current(&mut devices, self.stores.auth_session_id_hash.as_deref());
         let row = |device: &Device, removable: bool, cx: &mut Context<Self>| {
             let hash = device.hash.clone();
-            let os_title = super::super::plugin_hooks::better_sessions::display_name(
-                &account_id,
-                &device.hash,
-                &device.os,
-                &device.platform,
-            );
-            let is_new = super::super::plugin_hooks::better_sessions::is_session_new(
-                &account_id,
-                &device.hash,
-            );
-            let os_accent = super::super::plugin_hooks::better_sessions::os_tint(&device.os);
-            let description = [
-                device.detail.clone(),
-                if removable {
-                    last_used(device.used)
-                } else {
-                    String::new()
-                },
-            ]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" \u{b7} ");
-            let mut icon_el = mask_icon(
+            let used = if removable {
+                last_used(device.used)
+            } else {
+                String::new()
+            };
+            // Not in the pinned client: BetterSessions' name, tile and time (`plugin_hooks/better_sessions.rs`).
+            let named = self.better_sessions_name(&device.hash, &device.os, &device.platform, cx);
+            let description = self
+                .better_sessions_description(&device.hash, &device.detail, &used, &device.used_raw, cx)
+                .unwrap_or_else(|| {
+                    div()
+                        .child(
+                            [device.detail.clone(), used]
+                                .into_iter()
+                                .filter(|part| !part.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" \u{b7} "),
+                        )
+                        .into_any_element()
+                });
+            let icon_el = mask_icon(
                 if device.mobile {
                     "safety_phone"
                 } else {
@@ -210,9 +200,12 @@ impl Root {
                 24.,
                 "--icon-default",
             );
-            if let Some(tint) = os_accent {
-                icon_el = icon_el.text_color(tint);
-            }
+            let icon_el = super::super::plugin_hooks::better_sessions::device_tile(
+                &device.os,
+                &device.platform,
+                device.mobile,
+            )
+            .unwrap_or_else(|| icon_el.into_any_element());
             div()
                 .flex()
                 .items_center()
@@ -224,7 +217,7 @@ impl Root {
                         .min_w(px(0.))
                         .flex()
                         .flex_col()
-                        .child(
+                        .child(named.unwrap_or_else(|| {
                             div()
                                 .flex()
                                 .items_center()
@@ -233,7 +226,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child(os_title)
+                                .child(device.os.clone())
                                 .when(!device.platform.is_empty(), |this| {
                                     this.child(
                                         div()
@@ -242,39 +235,16 @@ impl Root {
                                             .child(format!("\u{2022} {}", device.platform)),
                                     )
                                 })
-                                .when(is_new, |this| {
-                                    this.child(
-                                        div()
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(color("--status-positive"))
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight(700.))
-                                            .text_color(color("--white"))
-                                            .child(dc_intl::tr("NEW")),
-                                    )
-                                }),
-                        )
+                                .into_any_element()
+                        }))
                         .child(
                             div()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--text-muted"))
-                                .child(self.better_sessions_timestamp_tip(
-                                    format!("session-time-{hash}"),
-                                    description,
-                                    device.used_raw.clone(),
-                                    cx,
-                                )),
+                                .child(description),
                         ),
                 )
-                .children(self.better_sessions_rename_button(
-                    device.hash.clone(),
-                    device.os.clone(),
-                    device.platform.clone(),
-                    cx,
-                ))
                 .when(removable, |this| {
                     this.child(
                         div()
@@ -692,7 +662,7 @@ impl Root {
                         .whitespace_nowrap()
                         .on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
                         .child(mask_icon(icon, 16., "--control-secondary-text-default"))
-                        .child(label)
+                        .child(div().min_w_0().truncate().child(label))
                         .into_any_element()
                 };
                 body.push(

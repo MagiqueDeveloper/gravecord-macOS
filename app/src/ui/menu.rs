@@ -1,6 +1,7 @@
 //! The message menu (`message-actions`, module 761304) and the delete modal. Rows, icons, sizes and colors are from
 //! `design/dom/menus/message-more-darker-cozy.json` (opened from the hover bar's More) and the right-click capture.
 
+use super::thread_side::SideKind;
 use super::{Root, color, parse_block_text, reaction_tip};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -49,6 +50,8 @@ fn message_row_label(label: &'static str, run: Action) -> &'static str {
     if matches!(
         run,
         Action::PluginCloneSticker
+            | Action::PluginCloneEmoji
+            | Action::PluginUploadAsEmoji
             | Action::PluginCopyStickerLink
             | Action::PluginOpenStickerLink
             | Action::PluginTranslate
@@ -116,6 +119,25 @@ fn message_menu_width(rows: impl Iterator<Item = f32>) -> f32 {
 /// whole pixels, and a label box a fraction narrower than its text would cut it with an ellipsis.
 pub(super) fn menu_label_width(window: &Window, text: &str) -> f32 {
     super::threads::measure_text(window, text, 14., 500.).ceil()
+}
+
+/// `submenu_M3qk4j`'s least width.
+const SUBMENU_MIN_WIDTH: f32 = 188.;
+
+thread_local! {
+    /// The labels of the submenu rows made since the last submenu was placed, and whether each has
+    /// something before it.
+    static SUBMENU_LABELS: std::cell::RefCell<Vec<(String, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `submenu_M3qk4j` is as wide as its widest row: 8px of padding either side of the label, 20px and
+/// 8px for what stands before it, the menu's own 8px and the border, kept between 188 and 320.
+fn submenu_width(labels: impl Iterator<Item = (f32, bool)>) -> f32 {
+    let widest = labels
+        .map(|(label, leading)| message_row_width(label, leading, false))
+        .fold(0., f32::max);
+    flexible_width_unclamped(widest).clamp(SUBMENU_MIN_WIDTH, FLEXIBLE_MAX_WIDTH)
 }
 
 /// The hover bar menu's top and max-height for a More button at `button_top` (ReferencePositionLayer, module 623646).
@@ -208,8 +230,10 @@ pub(super) enum Action {
     PluginQuote,
     /// Not in the pinned client: GifMaker's "Make GIF" (`plugin_hooks/gif_maker.rs`).
     PluginMakeGif,
-    /// Not in the pinned client: ExpressionManager's sticker rows (`plugin_hooks/expression_manager.rs`).
+    /// Not in the pinned client: ExpressionManager's rows (`plugin_hooks/expression_manager.rs`).
     PluginCloneSticker,
+    PluginCloneEmoji,
+    PluginUploadAsEmoji,
     PluginCopyStickerLink,
     PluginOpenStickerLink,
     /// Not in the pinned client: MessageLogger's rows (`plugin_hooks/message_logger.rs`).
@@ -318,6 +342,9 @@ pub(super) struct SavedState {
     /// Not in the pinned client: ExpressionManager's rows for the sticker under the pointer, and whether its links
     /// come too (`stickerCopyAndOpen`).
     pub clone_sticker: Option<bool>,
+    /// ExpressionManager's Clone Emoji and Upload as Emoji.
+    pub clone_emoji: bool,
+    pub upload_emoji: bool,
     /// Not in the pinned client: MessageLogger's state of a message with history: deleted, and the diff toggle
     /// (whether it is off) while diffs are shown.
     pub logged: Option<(bool, Option<bool>)>,
@@ -378,7 +405,8 @@ pub(super) struct SavedState {
     pub no_reply: bool,
     /// Pin/Unpin is unavailable (non-user message, voice/stage, or lacks `PIN_MESSAGES` / `READ_MESSAGE_HISTORY`).
     pub no_pin: bool,
-    /// May delete another person's message (`MANAGE_MESSAGES` on a deletable message type).
+    /// May delete another person's message: `MANAGE_MESSAGES`, or the answer to a command of an app of the account's own,
+    /// on a deletable message type.
     pub delete_other: bool,
     /// Developer Mode is enabled: append "Copy Message ID" at the bottom.
     pub developer: bool,
@@ -1060,6 +1088,15 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     // the delete group when the menu is the hover bar's or a right press's (`to`).
     // `tz`: the picture rows (`tP`), then Save File of a voice message (`tB`).
     let mut pictures = Vec::new();
+    // Not in the pinned client: ExpressionManager puts Clone Emoji first in the favourite group.
+    if saved.clone_emoji {
+        pictures.push(Item::Entry(
+            "Clone Emoji",
+            "plugin_plus",
+            Action::PluginCloneEmoji,
+            false,
+        ));
+    }
     // `tw` (module 253925) opens the group: the emoji's favourite row.
     match saved.favorite_emoji {
         Some(true) => pictures.push(Item::Entry(
@@ -1132,6 +1169,15 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         ));
     }
     push_saved_image_rows(&mut pictures, saved);
+    // Not in the pinned client: ExpressionManager's row after the picture's own.
+    if saved.upload_emoji {
+        pictures.push(Item::Entry(
+            "Upload as Emoji",
+            "plugin_plus",
+            Action::PluginUploadAsEmoji,
+            false,
+        ));
+    }
     if saved.remix_image {
         pictures.push(Item::Entry(
             "Remix",
@@ -1323,8 +1369,11 @@ pub(super) struct OpenMenu {
     pub own: bool,
     /// The search result's menu (module 847342) instead of the chat's (761304).
     pub search: bool,
-    /// Opened in the popped-out call window (its chat): drawn there, not in the main window.
-    pub in_popout: bool,
+    /// The window with a chat of its own it was opened in ([`SideKind::window`]), which draws it; `None` for the main
+    /// window.
+    pub window: Option<SideKind>,
+    /// The chat beside the main one the message was drawn in.
+    pub view: Option<SideKind>,
 }
 
 pub(super) struct ReactionOp {
@@ -1423,6 +1472,12 @@ impl Root {
             Some(Hit::Sticker { id }) => self.expression_manager_message_sticker(*id),
             _ => None,
         };
+        let clone_emoji = match &self.menu_extra.hit {
+            Some(Hit::Emoji { key }) => {
+                found.is_some_and(|known| self.expression_manager_message_emoji(key, known))
+            }
+            _ => false,
+        };
         let pinned = found.is_some_and(|known| known.pinned);
         let reacted = found.is_some_and(|known| !known.reactions.is_empty());
         // The message's own server, not the one open in the main window: a message of the popped-out call's chat
@@ -1461,6 +1516,9 @@ impl Root {
             translate,
             decrypt_invisible,
             clone_sticker,
+            clone_emoji,
+            upload_emoji: matches!(&self.menu_extra.hit, Some(Hit::Media { url, .. }) if can_save_image(url))
+                && super::plugin_hooks::expression_manager_on(),
             logged,
             message_logger: super::plugin_hooks::message_logger_enhanced_on(),
             decode_base64: !empty && super::plugin_hooks::decode_base64::on(),
@@ -1576,9 +1634,11 @@ impl Root {
                 || can(
                     super::hover_bar::PIN_MESSAGES | dc_state::permissions::READ_MESSAGE_HISTORY,
                 ) == Some(false),
-            delete_other: found
-                .is_some_and(|known| !super::hover_bar::UNDELETABLE.contains(&known.kind))
-                && can(dc_state::permissions::MANAGE_MESSAGES) == Some(true),
+            delete_other: found.is_some_and(|known| {
+                !super::hover_bar::UNDELETABLE.contains(&known.kind)
+                    && (can(dc_state::permissions::MANAGE_MESSAGES) == Some(true)
+                        || self.may_delete_as_own(known))
+            }),
             developer: self.pref_on("developer_mode", false),
         }
     }
@@ -1659,6 +1719,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.last_menu = self.menu.take();
+        // The chat the message was acted on in: its own box, whichever others show the message too.
+        let view = self
+            .rows_view()
+            .or_else(|| self.last_menu.and_then(|open| open.view));
         let found = self.menu_message(message).cloned();
         let Some(found) = found else {
             return;
@@ -1673,8 +1737,14 @@ impl Root {
             self.full_search_context_open(&found, cx);
         }
         match action {
-            Action::Edit => self.begin_edit(message, &found.content, window, cx),
-            Action::Reply => self.begin_reply(found, window, cx),
+            Action::Edit => {
+                self.in_view(view, |this| {
+                    this.begin_edit(message, &found.content, window, cx);
+                });
+            }
+            Action::Reply => {
+                self.in_view(view, |this| this.begin_reply(found, window, cx));
+            }
             // Not in the pinned client: Translate+ / Translate (`plugin_hooks/translate_plus.rs`, `translate.rs`).
             Action::PluginTranslate => {
                 if super::plugin_hooks::translate_plus(&found.content) {
@@ -1698,6 +1768,13 @@ impl Root {
                 false,
                 cx,
             ),
+            Action::PluginCloneEmoji => self.expression_manager_act(
+                super::context_menu::Act::PluginCloneEmoji,
+                super::context_menu::Target::Composer,
+                false,
+                cx,
+            ),
+            Action::PluginUploadAsEmoji => self.expression_manager_upload_picture(cx),
             Action::PluginCopyStickerLink => self.expression_manager_act(
                 super::context_menu::Act::PluginCopyStickerLink,
                 super::context_menu::Target::Composer,
@@ -1867,6 +1944,14 @@ impl Root {
             other => self.run_message_action(other, found, window, cx),
         }
         cx.notify();
+    }
+
+    /// Whether the account may delete `message` without managing messages.
+    pub(super) fn may_delete_as_own(&self, message: &dc_state::Message) -> bool {
+        self.stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| message.is_deletable_by(me.id))
     }
 
     /// Harness: runs the open message menu's row with this label, as a click on it would.
@@ -2681,15 +2766,22 @@ impl Root {
         Some(self.submenu_frame(rows, submenu.row, window))
     }
 
-    /// `submenu_M3qk4j`: 188 wide, its first row level with the row it hangs off (8px padding and the border
-    /// above it), to the right when it fits, else to the left, 4px off the row; nudged 8px inside the window.
+    /// `submenu_M3qk4j`: as wide as the widest [`Self::submenu_item`], its first row level with the row
+    /// it hangs off (8px padding and the border above it), to the right when it fits, else to the left,
+    /// 4px off the row; nudged 8px inside the window.
     pub(super) fn submenu_frame(
         &self,
         rows: Vec<(AnyElement, f32)>,
         row: gpui::Bounds<Pixels>,
         window: &Window,
     ) -> AnyElement {
-        self.submenu_frame_wide(rows, row, window, 188.)
+        let labels = SUBMENU_LABELS.with(std::cell::RefCell::take);
+        let width = submenu_width(
+            labels
+                .iter()
+                .map(|(label, leading)| (menu_label_width(window, label), *leading)),
+        );
+        self.submenu_frame_wide(rows, row, window, width)
     }
 
     /// The submenu at another width: it grows with its longest label (the invite list's server names).
@@ -2741,7 +2833,20 @@ impl Root {
         .into_any_element()
     }
 
+    /// A row whose label the next [`Self::submenu_frame`] is made wide enough for.
     pub(super) fn submenu_item(
+        &self,
+        id: SharedString,
+        leading: Option<AnyElement>,
+        label: String,
+        height: f32,
+    ) -> gpui::Stateful<gpui::Div> {
+        SUBMENU_LABELS.with_borrow_mut(|labels| labels.push((label.clone(), leading.is_some())));
+        self.submenu_row(id, leading, label, height)
+    }
+
+    /// The row alone, for a submenu whose width its maker works out.
+    pub(super) fn submenu_row(
         &self,
         id: SharedString,
         leading: Option<AnyElement>,
@@ -3012,7 +3117,8 @@ impl Root {
             message,
             own,
             search: false,
-            in_popout: self.input_in_popout(cx),
+            window: self.input_window(cx),
+            view: self.rows_view(),
         });
         self.request_quick_reaction_images();
         self.request_reaction_images(message);
@@ -3111,7 +3217,8 @@ impl Root {
             message: id,
             own,
             search,
-            in_popout: self.input_in_popout(cx),
+            window: self.input_window(cx),
+            view: self.rows_view(),
         });
         if !search {
             self.request_quick_reaction_images();
@@ -3568,5 +3675,16 @@ mod width_tests {
             message_menu_width([message_row_width(600., true, true)].into_iter()),
             FLEXIBLE_MAX_WIDTH
         );
+    }
+
+    #[test]
+    fn a_submenu_keeps_188_until_a_label_needs_more() {
+        // 188 less the border, the menu's padding and the row's leaves 154 for a label, 126 beside an emoji.
+        assert_eq!(submenu_width([(154., false)].into_iter()), SUBMENU_MIN_WIDTH);
+        assert_eq!(submenu_width([(126., true)].into_iter()), SUBMENU_MIN_WIDTH);
+        assert_eq!(submenu_width([(60., true), (200., false)].into_iter()), 234.);
+        assert_eq!(submenu_width([(200., true)].into_iter()), 262.);
+        assert_eq!(submenu_width([(900., false)].into_iter()), FLEXIBLE_MAX_WIDTH);
+        assert_eq!(submenu_width(std::iter::empty()), SUBMENU_MIN_WIDTH);
     }
 }

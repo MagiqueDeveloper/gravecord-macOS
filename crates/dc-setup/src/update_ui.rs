@@ -592,7 +592,7 @@ fn run_install_steps(
             "Closing gravecord\u{2026}",
         );
         anyhow::ensure!(
-            winsys::ask_to_close(&app_exe, Duration::from_secs(10)),
+            winsys::close_or_end(&app_exe, Duration::from_secs(10)),
             "gravecord is still running. Close it and click Retry update."
         );
         Ok(())

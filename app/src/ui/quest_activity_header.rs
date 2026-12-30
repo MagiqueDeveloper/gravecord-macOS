@@ -81,12 +81,14 @@ impl Root {
             // Left: 32x32 Quest icon + "{questName} Quest" toggle button
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .child(
                         div()
                             .size(px(32.))
+                            .flex_none()
                             .rounded(px(6.))
                             .bg(rgba(0x5865f233))
                             .flex()
@@ -97,6 +99,7 @@ impl Root {
                     .child(
                         div()
                             .id("quest-activity-title-btn")
+                            .min_w_0()
                             .cursor_pointer()
                             .px(px(10.))
                             .h(px(30.))
@@ -107,7 +110,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child(title.clone())
+                            .child(div().min_w_0().truncate().child(title.clone()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(s) = this.quest_activity_header.as_mut() {
                                     s.show_popout = !s.show_popout;
@@ -120,6 +123,7 @@ impl Root {
             // Right: progress % + green gradient bar + Accept/Claim CTA
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(14.))

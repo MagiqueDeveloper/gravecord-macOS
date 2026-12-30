@@ -14,14 +14,6 @@ pub const SPRING: SpringConfig = SpringConfig::new(800., 24.);
 /// The sprite sheet holds 77 emoji cells for the button.
 pub const CELLS: usize = 77;
 
-/// The composer's button: the name its hover probe and spring are kept under.
-const COMPOSER: &str = "composer-emoji-button";
-
-/// The key of the composer button's hover probe.
-pub fn hover_key() -> u64 {
-    hover_key_at(COMPOSER)
-}
-
 /// The key of the hover probe of the emoji button named `name`.
 pub fn hover_key_at(name: &str) -> u64 {
     key(name)
@@ -45,12 +37,7 @@ fn draw() -> f64 {
 }
 
 /// Whether the colored sprite shows, its scale and its cell this frame. `open` is the `active` prop (the picker
-/// is open on this button).
-pub fn emoji_button(open: bool) -> (bool, f32, usize) {
-    emoji_button_at(COMPOSER, open)
-}
-
-/// As `emoji_button`, for the emoji button named `name`; each button keeps its own cell and spring.
+/// is open on this button). Each button, by its `name`, keeps its own cell and spring.
 pub fn emoji_button_at(name: &str, open: bool) -> (bool, f32, usize) {
     let probe = hover_key_at(name);
     let over = hovered(probe);
@@ -80,6 +67,8 @@ mod tests {
     use super::*;
     use crate::ui::motion::{begin_frame, freeze, reset_for_tests, set_hover};
 
+    const BUTTON: &str = "composer-emoji";
+
     #[test]
     fn the_cell_is_one_of_the_77() {
         assert_eq!(cell_for(0.), 0);
@@ -92,28 +81,28 @@ mod tests {
         reset_for_tests();
         freeze(Some(0.));
         begin_frame(false);
-        assert_eq!(emoji_button(false), (false, 1., 50));
-        set_hover(hover_key(), true);
+        assert_eq!(emoji_button_at(BUTTON, false), (false, 1., 50));
+        set_hover(hover_key_at(BUTTON), true);
         freeze(Some(1.));
         begin_frame(false);
-        let (shown, scale, index) = emoji_button(false);
+        let (shown, scale, index) = emoji_button_at(BUTTON, false);
         assert!(shown && index < CELLS && scale >= 1.);
         freeze(Some(60.));
         begin_frame(false);
-        let (_, middle, _) = emoji_button(false);
+        let (_, middle, _) = emoji_button_at(BUTTON, false);
         assert!(middle > 1.0 && middle < 1.2, "{middle}");
         freeze(Some(2000.));
         begin_frame(false);
-        let (_, end, _) = emoji_button(false);
+        let (_, end, _) = emoji_button_at(BUTTON, false);
         assert!((end - 1.14).abs() < 1e-3, "{end}");
-        set_hover(hover_key(), false);
+        set_hover(hover_key_at(BUTTON), false);
         freeze(Some(2001.));
         begin_frame(false);
-        let _ = emoji_button(false);
+        let _ = emoji_button_at(BUTTON, false);
         freeze(Some(4000.));
         begin_frame(false);
-        let cell = STATE.with(|state| state.borrow()[&hover_key()].1);
-        assert_eq!(emoji_button(false), (false, 1., cell));
+        let cell = STATE.with(|state| state.borrow()[&hover_key_at(BUTTON)].1);
+        assert_eq!(emoji_button_at(BUTTON, false), (false, 1., cell));
     }
 
     #[test]
@@ -121,7 +110,7 @@ mod tests {
         reset_for_tests();
         freeze(Some(0.));
         begin_frame(false);
-        assert!(emoji_button(true).0);
+        assert!(emoji_button_at(BUTTON, true).0);
     }
 
     #[test]
@@ -132,14 +121,14 @@ mod tests {
         set_hover(hover_key_at("other-emoji-button"), true);
         freeze(Some(1000.));
         begin_frame(false);
-        assert_eq!(emoji_button(false), (false, 1., 50));
+        assert_eq!(emoji_button_at(BUTTON, false), (false, 1., 50));
         let (shown, _, _) = emoji_button_at("other-emoji-button", false);
         assert!(shown);
         freeze(Some(3000.));
         begin_frame(false);
         let (_, scale, _) = emoji_button_at("other-emoji-button", false);
         assert!((scale - 1.14).abs() < 1e-3, "{scale}");
-        assert_eq!(emoji_button(false), (false, 1., 50));
-        assert_ne!(hover_key_at("other-emoji-button"), hover_key());
+        assert_eq!(emoji_button_at(BUTTON, false), (false, 1., 50));
+        assert_ne!(hover_key_at("other-emoji-button"), hover_key_at(BUTTON));
     }
 }

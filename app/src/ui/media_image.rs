@@ -544,6 +544,7 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
         return base.trim_end_matches(['?', '&']).to_owned();
     }
     let path = url.path().to_ascii_lowercase();
+    let is_gif = path.ends_with(".gif");
     let is_webp = path.ends_with(".webp");
     let is_avif = path.ends_with(".avif");
     let avif = cfg!(target_os = "macos") && is_avif;
@@ -572,13 +573,14 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
                 query.append_pair("quality", "lossless");
             }
         } else {
-            // Module 776231 `AE`: animated WebP/AVIF on the media proxy need `animated=true`
-            // (otherwise the proxy returns a static single-frame WebP), and AVIF converts to WebP.
-            if is_webp || is_avif {
+            // Module 776231 `AE` with `Go` and `mp` of 373570: any moving picture but a GIF needs `animated=true`
+            // (otherwise the proxy returns a static single-frame WebP), and one that is no WebP either, or whose
+            // address does not tell, converts to WebP.
+            if !is_gif {
                 query.append_pair("animated", "true");
-            }
-            if is_avif {
-                query.append_pair("format", "webp");
+                if !is_webp {
+                    query.append_pair("format", "webp");
+                }
             }
         }
         query
@@ -876,7 +878,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .child(icon("circle_info", 18., "--white"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(self.on_row(cx, move |this, _, _, cx| {
                         this.tip = None;
                         let cid = this.channel.unwrap_or(1);
                         this.open_sensitive_media_modal(
@@ -940,7 +942,7 @@ impl Root {
                             .justify_center()
                             .gap(px(8.))
                             .px(px(16.))
-                            .child(icon("warning", 24., "--interactive-icon-default"))
+                            .child(icon("emoji_error_file_warning", 24., "--interactive-icon-default"))
                             .when(wrapper.single_mosaic_item, |this| {
                                 this.child(
                                     div()
@@ -1976,7 +1978,8 @@ mod tests {
                 .any(|(key, value)| key == "hm" && value == "def")
         );
         let animated = image_url(&result, true, 960, 480);
-        assert!(!animated.contains("format="));
+        assert_eq!(animated.matches("format=").count(), 1);
+        assert!(animated.contains("animated=true"));
         assert!(!animated.contains("quality="));
         let cdn_avatar = "https://cdn.discordapp.com/avatars/1/abc.webp?size=1024";
         assert_eq!(image_url(cdn_avatar, false, 512, 512), cdn_avatar);

@@ -95,6 +95,7 @@ pub(super) fn plus_badge() -> Div {
 /// The "new" badge (`TextBadge` type new, primary) in `newBadgeHost_cuaHiV`.
 fn new_pill() -> Div {
     div()
+        .flex_none()
         .h(px(16.))
         .px(px(8.))
         .ml(px(4.))

@@ -1636,7 +1636,7 @@ fn a_thread_panel_off_the_screen_is_read_neither_by_focus_nor_by_escape() {
         open_thread_side(&root, cx, 30);
         run_frames(cx);
         root.update(cx, |root, cx| {
-            // A page without the chat keeps the panel (Browse Channels takes `channel` away and leaves it).
+            // A page without the chat (Browse Channels) has no panel beside it.
             root.channel = None;
             root.notification_focused = false;
             root.stores.read_states.ack_local(THREAD, LAST - 5, false);
@@ -1644,7 +1644,7 @@ fn a_thread_panel_off_the_screen_is_read_neither_by_focus_nor_by_escape() {
         });
         run_frames(cx);
         root.update(cx, |root, cx| {
-            assert!(root.side_view(SideKind::Thread).is_some());
+            assert!(root.side_view(SideKind::Thread).is_none());
             drain(&mut queue);
             root.notification_focus_changed(true, cx);
             cx.notify();

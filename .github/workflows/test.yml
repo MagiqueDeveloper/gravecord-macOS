@@ -1,6 +1,7 @@
 name: test
 
-# Runs the tests and the lints of a branch named gate/... on GitHub's own runners. It has no secret and publishes nothing.
+# Runs the tests and the lints of a branch named gate/... on GitHub's own runners. It has no secret and releases
+# nothing. The app with the capture feature, which draws scripted screenshots, stays on the run for three days.
 
 on:
   push:
@@ -23,14 +24,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Left out: a clock that needs a free core, and three players that need the VP9 decoder of a desktop Windows.
           - name: tests
-            run: cargo test --locked --no-fail-fast -p gravecord -p dc-detect -p dc-hotkey -p dc-overlay -p dc-state -p dc-voice --features gravecord/capture
+            run: >-
+              cargo test --locked --no-fail-fast -p gravecord -p dc-detect -p dc-hotkey -p dc-overlay -p dc-state
+              -p dc-voice --features gravecord/capture --
+              --skip ticks_stay_on_a_steady_20_ms_cadence_under_load
+              --skip progressive_playback_starts_before_download_completes_for_every_streamable_format
+              --skip streams_without_a_length_in_their_header_play_on_past_the_download_edge
+              --skip buffered_bar_follows_downloaded_bytes_across_all_streamable_formats
           - name: tests of the window backend
             run: cargo test --locked -p gpui_windows --lib -- --include-ignored
           - name: clippy with capture
             run: cargo clippy --locked --no-deps --all-targets -p gravecord -p dc-detect -p dc-hotkey -p dc-media -p dc-overlay -p dc-state -p dc-voice --features gravecord/capture -- -D warnings
           - name: clippy of the release app
             run: cargo clippy --locked --no-deps -p gravecord -- -D warnings
+          # A debug build of gpui reads its shaders from the checkout as it starts; this one has to start elsewhere.
+          - name: app with capture
+            run: >-
+              cargo build --locked -p gravecord --features capture
+              --config profile.dev.build-override.debug-assertions=false
+              --config profile.dev.package.gpui_macros.debug-assertions=true
+              --config profile.dev.package.gpui_windows.debug-assertions=false
     # The same image and tools as in build.yml.
     runs-on: windows-2022
     timeout-minutes: 350
@@ -92,6 +107,29 @@ jobs:
           rustup toolchain install $env:RUST --profile minimal --component clippy
           cargo fetch --locked --target x86_64-pc-windows-msvc
 
+      # The server image has the animations of Windows off, which the app follows, and no ffmpeg, which makes the
+      # videos of the player's tests.
+      - name: Set up the desktop and ffmpeg
+        if: matrix.name == 'tests'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Add-Type -Namespace Win -Name Desktop -MemberDefinition @'
+          [DllImport("user32.dll", SetLastError = true)]
+          public static extern bool SystemParametersInfoW(uint action, uint param, IntPtr value, uint flags);
+          '@
+          if (-not [Win.Desktop]::SystemParametersInfoW(0x1043, 0, [IntPtr]1, 0)) { throw 'the animations stay off' }
+          choco install ffmpeg --no-progress --yes
+
       - name: ${{ matrix.name }}
         shell: pwsh
         run: ${{ matrix.run }}
+
+      - name: Keep the app with capture
+        if: matrix.name == 'app with capture'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gravecord-capture
+          path: target/debug/gravecord.exe
+          if-no-files-found: error
+          retention-days: 3

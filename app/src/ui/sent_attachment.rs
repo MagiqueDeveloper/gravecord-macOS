@@ -180,6 +180,7 @@ impl Root {
                     .when(!forced, |this| this.cursor_pointer())
                     .child(
                         div()
+                            .flex_none()
                             .size(px(20.))
                             .rounded(px(4.))
                             .border_2()
@@ -198,6 +199,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))

@@ -2,6 +2,7 @@
 
 mod account_panel;
 pub(in crate::ui) mod add_attachments;
+pub(in crate::ui) mod advanced_permissions;
 mod alt_krisp_switch;
 pub(in crate::ui) use alt_krisp_switch::noise_popout_off;
 pub(in crate::ui) use super_reaction_tweaks::super_reaction_limit;
@@ -173,7 +174,7 @@ pub(in crate::ui) mod view_raw;
 pub(crate) use equi_tweaks::{
     disable_holiday_notifications as equi_tweaks_disable_holiday,
     json_gateway as equi_tweaks_json_gateway,
-    maybe_auto_correct_after_insert,
+    maybe_auto_correct_after_insert, no_bullet_points_send,
 };
 pub(crate) use font_loader::active_code_font;
 pub(in crate::ui) mod voice_channel_log;
@@ -221,6 +222,7 @@ mod experiments;
 pub(in crate::ui) use experiments::experiments_on;
 mod expression_manager;
 pub(in crate::ui) mod fake_nitro;
+pub(in crate::ui) use expression_manager::on as expression_manager_on;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
 pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
@@ -247,7 +249,7 @@ pub(in crate::ui) mod jump_to;
 pub(in crate::ui) use image_filename::image_filename_tip;
 mod image_link;
 pub(in crate::ui) use image_link::image_link_keeps_url;
-mod image_zoom;
+pub(in crate::ui) mod image_zoom;
 mod instant_screenshare;
 pub(in crate::ui) use instant_screenshare::instant_screenshare_keybind_on;
 mod jump_to_top;
@@ -262,6 +264,7 @@ pub(in crate::ui) use limitless_screenshare::{
 mod member_count;
 mod message_clicks;
 pub(in crate::ui) mod message_colors;
+mod message_diff;
 mod message_logger;
 pub(in crate::ui) use message_logger::{
     message_logger_attachment_gray, message_logger_deleted, message_logger_highlight,
@@ -309,7 +312,7 @@ mod read_all;
 mod relationship_notifier;
 mod reply_ping_control;
 mod reply_timestamp;
-pub(in crate::ui) use relationship_notifier::relationship_removed_by_you;
+pub(in crate::ui) use relationship_notifier::{relationship_removed_by_you, relationship_roles_set};
 pub(in crate::ui) use reply_timestamp::reply_timestamp;
 mod role_color_everywhere;
 mod screen_recorder;
@@ -349,6 +352,8 @@ mod streaks;
 mod streaming_codec_disabler;
 pub(in crate::ui) use streaming_codec_disabler::sync_streaming_codecs;
 mod super_reaction_tweaks;
+#[cfg(all(test, feature = "capture"))]
+mod test_root;
 mod text_replace;
 pub(crate) mod title;
 pub(in crate::ui) mod tone_indicators;
@@ -407,10 +412,12 @@ pub(in crate::ui) use always_animate::{
 };
 pub(in crate::ui) use download_all::{DOWNLOAD_ALL, download_all};
 
+pub(in crate::ui) use custom_folder_icons::import_icons as import_folder_icons;
 pub(super) use message_clicks::follow as follow_message_clicks;
 pub(super) use message_peek::Peek;
 pub(in crate::ui) use pin_dms::{
     Category as PinCategory, DEFAULT_COLOR as PIN_DEFAULT_COLOR, PinCategoryDraft,
+    import_categories as import_pinned_categories,
 };
 pub(super) use platform_indicators::{Place as PlatformPlace, mobile_status};
 pub(in crate::ui) use preview_message::File as PreviewFile;
@@ -1473,7 +1480,6 @@ pub(in crate::ui) fn batch_d_editors() -> Vec<gpui::Entity<crate::editor::Editor
     out.extend(review_db::editors());
     out.extend(favorite_anything::editors());
     out.extend(more_stickers::editors());
-    out.extend(sidebar_chat::editors());
     out.extend(login_with_qr::editors());
     out.extend(sekai_stickers::editors());
     out.extend(song_spotlight::editors());

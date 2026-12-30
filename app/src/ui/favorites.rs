@@ -494,6 +494,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(32.))
                                     .py(px(20.))
                                     .flex()
@@ -884,6 +885,7 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(20.))
                                             .line_height(px(24.))
                                             .font_weight(FontWeight(700.))
@@ -892,6 +894,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .id("fav-settings-close")
                                             .size(px(28.))
                                             .rounded(px(6.))
@@ -1172,7 +1175,7 @@ impl Root {
             return;
         };
         if self.guild == Some(guild) && nickname.is_empty() {
-            rows.push(self.channel_row(channel, cx));
+            rows.push(self.channel_row(channel, true, cx));
             if channel.kind == ChannelKind::Text || channel.is_forum() {
                 rows.extend(self.thread_rows(channel.id, cx));
             }

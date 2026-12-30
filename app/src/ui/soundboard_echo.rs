@@ -949,13 +949,15 @@ impl Root {
                 .children(pill_emoji)
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
                         .child(entry.sound_name.clone()),
                 )
-                .child(div().w(px(1.)).h(px(20.)).bg(color("--border-subtle")))
+                .child(div().flex_none().w(px(1.)).h(px(20.)).bg(color("--border-subtle")))
                 .child(
                     div()
                         .text_size(px(14.))

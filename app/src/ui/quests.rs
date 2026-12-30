@@ -1494,20 +1494,18 @@ impl Root {
         };
         let card_w = ((avail - (cols - 1.) * 20.) / cols).clamp(320., 460.);
         vec![
-            div()
-                .mt(px(24.))
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_wrap()
-                .gap(px(20.))
-                .children(
-                    quests
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, quest)| self.quest_tile(quest, idx == 0, card_w, cx)),
-                )
-                .into_any_element(),
+            super::tile_rows::tile_rows(
+                super::tile_rows::columns_in(avail, card_w, 20.),
+                20.,
+                quests
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, quest)| self.quest_tile(quest, idx == 0, card_w, cx)),
+            )
+            .mt(px(24.))
+            .w_full()
+            .flex_none()
+            .into_any_element(),
         ]
     }
 
@@ -3642,9 +3640,9 @@ impl Root {
         let empty = claimed.is_empty() && !loading;
         let art = self.images.get(CLAIMED_IMAGE).cloned();
         // `gridContainer_5UwkbV`: columns of at least 230px, 24px apart, filling the page; a card is square up to 330.
-        let width = (self.viewport.0 - self.combined_sidebar_width() - 40.).max(230.);
-        let columns = ((width + 24.) / (230. + 24.)).floor().max(1.);
-        let side = ((width - (columns - 1.) * 24.) / columns).min(330.);
+        let width = (self.viewport.0 - self.combined_sidebar_width() - 40. - GUTTER).max(230.);
+        let columns = super::tile_rows::columns_in(width, 230., 24.);
+        let side = ((width - (columns - 1) as f32 * 24.) / columns as f32).min(330.);
         let cards: Vec<AnyElement> = claimed
             .iter()
             .map(|quest| self.claimed_card(quest, side, cx))
@@ -3658,12 +3656,7 @@ impl Root {
             .items_center()
             .when(!cards.is_empty(), |this| {
                 this.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(24.))
-                        .children(cards),
+                    super::tile_rows::tile_rows(columns, 24., cards).w_full(),
                 )
             })
             .when(empty, |this| {
@@ -4315,6 +4308,8 @@ impl Root {
             })
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(13.))
                     .font_weight(gpui::FontWeight(600.))
                     .text_color(color("--text-strong"))
@@ -4571,6 +4566,7 @@ impl Root {
                         }))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.))
@@ -4751,7 +4747,7 @@ impl Root {
                                         .font_weight(gpui::FontWeight(600.))
                                         .text_color(color("--white"))
                                         .child(icon("shop_orb_18", 14., "--white"))
-                                        .child(orbs_target_label),
+                                        .child(div().min_w_0().child(orbs_target_label)),
                                 )
                             })
                             .child(
@@ -5064,7 +5060,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(gpui::FontWeight(600.))
                             .text_color(color("--control-primary-text-default"))
-                            .child(modal.cta_label.clone())
+                            .child(div().min_w_0().truncate().child(modal.cta_label.clone()))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if !cta_link_footer.is_empty() {
                                     cx.open_url(&cta_link_footer);
@@ -5383,7 +5379,7 @@ impl Root {
                                 .child(quest_reward_learn_more_text())
                                 .into_any_element(),
                             QuestRewardLearnMore::Icon => {
-                                icon("info_circle", 16., "--white").into_any_element()
+                                icon("circle_info", 16., "--white").into_any_element()
                             }
                         }),
                 )

@@ -246,7 +246,7 @@ impl Root {
                                 .text_color(color("--white"))
                                 .cursor_pointer()
                                 .child("Jump")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.on_row(cx, move |this, _, _, cx| {
                                     this.jump_to_message_id(channel_id, current_msg, true, None);
                                     cx.notify();
                                 })),

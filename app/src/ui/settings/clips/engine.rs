@@ -593,7 +593,7 @@ impl Root {
     /// Applies account-panel mute/deafen immediately to an active standalone clip microphone.
     pub(in crate::ui) fn clips_sync_mic_muted(&self) {
         if let Some(mic) = &self.clips.engine.mic {
-            mic.set_muted(self.self_mute || self.self_deaf);
+            mic.set_muted(self.self_mute || self.self_deaf || self.temporary_mute);
         }
     }
 
@@ -655,7 +655,7 @@ impl Root {
             self.clips_stop_mic();
             return;
         };
-        let muted = self.self_mute || self.self_deaf;
+        let muted = self.self_mute || self.self_deaf || self.temporary_mute;
         if let Some(mic) = &self.clips.engine.mic {
             if mic.user_id() == user_id {
                 mic.set_muted(muted);

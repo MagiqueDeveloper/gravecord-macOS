@@ -266,6 +266,11 @@ impl Root {
             why("message_shown");
             return None;
         }
+        // Not in the pinned client: a ChannelTabs tab or bookmark of the channel shows that it is unread.
+        if super::plugin_hooks::channel_tabs::shows_channel(channel) {
+            why("message_shown");
+            return None;
+        }
         // The message ends its author's typing notice where one shows.
         let author = data["author"]["id"]
             .as_str()

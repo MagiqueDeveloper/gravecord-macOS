@@ -18,6 +18,7 @@ mod widgets;
 
 use super::*;
 pub(in crate::ui) use actions::ShareClip;
+pub(in crate::ui) use editor_view::paint_corner_cut;
 pub(in crate::ui) use gallery::Facet;
 use gpui::deferred;
 pub(in crate::ui) use player::decode_keyframe;

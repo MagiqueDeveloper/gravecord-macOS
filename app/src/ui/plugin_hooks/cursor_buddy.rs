@@ -1,8 +1,7 @@
 //! CursorBuddy (`src/equicordplugins/cursorBuddy`, GPL-3.0-or-later):
 //! renders an animated Oneko cat or roaming horse following the pointer across the window.
 
-use super::super::Root;
-use super::super::color;
+use super::super::{Root, color, regions};
 use super::action_chip;
 use crate::plugins::cursor_buddy::{BuddyConfig, BuddyKind, BuddyPose, BuddyState, sprite_svg};
 use crate::plugins::{self, State};
@@ -16,9 +15,14 @@ use std::time::Duration;
 
 const ID: &str = "CursorBuddy";
 
+/// What the overlay draws of the buddy: its pose, its place with the shake, and its opacity.
+type Drawn = (BuddyPose, (f32, f32), (f32, f32), f32);
+
 struct HookState {
     buddy: BuddyState,
     pose: BuddyPose,
+    /// What the last frame shows.
+    drawn: Option<Drawn>,
     ticking: bool,
     cached_svg: Option<(String, Arc<Image>)>,
 }
@@ -28,9 +32,22 @@ impl Default for HookState {
         Self {
             buddy: BuddyState::default(),
             pose: BuddyPose::Idle,
+            drawn: None,
             ticking: false,
             cached_svg: None,
         }
+    }
+}
+
+impl HookState {
+    fn to_draw(&self, cfg: &BuddyConfig) -> Drawn {
+        let buddy = &self.buddy;
+        (
+            self.pose,
+            (buddy.pos_x, buddy.pos_y),
+            buddy.shake_offset,
+            buddy.opacity(cfg),
+        )
     }
 }
 
@@ -96,6 +113,8 @@ impl Root {
         });
     }
 
+    /// Moves the buddy at its frame rate. The main view draws it over its regions, so a step redraws none of them,
+    /// and one that leaves the buddy where and as it is redraws nothing.
     pub(in crate::ui) fn cursor_buddy_start(&self, cx: &mut Context<Self>) {
         if !on() {
             return;
@@ -130,11 +149,14 @@ impl Root {
                             return false;
                         };
                         let vp = this.viewport;
-                        STATE.with(|c| {
+                        let moved = STATE.with(|c| {
                             let mut st = c.borrow_mut();
                             st.pose = st.buddy.advance(&cfg, vp);
+                            st.drawn != Some(st.to_draw(&cfg))
                         });
-                        cx.notify();
+                        if moved {
+                            regions::wake_main(cx);
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -158,6 +180,7 @@ impl Root {
         };
         let (x, y, opacity, image) = STATE.with(|c| {
             let mut st = c.borrow_mut();
+            st.drawn = Some(st.to_draw(&cfg));
             let x = st.buddy.pos_x - draw_size / 2.0 + st.buddy.shake_offset.0;
             let y = st.buddy.pos_y - draw_size / 2.0 + st.buddy.shake_offset.1;
             let op = st.buddy.opacity(&cfg);
@@ -262,5 +285,54 @@ mod tests {
         assert!(cfg.fade);
         assert!(cfg.freeroam);
         assert!(!cfg.shake);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::super::super::watched::{in_a_guild, one_channel, settle};
+    use super::*;
+
+    /// The buddy that runs to the pointer redraws the main view, which draws it, and no region; the one that sits
+    /// there redraws nothing until it falls asleep.
+    #[test]
+    fn a_buddy_redraws_what_it_moves_in() {
+        in_a_guild(one_channel(), |root, cx, watch| {
+            let tick = |cx: &mut gpui::VisualTestContext| {
+                cx.executor().advance_clock(Duration::from_millis(42));
+                cx.run_until_parked();
+            };
+            plugins::update_on_this_thread(|plugins| plugins.set_enabled(ID, true));
+            root.update(cx, |_, cx| cx.notify());
+            settle(cx);
+            watch.take();
+            root.update(cx, |root, _| root.cursor_buddy_pointer_moved(600., 400.));
+            // It notices the pointer first.
+            for _ in 0..8 {
+                tick(cx);
+            }
+            watch.take();
+            for _ in 0..5 {
+                tick(cx);
+                watch.main_alone("the buddy runs");
+            }
+            let place = STATE.with(|c| {
+                let mut st = c.borrow_mut();
+                (st.buddy.target_x, st.buddy.target_y) = (st.buddy.pos_x, st.buddy.pos_y);
+                (st.buddy.pos_x, st.buddy.pos_y)
+            });
+            // It sits down.
+            tick(cx);
+            watch.take();
+            for _ in 0..5 {
+                tick(cx);
+                watch.nothing("the buddy sits");
+            }
+            STATE.with(|c| {
+                let st = c.borrow();
+                assert_eq!(place, (st.buddy.pos_x, st.buddy.pos_y));
+                assert_eq!(st.pose, BuddyPose::Idle);
+            });
+        });
     }
 }

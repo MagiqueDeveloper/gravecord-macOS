@@ -2915,6 +2915,8 @@ impl Root {
                     .child(crate::ui::create_channel::radio(picked == Some(index)))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))
@@ -3052,6 +3054,7 @@ impl Root {
                             .child(icon("circle_check", 16., "--text-feedback-positive"))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-feedback-positive"))

@@ -905,6 +905,8 @@ impl Root {
                 )))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .flex_1()
                         .text_size(px(14.))
                         .line_height(px(18.))

@@ -744,6 +744,8 @@ impl Root {
             )
             .child(match name {
                 Some(name) => div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
@@ -1290,14 +1292,10 @@ impl Root {
                     })
                     .collect();
                 Some(
-                    div()
+                    super::tile_rows::tile_rows(2, 16., items)
                         .pt(px(24.))
                         .px(px(16.))
                         .pb(px(16.))
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(16.))
-                        .children(items)
                         .into_any_element(),
                 )
             }

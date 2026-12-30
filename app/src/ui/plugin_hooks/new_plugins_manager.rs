@@ -21,6 +21,8 @@ struct ManagerUi {
     loaded: bool,
     diff: NewPluginsDiff,
     modal_open: bool,
+    /// `hasSeen`: the dialog comes by itself once, not again with every new connection.
+    seen: bool,
 }
 
 thread_local! {
@@ -92,6 +94,31 @@ pub(in crate::ui) fn acknowledge_all() {
     });
 }
 
+/// "Don't show this again" turns the plugin off.
+fn never_again() {
+    plugins::update(|state| {
+        state.set_enabled(ID, false);
+    });
+    close_modal();
+}
+
+/// `sortedPlugins`: the new plugins by name, then the ones with new settings by name.
+fn listed(diff: &NewPluginsDiff) -> Vec<String> {
+    let by_name = |mut ids: Vec<String>| {
+        ids.sort_by_key(|id| id.to_lowercase());
+        ids
+    };
+    let mut ids = by_name(diff.new_plugins.iter().cloned().collect());
+    ids.extend(by_name(
+        diff.new_settings
+            .keys()
+            .filter(|id| !diff.new_plugins.contains(*id))
+            .cloned()
+            .collect(),
+    ));
+    ids
+}
+
 impl Root {
     pub(in crate::ui) fn new_plugins_manager_on_ready(&self, cx: &mut Context<Self>) {
         if !on() {
@@ -100,7 +127,8 @@ impl Root {
         let open_now = UI.with(|c| {
             let mut ui = c.borrow_mut();
             ensure_computed(&mut ui);
-            if !ui.diff.is_empty() {
+            if !ui.diff.is_empty() && !ui.seen {
+                ui.seen = true;
                 ui.modal_open = true;
                 true
             } else {
@@ -161,25 +189,22 @@ impl Root {
     }
 
     pub(in crate::ui) fn new_plugins_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (open, ids) = UI.with(|c| {
+        let ids = UI.with(|c| {
             let mut ui = c.borrow_mut();
-            ensure_computed(&mut ui);
-            let mut ids: Vec<String> = ui.diff.new_plugins.iter().cloned().collect();
-            for k in ui.diff.new_settings.keys() {
-                if !ui.diff.new_plugins.contains(k) {
-                    ids.push(k.clone());
-                }
+            if !ui.modal_open {
+                return None;
             }
-            (ui.modal_open, ids)
-        });
-        if !open {
-            return None;
-        }
+            ensure_computed(&mut ui);
+            Some(listed(&ui.diff))
+        })?;
         let state = plugins::snapshot();
         let card = plugin_modal::shell("new-plugins-modal", 460.)
             .child(plugin_modal::header(
-                format!("New Plugins & Settings ({})", ids.len()),
-                Some("New plugins have been added since your last visit.".to_owned()),
+                format!("New Plugins and Settings ({})", ids.len()),
+                Some(
+                    "New plugins have been added since your last visit. Enable any you'd like or continue to dismiss."
+                        .to_owned(),
+                ),
                 cx.listener(|_, _, _, cx| {
                     close_modal();
                     cx.notify();
@@ -247,14 +272,24 @@ impl Root {
                         })),
                 ),
             )
-            .child(plugin_modal::footer(vec![plugin_modal::primary_button(
-                "npm-continue",
-                "Got It",
-                cx.listener(|_, _, _, cx| {
-                    acknowledge_all();
-                    cx.notify();
-                }),
-            )]));
+            .child(plugin_modal::footer(vec![
+                plugin_modal::secondary_button(
+                    "npm-never",
+                    "Don't show this again",
+                    cx.listener(|_, _, _, cx| {
+                        never_again();
+                        cx.notify();
+                    }),
+                ),
+                plugin_modal::primary_button(
+                    "npm-continue",
+                    "Continue",
+                    cx.listener(|_, _, _, cx| {
+                        acknowledge_all();
+                        cx.notify();
+                    }),
+                ),
+            ]));
 
         Some(plugin_modal::backdrop(
             "new-plugins-backdrop",
@@ -270,6 +305,30 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_plugins_come_first_each_group_by_name() {
+        let mut diff = NewPluginsDiff::default();
+        diff.new_plugins
+            .extend(["Translate", "callTimer"].map(str::to_owned));
+        diff.new_settings.extend(
+            ["Translate", "PinDMs", "ImageZoom"].map(|id| (id.to_owned(), Vec::new())),
+        );
+        assert_eq!(listed(&diff), ["callTimer", "Translate", "ImageZoom", "PinDMs"]);
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn not_showing_it_again_turns_the_plugin_off() {
+        plugins::update_on_this_thread(|state| {
+            state.master = true;
+            state.set_enabled(ID, true);
+        });
+        UI.with(|ui| ui.borrow_mut().modal_open = true);
+        never_again();
+        assert!(!plugins::snapshot().is_on(ID));
+        assert!(!close_modal());
+    }
 
     #[test]
     fn off_by_default() {

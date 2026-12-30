@@ -264,6 +264,25 @@ impl Root {
         }
     }
 
+    /// `TOGGLE_SCREENSHARE` of a companion program (module 596339): our stream ends; without one, the game in front
+    /// starts to stream or the Go Live window asks what to share. A `pid` that is not that game's opens the window.
+    pub(super) fn toggle_screen_share_of(&mut self, pid: Option<u64>, cx: &mut Context<Self>) {
+        let another = pid.is_some_and(|pid| {
+            self.current_share_game()
+                .is_none_or(|game| u64::from(game.pid) != pid)
+        });
+        if another
+            && self.go_live.is_none()
+            && !self.own_stream_active()
+            && self.call.as_ref().is_some_and(|call| call.connected)
+            && self.game_stream_allowed()
+        {
+            self.open_go_live_from_keybind(cx);
+        } else {
+            self.toggle_screen_share_keybind(cx);
+        }
+    }
+
     pub(super) fn open_game_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_game_share(Some(window), None, cx);
     }
@@ -286,6 +305,7 @@ impl Root {
         let choose_channel = self.call.is_none();
         let search = cx.new(|cx| {
             let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder_message(dc_intl::t!("3jvv+6"));
             editor
         });
@@ -702,6 +722,7 @@ impl Root {
                         .child(emblem)
                         .child(
                             div()
+                                .min_w_0()
                                 .flex_1()
                                 .flex()
                                 .flex_col()
@@ -719,7 +740,7 @@ impl Root {
                                             16.,
                                             "--interactive-text-default",
                                         ))
-                                        .child(channel.name.clone()),
+                                        .child(div().min_w_0().child(channel.name.clone())),
                                 )
                                 .child(
                                     div()

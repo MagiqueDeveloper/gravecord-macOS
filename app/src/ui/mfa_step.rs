@@ -791,44 +791,48 @@ impl Root {
                     .text_color(color("--text-strong"))
                     .child(dc_intl::t(typed.label)),
             )
-            .child(
+            .child(field_row(
                 div()
+                    .relative()
+                    .h(px(40.))
+                    .px(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color(if focused {
+                        "--input-border-active"
+                    } else {
+                        "--input-border-default"
+                    }))
+                    .bg(color("--input-background-default"))
                     .flex()
-                    .gap(px(8.))
+                    .items_center()
+                    .gap(px(4.))
+                    .when(focused, |this| {
+                        this.child(super::settings::account_dialogs::focus_ring())
+                    })
                     .child(
                         div()
-                            .relative()
                             .flex_1()
                             .min_w(px(0.))
-                            .h(px(40.))
-                            .px(px(12.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(color(if focused {
-                                "--input-border-active"
-                            } else {
-                                "--input-border-default"
-                            }))
-                            .bg(color("--input-background-default"))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .when(focused, |this| {
-                                this.child(super::settings::account_dialogs::focus_ring())
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .child(step.code.clone()),
-                            )
-                            .children(eye),
+                            .overflow_hidden()
+                            .child(step.code.clone()),
                     )
-                    .children(resend.map(|button| div().flex_none().child(button))),
-            )
+                    .children(eye),
+                resend,
+            ))
             .into_any_element()
     }
+}
+
+/// The field with the button beside it, 8px apart (module 532446). A button that leaves no room for a six-digit code
+/// goes below the field.
+fn field_row(field: gpui::Div, button: Option<AnyElement>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(field.flex_1().min_w(px(120.)))
+        .children(button.map(|button| div().flex_none().child(button)))
 }
 
 fn paragraph(text: SharedString) -> gpui::Div {
@@ -1029,6 +1033,36 @@ mod tests {
         match heard.try_recv().ok()? {
             MfaAnswer::Finish { kind, data } => Some((kind, data.to_string())),
             MfaAnswer::SendSms => panic!("asked for a text message"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_resend_button_leaves_room_for_the_code(cx: &mut TestAppContext) {
+        for (button, field, below) in [(126., 216., false), (200., 142., false), (289., 350., true)]
+        {
+            let (out, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .w(px(350.))
+                    .child(field_row(
+                        div()
+                            .h(px(40.))
+                            .debug_selector(|| "field".into())
+                            .child("1"),
+                        Some(
+                            div()
+                                .w(px(button))
+                                .h(px(40.))
+                                .debug_selector(|| "button".into())
+                                .into_any_element(),
+                        ),
+                    ))
+                    .into_any_element()
+            });
+            assert!(out.is_empty(), "{button}: {out:?}");
+            let code = cx.debug_bounds("field").expect("the field");
+            let resend = cx.debug_bounds("button").expect("the button");
+            assert_eq!(code.size.width, px(field), "{button}");
+            assert_eq!(resend.top() > code.top(), below, "{button}");
         }
     }
 

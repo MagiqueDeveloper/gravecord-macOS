@@ -156,6 +156,8 @@ pub(super) struct Key {
     selected: Option<Id>,
     call: Option<Id>,
     voice_collapsed: bool,
+    /// Not in the pinned client: ShowResourceChannels (Equicord `src/equicordplugins/showResourceChannels`).
+    show_resources: bool,
     minute: i64,
 }
 
@@ -175,6 +177,7 @@ impl Root {
             selected: self.channel,
             call: self.call.as_ref().map(|call| call.channel),
             voice_collapsed: self.voice_section_collapsed(guild.id),
+            show_resources: crate::plugin_on!("ShowResourceChannels"),
             minute: now.timestamp() / 60,
         };
         if let Some((known, sections)) = self.kept_channel_sections.borrow().as_ref()
@@ -188,7 +191,7 @@ impl Root {
                 selected: key.selected,
                 call: key.call,
                 voice_collapsed: key.voice_collapsed,
-                hide_resources: self.guild_has_guide(guild),
+                hide_resources: self.guild_has_guide(guild) && !key.show_resources,
                 new_member_preview: guild.viewing_roles.is_some() && self.viewing_as_new_member(),
                 now,
             },
@@ -775,6 +778,38 @@ mod list_tests {
                     assert_eq!(order(root), [22, 1, 10, 11, 12, 13, 20, 21, 20, 23, 24]);
                 });
                 cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn show_resource_channels_brings_back_what_the_server_guide_lists() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut context = gpui::TestAppContext::single();
+                let (root, cx) = root(&mut context, true);
+                root.update(cx, |root, _| {
+                    let guild = root
+                        .stores
+                        .guilds
+                        .iter_mut()
+                        .find(|guild| guild.id == GUILD)
+                        .unwrap();
+                    guild.features =
+                        ["COMMUNITY", "GUILD_SERVER_GUIDE", "GUILD_ONBOARDING"].map(str::to_owned).into();
+                    let resource = guild.channels.iter_mut().find(|row| row.id == 22).unwrap();
+                    resource.flags |= dc_state::IS_GUILD_RESOURCE_CHANNEL;
+                    root.data_revision += 1;
+                    assert_eq!(order(root), [1, 10, 11, 12, 13]);
+                    // The kept sections do not outlive the switch.
+                    crate::plugins::update_on_this_thread(|plugins| {
+                        plugins.set_enabled("ShowResourceChannels", true);
+                    });
+                    assert_eq!(order(root), [22, 1, 10, 11, 12, 13]);
+                });
             })
             .unwrap()
             .join()

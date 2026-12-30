@@ -935,6 +935,7 @@ impl Root {
                                     .child(stack_preview)
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-muted"))
@@ -963,6 +964,7 @@ impl Root {
                                         .gap(px(8.))
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .size(px(24.))
                                                 .rounded_full()
                                                 .bg(color("--brand-500"))
@@ -985,6 +987,7 @@ impl Root {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(11.))
                                                 .text_color(color("--text-muted"))
                                                 .child(uname.clone()),

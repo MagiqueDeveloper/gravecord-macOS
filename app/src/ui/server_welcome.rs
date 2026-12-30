@@ -356,7 +356,7 @@ impl Root {
                 .items_center()
                 .gap(px(2.))
                 .child(icon(glyph, 12., "--text-default"))
-                .child(name.clone())
+                .child(div().min_w_0().child(name.clone()))
                 .into_any_element(),
             _ => div().child(GONE).into_any_element(),
         };
@@ -492,7 +492,7 @@ impl Root {
                 .text_color(text)
                 .when(live, |this| this.cursor_pointer())
                 .when(!live, |this| this.opacity(0.5))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         div()
             .mt(px(32.))
@@ -754,6 +754,7 @@ impl Root {
                     .child("Are you sure you want to remove")
                     .child(
                         div()
+                            .min_w_0()
                             .font_weight(FontWeight(700.))
                             .child(format!("#{name}")),
                     )
@@ -848,6 +849,7 @@ impl Root {
                             })
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .ml(px(12.))
                                     .flex()
@@ -868,7 +870,7 @@ impl Root {
                                             .line_height(px(16.))
                                             .text_color(color("--text-default"))
                                             .child(icon(glyph, 12., "--text-default"))
-                                            .child(channel_name),
+                                            .child(div().min_w_0().child(channel_name)),
                                     ),
                             )
                             .child(icon("welcome_chevron", 24., "--text-strong"))
@@ -952,7 +954,7 @@ impl Root {
                         })
                     })
                     .when(!live, |this| this.opacity(0.5))
-                    .child(label)
+                    .child(div().min_w_0().truncate().child(label))
             };
             let close = |this: &mut Root| {
                 if let Some(state) = this.welcome_mut() {

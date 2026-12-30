@@ -368,6 +368,18 @@ impl Root {
         cx.notify();
     }
 
+    /// `openUserSettings("sessions_panel")`: the Account page with its Logged-in Devices panel.
+    pub(in crate::ui) fn open_devices_panel(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_page("account", cx);
+        self.account_panel_open(super::account_panels::Panel::Sessions, cx);
+    }
+
+    /// `openUserSettings("account_standing_panel")`: the Account page with its Account Standing panel.
+    pub(in crate::ui) fn open_standing_panel(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_page("account", cx);
+        self.account_panel_open(super::account_panels::Panel::Standing, cx);
+    }
+
     /// `openUserSettings(FAMILY_CENTER_PANEL)` (module 371158's link): the Account page with its Family Center panel.
     pub(in crate::ui) fn open_family_center_panel(&mut self, cx: &mut Context<Self>) {
         self.open_settings_page("account", cx);
@@ -474,6 +486,7 @@ impl Root {
                     .child(div().text_color(color("--text-subtle")).child("/"))
                     .child(
                         div()
+                            .min_w_0()
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
                             .child(title),
@@ -777,6 +790,7 @@ impl Root {
                     .flex_col()
                     .child(
                         div()
+                            .flex_none()
                             .size(px(36.))
                             .mb(px(10.))
                             .rounded_full()
@@ -790,17 +804,18 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
                             .child(dc_intl::tr(card.title)),
                     )
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .child(muted(dc_intl::tr(card.text), 14., 18.)),
-                    )
+                    .child(div().min_w_0().mt(px(6.)).child(muted(
+                        dc_intl::tr(card.text),
+                        14.,
+                        18.,
+                    )))
             }));
         let sections = div()
             .flex()
@@ -959,6 +974,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .child(

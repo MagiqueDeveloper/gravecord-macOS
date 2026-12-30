@@ -326,6 +326,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(24.))
                             .font_weight(FontWeight(700.))
@@ -335,6 +336,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("transfer-ownership-close")
                             .size(px(28.))
                             .rounded(px(6.))
@@ -552,6 +554,7 @@ impl Root {
             // Footer: Cancel (`ETE/oC`) + Critical Transfer Ownership (`Z5s7PM`)
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))
@@ -727,6 +730,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))

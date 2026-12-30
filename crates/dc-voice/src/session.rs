@@ -77,7 +77,20 @@ const UDP_MIN_FAILURES: u32 = 10;
 pub(crate) const UDP_KEEPALIVE: Duration = Duration::from_secs(5);
 pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval between UDP IP discovery retransmissions so a single lost packet never hangs discovery.
-pub(crate) const DISCOVERY_RETRY: Duration = Duration::from_millis(400);
+const DISCOVERY_RETRY: Duration = Duration::from_millis(400);
+/// The interval in the first [`DISCOVERY_EAGER`]. The server often leaves the first request unanswered, which with
+/// [`DISCOVERY_RETRY`] alone made each connection wait 400 ms longer; a request is 74 bytes. Our own rule.
+const DISCOVERY_RETRY_EAGER: Duration = Duration::from_millis(50);
+const DISCOVERY_EAGER: Duration = Duration::from_millis(400);
+
+/// The wait before the discovery request is sent again, `elapsed` after the first one.
+pub(crate) fn discovery_retry(elapsed: Duration) -> Duration {
+    if elapsed < DISCOVERY_EAGER {
+        DISCOVERY_RETRY_EAGER
+    } else {
+        DISCOVERY_RETRY
+    }
+}
 /// `RTCControlSocket` (`921747.js` `class eJ`): `backoff.fails > 3` allows 4 consecutive resume attempts.
 pub(crate) const MAX_RESUMES: u8 = 4;
 /// `RTCControlSocket` (`921747.js` `e$ = 1 minute`): maximum elapsed time since last healthy ACK for resume.
@@ -1460,7 +1473,8 @@ pub(crate) async fn run(
                     }
                     if now >= discovery_retry_at && let Some(socket) = &udp {
                         udp_failures.send_best_effort(socket, &rtp::discovery_request(ssrc));
-                        discovery_retry_at = now + DISCOVERY_RETRY;
+                        discovery_retry_at =
+                            now + discovery_retry(now.saturating_duration_since(discovery_started));
                     }
                 }
                 if !discovering && now >= next_udp_ping && let Some(socket) = &udp {
@@ -2592,7 +2606,7 @@ pub(crate) async fn run(
                                 udp = Some(socket);
                                 discovering = true;
                                 discovery_started = Instant::now();
-                                discovery_retry_at = discovery_started + DISCOVERY_RETRY;
+                                discovery_retry_at = discovery_started + discovery_retry(Duration::ZERO);
                                 discovery_deadline = discovery_started + DISCOVERY_TIMEOUT;
                             }
                             Some(VoiceOp::SelectProtocolAck) => {

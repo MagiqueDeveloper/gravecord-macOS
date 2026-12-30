@@ -35,6 +35,8 @@ pub(super) enum LauncherPage {
         id: String,
         /// "Show More" was pressed under the description.
         expanded: bool,
+        /// Its commands are sorted by name; else by how popular they are, if that is known.
+        alphabetical: bool,
     },
 }
 
@@ -240,9 +242,9 @@ impl Root {
                         card.app_id
                     )))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.slash.launcher = None;
-                        this.launch_activity(&app_id, cx);
+                    // `n$`: only the voice shelf's Recents start at once.
+                    .on_click(self.on_view(cx, move |this, _, _, cx| {
+                        this.open_launcher_app(app_id.clone(), cx);
                     }))
                     .child(self.shelf_icon(picture, 48.))
                     .into_any_element()
@@ -293,7 +295,7 @@ impl Root {
             .text_size(px(16.))
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
-            .child(div().text_color(color("--text-strong")).child(title))
+            .child(div().min_w_0().truncate().text_color(color("--text-strong")).child(title))
             .children(more.map(|collection| {
                 div()
                     .id(SharedString::from(format!("launcher-more-{collection}")))
@@ -301,7 +303,7 @@ impl Root {
                     .text_color(color("--text-brand"))
                     .hover(|style| style.underline())
                     .child("View More")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(self.on_view(cx, move |this, _, _, cx| {
                         if let Some(launcher) = this.slash.launcher.as_mut() {
                             launcher
                                 .pages
@@ -313,8 +315,40 @@ impl Root {
             .into_any_element()
     }
 
-    /// The application record a collection holds for this app.
+    /// The application record a collection or the activity shelf holds for this app.
     fn launcher_application(&self, id: &str) -> Option<Value> {
+        self.collected_application(id)
+            .or_else(|| self.shelved_application(id))
+    }
+
+    /// The shelf keeps an activity's configuration beside its application.
+    fn shelved_application(&self, id: &str) -> Option<Value> {
+        let shelf = self.fetched.get(&self.launcher_shelf_key())?;
+        let find = |list: &str, key: &str| {
+            shelf[list]
+                .as_array()?
+                .iter()
+                .find(|entry| entry[key].as_str() == Some(id))
+                .cloned()
+        };
+        let mut application = find("applications", "id")?;
+        if !application["embedded_activity_config"].is_object()
+            && let Some(config) = find("activities", "application_id")
+        {
+            application["embedded_activity_config"] = config;
+        }
+        Some(application)
+    }
+
+    /// The shelf the open launcher shows: the one of the call, or of the server in view.
+    fn launcher_shelf_key(&self) -> String {
+        shelf_key(match &self.activity_shelf {
+            Some(shelf) => shelf.guild,
+            None => self.guild,
+        })
+    }
+
+    fn collected_application(&self, id: &str) -> Option<Value> {
         self.fetched
             .get(COLLECTIONS_KEY)?
             .as_array()?
@@ -330,9 +364,25 @@ impl Root {
             .cloned()
     }
 
+    /// The page over the open launcher: the voice shelf's, else the text launcher's.
+    fn top_launcher_page(&mut self) -> Option<&mut LauncherPage> {
+        match self.activity_shelf.as_mut() {
+            Some(shelf) => shelf.page.as_mut(),
+            None => self.slash.launcher.as_mut()?.pages.last_mut(),
+        }
+    }
+
+    fn close_launcher_page(&mut self) {
+        if let Some(shelf) = self.activity_shelf.as_mut() {
+            shelf.page = None;
+        } else if let Some(launcher) = self.slash.launcher.as_mut() {
+            launcher.pages.pop();
+        }
+    }
+
     /// Opens an app's page over the launcher, and asks for its cover (the `embedded_cover` asset at 2048, `tk`).
     pub(super) fn open_launcher_app(&mut self, id: String, cx: &mut Context<Self>) {
-        let cover = self.fetched.get(&shelf_key(self.guild)).and_then(|body| {
+        let cover = self.fetched.get(&self.launcher_shelf_key()).and_then(|body| {
             body["assets"][id.as_str()]
                 .as_array()?
                 .iter()
@@ -353,11 +403,16 @@ impl Root {
                 format!("https://cdn.discordapp.com/app-assets/{id}/{asset}.webp?size=2048"),
             );
         }
-        if let Some(launcher) = self.slash.launcher.as_mut() {
-            launcher.pages.push(LauncherPage::App {
-                id,
-                expanded: false,
-            });
+        self.count_launcher_uses();
+        let page = LauncherPage::App {
+            id,
+            expanded: false,
+            alphabetical: false,
+        };
+        if let Some(shelf) = self.activity_shelf.as_mut() {
+            shelf.page = Some(page);
+        } else if let Some(launcher) = self.slash.launcher.as_mut() {
+            launcher.pages.push(page);
         }
         cx.notify();
     }
@@ -366,7 +421,11 @@ impl Root {
     pub(super) fn launcher_page(&self, page: &LauncherPage, cx: &mut Context<Self>) -> AnyElement {
         let id = match page {
             LauncherPage::Collection(id) => id,
-            LauncherPage::App { id, expanded } => return self.launcher_app_page(id, *expanded, cx),
+            LauncherPage::App {
+                id,
+                expanded,
+                alphabetical,
+            } => return self.launcher_app_page(id, *expanded, *alphabetical, cx),
         };
         let collection = self
             .fetched
@@ -414,7 +473,7 @@ impl Root {
                                 18.,
                                 "--interactive-text-active",
                             ))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(self.on_view(cx, |this, _, _, cx| {
                                 if let Some(launcher) = this.slash.launcher.as_mut() {
                                     launcher.pages.pop();
                                 }
@@ -423,6 +482,8 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
@@ -473,7 +534,7 @@ impl Root {
             .when(last, |this| this.rounded_b(px(12.)))
             .cursor_pointer()
             .hover(|style| style.bg(color("--interactive-background-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(self.on_view(cx, move |this, _, _, cx| {
                 this.open_launcher_app(app_id.clone(), cx);
             }))
             .child(self.shelf_icon(picture, 40.))
@@ -578,6 +639,7 @@ impl Root {
     /// A round header button of the app page (`headerButton_6GE03-`): the highest surface at half opacity around an
     /// 18px glyph.
     fn launcher_page_button(
+        &self,
         id: &'static str,
         glyph: &'static str,
         on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
@@ -585,6 +647,7 @@ impl Root {
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
+            .debug_selector(move || id.to_owned())
             .size(px(34.))
             .rounded_full()
             .bg(color("--background-surface-highest").opacity(0.5))
@@ -593,14 +656,21 @@ impl Root {
             .justify_center()
             .cursor_pointer()
             .child(super::icon(glyph, 18., "--interactive-text-active"))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(self.on_view(cx, move |this, _, _, cx| {
                 on_click(this, cx);
                 cx.notify();
             }))
     }
 
-    /// `tM` of module 621377: the page of one app in the text launcher.
-    fn launcher_app_page(&self, id: &str, expanded: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// `tM` of module 621377: the page of one app, in the text launcher and the voice shelf. Only the text launcher's
+    /// lists the app's commands.
+    fn launcher_app_page(
+        &self,
+        id: &str,
+        expanded: bool,
+        alphabetical: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(application) = self.launcher_application(id) else {
             return div().into_any_element();
         };
@@ -656,7 +726,9 @@ impl Root {
         .into_iter()
         .filter(|command| command.app_id == app_id)
         .collect();
-        if commands.is_empty()
+        if self.activity_shelf.is_some() {
+            commands.clear();
+        } else if commands.is_empty()
             && let Some(index) = app_index
         {
             commands = super::slash::index_commands_for(index, me)
@@ -692,6 +764,8 @@ impl Root {
                 })
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
@@ -707,21 +781,17 @@ impl Root {
             .right(px(16.))
             .flex()
             .justify_between()
-            .child(Self::launcher_page_button(
+            .child(self.launcher_page_button(
                 "launcher-app-back",
                 "arrow_large_left",
-                |this, _| {
-                    if let Some(launcher) = this.slash.launcher.as_mut() {
-                        launcher.pages.pop();
-                    }
-                },
+                |this, _| this.close_launcher_page(),
                 cx,
             ))
             .child(
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(Self::launcher_page_button(
+                    .child(self.launcher_page_button(
                         "launcher-app-link",
                         "share_link",
                         move |this, cx| {
@@ -746,16 +816,19 @@ impl Root {
                                 18.,
                                 "--interactive-text-active",
                             ))
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                                if let Ok(app) = more_app.parse::<u64>() {
-                                    // `app-details-more-menu`: opens under the button, aligned to its right.
-                                    this.open_context_menu(
-                                        super::context_menu::Target::LauncherApp(app),
-                                        event.position(),
-                                        cx,
-                                    );
-                                }
-                            }))
+                            .on_click(self.on_view(
+                                cx,
+                                move |this, event: &gpui::ClickEvent, _, cx| {
+                                    if let Ok(app) = more_app.parse::<u64>() {
+                                        // `app-details-more-menu`: opens under the button, aligned to its right.
+                                        this.open_context_menu(
+                                            super::context_menu::Target::LauncherApp(app),
+                                            event.position(),
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
                     }),
             );
         let overview = div()
@@ -853,10 +926,9 @@ impl Root {
                                             ))
                                         },
                                     ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(launcher) = this.slash.launcher.as_mut()
-                                            && let Some(LauncherPage::App { id, expanded }) =
-                                                launcher.pages.last_mut()
+                                    .on_click(self.on_view(cx, move |this, _, _, cx| {
+                                        if let Some(LauncherPage::App { id, expanded, .. }) =
+                                            this.top_launcher_page()
                                             && *id == toggle
                                         {
                                             *expanded = !*expanded;
@@ -873,7 +945,7 @@ impl Root {
                            glyph: &'static str,
                            title_key: &'static str,
                            sub_key: &'static str,
-                           integration_type: u8,
+                           integration_type: u64,
                            app_for_url: String| {
                     div()
                         .id(row_id)
@@ -914,10 +986,8 @@ impl Root {
                                 ),
                         )
                         .child(super::icon("shop_arrow_right", 14., "--icon-subtle"))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.open_url(&format!(
-                                "https://discord.com/oauth2/authorize?client_id={app_for_url}&integration_type={integration_type}"
-                            ));
+                        .on_click(self.on_view(cx, move |this, _, _, cx| {
+                            this.open_app_install(&app_for_url, integration_type, cx);
                         }))
                 };
                 col.child(
@@ -955,6 +1025,7 @@ impl Root {
                     .child(
                         div()
                             .id("launcher-app-play")
+                            .debug_selector(|| "launcher-app-play".to_owned())
                             .flex_1()
                             .h(px(40.))
                             .rounded(px(8.))
@@ -969,7 +1040,7 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-primary-text-default"))
                             .child(play)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(self.on_view(cx, move |this, _, _, cx| {
                                 this.slash.launcher = None;
                                 this.launch_activity(&launch, cx);
                             })),
@@ -977,6 +1048,7 @@ impl Root {
                     .children(bot.map(|bot| {
                         div()
                             .id("launcher-app-dm")
+                            .debug_selector(|| "launcher-app-dm".to_owned())
                             .flex_1()
                             .h(px(40.))
                             .rounded(px(8.))
@@ -991,106 +1063,40 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-secondary-text-default"))
                             .child("Launch in DM")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(self.on_view(cx, move |this, _, _, cx| {
                                 this.slash.launcher = None;
+                                this.close_activity_shelf(cx);
                                 this.open_dm_with(bot, cx);
                             }))
                     }))
             });
-        let count = commands.len();
-        let use_app = (count > 0).then(|| {
-            div()
-                .px(px(16.))
-                .pb(px(16.))
-                .child(
-                    div()
-                        .mt(px(16.))
-                        .mb(px(8.))
-                        .h(px(32.))
-                        .flex()
-                        .items_center()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--text-strong"))
-                        .child("Use this app"),
-                )
-                .child(
-                    div()
-                        .rounded(px(8.))
-                        .overflow_hidden()
-                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
-                        .flex()
-                        .flex_col()
-                        .children(commands.into_iter().enumerate().map(|(index, command)| {
-                            let send = command.clone();
-                            div()
-                                .id(("launcher-app-command", index))
-                                .py(px(8.))
-                                .px(px(12.))
-                                .bg(color("--background-base-low"))
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .text_size(px(14.))
-                                                .line_height(px(18.))
-                                                .font_weight(FontWeight(600.))
-                                                .text_color(color("--text-strong"))
-                                                .child(command.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(16.))
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .font_weight(FontWeight(500.))
-                                                .text_color(color("--text-muted"))
-                                                .child(command.description.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(("launcher-app-send", index))
-                                        .w(px(100.))
-                                        .h(px(40.))
-                                        .rounded(px(8.))
-                                        .bg(color("--control-secondary-background-default"))
-                                        .hover(|style| {
-                                            style.bg(color("--control-secondary-background-hover"))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(4.))
-                                        .cursor_pointer()
-                                        .text_size(px(16.))
-                                        .line_height(px(20.))
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(color("--control-secondary-text-default"))
-                                        .child("Send")
-                                        .child(super::icon(
-                                            "send_message",
-                                            20.,
-                                            "--control-secondary-text-default",
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.slash.launcher = None;
-                                            this.begin_command(send.clone(), "", cx);
-                                        })),
-                                )
-                                .when(index + 1 < count, |this| this.mb(px(1.)))
-                        })),
-                )
+        // The app's own index may have the ranks the merged ones lack.
+        let sortable = super::slash_rank::sort_application(&mut commands, alphabetical, |command| {
+            command.raw["global_popularity_rank"].as_u64().or_else(|| {
+                app_index?["application_commands"]
+                    .as_array()?
+                    .iter()
+                    .find(|known| known["id"].as_str() == Some(command.id.as_str()))?
+                    ["global_popularity_rank"]
+                    .as_u64()
+            })
         });
+        let recents = self
+            .slash
+            .launcher_uses
+            .as_ref()
+            .map(|uses| super::slash_rank::most_used(commands.iter(), uses, self.guild))
+            .unwrap_or_default();
+        let sort = sortable.then(|| self.launcher_sort_button(alphabetical, cx));
+        let lists: Vec<AnyElement> = [
+            self.launcher_commands("recents", dc_intl::t("acSE0h"), recents, None, cx),
+            self.launcher_commands("commands", dc_intl::t("DUU9L3"), commands, sort, cx),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let use_app = (!lists.is_empty())
+            .then(|| div().px(px(16.)).pb(px(16.)).children(lists));
         div()
             .id("launcher-app-page")
             .size_full()
@@ -1149,6 +1155,192 @@ impl Root {
             )
             .child(header)
             .into_any_element()
+    }
+
+    /// A list of an app's commands (`eh` of module 621377): its name with `trailing` at the other end, and the commands
+    /// in a card (`_CjkT1F`), a line between each two. Nothing for no commands.
+    fn launcher_commands(
+        &self,
+        list: &'static str,
+        name: &'static str,
+        commands: Vec<super::slash::Cmd>,
+        trailing: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let last = commands.len().checked_sub(1)?;
+        let rows = commands.into_iter().enumerate().map(|(index, command)| {
+            let send = command.clone();
+            let text = div()
+                .flex_1()
+                .min_w(px(0.))
+                .mr(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(color("--text-strong"))
+                        .child(command.display_name().to_owned()),
+                )
+                .child(
+                    div()
+                        .h(px(16.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-muted"))
+                        .child(command.description.clone()),
+                );
+            let button = div()
+                .id(SharedString::from(format!("launcher-app-send-{list}-{index}")))
+                .w(px(100.))
+                .h(px(40.))
+                .flex_none()
+                .rounded(px(8.))
+                .bg(color("--control-secondary-background-default"))
+                .hover(|style| style.bg(color("--control-secondary-background-hover")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--control-secondary-text-default"))
+                .child("Send")
+                .child(super::icon(
+                    "send_message",
+                    20.,
+                    "--control-secondary-text-default",
+                ))
+                .on_click(self.on_view(cx, move |this, _, _, cx| {
+                    this.slash.launcher = None;
+                    this.begin_command(send.clone(), "", cx);
+                }));
+            div()
+                .debug_selector({
+                    let name = command.name.clone();
+                    move || format!("launcher-app-{list}-{name}")
+                })
+                .py(px(8.))
+                .px(px(12.))
+                .bg(color("--background-base-low"))
+                .when(index < last, |row| {
+                    row.border_b_1().border_color(color("--border-subtle"))
+                })
+                .flex()
+                .items_center()
+                .child(text)
+                .child(button)
+        });
+        Some(
+            div()
+                .child(
+                    div()
+                        .mt(px(16.))
+                        .mb(px(8.))
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(color("--text-strong"))
+                        .child(div().min_w_0().truncate().child(name))
+                        .children(
+                            trailing.map(|button| div().flex_none().ml(px(8.)).child(button)),
+                        ),
+                )
+                .child(
+                    div()
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// `ei` of module 621377: a small secondary button with the order the commands are in, and its menu under it.
+    fn launcher_sort_button(&self, alphabetical: bool, cx: &mut Context<Self>) -> AnyElement {
+        let view = self.view();
+        let anchor = self.view_key("launcher-app-sort");
+        div()
+            .id("launcher-app-sort")
+            .debug_selector(|| "launcher-app-sort".to_owned())
+            .aria_label(dc_intl::t("yeYaHf"))
+            .relative()
+            .child(self.anchor_probe(anchor))
+            .h(px(32.))
+            .px(px(11.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--control-secondary-border-default"))
+            .bg(color("--control-secondary-background-default"))
+            .hover(|style| style.bg(color("--control-secondary-background-hover")))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .cursor_pointer()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--control-secondary-text-default"))
+            .child(super::icon(
+                "search_sort",
+                16.,
+                "--control-secondary-text-default",
+            ))
+            .child(dc_intl::t(if alphabetical { "m8xsti" } else { "SzxiqK" }))
+            .on_click(self.on_view(cx, move |this, _, _, cx| {
+                let bounds = this.tip_anchors.borrow().get(anchor).copied();
+                if let Some(bounds) = bounds {
+                    this.open_context_menu(
+                        super::context_menu::Target::LauncherSort(view),
+                        gpui::point(bounds.left(), bounds.bottom() + px(8.)),
+                        cx,
+                    );
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The rows of that menu (`el`).
+    pub(super) fn launcher_sort_menu(&mut self) -> Vec<super::context_menu::Entry> {
+        use super::context_menu::{Act, Entry, Row};
+        let by_name = matches!(
+            self.top_launcher_page(),
+            Some(LauncherPage::App {
+                alphabetical: true,
+                ..
+            })
+        );
+        let row = |label, alphabetical| {
+            Entry::Row(
+                Row::new(Act::SortLauncher { alphabetical }, dc_intl::t(label))
+                    .radio(by_name == alphabetical),
+            )
+        };
+        vec![
+            Entry::Heading(dc_intl::t("yeYaHf")),
+            row("SzxiqK", false),
+            row("m8xsti", true),
+        ]
+    }
+
+    pub(super) fn sort_launcher(&mut self, by_name: bool) {
+        if let Some(LauncherPage::App { alphabetical, .. }) = self.top_launcher_page() {
+            *alphabetical = by_name;
+        }
     }
 }
 

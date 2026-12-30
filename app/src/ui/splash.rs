@@ -643,7 +643,7 @@ fn problem_link(
                 .mr(px(4.))
                 .text_color(color("--text-link")),
         )
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 /// Whether the loop is kept once the screen is gone. A capture can hold the screen up again (`splash hold`); a
@@ -999,7 +999,7 @@ impl Root {
                                         14.,
                                         "--text-feedback-warning",
                                     ))
-                                    .child(text),
+                                    .child(div().min_w_0().child(text)),
                             )
                             .child(
                                 div()

@@ -5,6 +5,7 @@
 //! plugin's name to `{ enabled, ...its settings }`. Only that part is read: Quick CSS and themes have no equivalent
 //! here, and the data store holds other services' login tokens and logs, which are never copied.
 
+use super::native;
 use super::registry::def;
 use super::state::{Entry, State};
 use serde_json::{Map, Value, json};
@@ -16,6 +17,17 @@ const VERSION: u64 = 1;
 /// The one data store key an import reads (VoiceStats' `storageKey`).
 const VOICE_TOTALS_KEY: &str = "VoiceStats_totals";
 
+/// Bounds on the two plugins' own data an import brings along ([`pinned_categories`], [`folder_icons`]).
+const MAX_ACCOUNTS: usize = 50;
+const MAX_CATEGORIES: usize = 100;
+const MAX_PINNED: usize = 1000;
+const MAX_NAME: usize = 100;
+const MAX_FOLDERS: usize = 500;
+const MAX_ICON_URL: usize = 2048;
+/// A picture kept in the file itself (`data:image/...`), and all of them together.
+const MAX_ICON_DATA: usize = 1024 * 1024;
+const MAX_ALL_ICON_DATA: usize = 8 * 1024 * 1024;
+
 /// What an import did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Report {
@@ -26,12 +38,18 @@ pub(crate) struct Report {
     /// off, `kept_off` of them), so a later port starts from them.
     pub kept: Vec<String>,
     pub kept_off: usize,
+    /// Plugins the file turns on whose feature the app has without one ([`super::native`]).
+    pub built_in: Vec<String>,
     /// `Plugin.setting` values the file had that cannot be that setting's (left at what they were).
     pub invalid: Vec<String>,
     /// Parts of the file that were not read.
     pub skipped: Vec<&'static str>,
     /// VoiceStats' totals from the data store (`VoiceStats_totals`, user id to seconds), for the caller to keep.
     pub voice_totals: Option<Value>,
+    /// PinDMs' categories by account (`userBasedCategoryList`), for the caller to keep.
+    pub pinned_categories: Option<Value>,
+    /// CustomFolderIcons' pictures by folder (`folderIcons`), for the caller to keep.
+    pub folder_icons: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,11 +107,26 @@ pub(crate) fn import(state: &mut State, file: &Value) -> Result<Report, ImportEr
         };
         let enabled = entry.get("enabled").and_then(Value::as_bool);
         let favorite = entry.get("isFavorite").and_then(Value::as_bool);
-        let settings: Map<String, Value> = entry
+        let mut settings: Map<String, Value> = entry
             .iter()
             .filter(|(key, _)| !matches!(key.as_str(), "enabled" | "isFavorite"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
+        // Two plugins keep their data among their settings there and in a place of its own here.
+        if id == "PinDMs"
+            && let Some(list) = settings.remove("userBasedCategoryList")
+        {
+            report.pinned_categories = pinned_categories(&list);
+        }
+        if id == "CustomFolderIcons"
+            && let Some(icons) = settings.remove("folderIcons")
+        {
+            report.folder_icons = folder_icons(&icons);
+        }
+        // A plugin renamed upstream goes to the one it is here, unless the file has that one too.
+        let id = native::renamed(id)
+            .filter(|known| !plugins.contains_key(*known))
+            .unwrap_or(id);
         apply(state, &mut report, id, enabled, favorite, settings);
     }
     if file
@@ -136,8 +169,127 @@ pub(crate) fn import(state: &mut State, file: &Value) -> Result<Report, ImportEr
     }
     report.ported.sort_unstable();
     report.kept.sort_unstable();
+    report.built_in.sort_unstable();
     report.invalid.sort_unstable();
     Ok(report)
+}
+
+/// A user, channel or folder id as the app writes it.
+fn plain_id(text: &str) -> Option<u64> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0 && id.to_string() == text)
+}
+
+/// PinDMs' `userBasedCategoryList` (`Record<userId, Category[]>`), built again field by field: only the five fields
+/// of a category are read, and an entry that cannot be one is left out.
+fn pinned_categories(list: &Value) -> Option<Value> {
+    let mut accounts = Map::new();
+    for (account, categories) in list.as_object()? {
+        if accounts.len() == MAX_ACCOUNTS {
+            break;
+        }
+        let (Some(_), Some(categories)) = (plain_id(account), categories.as_array()) else {
+            continue;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut pinned = std::collections::HashSet::new();
+        let kept: Vec<Value> = categories
+            .iter()
+            .filter_map(|category| {
+                let id = category.get("id")?.as_str()?;
+                if id.is_empty() || id.len() > MAX_NAME || !seen.insert(id.to_owned()) {
+                    return None;
+                }
+                let name: String = category
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_NAME)
+                    .collect();
+                // A DM is in one category only.
+                let channels: Vec<String> = category
+                    .get("channels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|channel| plain_id(channel.as_str()?))
+                    .filter(|channel| pinned.len() < MAX_PINNED && pinned.insert(*channel))
+                    .map(|channel| channel.to_string())
+                    .collect();
+                let mut one = json!({
+                    "id": id,
+                    "name": name,
+                    "channels": channels,
+                    "collapsed": category.get("collapsed").and_then(Value::as_bool) == Some(true),
+                });
+                if let Some(color) = category
+                    .get("color")
+                    .and_then(Value::as_u64)
+                    .filter(|color| *color <= 0xFF_FFFF)
+                {
+                    one["color"] = json!(color);
+                }
+                Some(one)
+            })
+            .take(MAX_CATEGORIES)
+            .collect();
+        if !kept.is_empty() {
+            accounts.insert(account.clone(), Value::Array(kept));
+        }
+    }
+    (!accounts.is_empty()).then_some(Value::Object(accounts))
+}
+
+/// Whether `url` is a picture an imported folder may show: one on the web, or one kept in the text itself. A path of
+/// this computer or of a network share is not read from a file somebody else may have written.
+fn icon_url(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    if url.starts_with("data:image/") {
+        return url.len() <= MAX_ICON_DATA;
+    }
+    url.len() <= MAX_ICON_URL
+        && url::Url::parse(url)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+}
+
+/// CustomFolderIcons' `folderIcons` (`Record<folderId, { url, size } | null>`, null after Unset), built again from
+/// its two fields.
+fn folder_icons(icons: &Value) -> Option<Value> {
+    let mut kept = Map::new();
+    let mut data = 0;
+    for (folder, icon) in icons.as_object()? {
+        if kept.len() == MAX_FOLDERS {
+            break;
+        }
+        let (Some(_), Some(url)) = (
+            plain_id(folder),
+            icon.get("url").and_then(Value::as_str).map(str::trim),
+        ) else {
+            continue;
+        };
+        if !icon_url(url) {
+            continue;
+        }
+        if url.starts_with("data:") {
+            if data + url.len() > MAX_ALL_ICON_DATA {
+                continue;
+            }
+            data += url.len();
+        }
+        let size = icon
+            .get("size")
+            .and_then(Value::as_f64)
+            .unwrap_or(100.)
+            .clamp(25., 200.)
+            .round() as u32;
+        kept.insert(folder.clone(), json!({ "url": url, "size": size }));
+    }
+    (!kept.is_empty()).then_some(Value::Object(kept))
 }
 
 fn import_ours(state: &mut State, file: &Value) -> Report {
@@ -156,6 +308,7 @@ fn import_ours(state: &mut State, file: &Value) -> Report {
     }
     report.ported.sort_unstable();
     report.kept.sort_unstable();
+    report.built_in.sort_unstable();
     report.invalid.sort_unstable();
     report
 }
@@ -183,10 +336,12 @@ fn apply(
         .collect();
     let Some(def) = def(id) else {
         // Not ported: kept as the file has it.
-        if enabled == Some(true) {
-            report.kept.push(id.to_owned());
-        } else {
+        if enabled != Some(true) {
             report.kept_off += 1;
+        } else if native::is_built_in(id) {
+            report.built_in.push(id.to_owned());
+        } else if !native::is_plumbing(id) {
+            report.kept.push(id.to_owned());
         }
         state.plugins.insert(
             id.to_owned(),
@@ -274,7 +429,8 @@ mod tests {
             vec!["AlwaysTrust", "ClearURLs", "MessageClickActions"]
         );
         assert_eq!(report.turned_on, 2);
-        assert_eq!(report.kept, vec!["BadgeAPI", "SomethingNew"]);
+        // BadgeAPI is a part of the mod: nobody misses it.
+        assert_eq!(report.kept, vec!["SomethingNew"]);
         // SPIN is not an action of the original: the setting keeps its value and the import says so.
         assert_eq!(
             report.invalid,
@@ -318,6 +474,77 @@ mod tests {
                 .settings
                 .contains_key("authToken")
         );
+    }
+
+    #[test]
+    fn renamed_plugins_are_found_and_built_in_ones_are_not_missing() {
+        let backup = json!({"plugins": {
+            "BetterYouTubeEmbeds": {"enabled": true, "blockAds": false},
+            "CustomCommands": {"enabled": true},
+            "MessageTags": {"enabled": false},
+            "ForceOwnerCrown": {"enabled": true},
+            "NoTrack": {"enabled": false},
+            "CommandsAPI": {"enabled": true},
+            "ConsoleJanitor": {"enabled": true},
+        }});
+        let mut state = State::default();
+        let report = import(&mut state, &backup).unwrap();
+        assert!(state.enabled("FixYoutubeEmbeds"));
+        assert_eq!(state.value("FixYoutubeEmbeds", "blockAds"), json!(false));
+        // The file has the plugin under both names: the one that is ours counts.
+        assert!(!state.enabled("MessageTags"));
+        assert_eq!(report.built_in, vec!["ForceOwnerCrown"]);
+        assert_eq!(report.kept, vec!["CustomCommands"]);
+    }
+
+    #[test]
+    fn pinned_dms_and_folder_icons_come_along_checked() {
+        let mut state = State::default();
+        let report = import(
+            &mut state,
+            &json!({ "plugins": {
+                "PinDMs": { "enabled": true, "pinOrder": 1, "userBasedCategoryList": {
+                    "11": [
+                        { "id": "a", "name": "Close\nones", "color": 255, "collapsed": true,
+                          "channels": ["21", "22", "21", 23, "x"], "token": "made-up" },
+                        { "id": "b", "name": "Work", "color": 99_999_999, "channels": ["22", "24"] },
+                        { "id": "a", "name": "again", "channels": ["25"] },
+                        { "name": "no id" },
+                    ],
+                    "12": [],
+                    "me": [{ "id": "c", "name": "C", "channels": [] }],
+                } },
+                "CustomFolderIcons": { "enabled": true, "solidIcon": true, "folderIcons": {
+                    "31": { "url": "https://example.com/a.png", "size": 150, "secret": "made-up" },
+                    "32": null,
+                    "33": { "url": "C:\\pictures\\a.png", "size": 100 },
+                    "34": { "url": "\\\\server\\share\\a.png", "size": 100 },
+                    "35": { "url": "data:image/png;base64,AAAA", "size": 900 },
+                    "36": { "url": "file:///C:/a.png", "size": 100 },
+                    "x": { "url": "https://example.com/b.png", "size": 100 },
+                } },
+            } }),
+        )
+        .unwrap();
+        assert_eq!(
+            report.pinned_categories,
+            Some(json!({ "11": [
+                { "id": "a", "name": "Closeones", "color": 255, "collapsed": true, "channels": ["21", "22"] },
+                { "id": "b", "name": "Work", "collapsed": false, "channels": ["24"] },
+            ] }))
+        );
+        assert_eq!(
+            report.folder_icons,
+            Some(json!({
+                "31": { "url": "https://example.com/a.png", "size": 150 },
+                "35": { "url": "data:image/png;base64,AAAA", "size": 200 },
+            }))
+        );
+        // The plugins' settings come as before, without a second copy of the data.
+        assert_eq!(state.value("PinDMs", "pinOrder"), json!(1));
+        let stored = state.to_value().to_string();
+        assert!(!stored.contains("userBasedCategoryList") && !stored.contains("folderIcons"));
+        assert!(!stored.contains("made-up"));
     }
 
     #[test]

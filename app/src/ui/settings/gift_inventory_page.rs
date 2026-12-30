@@ -48,6 +48,7 @@ pub(in crate::ui) fn claim_partner_reward_request(promo_id: &str) -> Request {
     }
 }
 
+/// The tiers of the Gifting Badge. The name is the server's own (`t.name`, module 158935 `dQ`), not a message.
 const TIERS: [(&str, &str, &str); 6] = [
     ("Patron", "Gifted 1x", "gift-box"),
     ("Champion", "Gifted 2x", "gift-champion"),
@@ -114,7 +115,8 @@ impl Root {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .child(text(dc_intl::tr(name), 14., 18., 600., "--text-muted"))
+                        .text_center()
+                        .child(text(*name, 14., 18., 600., "--text-muted"))
                         .child(text(*count, 12., 16., 400., "--text-muted")),
                 );
         }
@@ -125,7 +127,7 @@ impl Root {
                 16.,
                 400.,
                 "--text-muted",
-            )),
+            ).min_w_0().text_center()),
         );
         page = page.child(card).child(
             at(0., 208.)
@@ -134,9 +136,13 @@ impl Root {
                 .rounded_b(px(8.))
                 .bg(solid("--background-surface-high"))
                 .child(
-                    at(540., 24.)
+                    div()
+                        .absolute()
+                        .right(px(24.))
+                        .top(px(24.))
                         .id("gift-badge-send")
-                        .w(px(132.))
+                        .min_w(px(132.))
+                        .px(px(16.))
                         .h(px(40.))
                         .rounded(px(8.))
                         .border_1()

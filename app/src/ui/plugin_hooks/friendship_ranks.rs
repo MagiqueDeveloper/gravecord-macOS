@@ -223,6 +223,7 @@ impl Root {
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .size(px(36.))
                                     .rounded_full()
                                     .bg(rgba(rgba_packed(modal.rgb, 0xff)))
@@ -236,6 +237,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(18.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-strong"))

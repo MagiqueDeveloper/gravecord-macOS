@@ -2134,9 +2134,21 @@ impl super::Root {
         image: Arc<gpui::Image>,
         look: TileLook,
     ) -> AnyElement {
+        let corners = Corners::all(px(look.radius));
+        self.media_tile_cornered(key, image, look, corners)
+    }
+
+    /// The tile with a radius for each corner, in place of the look's one (a mosaic's cell).
+    pub(super) fn media_tile_cornered(
+        &self,
+        key: &str,
+        image: Arc<gpui::Image>,
+        look: TileLook,
+        corners: Corners<gpui::Pixels>,
+    ) -> AnyElement {
         let TileLook {
             pixels,
-            radius,
+            radius: _,
             cover: cover_fit,
             post,
             wanted,
@@ -2146,7 +2158,10 @@ impl super::Root {
                 .id(gpui::SharedString::from(format!("{key}:still")))
                 .absolute()
                 .size_full()
-                .rounded(px(radius))
+                .rounded_tl(corners.top_left)
+                .rounded_tr(corners.top_right)
+                .rounded_br(corners.bottom_right)
+                .rounded_bl(corners.bottom_left)
                 .when(cover_fit, |this| this.object_fit(gpui::ObjectFit::Cover))
                 .into_any_element();
         }
@@ -2203,7 +2218,7 @@ impl super::Root {
                             let painted = window.paint_image(
                                 bounds,
                                 bounds,
-                                Corners::all(px(radius)),
+                                corners,
                                 image,
                                 0,
                                 false,

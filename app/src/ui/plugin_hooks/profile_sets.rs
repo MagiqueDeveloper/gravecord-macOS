@@ -76,6 +76,7 @@ impl Root {
     ) {
         let editor = cx.new(|cx| {
             let mut e = Editor::new(editor_style(), cx);
+            e.set_keeps_text(true);
             e.set_single_line(true);
             e.set_placeholder("Preset name (e.g. Work, Weekend)...".to_owned());
             e

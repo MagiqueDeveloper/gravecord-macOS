@@ -5,6 +5,7 @@
 //! and "You can add comments before uploading. / Hold shift to upload directly.". A drop with Shift held sends the
 //! files at once, as `requireConfirm: false` does (module 518960); otherwise they wait in the composer.
 
+use super::thread_side::SideKind;
 use super::{Root, color};
 use gpui::{
     AnyElement, App, BoxShadow, Context, DragMoveEvent, ExternalPaths, FontWeight, Image,
@@ -12,6 +13,11 @@ use gpui::{
     hsla, img, point, prelude::*, px,
 };
 use std::sync::Arc;
+
+/// The place of the thread panel in the window, noted as it is drawn.
+pub(super) const THREAD_SIDE: &str = "thread-side-panel";
+/// The place of SidebarChat's panel.
+pub(super) const SIDEBAR_SIDE: &str = "sidebar-chat-panel";
 
 /// The art (`$8` of module 698638, `ir = [1, 0, 2]`) in paint order (`wrapOne`, `wrapThree`, `wrapTwo`): the asset,
 /// its turn in degrees and the centre of its 100 by 130 box from the top left of the 100 by 60 `.icons` box (the
@@ -179,7 +185,9 @@ impl Root {
     }
 
     fn upload_title_kind(&self, window: &Window) -> UploadTitleKind {
-        if self
+        if self.view().is_some() {
+            UploadTitleKind::Normal
+        } else if self
             .post_drop_target(f32::from(window.mouse_position().x))
             .is_some()
         {
@@ -230,7 +238,10 @@ impl Root {
     /// The area over the whole window while an external drag is in progress; it shows once the drag is over it
     /// (`uploadModalIn`: opacity 1).
     pub(super) fn file_drop_area(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        if !cx.has_active_drag() || !self.upload_area_allowed() {
+        if !cx.has_active_drag()
+            || !self.upload_area_allowed()
+            || (self.view().is_none() && self.over_side_panel(window))
+        {
             return None;
         }
         let (text, destination, desc_key) = title_for_kind(
@@ -358,6 +369,46 @@ impl Root {
                 .child(card)
                 .into_any_element(),
         )
+    }
+
+    /// Whether the pointer is over a panel beside the chat, which has a drop area of its own (module 289287 mounts one
+    /// with the thread as its channel, as each chat does).
+    fn over_side_panel(&self, window: &Window) -> bool {
+        let anchors = self.tip_anchors.borrow();
+        [
+            (THREAD_SIDE, self.thread_side.is_some()),
+            (SIDEBAR_SIDE, self.sidebar_chat_shown()),
+        ]
+        .into_iter()
+        .any(|(panel, open)| {
+            open && anchors
+                .get(panel)
+                .is_some_and(|panel| panel.contains(&window.mouse_position()))
+        })
+    }
+
+    /// The drop area of the view of `kind`, over the view alone, while files are dragged.
+    pub(super) fn side_drop_area(
+        &mut self,
+        kind: SideKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !cx.has_active_drag() {
+            return None;
+        }
+        self.in_view(Some(kind), |this| this.file_drop_area(window, cx))?
+    }
+
+    /// A drop on the view of `kind`.
+    pub(super) fn drop_files_on_view(
+        &mut self,
+        kind: SideKind,
+        paths: &ExternalPaths,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_view(Some(kind), |this| this.drop_files(paths, shift, cx));
     }
 
     /// `preventUnwantedDrop` of module 65593: a drop holding anything but files (a folder) is refused with "Invalid

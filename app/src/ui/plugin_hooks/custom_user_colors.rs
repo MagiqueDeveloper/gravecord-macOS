@@ -205,6 +205,7 @@ impl Root {
                     .gap(px(10.))
                     .child(
                         div()
+                            .flex_none()
                             .size(px(28.))
                             .rounded(px(6.))
                             .border_1()
@@ -213,6 +214,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(15.))
                             .font_weight(FontWeight(600.))
                             .text_color(rgb(preview_rgb))

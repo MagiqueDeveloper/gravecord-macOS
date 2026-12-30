@@ -1645,6 +1645,14 @@ fn a_screen_share_without_periodic_keyframes_keeps_its_estimate_near_the_link() 
         };
         let (before, before_smooth, before_overuses) = run(GOP);
         let (after, after_smooth, after_overuses) = run(0);
+        // The sender's own keyframes: every five seconds as they were, and at the longest gap they have now.
+        for (seconds, least) in [(5, 0), (60, 8)] {
+            let (mean, smooth, overuses) = run(seconds * 60);
+            println!(
+                "{link} b/s: one every {seconds} s {mean} b/s {smooth:?} {overuses} overuses"
+            );
+            assert!(mean * 10 >= u64::from(link) * least, "{link}: {mean}");
+        }
         println!(
             "{link} b/s: periodic {before} b/s {before_smooth:?} {before_overuses} overuses; on request {after} b/s {after_smooth:?} {after_overuses} overuses"
         );

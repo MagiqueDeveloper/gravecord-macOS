@@ -245,6 +245,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .p(px(24.))
@@ -412,14 +413,10 @@ impl Root {
                                     // Feature cards (`.featureCardGroup_FNz3hO`)
                                     .when(!cards.is_empty(), |col| {
                                         col.child(
-                                            div()
+                                            super::tile_rows::tile_rows(if wide { 2 } else { 3 }, 12., cards)
                                                 .w(px(620.))
                                                 .pt(px(6.))
-                                                .flex()
-                                                .flex_wrap()
-                                                .justify_center()
-                                                .gap(px(12.))
-                                                .children(cards),
+                                                .items_center(),
                                         )
                                     })
                                     // Footer CTA + disclaimer (`.footerContainer_FNz3hO`)
@@ -449,6 +446,8 @@ impl Root {
                                                     .child(icon("nitro_wheel", 18., "--white"))
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_size(px(15.))
                                                             .font_weight(FontWeight(600.))
                                                             .text_color(color("--white"))

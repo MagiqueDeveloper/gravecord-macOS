@@ -208,6 +208,16 @@ impl Root {
         should_keep(&settings, message.kind, &facts, reply.as_ref()).0
     }
 
+    /// `isSuppressed(message).suppressed`, for QuickReply's steps: false with the plugin off.
+    pub(super) fn no_blocked_messages_suppressed(&self, message: &Message) -> bool {
+        let Some(settings) = current() else {
+            return false;
+        };
+        let sets = self.blocked_and_ignored();
+        let (facts, _) = self.no_blocked_facts(message, &sets).split();
+        suppressed(&settings, &facts).0
+    }
+
     /// The interceptor for `MESSAGE_CREATE`: true drops the event (`disableNotification`).
     pub(in crate::ui) fn no_blocked_messages_drops(&self, name: &str, data: &Value) -> bool {
         if name != "MESSAGE_CREATE" {

@@ -118,10 +118,8 @@ impl Root {
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.shop.collection = None;
-                        this.shop.tab = Tab::Browse;
                         this.shop_collections_overlay = None;
-                        cx.notify();
+                        this.shop_set_tab(Tab::Browse, cx);
                     }))
                     // `AfrvRD`: "Shop All"
                     .child(text(13., 16., 600., "--text-default").child(dc_intl::t("AfrvRD"))),
@@ -354,10 +352,15 @@ impl Root {
                 .text_color(color("--control-secondary-text-default"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shop_collections_overlay = None;
-                    this.shop.collection = None;
-                    this.shop.tab = Tab::Browse;
                     this.shop.filters.item_types = vec![kind.clone()];
-                    this.open_shop(cx);
+                    this.shop.resort();
+                    if this.shop_active() {
+                        this.shop_set_tab(Tab::Browse, cx);
+                    } else {
+                        this.shop.collection = None;
+                        this.shop.tab = Tab::Browse;
+                        this.open_shop(cx);
+                    }
                 }))
                 .child(dc_intl::t(key))
         });

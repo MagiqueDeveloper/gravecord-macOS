@@ -4,17 +4,21 @@
 use super::{Root, text};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::add_server::create::{FormError, Origin};
+use crate::ui::add_server::form::GuildForm;
+use crate::ui::add_server::templates::{HUB_TEMPLATES, create_body};
 use crate::ui::{color, editor_style, icon};
 use dc_intl::Arg;
 use dc_state::Id;
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
-    deferred, div, img, prelude::*, px, rgba,
+    AnyElement, Context, Entity, Focusable as _, FontWeight, IntoElement, SharedString,
+    Subscription, Window, deferred, div, img, prelude::*, px, rgba,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
-pub(crate) const HUB_ADD_ENTRY_KEY: &str = "discover:hub:add-entry";
+/// The answers' keys start with this; the number of the dialog that sent the entry and the server follow.
+pub(crate) const HUB_ADD_ENTRY_KEY: &str = "discover:hub:add-entry:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HubAddSlide {
@@ -38,7 +42,7 @@ pub(crate) struct HubCategory {
     pub key: &'static str,
 }
 
-pub(crate) const HUB_CATEGORIES: &[HubCategory] = &[
+pub(crate) const HUB_CATEGORIES: [HubCategory; 4] = [
     HubCategory {
         id: 1,
         key: "oNHFUL", // Clubs
@@ -52,20 +56,20 @@ pub(crate) const HUB_CATEGORIES: &[HubCategory] = &[
         key: "Z2ygQt", // Social & Study
     },
     HubCategory {
-        id: 4,
+        id: 5,
         key: "0Bg9La", // Miscellaneous
     },
 ];
 
-/// Official Student Hub server templates (`946116` `ul`).
-pub(crate) const HUB_TEMPLATES: &[(&str, &str)] = &[
-    ("HUB_STUDY", "fYwSi2"),       // Study Group
-    ("HUB_SCHOOL_CLUB", "mmFA51"), // School Club
-    ("HUB_CLASS", "e5gFS3"),       // Class
-    ("HUB_SOCIAL", "oOj7It"),      // Social
-    ("HUB_MAJOR", "9kly4U"),       // Subject or Major
-    ("HUB_DORM", "ppGw/P"),        // Dorm
-];
+/// What the hub's directory says about a server, kept while the server is being made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct Entry {
+    /// Which of `HUB_TEMPLATES` the server is made from.
+    pub template: usize,
+    pub channel: Id,
+    pub description: String,
+    pub category: u64,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct HubGuildEntry {
@@ -74,6 +78,8 @@ pub(crate) struct HubGuildEntry {
 }
 
 pub(crate) struct HubAddServerModal {
+    /// The dialog's number, the same on all of its steps: what a request brings back is for this dialog only.
+    pub dialog: u64,
     pub directory_channel_id: Id,
     pub directory_guild_id: Id,
     pub directory_guild_name: String,
@@ -82,9 +88,13 @@ pub(crate) struct HubAddServerModal {
     pub available_guilds: Vec<HubGuildEntry>,
     pub added_guilds: Vec<HubGuildEntry>,
     pub selected_guild: Option<HubGuildEntry>,
-    pub selected_template: Option<String>,
+    /// Which of `HUB_TEMPLATES` the new server starts from.
+    pub selected_template: usize,
     pub is_existing_guild_flow: bool,
-    pub new_guild_name: Entity<Editor>,
+    pub form: GuildForm,
+    /// The server this dialog has made, with the name and the template it was made from: when its entry is refused,
+    /// the next try sends the entry alone.
+    pub created: Option<(HubGuildEntry, usize)>,
     pub description: Entity<Editor>,
     pub category_id: Option<u64>,
     pub category_dropdown_open: bool,
@@ -94,19 +104,14 @@ pub(crate) struct HubAddServerModal {
 }
 
 /// Official `DIRECTORY_CHANNEL_ENTRY` POST request (`208882` `WD`, `652215`).
-pub(crate) fn add_directory_entry_request(
-    directory_channel_id: Id,
-    guild_id: Id,
-    description: &str,
-    primary_category_id: u64,
-) -> Request {
+fn add_directory_entry_request(dialog: u64, guild_id: Id, entry: &Entry) -> Request {
     Request::Rest {
-        key: Some(HUB_ADD_ENTRY_KEY.to_owned()),
+        key: Some(format!("{HUB_ADD_ENTRY_KEY}{dialog}:{guild_id}")),
         method: reqwest::Method::POST,
-        route: format!("/channels/{directory_channel_id}/directory-entries/{guild_id}"),
+        route: format!("/channels/{}/directory-entries/{guild_id}", entry.channel),
         body: Some(json!({
-            "description": description,
-            "primary_category_id": primary_category_id,
+            "description": entry.description,
+            "primary_category_id": entry.category,
         })),
     }
 }
@@ -127,22 +132,17 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let new_guild_name = cx.new(|cx| {
-            let mut ed = Editor::new(editor_style(), cx);
-            ed.set_scrolling_single_line();
-            ed.set_placeholder(dc_intl::tr("Server Name").to_owned());
-            ed
-        });
+        let form = self.guild_form("", window, cx);
         let description = cx.new(|cx| {
             let mut style = editor_style();
             // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
             style.line_height = 21.;
             let mut ed = Editor::new(style, cx);
             ed.set_placeholder(dc_intl::t("VzuITC").to_owned());
+            ed.set_max_utf16(200);
+            // A `textarea`: Enter is a new line.
+            ed.set_enter_inserts_newline(true);
             ed
-        });
-        let s1 = cx.subscribe_in(&new_guild_name, window, |_, _, _: &EditorEvent, _, cx| {
-            cx.notify();
         });
         let s2 = cx.subscribe_in(&description, window, |_, _, _: &EditorEvent, _, cx| {
             cx.notify();
@@ -162,6 +162,7 @@ impl Root {
         }
 
         self.hub_add_server_modal = Some(HubAddServerModal {
+            dialog: self.next_guild_form(),
             directory_channel_id,
             directory_guild_id,
             directory_guild_name,
@@ -170,15 +171,16 @@ impl Root {
             available_guilds: available,
             added_guilds: Vec::new(),
             selected_guild: None,
-            selected_template: None,
+            selected_template: 0,
             is_existing_guild_flow: true,
-            new_guild_name,
+            form,
+            created: None,
             description,
             category_id: None,
             category_dropdown_open: false,
             busy: false,
             error: None,
-            _subs: vec![s1, s2],
+            _subs: vec![s2],
         });
         cx.notify();
     }
@@ -187,8 +189,18 @@ impl Root {
         self.hub_add_server_modal.take().is_some()
     }
 
-    pub(crate) fn hub_add_server_fetched(&mut self, body: &Value) {
-        let Some(modal) = self.hub_add_server_modal.as_mut() else {
+    pub(crate) fn hub_add_server_fetched(&mut self, key: &str, body: &Value) {
+        // The answer to a dialog that was closed since, or about a server that is no longer the chosen one, says
+        // nothing about what is open.
+        let Some(modal) = self
+            .hub_add_server_modal
+            .as_mut()
+            .filter(|modal| {
+                modal.selected_guild.as_ref().is_some_and(|guild| {
+                    key == format!("{HUB_ADD_ENTRY_KEY}{}:{}", modal.dialog, guild.id)
+                })
+            })
+        else {
             return;
         };
         modal.busy = false;
@@ -206,37 +218,139 @@ impl Root {
         }
     }
 
-    fn hub_add_server_submit(&mut self, cx: &mut Context<Self>) {
+    /// The "Customize Your Server" step, new each time it comes up (module 430690).
+    pub(in crate::ui) fn hub_new_guild_slide(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.guild_name_suggestion();
+        let form = self.guild_form(&name, window, cx);
+        window.focus(&form.name.read(cx).focus_handle(cx), cx);
+        if let Some(modal) = self.hub_add_server_modal.as_mut() {
+            modal.form = form;
+            modal.slide = HubAddSlide::CustomizeNewGuild;
+        }
+        cx.notify();
+    }
+
+    /// A template was chosen, or Back leads to its step: the step is new, unless its server is on its way or made
+    /// already. Then it still says what that server was made with, so sending it again adds that server.
+    pub(in crate::ui) fn hub_template_chosen(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let making = self.creating_guild();
         let Some(modal) = self.hub_add_server_modal.as_mut() else {
             return;
         };
-        if modal.busy {
-            return;
+        let kept = modal.selected_template == index && (making || modal.created.is_some());
+        modal.selected_template = index;
+        modal.is_existing_guild_flow = false;
+        if kept {
+            modal.slide = HubAddSlide::CustomizeNewGuild;
+            cx.notify();
+        } else {
+            self.hub_new_guild_slide(window, cx);
         }
-        let desc = modal.description.read(cx).text().trim().to_owned();
-        let Some(cat) = modal.category_id else {
+    }
+
+    /// "Next" of that step: nothing is made yet, the last step does it (`onHubGuildInfoSet`).
+    pub(in crate::ui) fn hub_new_guild_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.hub_add_server_modal.as_mut()
+            && modal.slide == HubAddSlide::CustomizeNewGuild
+            && !modal.form.name.read(cx).text().is_empty()
+        {
+            modal.error = None;
+            modal.slide = HubAddSlide::CustomizeExisting;
+        }
+        cx.notify();
+    }
+
+    /// The last step: a server that exists goes into the directory at once, a new one is made first.
+    fn hub_add_server_submit(&mut self, cx: &mut Context<Self>) {
+        let creating = self.creating_guild();
+        let Some(modal) = self.hub_add_server_modal.as_mut() else {
             return;
         };
-        if desc.is_empty() {
+        let description = modal.description.read(cx).text().to_owned();
+        let Some(category) = modal.category_id.filter(|_| !description.is_empty()) else {
+            return;
+        };
+        if modal.busy || creating {
             return;
         }
-        let guild = modal.selected_guild.clone().unwrap_or_else(|| {
-            let name = modal.new_guild_name.read(cx).text().trim().to_owned();
-            HubGuildEntry {
-                id: modal.directory_guild_id,
-                name: if name.is_empty() {
-                    "New Server".to_owned()
-                } else {
-                    name
-                },
-            }
-        });
-        modal.selected_guild = Some(guild.clone());
-        modal.busy = true;
         modal.error = None;
-        let req = add_directory_entry_request(modal.directory_channel_id, guild.id, &desc, cat);
-        let _ = self.requests.send(req);
+        let entry = Entry {
+            template: modal.selected_template,
+            channel: modal.directory_channel_id,
+            description,
+            category,
+        };
+        let (dialog, form) = (modal.dialog, modal.form.id);
+        let name = modal.form.name.read(cx).text().to_owned();
+        let made = modal
+            .created
+            .as_ref()
+            .filter(|(guild, template)| {
+                guild.name == name && *template == modal.selected_template
+            })
+            .map(|(guild, _)| guild.clone());
+        let guild = if modal.is_existing_guild_flow {
+            modal.selected_guild.clone()
+        } else {
+            made
+        };
+        if let Some(guild) = guild {
+            modal.busy = true;
+            let _ = self
+                .requests
+                .send(add_directory_entry_request(dialog, guild.id, &entry));
+        } else if !modal.is_existing_guild_flow {
+            let icon = modal.form.icon.as_ref().map(|(uri, _)| uri.as_str());
+            let body = create_body(&HUB_TEMPLATES[modal.selected_template], &name, icon, false);
+            let origin = Origin::Hub { dialog, entry };
+            self.create_guild(form, origin, "/guilds".to_owned(), body, cx);
+        }
         cx.notify();
+    }
+
+    /// The new server is there: it goes into the directory, whether or not the dialog is still open.
+    pub(in crate::ui) fn hub_guild_created(
+        &mut self,
+        dialog: u64,
+        guild: Id,
+        name: String,
+        entry: &Entry,
+    ) {
+        if let Some(modal) = self
+            .hub_add_server_modal
+            .as_mut()
+            .filter(|modal| modal.dialog == dialog)
+        {
+            let made = HubGuildEntry { id: guild, name };
+            modal.created = Some((made.clone(), entry.template));
+            if !modal.is_existing_guild_flow {
+                modal.selected_guild = Some(made);
+                modal.busy = true;
+            }
+        }
+        let _ = self
+            .requests
+            .send(add_directory_entry_request(dialog, guild, entry));
+    }
+
+    /// The new server was refused: `getAnyErrorMessage` under the description.
+    pub(in crate::ui) fn hub_guild_refused(&mut self, dialog: u64, error: FormError) {
+        if let Some(modal) = self
+            .hub_add_server_modal
+            .as_mut()
+            .filter(|modal| modal.dialog == dialog)
+        {
+            modal.error = error.name.or(error.message);
+        }
     }
 
     fn hub_guild_icon(&self, entry: &HubGuildEntry, size: f32) -> AnyElement {
@@ -274,6 +388,7 @@ impl Root {
 
     pub(in crate::ui) fn hub_add_server_modal_layer(
         &self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let modal = self.hub_add_server_modal.as_ref()?;
@@ -305,6 +420,7 @@ impl Root {
                     let active = tab == which;
                     div()
                         .id(id)
+                        .min_w_0()
                         .pb(px(10.))
                         .border_b_2()
                         .border_color(if active {
@@ -459,6 +575,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
@@ -536,9 +653,10 @@ impl Root {
                     "T7aLYT",
                     &[("guildName", Arg::Str(Cow::Borrowed(&hub_name)))],
                 );
-                let tpl_row = |id: SharedString, tpl_id: &'static str, label: &'static str| {
+                let tpl_row = |index: usize| {
+                    let template = &HUB_TEMPLATES[index];
                     div()
-                        .id(id)
+                        .id(SharedString::from(format!("hub-tpl-{}", template.id)))
                         .p(px(12.))
                         .rounded(px(8.))
                         .border_1()
@@ -551,19 +669,15 @@ impl Root {
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(15.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child(dc_intl::t(label)),
+                                .child(dc_intl::t(template.label)),
                         )
                         .child(icon("plugin_chevron_right", 18., "--interactive-icon-default"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(m) = this.hub_add_server_modal.as_mut() {
-                                m.selected_template = Some(tpl_id.to_owned());
-                                m.is_existing_guild_flow = false;
-                                m.slide = HubAddSlide::CustomizeNewGuild;
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.hub_template_chosen(index, window, cx);
                         }))
                 };
                 div()
@@ -580,6 +694,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
@@ -601,7 +716,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child(tpl_row("hub-tpl-create".into(), "CREATE", "WqJbLi"))
+                            .child(tpl_row(0))
                             .child(
                                 div()
                                     .mt(px(8.))
@@ -610,9 +725,7 @@ impl Root {
                                     .text_color(color("--text-muted"))
                                     .child(dc_intl::t("JGDkfg").to_uppercase()),
                             )
-                            .children(HUB_TEMPLATES.iter().map(|(tid, key)| {
-                                tpl_row(SharedString::from(format!("hub-tpl-{tid}")), tid, key)
-                            })),
+                            .children((1..HUB_TEMPLATES.len()).map(tpl_row)),
                     )
                     .child(
                         div()
@@ -650,7 +763,7 @@ impl Root {
                     .into_any_element()
             }
             HubAddSlide::CustomizeNewGuild => {
-                let can_next = !modal.new_guild_name.read(cx).text().trim().is_empty();
+                let can_next = !modal.form.name.read(cx).text().is_empty();
                 div()
                     .flex()
                     .flex_col()
@@ -660,43 +773,33 @@ impl Root {
                             .pt(px(20.))
                             .pb(px(12.))
                             .flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
+                            .gap(px(12.))
                             .child(
-                                text(20., 24., 600., "--text-strong").child(dc_intl::t("WqJbLi")),
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        text(20., 24., 600., "--text-strong")
+                                            .child(dc_intl::t("2H6Nij")),
+                                    )
+                                    .child(
+                                        text(14., 18., 400., "--text-default")
+                                            .child(dc_intl::t("AAfVqR")),
+                                    ),
                             )
                             .child(close_btn),
                     )
-                    .child(
-                        div()
-                            .px(px(24.))
-                            .pb(px(20.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(
-                                text(12., 16., 700., "--text-muted")
-                                    .child(dc_intl::tr("Server Name").to_uppercase()),
-                            )
-                            .child(
-                                div()
-                                    .h(px(40.))
-                                    .px(px(12.))
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(color("--input-border-default"))
-                                    .bg(color("--input-background-default"))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .child(modal.new_guild_name.clone()),
-                                    ),
-                            ),
-                    )
+                    .child(div().px(px(24.)).pb(px(20.)).child(self.guild_form_fields(
+                        &modal.form,
+                        dc_intl::t("dBih7e"),
+                        false,
+                        window,
+                        cx,
+                    )))
                     .child(
                         div()
                             .px(px(24.))
@@ -729,44 +832,23 @@ impl Root {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("hub-new-next")
-                                    .h(px(36.))
-                                    .px(px(16.))
-                                    .rounded(px(8.))
-                                    .bg(color("--control-primary-background-default"))
-                                    .when(!can_next, |b| b.opacity(0.5))
-                                    .when(can_next, |b| b.cursor_pointer())
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--control-primary-text-default"))
-                                    .child(dc_intl::t("PDTjLN"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !can_next {
-                                            return;
-                                        }
-                                        if let Some(m) = this.hub_add_server_modal.as_mut() {
-                                            let name =
-                                                m.new_guild_name.read(cx).text().trim().to_owned();
-                                            m.selected_guild = Some(HubGuildEntry {
-                                                id: m.directory_guild_id,
-                                                name,
-                                            });
-                                            m.slide = HubAddSlide::CustomizeExisting;
-                                        }
-                                        cx.notify();
-                                    })),
+                                self.create_guild_button(
+                                    "hub-new-next",
+                                    dc_intl::t("PDTjLN"),
+                                    can_next,
+                                    false,
+                                    cx,
+                                    |this, _, cx| this.hub_new_guild_next(cx),
+                                ),
                             ),
                     )
                     .into_any_element()
             }
             HubAddSlide::CustomizeExisting => {
                 let desc_text = modal.description.read(cx).text().to_owned();
-                let desc_len = desc_text.chars().count();
-                let can_submit =
-                    !desc_text.trim().is_empty() && modal.category_id.is_some() && !modal.busy;
+                let desc_len = desc_text.encode_utf16().count();
+                let can_submit = !desc_text.is_empty() && modal.category_id.is_some();
+                let submitting = modal.busy || self.creating_guild();
                 let selected_cat_label = modal
                     .category_id
                     .and_then(|id| HUB_CATEGORIES.iter().find(|c| c.id == id))
@@ -775,6 +857,7 @@ impl Root {
                 let error = modal.error.clone();
                 let dropdown_open = modal.category_dropdown_open;
                 let existing_flow = modal.is_existing_guild_flow;
+                let template = modal.selected_template;
 
                 div()
                     .flex()
@@ -790,6 +873,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
@@ -798,7 +882,9 @@ impl Root {
                                             .child(dc_intl::t("5bQcoa")),
                                     )
                                     .child(
+                                        // The line runs under the close button, up to the dialog's padding.
                                         text(14., 18., 400., "--text-default")
+                                            .mr(px(-44.))
                                             .child(dc_intl::t("Ie60Wc")),
                                     ),
                             )
@@ -882,6 +968,8 @@ impl Root {
                                             .justify_between()
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(14.))
                                                     .text_color(if modal.category_id.is_some() {
                                                         color("--text-strong")
@@ -1012,6 +1100,7 @@ impl Root {
                             .child(
                                 div()
                                     .id("hub-last-back")
+                                    .debug_selector(|| "hub-last-back".to_owned())
                                     .h(px(36.))
                                     .px(px(14.))
                                     .rounded(px(8.))
@@ -1022,37 +1111,24 @@ impl Root {
                                     .text_size(px(14.))
                                     .text_color(color("--text-strong"))
                                     .child(dc_intl::t("13/7kX"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(m) = this.hub_add_server_modal.as_mut() {
-                                            m.slide = if existing_flow {
-                                                HubAddSlide::ChooseGuild
-                                            } else {
-                                                HubAddSlide::CustomizeNewGuild
-                                            };
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !existing_flow {
+                                            this.hub_template_chosen(template, window, cx);
+                                        } else if let Some(m) = this.hub_add_server_modal.as_mut() {
+                                            m.slide = HubAddSlide::ChooseGuild;
                                         }
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("hub-last-submit")
-                                    .h(px(36.))
-                                    .px(px(16.))
-                                    .rounded(px(8.))
-                                    .bg(color("--control-primary-background-default"))
-                                    .when(!can_submit, |b| b.opacity(0.5))
-                                    .when(can_submit, |b| b.cursor_pointer())
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--control-primary-text-default"))
-                                    .child(dc_intl::t("H9jxS1"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if can_submit {
-                                            this.hub_add_server_submit(cx);
-                                        }
-                                    })),
+                                self.create_guild_button(
+                                    "hub-last-submit",
+                                    dc_intl::t("H9jxS1"),
+                                    can_submit,
+                                    submitting,
+                                    cx,
+                                    |this, _, cx| this.hub_add_server_submit(cx),
+                                ),
                             ),
                     )
                     .into_any_element()
@@ -1101,6 +1177,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .px(px(24.))
                             .py(px(16.))
                             .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
@@ -1171,6 +1248,8 @@ impl Root {
                                             this.close_hub_add_server_modal();
                                             if this.stores.guild(goto_gid).is_some() {
                                                 this.select(goto_gid, None);
+                                            } else {
+                                                this.pending_join = Some(goto_gid);
                                             }
                                             cx.notify();
                                         })),
@@ -1233,10 +1312,12 @@ impl Root {
             window,
             cx,
         );
+        if arg == "new" {
+            self.hub_new_guild_slide(window, cx);
+        }
         if let Some(m) = self.hub_add_server_modal.as_mut() {
             match arg {
                 "templates" => m.slide = HubAddSlide::GuildTemplates,
-                "new" => m.slide = HubAddSlide::CustomizeNewGuild,
                 "last" => {
                     m.selected_guild = m.available_guilds.first().cloned();
                     m.category_id = Some(2);
@@ -1279,11 +1360,20 @@ mod tests {
             method,
             route,
             body,
-        } = add_directory_entry_request(100, 200, "Study club for CS", 2)
+        } = add_directory_entry_request(
+            7,
+            200,
+            &Entry {
+                template: 0,
+                channel: 100,
+                description: "Study club for CS".to_owned(),
+                category: 2,
+            },
+        )
         else {
             panic!("expected rest");
         };
-        assert_eq!(key.as_deref(), Some(HUB_ADD_ENTRY_KEY));
+        assert_eq!(key.as_deref(), Some("discover:hub:add-entry:7:200"));
         assert_eq!(method, reqwest::Method::POST);
         assert_eq!(route, "/channels/100/directory-entries/200");
         assert_eq!(
@@ -1296,8 +1386,7 @@ mod tests {
         for cat in HUB_CATEGORIES {
             assert!(!dc_intl::t(cat.key).is_empty());
         }
-        for (_, key) in HUB_TEMPLATES {
-            assert!(!dc_intl::t(key).is_empty());
-        }
+        // `mU` of module 946116.
+        assert_eq!(HUB_CATEGORIES.map(|category| category.id), [1, 2, 3, 5]);
     }
 }

@@ -1,37 +1,40 @@
-//! SidebarChat UI hooks (`Equicord/src/equicordplugins/sidebarChat`):
-//! docked secondary chat sidebar and popout chat windows opened from channel/DM/user context menus.
+//! SidebarChat UI hooks (`Equicord/src/equicordplugins/sidebarChat`): a channel, a thread, a DM or a group in a panel
+//! beside the chat, and in windows of its own, opened from the context menus. Each is an independent view of its
+//! channel ([`SideView`]) with the rows and the message box of the main window's chat.
+//!
+//! As in the original the panel is away while a thread, the New Thread form, a forum post or Mod View has the place
+//! beside the chat (`channelSidebar || guildSidebar`), and it keeps what is written in it meanwhile.
 
-use super::super::{Root, color, editor_style};
-use super::action_chip;
-use crate::editor::{Editor, EditorEvent};
-use crate::net::Request;
+use super::super::tooltip::{Side, Tip};
+use super::super::{Root, channel_icon, color, icon, member_avatars, menu_slider, motion};
 use crate::plugins::sidebar_chat::{
-    clamp_width, close_sidebar, current_channel, current_width, open_channel, open_previous,
-    persisted_popouts, set_popout_channel, set_width,
+    close_sidebar, current_channel, current_width, floats, has_previous, open_channel,
+    open_previous, persisted_popouts, set_popout_channel, set_width, shown_width,
 };
-use dc_state::Id;
+use crate::ui::call_popout::press_listener;
+use crate::ui::thread_side::{HANDLE, SideKind, SidePanel, SideView, side_header, side_tool};
+use dc_state::{Channel, ChannelKind, Id};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ListAlignment, ListState, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, list, px, size, svg,
+    AnyElement, AppContext as _, Bounds, Context, EntityId, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div, px, size,
 };
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(crate) const ID: &str = "SidebarChat";
 
+/// A channel's window: its number ([`SideKind::Window`]) and its handle.
+type Popouts = HashMap<Id, (u8, WindowHandle<SidebarPopout>)>;
+
 thread_local! {
-    static COMPOSER_EDITOR: RefCell<Option<Entity<Editor>>> = const { RefCell::new(None) };
-    static POPOUT_EDITORS: RefCell<HashMap<Id, Entity<Editor>>> = RefCell::new(HashMap::new());
-    static POPOUT_WINDOWS: RefCell<HashMap<Id, WindowHandle<SidebarPopout>>> =
-        RefCell::new(HashMap::new());
-    static FETCHED_CHANNELS: RefCell<HashSet<Id>> = RefCell::new(HashSet::new());
-    static RESIZE_DRAG: RefCell<Option<(f32, f32)>> = const { RefCell::new(None) };
+    static POPOUT_WINDOWS: RefCell<Popouts> = RefCell::new(HashMap::new());
     static RUNTIME_OPEN: RefCell<Option<(Option<Id>, Id)>> = const { RefCell::new(None) };
-    static RESTORED_POPOUTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The windows of the last run still to open, once their channels are known (`pendingRestoreIds`), and the
+    /// session's view they were read for; `None` before they were read.
+    static TO_RESTORE: RefCell<Option<(EntityId, Vec<Id>)>> = const { RefCell::new(None) };
 }
 
 pub(in crate::ui) fn on() -> bool {
@@ -52,19 +55,6 @@ pub(in crate::ui) fn persist_popout_windows() -> bool {
 
 pub(in crate::ui) fn popout_always_on_top() -> bool {
     flag("popoutAlwaysOnTop")
-}
-
-#[cfg(feature = "capture")]
-pub(in crate::ui) fn editors() -> Vec<Entity<Editor>> {
-    COMPOSER_EDITOR.with(|cell| cell.borrow().iter().cloned().collect())
-}
-
-/// The channels the sidebar and its popped-out windows show (`memory_trim.rs` keeps their messages).
-pub(in crate::ui) fn shown_channels() -> Vec<Id> {
-    let mut channels: Vec<Id> =
-        POPOUT_WINDOWS.with(|windows| windows.borrow().keys().copied().collect());
-    channels.extend(active_sidebar_channel().map(|(_, channel)| channel));
-    channels
 }
 
 pub(in crate::ui) fn active_sidebar_channel() -> Option<(Option<Id>, Id)> {
@@ -89,9 +79,32 @@ pub(in crate::ui) fn has_popout_open(channel_id: Id) -> bool {
     POPOUT_WINDOWS.with(|m| m.borrow().contains_key(&channel_id))
 }
 
+/// The number of the window `id`, when it is one of these.
+pub(in crate::ui) fn window_number(id: gpui::WindowId) -> Option<u8> {
+    POPOUT_WINDOWS.with_borrow(|windows| {
+        windows
+            .values()
+            .find(|(_, handle)| gpui::AnyWindowHandle::from(*handle).window_id() == id)
+            .map(|(number, _)| *number)
+    })
+}
+
+/// One of the windows, for the harness.
+#[cfg(feature = "capture")]
+pub(in crate::ui) fn any_window() -> Option<gpui::AnyWindowHandle> {
+    POPOUT_WINDOWS
+        .with_borrow(|windows| windows.values().next().map(|(_, handle)| (*handle).into()))
+}
+
+fn forget_popout(channel: Id) {
+    set_popout_channel(channel, false, persist_sidebar(), persist_popout_windows());
+}
+
 pub(in crate::ui) struct SidebarPopout {
     root: WeakEntity<Root>,
     channel_id: Id,
+    kind: SideKind,
+    /// The document of the window, as the popped-out call's (`call_popout::Popout`).
     focus: gpui::FocusHandle,
     /// The window's title, a channel's or a person's name, is away while the app is locked.
     title_hidden: bool,
@@ -102,93 +115,75 @@ impl Render for SidebarPopout {
         let Some(entity) = self.root.upgrade() else {
             return div().into_any_element();
         };
-        let channel_id = self.channel_id;
         let locked = super::passcode_lock::locked();
         if self.title_hidden != locked {
             self.title_hidden = locked;
             if locked {
                 window.set_window_title("gravecord");
             } else {
-                window.set_window_title(&entity.read(cx).channel_label(channel_id));
+                window.set_window_title(&entity.read(cx).channel_label(self.channel_id));
             }
         }
         if locked {
             return super::passcode_lock::cover();
         }
+        let kind = self.kind;
+        let id = window.window_handle().window_id();
+        let area = window.viewport_size();
+        let (width, height) = (f32::from(area.width), f32::from(area.height));
+        // The reads of this window's animations belong to its own view (`call_popout::Popout`).
+        let view = cx.entity_id();
         super::super::image_cache::start(cx);
-        let body = entity.update(cx, |root, cx| {
-            let body = root.sidebar_chat_view_body(channel_id, true, cx);
+        let (body, menus, tips, focus) = entity.update(cx, |root, cx| {
+            root.note_popout_layers(cx);
+            root.composer_voids_frame(cx);
+            root.upload_area_frame(cx);
+            motion::begin_view(view);
+            let body = root.chat_window_body(kind, width, window, cx);
+            let focus = root.window_focus(kind, cx);
+            let menus = root.window_menus(kind, window, width, height, cx);
             root.flush_image_demands(cx);
-            body
+            let tips = root.tip_layer_in(id, false);
+            motion::leave_view();
+            (body, menus, tips, focus)
         });
+        focus.apply(&self.focus, window, cx);
+        let keys = self.root.clone();
+        let dropped = self.root.clone();
         div()
-            .id(SharedString::from(format!(
-                "sidebar-popout-root-{channel_id}"
-            )))
+            .id("chat-window")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .bg(color("--background-base-lower"))
-            .flex()
-            .flex_col()
-            .on_mouse_move(|_, _, _| {})
-            .child(body)
-            .into_any_element()
-    }
-}
-
-fn get_or_create_editor(
-    channel_id: Id,
-    in_popout: bool,
-    weak_root: WeakEntity<Root>,
-    cx: &mut Context<Root>,
-) -> Entity<Editor> {
-    let make = |cx: &mut Context<Root>| {
-        let ed = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
-            editor.set_placeholder("Message channel".to_owned());
-            editor
-        });
-        let root_ref = weak_root.clone();
-        let editor_ref = ed.clone();
-        cx.subscribe(&ed, move |_, _, event: &EditorEvent, cx| {
-            if matches!(event, EditorEvent::Submit(_))
-                && let Some(root) = root_ref.upgrade()
-            {
-                let txt = editor_ref.read(cx).text().trim().to_owned();
-                if !txt.is_empty() {
-                    editor_ref.update(cx, |e, _| e.set_text(""));
-                    root.update(cx, |r, cx| {
-                        r.start_local_text(channel_id, txt);
-                        cx.notify();
-                    });
+            .child(press_listener(self.root.clone()))
+            .child(menu_slider::drag_listener(self.root.clone()))
+            // Its rows take MessageClickActions' clicks as the main window's do.
+            .when(!crate::plugins::bypassed(), |root| {
+                super::follow_message_clicks(root, true)
+            })
+            .on_drag_move(super::super::upload_area::wake_pointer_for_files)
+            .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+                let shift = window.modifiers().shift;
+                let _ = dropped.update(cx, |root, cx| {
+                    root.drop_files_on_view(kind, paths, shift, cx);
+                });
+            })
+            .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+                let handled = keys
+                    .update(cx, |root, cx| root.window_key(kind, event, window, cx))
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" {
+                    let _ = keys.update(cx, |root, cx| root.window_escape(kind, window, cx));
                 }
-            }
-        })
-        .detach();
-        ed
-    };
-
-    if in_popout {
-        POPOUT_EDITORS.with(|slot| {
-            let mut map = slot.borrow_mut();
-            if let Some(existing) = map.get(&channel_id) {
-                return existing.clone();
-            }
-            let ed = make(cx);
-            map.insert(channel_id, ed.clone());
-            ed
-        })
-    } else {
-        COMPOSER_EDITOR.with(|slot| {
-            let mut borrow = slot.borrow_mut();
-            if let Some(existing) = borrow.as_ref() {
-                return existing.clone();
-            }
-            let ed = make(cx);
-            *borrow = Some(ed.clone());
-            ed
-        })
+            })
+            .children(body)
+            .children(menus)
+            .children(tips)
+            .child(motion::region_driver())
+            .into_any_element()
     }
 }
 
@@ -218,6 +213,26 @@ impl Root {
         format!("Channel {channel_id}")
     }
 
+    /// Whether the plugin is on and `channel` can be open in one of its chats: it is known, can be seen and has
+    /// messages of its own. A forum has none.
+    pub(in crate::ui) fn sidebar_chat_takes(&self, channel: Id) -> bool {
+        if !on() {
+            return false;
+        }
+        let Some(guild) = self.stores.guild_of_channel(channel) else {
+            return self
+                .stores
+                .private_channels
+                .iter()
+                .any(|known| known.id == channel);
+        };
+        // A category (`isCategory`) and a directory (`isDirectory`).
+        let place = guild.channels.iter().find(|known| known.id == channel);
+        !place.is_some_and(|known| {
+            known.is_forum() || matches!(known.kind, ChannelKind::Category | ChannelKind::Other(14))
+        }) && self.can_select_guild_channel(guild, channel)
+    }
+
     pub(in crate::ui) fn sidebar_chat_open(
         &mut self,
         guild_id: Option<Id>,
@@ -225,7 +240,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.cancel_pending_sidebar_dm();
-        if !on() {
+        if !self.sidebar_chat_takes(channel_id) {
             return;
         }
         RUNTIME_OPEN.with(|slot| *slot.borrow_mut() = Some((guild_id, channel_id)));
@@ -235,7 +250,7 @@ impl Root {
             persist_sidebar(),
             persist_popout_windows(),
         );
-        self.ensure_sidebar_messages(channel_id);
+        self.sync_sidebar_view(cx);
         cx.notify();
     }
 
@@ -274,7 +289,7 @@ impl Root {
             open_previous(persist_sidebar(), persist_popout_windows())
         {
             RUNTIME_OPEN.with(|slot| *slot.borrow_mut() = Some((guild_id, channel_id)));
-            self.ensure_sidebar_messages(channel_id);
+            self.sync_sidebar_view(cx);
             cx.notify();
         }
     }
@@ -283,23 +298,24 @@ impl Root {
         self.cancel_pending_sidebar_dm();
         RUNTIME_OPEN.with(|slot| *slot.borrow_mut() = None);
         close_sidebar(persist_sidebar(), persist_popout_windows());
+        self.drop_chat_with_edit(SideKind::Sidebar);
         cx.notify();
     }
 
     pub(in crate::ui) fn sidebar_chat_swap_with_main(&mut self, cx: &mut Context<Self>) {
-        let Some((sb_guild, sb_channel)) = active_sidebar_channel() else {
+        let Some((_, beside)) = active_sidebar_channel() else {
             return;
         };
-        let main_guild = self.guild;
-        let main_channel = self.channel;
-        match sb_guild {
-            Some(gid) => self.select(gid, Some(sb_channel)),
-            None => self.select_home(Some(sb_channel)),
+        let main = self.channel;
+        // Each chat leaves its channel first, so that what is written in one is in the other afterwards.
+        self.drop_chat_with_edit(SideKind::Sidebar);
+        match self.guild_of_channel(beside) {
+            Some(guild) => self.select(guild, Some(beside)),
+            None => self.select_home(Some(beside)),
         }
-        if let Some(prev_ch) = main_channel {
-            self.sidebar_chat_open(main_guild, prev_ch, cx);
-        } else {
-            self.sidebar_chat_close(cx);
+        match main.filter(|main| self.sidebar_chat_takes(*main)) {
+            Some(main) => self.sidebar_chat_open(self.guild_of_channel(main), main, cx),
+            None => self.sidebar_chat_close(cx),
         }
     }
 
@@ -309,28 +325,44 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.cancel_pending_sidebar_dm();
-        if !on() {
-            return;
+        if has_popout_open(channel_id) {
+            forget_popout(channel_id);
+            self.close_popout_window(channel_id, cx);
+        } else if self.sidebar_chat_takes(channel_id) {
+            self.open_popout_window(channel_id, cx);
         }
-        let existing = POPOUT_WINDOWS.with(|slot| slot.borrow_mut().remove(&channel_id));
-        if let Some(handle) = existing {
-            set_popout_channel(
-                channel_id,
-                false,
-                persist_sidebar(),
-                persist_popout_windows(),
-            );
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            });
-            cx.notify();
+    }
+
+    /// Closes the window of `channel` and drops its chat.
+    fn close_popout_window(&mut self, channel: Id, cx: &mut Context<Self>) {
+        let Some((number, handle)) =
+            POPOUT_WINDOWS.with_borrow_mut(|windows| windows.remove(&channel))
+        else {
             return;
-        }
-        self.open_popout_window(channel_id, cx);
+        };
+        self.drop_tips_of(gpui::AnyWindowHandle::from(handle).window_id());
+        self.drop_chat_window(number);
+        // The window may be the one handling the press that closes it: it goes once this update is over.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.notify();
+    }
+
+    /// The window `number` closed: its chat goes, with the menu that was open in it.
+    fn drop_chat_window(&mut self, number: u8) {
+        self.drop_menus_of(SideKind::Window(number));
+        self.drop_chat_with_edit(SideKind::Window(number));
     }
 
     fn open_popout_window(&mut self, channel_id: Id, cx: &mut Context<Self>) {
-        self.ensure_sidebar_messages(channel_id);
+        let taken = |number: u8| self.side_view(SideKind::Window(number)).is_some();
+        let Some(number) = (0..u8::MAX).find(|number| !taken(*number)) else {
+            return;
+        };
+        let kind = SideKind::Window(number);
+        let (width, height) = (854., 480.);
+        self.place_chat(kind, channel_id, width, cx);
         let title = self.channel_label(channel_id);
         let on_top = popout_always_on_top();
         set_popout_channel(
@@ -341,7 +373,7 @@ impl Root {
         );
         let root = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let bounds = Bounds::centered(None, size(px(854.), px(480.)), cx);
+            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             let view = root.clone();
             let opened = cx.open_window(
                 WindowOptions {
@@ -354,17 +386,23 @@ impl Root {
                     ..Default::default()
                 },
                 move |window, cx| {
+                    if crate::ui::theme() != dc_tokens::Theme::Light {
+                        crate::ui::settings::dark_title_bar(window);
+                    }
+                    crate::notifications::observe_window(window);
                     if on_top {
                         crate::autostart::set_topmost(window, true);
                     }
-                    window.on_window_should_close(cx, move |_, _| {
-                        POPOUT_WINDOWS.with(|slot| slot.borrow_mut().remove(&channel_id));
-                        set_popout_channel(
-                            channel_id,
-                            false,
-                            persist_sidebar(),
-                            persist_popout_windows(),
-                        );
+                    let closed = view.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        let id = window.window_handle().window_id();
+                        POPOUT_WINDOWS.with_borrow_mut(|windows| windows.remove(&channel_id));
+                        forget_popout(channel_id);
+                        let _ = closed.update(cx, |root, cx| {
+                            root.drop_tips_of(id);
+                            root.drop_chat_window(number);
+                            cx.notify();
+                        });
                         true
                     });
                     cx.new(|cx| {
@@ -376,56 +414,204 @@ impl Root {
                         SidebarPopout {
                             root: view,
                             channel_id,
+                            kind,
                             focus,
                             title_hidden: false,
                         }
                     })
                 },
             );
-            if let Ok(handle) = opened {
-                POPOUT_WINDOWS.with(|slot| {
-                    slot.borrow_mut().insert(channel_id, handle);
-                });
+            match opened {
+                Ok(handle) => POPOUT_WINDOWS.with_borrow_mut(|windows| {
+                    windows.insert(channel_id, (number, handle));
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "the chat's window did not open");
+                    let _ = root.update(cx, |root, _| root.drop_chat_window(number));
+                }
             }
         });
         cx.notify();
     }
 
+    /// A chat of the plugin on `channel`, with the page it needs asked for and at its first unread message.
+    fn place_chat(&mut self, kind: SideKind, channel: Id, width: f32, cx: &mut Context<Self>) {
+        let mut view = self.new_side_view(kind, channel, width, cx);
+        match self.unread_from.filter(|_| self.channel == Some(channel)) {
+            // The main window's chat has the channel open: the same line, and the newest messages.
+            Some((_, line)) => view.unread_from = Some(line),
+            None if self.channel == Some(channel) => {}
+            None => self.start_at_unread(&mut view),
+        }
+        self.place_side_view(view);
+        self.note_shown_twice(channel);
+    }
+
+    /// Each frame of the main window: the panel's chat and the windows are what the plugin's state says.
     pub(in crate::ui) fn sidebar_chat_sync(&mut self, cx: &mut Context<Self>) {
         if !on() {
+            self.sidebar_chat_stop(cx);
             return;
         }
-        if RESTORED_POPOUTS.with(|c| !c.replace(true)) && persist_popout_windows() {
-            for ch in persisted_popouts() {
-                if !has_popout_open(ch) {
-                    self.open_popout_window(ch, cx);
+        self.restore_popout_windows(cx);
+        self.sync_sidebar_view(cx);
+        self.sidebar_beside = self.sidebar_chat.is_some() && self.page_takes_sidebar();
+        let width = shown_width(current_width(), self.viewport.0);
+        if let Some(view) = self.sidebar_chat.as_mut()
+            && view.resizing.is_none()
+        {
+            view.width = width;
+        }
+    }
+
+    /// `stop()`: the panel and the windows go, and open again with the plugin.
+    fn sidebar_chat_stop(&mut self, cx: &mut Context<Self>) {
+        TO_RESTORE.with_borrow_mut(|pending| *pending = None);
+        self.sidebar_beside = false;
+        if self.sidebar_chat.is_some() {
+            self.drop_chat_with_edit(SideKind::Sidebar);
+        }
+        let open: Vec<Id> = POPOUT_WINDOWS.with_borrow(|windows| windows.keys().copied().collect());
+        for channel in open {
+            self.close_popout_window(channel, cx);
+        }
+    }
+
+    /// The account's session ended, and with it this view: the windows close, to open again with the account.
+    pub(in crate::ui) fn sidebar_chat_session_ended(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_chat_stop(cx);
+        RUNTIME_OPEN.with_borrow_mut(|open| *open = None);
+        TO_RESTORE.with_borrow_mut(|pending| *pending = Some((cx.entity_id(), Vec::new())));
+    }
+
+    /// Opens the windows of the last run whose channels are known by now (`restorePersistedPopouts`).
+    fn restore_popout_windows(&mut self, cx: &mut Context<Self>) {
+        let here = cx.entity_id();
+        let pending = TO_RESTORE.with_borrow_mut(|pending| {
+            let left = pending
+                .take_if(|(root, _)| *root == here)
+                .map(|(_, left)| left);
+            *pending = Some((here, Vec::new()));
+            left.unwrap_or_else(|| {
+                if persist_popout_windows() {
+                    persisted_popouts()
+                } else {
+                    Vec::new()
                 }
+            })
+        });
+        if pending.is_empty() {
+            return;
+        }
+        let (known, unknown): (Vec<Id>, Vec<Id>) = pending
+            .into_iter()
+            .partition(|channel| self.sidebar_chat_takes(*channel));
+        TO_RESTORE.with_borrow_mut(|pending| *pending = Some((here, unknown)));
+        for channel in known {
+            if !has_popout_open(channel) {
+                self.open_popout_window(channel, cx);
             }
         }
-        if let Some((_, ch)) = active_sidebar_channel() {
-            self.ensure_sidebar_messages(ch);
-        }
     }
 
-    fn ensure_sidebar_messages(&self, channel_id: Id) {
-        if self
-            .stores
-            .messages
-            .get(&channel_id)
-            .is_some_and(|list| !list.is_empty())
-        {
+    /// The panel's chat is on the channel that is open there; without one it is dropped, and nothing is loaded.
+    fn sync_sidebar_view(&mut self, cx: &mut Context<Self>) {
+        let open = active_sidebar_channel()
+            .map(|(_, channel)| channel)
+            .filter(|channel| self.sidebar_chat_takes(*channel));
+        if self.sidebar_chat.as_ref().map(|view| view.channel) == open {
             return;
         }
-        let fresh = FETCHED_CHANNELS.with(|set| set.borrow_mut().insert(channel_id));
-        if fresh {
-            let _ = self.requests.send(Request::LoadMessages {
-                channel: channel_id,
-            });
+        self.drop_chat_with_edit(SideKind::Sidebar);
+        if let Some(channel) = open {
+            let width = shown_width(current_width(), self.viewport.0);
+            self.place_chat(SideKind::Sidebar, channel, width, cx);
         }
     }
 
-    pub(in crate::ui) fn sidebar_chat_resizing(&self) -> bool {
-        RESIZE_DRAG.with(|d| d.borrow().is_some())
+    /// Whether the open page is a chat with nothing beside it that has the panel's place.
+    fn page_takes_sidebar(&self) -> bool {
+        self.channel.is_some()
+            && self.thread_side.is_none()
+            && self.new_thread.is_none()
+            && !self.mod_view_here()
+            && self.forum_post_layout(self.viewport.0).is_none()
+            && !self.voice_view_open()
+            && !self.stage_view_open()
+            && !self.guild_guide_open
+            && !self.guild_space_open
+            && !self.channel_browser_open
+            && !self.message_requests_active()
+            && !self.current_channel().is_some_and(Channel::is_forum)
+    }
+
+    /// Whether the panel is on the page.
+    pub(in crate::ui) fn sidebar_chat_shown(&self) -> bool {
+        self.sidebar_beside && self.sidebar_chat.is_some()
+    }
+
+    /// Whether the panel is beside the chat, not over it.
+    pub(in crate::ui) fn sidebar_chat_docked(&self) -> bool {
+        self.sidebar_chat_shown() && !floats(self.viewport.0)
+    }
+
+    /// What the panel takes from the page: its width, the handle before it and the border that ends the chat.
+    pub(in crate::ui) fn sidebar_chat_room(&self) -> f32 {
+        match &self.sidebar_chat {
+            Some(view) if self.sidebar_chat_docked() => view.width + HANDLE + 1.,
+            _ => 0.,
+        }
+    }
+
+    /// The channels open in the panel and in the windows.
+    pub(in crate::ui) fn sidebar_chat_channels(&self) -> Vec<Id> {
+        self.side_views()
+            .filter(|view| matches!(view.kind, SideKind::Sidebar | SideKind::Window(_)))
+            .map(|view| view.channel)
+            .collect()
+    }
+
+    /// Channels that were deleted leave the panel, which has none then, and their windows close.
+    pub(in crate::ui) fn sidebar_chats_lost(
+        &mut self,
+        gone: impl Fn(Id) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .sidebar_chat
+            .as_ref()
+            .is_some_and(|view| gone(view.channel))
+        {
+            self.drop_chat_with_edit(SideKind::Sidebar);
+        }
+        let open: Vec<Id> = POPOUT_WINDOWS.with_borrow(|windows| {
+            windows
+                .keys()
+                .copied()
+                .filter(|channel| gone(*channel))
+                .collect()
+        });
+        for channel in open {
+            forget_popout(channel);
+            self.close_popout_window(channel, cx);
+        }
+    }
+
+    /// The windows of channels the account can no longer see close.
+    pub(in crate::ui) fn sidebar_chat_windows_seen(&mut self, cx: &mut Context<Self>) {
+        let hidden: Vec<Id> = self
+            .chat_windows
+            .iter()
+            .map(|view| view.channel)
+            .filter(|channel| {
+                self.stores
+                    .guild_of_channel(*channel)
+                    .is_some_and(|guild| !self.can_select_guild_channel(guild, *channel))
+            })
+            .collect();
+        if !hidden.is_empty() {
+            self.sidebar_chats_lost(|channel| hidden.contains(&channel), cx);
+        }
     }
 
     pub(in crate::ui) fn sidebar_chat_resize_move(
@@ -433,242 +619,214 @@ impl Root {
         event: &gpui::MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
+        let window = self.viewport.0;
+        let Some(view) = self.sidebar_chat.as_mut() else {
+            return;
+        };
+        let Some((start_x, start_width)) = view.resizing else {
+            return;
+        };
         if !event.dragging() {
             self.sidebar_chat_resize_end(cx);
             return;
         }
-        let Some((start_x, start_w)) = RESIZE_DRAG.with(|d| *d.borrow()) else {
-            return;
-        };
-        let next = clamp_width(start_w + (start_x - f32::from(event.position.x)));
-        if (next - current_width()).abs() > 0.25 {
-            set_width(next, persist_sidebar(), persist_popout_windows());
+        let next = shown_width(start_width + start_x - f32::from(event.position.x), window);
+        if (next - view.width).abs() > 0.25 {
+            view.width = next;
             cx.notify();
         }
     }
 
     pub(in crate::ui) fn sidebar_chat_resize_end(&mut self, cx: &mut Context<Self>) {
-        if RESIZE_DRAG.with(|d| d.borrow_mut().take().is_some()) {
+        if let Some(view) = self.sidebar_chat.as_mut()
+            && view.resizing.take().is_some()
+        {
+            set_width(view.width, persist_sidebar(), persist_popout_windows());
             cx.notify();
         }
     }
 
-    pub(in crate::ui) fn sidebar_chat_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, channel_id) = active_sidebar_channel()?;
-        let width = current_width();
-        let dragging = self.sidebar_chat_resizing();
-        let body = self.sidebar_chat_view_body(channel_id, false, cx);
+    /// The icon and the name of the channel, as the channel's own header has them; the view stands in.
+    fn chat_title(&self, header: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        let dm = self.current_dm();
+        let person = dm
+            .filter(|dm| !self.stores.is_system_dm(dm))
+            .and_then(|dm| self.stores.dm_recipient(dm))
+            .cloned();
+        let lead = if let Some(person) = person {
+            let presence = self.stores.status(person.id).to_owned();
+            self.status_avatar(
+                &person,
+                &presence,
+                member_avatars::Size::Small20,
+                self.view_key("dm-header"),
+                cx,
+            )
+            .into_any_element()
+        } else if let Some(group) = dm.filter(|dm| dm.kind == 3) {
+            // `group_header_name`: a stack of two is 24px in the same 20px.
+            let art = if group.icon.is_none() && group.recipients.len() >= 2 {
+                24.
+            } else {
+                20.
+            };
+            div()
+                .size(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.group_art(group, art, None))
+                .into_any_element()
+        } else if self.current_thread().is_some() {
+            icon("threads_title", 20., "--channels-default").into_any_element()
+        } else {
+            let name = self.current_channel().map_or("header_hash", |channel| {
+                let rules = self
+                    .current_guild()
+                    .and_then(|guild| guild.rules_channel_id)
+                    == Some(channel.id);
+                channel_icon::name(&channel_icon::Facts {
+                    locked: false,
+                    ..self.channel_icon_facts(channel, rules)
+                })
+            });
+            icon(name, 20., "--channels-default").into_any_element()
+        };
+        header.child(div().flex_none().child(lead)).child(
+            div()
+                .ml(px(9.))
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(16.))
+                .line_height(px(24.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-strong"))
+                .child(crate::emoji_font::text(self.channel_title())),
+        )
+    }
 
+    /// The panel: the channel's header with the plugin's buttons, and the chat.
+    pub(in crate::ui) fn sidebar_chat_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const KIND: SideKind = SideKind::Sidebar;
+        if !self.sidebar_chat_shown() {
+            return None;
+        }
+        let (rows, composer) = self.side_view_body(KIND, window, cx)?;
+        let drop_area = self.side_drop_area(KIND, window, cx);
+        let view: &mut SideView = self.sidebar_chat.as_mut()?;
+        view.drawn = true;
+        let (channel, width, dragging) = (view.channel, view.width, view.resizing.is_some());
+        let header = side_header(self.title_clearance(8., 0.));
+        let header = self.in_view(Some(KIND), |this| this.chat_title(header, cx))?;
+        let popped_out = has_popout_open(channel);
+        let float = floats(self.viewport.0);
+        let button = |this: &Self,
+                      id: &'static str,
+                      glyph: &'static str,
+                      name: &'static str,
+                      selected: bool,
+                      run: fn(&mut Self, Id, &mut Context<Self>),
+                      cx: &mut Context<Self>| {
+            this.with_tip(
+                id,
+                Tip::text(name, Side::Bottom),
+                side_tool(id, glyph, selected),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tip = None;
+                run(this, channel, cx);
+            }))
+        };
+        let header = header.child(
+            div()
+                .flex_none()
+                .pl(px(8.))
+                .flex()
+                .gap(px(8.))
+                .child(button(
+                    self,
+                    "sidebar-chat-swap",
+                    "plugin_switch_channels",
+                    "Switch channels",
+                    false,
+                    |this, _, cx| this.sidebar_chat_swap_with_main(cx),
+                    cx,
+                ))
+                .child(button(
+                    self,
+                    "sidebar-chat-popout",
+                    if popped_out {
+                        "modal_close"
+                    } else {
+                        "voice_view_popout"
+                    },
+                    popout_label(popped_out),
+                    popped_out,
+                    |this, channel, cx| this.sidebar_chat_toggle_popout(channel, cx),
+                    cx,
+                ))
+                .child(button(
+                    self,
+                    "sidebar-chat-close",
+                    "modal_close",
+                    "Close Sidebar Chat",
+                    false,
+                    |this, _, cx| this.sidebar_chat_close(cx),
+                    cx,
+                )),
+        );
+        Some(self.side_panel(
+            SidePanel {
+                kind: KIND,
+                width,
+                float,
+                resizing: (!float).then_some(dragging),
+                header,
+                rows,
+                composer,
+                drop_area,
+            },
+            cx,
+        ))
+    }
+
+    /// What a window shows: the channel's header and the chat, read while the window is in use.
+    fn chat_window_body(
+        &mut self,
+        kind: SideKind,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.side_view_mut(kind)?.width = width;
+        let (rows, composer) = self.side_view_body(kind, window, cx)?;
+        let drop_area = self.side_drop_area(kind, window, cx);
+        let header = self.in_view(Some(kind), |this| this.chat_title(side_header(8.), cx))?;
+        if window.is_window_active() {
+            self.read_side_view(kind, cx);
+        }
         Some(
             div()
-                .id("sidebar-chat-panel")
-                .flex_none()
-                .w(px(width))
-                .h_full()
-                .border_l_1()
-                .border_color(color("--background-mod-subtle"))
-                .bg(color("--background-base-lower"))
+                .absolute()
+                .inset_0()
                 .flex()
-                .child(
-                    div()
-                        .id("sidebar-chat-resize")
-                        .w(px(4.))
-                        .h_full()
-                        .cursor(gpui::CursorStyle::ResizeLeftRight)
-                        .when(dragging, |s| s.bg(color("--background-mod-strong")))
-                        .when(!dragging, |s| s.hover(|s| s.bg(color("--background-mod-strong"))))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |_, event: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                RESIZE_DRAG.with(|d| {
-                                    *d.borrow_mut() = Some((f32::from(event.position.x), width));
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                )
-                .child(div().flex_1().min_w(px(0.)).h_full().child(body))
+                .flex_col()
+                .child(header)
+                .child(div().flex_1().min_h(px(0.)).child(rows))
+                .child(composer)
+                .children(drop_area)
                 .into_any_element(),
         )
     }
 
-    fn sidebar_chat_view_body(
-        &self,
-        channel_id: Id,
-        in_popout: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let title = self.channel_label(channel_id);
-        let messages: Vec<dc_state::Message> = self
-            .stores
-            .messages
-            .get(&channel_id)
-            .cloned()
-            .unwrap_or_default();
-        let msg_count = messages.len();
-        let composer = get_or_create_editor(channel_id, in_popout, self.weak.clone(), cx);
-        let composer_for_send = composer.clone();
-        let msg_list = list(
-            ListState::new(msg_count, ListAlignment::Bottom, px(54.)),
-            cx.processor(move |_this, idx: usize, _, _| {
-                let Some(msg) = messages.get(idx) else {
-                    return div().into_any_element();
-                };
-                let author = msg.author.display_name().to_owned();
-                let time = msg.local_time().format("%H:%M").to_string();
-                let mut text = msg.content.clone();
-                if text.is_empty() && !msg.attachments.is_empty() {
-                    text = msg
-                        .attachments
-                        .iter()
-                        .map(|a| format!("[{}]", a.filename))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                }
-                if text.is_empty() && !msg.embeds.is_empty() {
-                    text = msg
-                        .embeds
-                        .iter()
-                        .filter_map(|e| e.title.as_deref().or(e.url.as_deref()))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                }
-                div()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(color("--text-strong"))
-                                    .child(author),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(color("--text-muted"))
-                                    .child(time),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(color("--text-default"))
-                            .child(text),
-                    )
-                    .into_any_element()
-            }),
-        )
-        .size_full();
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(
-                div()
-                    .h(px(48.))
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(color("--background-mod-subtle"))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color("--text-strong"))
-                            .child(title),
-                    )
-                    .when(!in_popout, |hdr| {
-                        hdr.child(
-                            action_chip("sidebar-chat-swap", "Swap", false, false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.sidebar_chat_swap_with_main(cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            action_chip("sidebar-chat-popout", "Popout", false, false).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sidebar_chat_toggle_popout(channel_id, cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            action_chip("sidebar-chat-close", "Close", false, false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.sidebar_chat_close(cx);
-                                }),
-                            ),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .when(msg_count == 0, |d| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .text_color(color("--text-muted"))
-                            .child("No loaded messages yet.")
-                    })
-                    .when(msg_count > 0, |d| d.child(msg_list)),
-            )
-            .child(
-                div()
-                    .p(px(10.))
-                    .border_t_1()
-                    .border_color(color("--background-mod-subtle"))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(34.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(color("--input-border-default"))
-                            .bg(color("--input-background-default"))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .child(composer),
-                    )
-                    .child(
-                        action_chip("sidebar-chat-send", "Send", true, false).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let txt = composer_for_send.read(cx).text().trim().to_owned();
-                                if !txt.is_empty() {
-                                    composer_for_send.update(cx, |e, _| e.set_text(""));
-                                    this.start_local_text(channel_id, txt);
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    ),
-            )
-            .into_any_element()
-    }
-
+    /// The button in the header of the main window's chat: it closes the panel, or opens the chat that was there last,
+    /// or the open channel.
     pub(in crate::ui) fn sidebar_chat_header_button(
         &self,
         cx: &mut Context<Self>,
@@ -677,39 +835,49 @@ impl Root {
             return None;
         }
         let open = active_sidebar_channel().is_some();
-        let current_channel = self.channel;
-        let current_guild = self.guild;
+        let previous = !open && has_previous();
+        let (channel, guild) = (self.channel, self.guild);
+        let label = if open {
+            "Close Sidebar Chat"
+        } else if previous {
+            "Open Previous Chat"
+        } else {
+            "Open Sidebar Chat"
+        };
+        let glyph = if open {
+            "modal_close"
+        } else {
+            "voice_view_popout"
+        };
+        let button = self.with_tip(
+            "header-sidebar-chat",
+            Tip::text(label, Side::Bottom),
+            side_tool("header-sidebar-chat", glyph, open),
+            cx,
+        );
         Some(
-            div()
-                .id("header-sidebar-chat")
-                .size(px(32.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(color("--background-mod-subtle")))
+            self.header_stop(button, "sidebar-chat", cx)
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tip = None;
                     if open {
                         this.sidebar_chat_close(cx);
-                    } else if open_previous(persist_sidebar(), persist_popout_windows()).is_some() {
+                    } else if previous {
                         this.sidebar_chat_open_previous(cx);
-                    } else if let Some(ch) = current_channel {
-                        this.sidebar_chat_open(current_guild, ch, cx);
+                    } else if let Some(channel) = channel {
+                        this.sidebar_chat_open(guild, channel, cx);
                     }
                 }))
-                .child(
-                    svg()
-                        .path("icons/menu_chat.svg")
-                        .size(px(18.))
-                        .text_color(if open {
-                            color("--interactive-text-active")
-                        } else {
-                            color("--text-muted")
-                        }),
-                )
                 .into_any_element(),
         )
+    }
+}
+
+/// `getPopoutMenuLabel`, for the panel's button and the context menus.
+pub(in crate::ui) fn popout_label(open: bool) -> &'static str {
+    if open {
+        "Close popout chat"
+    } else {
+        "Popout chat"
     }
 }
 

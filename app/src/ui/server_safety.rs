@@ -751,6 +751,8 @@ impl Root {
                     .items_center()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .flex_1()
                             .text_size(px(16.))
                             .line_height(px(20.))

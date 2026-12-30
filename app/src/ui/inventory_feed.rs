@@ -326,7 +326,7 @@ impl Root {
                     20.,
                     "--text-muted",
                 )))
-                .child(text)
+                .child(div().min_w_0().truncate().child(text))
         };
         let text = |text: &'static str| {
             div()
@@ -751,6 +751,7 @@ impl Root {
                 .child(icon(glyph, 12., tint))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(color("--text-subtle"))
@@ -771,6 +772,7 @@ impl Root {
                 .child(icon(glyph, 12., tint))
                 .child(
                     div()
+                        .min_w_0()
                         .font_features(super::voice_message::tnum())
                         .text_size(px(12.))
                         .line_height(px(16.))

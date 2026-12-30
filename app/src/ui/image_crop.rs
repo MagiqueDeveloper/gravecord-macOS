@@ -1280,7 +1280,7 @@ impl Root {
                                 "--text-strong",
                             )))
                         })
-                        .child(div().when(premium, |this| this.mr(px(2.))).child(text)),
+                        .child(div().min_w_0().when(premium, |this| this.mr(px(2.))).child(text)),
                 )
         };
         // Upload Image: the file input under `imageUploadOption` (its hover darkens it by `--opacity-black-8`).
@@ -1620,6 +1620,7 @@ impl Root {
                     .child(icon("shop_circle_error", 16., "--text-feedback-critical"))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-feedback-critical"))
@@ -1827,6 +1828,8 @@ impl Root {
                 )))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
@@ -1886,6 +1889,8 @@ impl Root {
                 .child(icon("nitro_wheel", 20., "--guild-boosting-pink"))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))

@@ -154,6 +154,7 @@ impl Root {
                                     .gap(px(12.))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .size(px(40.))
                                             .rounded(px(10.))
                                             .bg(rgba(0x00000033))
@@ -164,6 +165,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(16.))
                                             .font_weight(FontWeight(700.))
                                             .text_color(color("--control-primary-text-default"))

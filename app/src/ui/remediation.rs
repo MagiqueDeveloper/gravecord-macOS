@@ -201,6 +201,7 @@ impl Root {
                             .child(icon(glyph, 24., "--icon-subtle"))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -321,7 +322,8 @@ impl Root {
             |id: &'static str, label: &'static str, background: &str, border: &str, text: &str| {
                 div()
                     .id(id)
-                    .w(px(100.))
+                    .min_w(px(100.))
+                    .px(px(16.))
                     .h(px(40.))
                     .rounded(px(8.))
                     .border_1()

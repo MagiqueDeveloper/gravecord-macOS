@@ -638,6 +638,7 @@ impl Root {
                                     })
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(

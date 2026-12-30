@@ -284,6 +284,7 @@ impl Root {
             style.line_height = 20.;
             style.placeholder = "--input-placeholder-text-default".into();
             let mut ed = Editor::new(style, cx);
+            ed.set_keeps_text(true);
             ed.set_single_line(true);
             ed.set_placeholder("e.g. 15m, 2h, 18:30, or YYYY-MM-DD HH:MM".to_owned());
             ed.set_text("15m");
@@ -393,7 +394,7 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--brand-400"))
                             .child(icon("cp_schedule", 14., "--brand-400"))
-                            .child(format!("Scheduled for {when_label}")),
+                            .child(div().min_w_0().child(format!("Scheduled for {when_label}"))),
                     )
                     .child(
                         div()
@@ -595,6 +596,7 @@ impl Root {
                                     .gap(px(8.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))

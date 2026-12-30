@@ -231,6 +231,7 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--white"))
@@ -559,6 +560,8 @@ impl Root {
                                             ))
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(15.))
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(color("--text-strong"))

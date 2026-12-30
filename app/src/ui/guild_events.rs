@@ -549,6 +549,8 @@ impl Root {
                     .child(icon("events", 24., "--text-muted"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .ml(px(8.))
                             .text_size(px(16.))
                             .line_height(px(20.))
@@ -559,6 +561,7 @@ impl Root {
                     .when(can_create, |row| {
                         row.child(
                             div()
+                                .flex_none()
                                 .ml(px(16.))
                                 .w(px(3.84))
                                 .h(px(16.))
@@ -592,6 +595,7 @@ impl Root {
                     })
                     .child(
                         div()
+                            .flex_none()
                             .id("events-close")
                             .self_start()
                             .mt(px(3.))

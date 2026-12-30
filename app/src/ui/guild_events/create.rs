@@ -258,6 +258,7 @@ fn field_editor(
         style.line_height = line_height;
         style.placeholder = "--input-placeholder-text-default".into();
         let mut editor = Editor::new(style, cx);
+        editor.set_keeps_text(true);
         if area {
             editor.set_enter_inserts_newline(true);
         } else {
@@ -406,7 +407,7 @@ fn small_primary(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::
         .line_height(px(18.))
         .font_weight(FontWeight(500.))
         .text_color(color("--control-primary-text-default"))
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 impl Root {
@@ -1714,6 +1715,8 @@ impl Root {
                     .child(icon("events", 20., "--text-brand"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .ml(px(8.))
                             .flex_1()
                             .text_size(px(14.))
@@ -1724,10 +1727,12 @@ impl Root {
                     )
                     .child(match avatar {
                         Some(image) => gpui::img(image)
+                            .flex_none()
                             .size(px(20.))
                             .rounded_full()
                             .into_any_element(),
                         None => div()
+                            .flex_none()
                             .size(px(20.))
                             .rounded_full()
                             .bg(color("--background-brand"))

@@ -18,6 +18,11 @@ pub(super) fn item_static(id: &str) -> String {
     format!("https://cdn.discordapp.com/media/v1/collectibles-shop/{id}/static")
 }
 
+/// A card's height inside its 2px borders.
+const CARD_INNER: f32 = data::CARD - 4.;
+/// The corners inside a card's borders: 8px less their 2px.
+const CARD_CORNER: f32 = 6.;
+
 /// Strikethrough original price element (module 506742 `A`): `"Originally {price}"` (`2CEGln`)
 /// with `.opacity(0.7)` and `.line_through()`.
 pub(super) fn strikethrough_price(
@@ -443,7 +448,7 @@ impl Root {
             );
         match product.kind {
             data::KIND_BUNDLE => {
-                self.shop_bundle_preview(product, surface, size, hovering, brand, window, cx)
+                self.shop_bundle_preview(product, surface, (size, size), hovering, brand, window, cx)
             }
             data::KIND_EXTERNAL => {
                 let url = data::external_art_url(&product.sku_id);
@@ -567,76 +572,7 @@ impl Root {
                 )
             }
             data::KIND_PROFILE_EFFECT | data::KIND_PROFILE_FRAME => {
-                // `preview_lG0NAh`: the profile mock covering the card from its top.
-                let mock = self.shop_cover_at(Some(PROFILE_MOCK), size, size, (0.5, 0.));
-                let mut urls: Vec<String> = Vec::new();
-                if let Some(item) = item {
-                    if let Some(thumbnail) = &item.thumbnail {
-                        urls.push(thumbnail.clone());
-                    }
-                    let frame_sku = if item.sku_id.is_empty() {
-                        product.sku_id.as_str()
-                    } else {
-                        item.sku_id.as_str()
-                    };
-                    for layer in &item.layers {
-                        urls.push(format!(
-                            "https://cdn.discordapp.com/media/v1/collectibles-shop/{frame_sku}/{layer}/static",
-                        ));
-                    }
-                }
-                let effect_sku = item
-                    .and_then(|item| item.sku_id.parse::<u64>().ok())
-                    .or_else(|| product.sku_id.parse::<u64>().ok());
-                let effect = (product.kind == data::KIND_PROFILE_EFFECT)
-                    .then_some(effect_sku)
-                    .flatten()
-                    .and_then(|sku| {
-                        let mut surface_cfg = crate::ui::profile_effects::Surface::shop_preview(
-                            size, hovering, false,
-                        );
-                        if surface == "card" {
-                            surface_cfg = surface_cfg.without_intro_delay();
-                        }
-                        self.profile_effect_layer(
-                            &format!("shop-{surface}-{sku}"),
-                            sku,
-                            surface_cfg,
-                            window,
-                            cx,
-                        )
-                    });
-                let layers: Vec<_> = if effect.is_some() {
-                    Vec::new()
-                } else {
-                    urls.iter()
-                        .filter_map(|url| self.shop_img_box(url, size, size))
-                        .collect()
-                };
-                // Module 395744 on a frame (`role: img`): "Profile Frame Preview: {label}".
-                let frame_label = (product.kind == data::KIND_PROFILE_FRAME)
-                    .then(|| item.map(|item| frame_preview_label(&item.label)))
-                    .flatten();
-                div()
-                    .id(gpui::SharedString::from(format!(
-                        "shop-card-preview-{}",
-                        product.sku_id
-                    )))
-                    .when_some(frame_label, |preview, label| preview.aria_label(label))
-                    .relative()
-                    .size_full()
-                    .overflow_hidden()
-                    .children(mock)
-                    .children(effect)
-                    .children(layers.into_iter().map(|art| {
-                        img(art)
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                    }))
-                    .into_any_element()
+                self.shop_profile_preview(product, surface, (size, size), hovering, window, cx)
             }
             _ => {
                 let art = self.shop_img_box(&item_static(&product.sku_id), size * 0.5, size * 0.5);
@@ -1020,6 +956,205 @@ impl Root {
             .into_any_element()
     }
 
+    /// The card's art `width` wide (`productPreview_t4nHPc`, module 601938): a bundle, an effect and a frame take the
+    /// whole card, the others stand centred over its foot.
+    fn shop_card_preview(
+        &mut self,
+        product: &Product,
+        width: f32,
+        hovering: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let resolved = product.resolved_variant(self.shop_active_variant_index(product));
+        match resolved.kind {
+            data::KIND_BUNDLE => self.shop_bundle_preview(
+                &resolved,
+                "card",
+                (width, CARD_INNER),
+                hovering,
+                false,
+                window,
+                cx,
+            ),
+            data::KIND_PROFILE_FRAME
+                if let Some(frame) = resolved.items.first().and_then(|item| item.frame.clone()) =>
+            {
+                let label = resolved.items.first().map(|item| item.label.clone());
+                self.shop_frame_preview(&frame, &label.unwrap_or_default(), width, window)
+            }
+            data::KIND_PROFILE_EFFECT | data::KIND_PROFILE_FRAME => self.shop_profile_preview(
+                &resolved,
+                "card",
+                (width, CARD_INNER),
+                hovering,
+                window,
+                cx,
+            ),
+            _ => self.shop_preview(product, "card", CARD_INNER, false, hovering, window, cx),
+        }
+    }
+
+    /// A frame around a small profile (module 395744): two thirds as wide as the card is high, 12px from its top and
+    /// foot (`profileFramePreview_t4nHPc`), the profile inside the frame's own overflows, the layers that only show on
+    /// some sizes left out (`filterLayer` of module 601938).
+    fn shop_frame_preview(
+        &mut self,
+        frame: &crate::ui::profile_frames::Frame,
+        label: &str,
+        width: f32,
+        window: &Window,
+    ) -> AnyElement {
+        use crate::ui::profile_frames::{FrameSurface, layer_url};
+        let (left, top, frame_width, frame_height) = frame_box(width);
+        let card = frame.preview_card(frame_width, frame_height);
+        // The mock is kept at the size the effect cards draw it at.
+        self.shop_img_box(PROFILE_MOCK, width, width);
+        let mock = self.shop_cover_at(
+            Some(PROFILE_MOCK),
+            (card.width - 4.).max(0.),
+            (card.height - 4.).max(0.),
+            (0.5, 0.),
+        );
+        let (back, front) = frame.draw(
+            card.width,
+            Some(card.height),
+            FrameSurface::Preview,
+            f32::from(window.viewport_size().height),
+            |layer| {
+                (!layer.responsive)
+                    .then(|| {
+                        self.shop_img_box(&layer_url(&frame.sku, &layer.id), CARD_INNER, CARD_INNER)
+                    })
+                    .flatten()
+            },
+        );
+        div()
+            .id(SharedString::from(format!("shop-frame-{}", frame.sku)))
+            .parity("shop-frame-preview")
+            .aria_label(frame_preview_label(label))
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(frame_width))
+            .h(px(frame_height))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(card.left))
+                    .top(px(card.top))
+                    .w(px(card.width))
+                    .h(px(card.height))
+                    .children(back)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(crate::ui::theme_radius(8.)))
+                            .border(px(2.))
+                            .border_color(color("--border-normal"))
+                            .bg(crate::ui::settings::client_theme::solid(
+                                "--background-surface-higher",
+                            ))
+                            .overflow_hidden()
+                            .children(mock),
+                    )
+                    .children(front),
+            )
+            .into_any_element()
+    }
+
+    /// An effect or a frame over the profile mock in a `width` x `height` box, the effect as wide as the box.
+    fn shop_profile_preview(
+        &mut self,
+        product: &Product,
+        surface: &str,
+        (width, height): (f32, f32),
+        hovering: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item = product.items.first();
+        // `preview_lG0NAh`: the profile mock covering the card from its top.
+        let radius = if surface == "card" {
+            crate::ui::theme_radius(CARD_CORNER)
+        } else {
+            0.
+        };
+        let mock =
+            self.shop_cover_round(Some(PROFILE_MOCK), (width, height), (0.5, 0.), radius, 1.);
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(item) = item {
+            if let Some(thumbnail) = &item.thumbnail {
+                urls.push(thumbnail.clone());
+            }
+            let frame_sku = if item.sku_id.is_empty() {
+                product.sku_id.as_str()
+            } else {
+                item.sku_id.as_str()
+            };
+            for layer in &item.layers {
+                urls.push(format!(
+                    "https://cdn.discordapp.com/media/v1/collectibles-shop/{frame_sku}/{layer}/static",
+                ));
+            }
+        }
+        let effect_sku = item
+            .and_then(|item| item.sku_id.parse::<u64>().ok())
+            .or_else(|| product.sku_id.parse::<u64>().ok());
+        let effect = (product.kind == data::KIND_PROFILE_EFFECT)
+            .then_some(effect_sku)
+            .flatten()
+            .and_then(|sku| {
+                let mut surface_cfg = crate::ui::profile_effects::Surface::shop_preview(
+                    width, hovering, false,
+                );
+                if surface == "card" {
+                    surface_cfg = surface_cfg.without_intro_delay();
+                }
+                self.profile_effect_layer(
+                    &format!("shop-{surface}-{sku}"),
+                    sku,
+                    surface_cfg,
+                    window,
+                    cx,
+                )
+            });
+        let layers: Vec<_> = if effect.is_some() {
+            Vec::new()
+        } else {
+            urls.iter()
+                .filter_map(|url| self.shop_img_box(url, width, width))
+                .collect()
+        };
+        // Module 395744 on a frame (`role: img`): "Profile Frame Preview: {label}".
+        let frame_label = (product.kind == data::KIND_PROFILE_FRAME)
+            .then(|| item.map(|item| frame_preview_label(&item.label)))
+            .flatten();
+        div()
+            .id(gpui::SharedString::from(format!(
+                "shop-card-preview-{}",
+                product.sku_id
+            )))
+            .when_some(frame_label, |preview, label| preview.aria_label(label))
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .children(mock)
+            .children(effect)
+            .children(layers.into_iter().map(|art| {
+                img(art)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded(px(radius))
+                    .object_fit(ObjectFit::Cover)
+            }))
+            .into_any_element()
+    }
+
     /// A bundle's preview (module 842385). With `fg_static` the art covers the card from its foot
     /// (`preview_4ZmCSI`: `object-fit: cover; object-position: bottom`), the animated art in its place and 8% larger
     /// while hovered. Without it the bundle's own items are laid out (`container_4ZmCSI`): the profile effect at the
@@ -1029,7 +1164,7 @@ impl Root {
         &mut self,
         product: &Product,
         surface: &str,
-        size: f32,
+        (width, size): (f32, f32),
         hovering: bool,
         brand: bool,
         window: &mut Window,
@@ -1067,26 +1202,36 @@ impl Root {
             let grow_t = crate::ui::motion::value(
                 crate::ui::motion::key(&("shop-bundle-grow", surface, &product.sku_id)),
                 if hovering { 1. } else { 0. },
-                crate::ui::motion::Css::new(250., crate::ui::motion::Ease::Ease),
+                crate::ui::motion::Css::new(300., crate::ui::motion::Ease::EaseInOut),
             )
             .clamp(0., 1.);
             let grow = 1. + 0.08 * grow_t;
-            let drawn = size * grow;
-            let art = if let Some(url) = product.fg_animated.as_deref() {
-                self.shop_animated_media(
-                    &format!("shop-bundle-fg-{surface}-{}", product.sku_id),
-                    url,
-                    &fg_static,
-                    hovering,
-                    (drawn, drawn),
-                    0.,
-                    true,
-                    window,
-                    cx,
-                )
-            } else {
-                self.shop_cover_at(Some(&fg_static), drawn, drawn, (0.5, 1.))
+            let drawn = (width * grow, size * grow);
+            let Some(url) = product.fg_animated.as_deref() else {
+                return div()
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .children(self.shop_cover_round(
+                        Some(&fg_static),
+                        (width, size),
+                        (0.5, 1.),
+                        crate::ui::theme_radius(CARD_CORNER),
+                        grow,
+                    ))
+                    .into_any_element();
             };
+            let art = self.shop_animated_media(
+                &format!("shop-bundle-fg-{surface}-{}", product.sku_id),
+                url,
+                &fg_static,
+                hovering,
+                drawn,
+                0.,
+                true,
+                window,
+                cx,
+            );
             return div()
                 .relative()
                 .size_full()
@@ -1094,9 +1239,10 @@ impl Root {
                 .child(
                     div()
                         .absolute()
-                        .left(px((size - drawn) / 2.))
-                        .top(px((size - drawn) / 2.))
-                        .size(px(drawn))
+                        .left(px((width - drawn.0) / 2.))
+                        .top(px((size - drawn.1) / 2.))
+                        .w(px(drawn.0))
+                        .h(px(drawn.1))
                         .children(art),
                 )
                 .into_any_element();
@@ -1259,26 +1405,57 @@ impl Root {
             .into_any_element()
     }
 
-    /// The limited-time pill's text (module 268959): the days its collection has left, "Last day to buy" on the last.
-    fn shop_limited_text(&self, product: &Product) -> Option<String> {
-        let category = self
-            .shop
+    /// When the collection a product belongs to leaves the shop.
+    fn shop_category_end(&self, product: &Product) -> Option<&str> {
+        self.shop
             .home
             .categories
             .iter()
             .chain(self.shop.orbs.categories.iter())
             .chain(self.shop.collections.iter())
-            .find(|category| category.sku_id == product.category_sku_id)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs() as i64;
-        let days = data::days_left(category.unpublished_at.as_deref()?, now)?;
-        Some(if days > 1 {
-            dc_intl::t!("Io7ozn", days = days).to_uppercase()
+            .find(|category| category.sku_id == product.category_sku_id)?
+            .unpublished_at
+            .as_deref()
+    }
+
+    /// The badge at the card's top left (module 268959).
+    fn shop_card_badge(
+        &self,
+        sku: &str,
+        product: &Product,
+        discount: Option<i64>,
+        with_orbs: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let found = product.card_badge(
+            discount,
+            with_orbs,
+            self.shop_category_end(product),
+            chrono::Utc::now().timestamp(),
+        )?;
+        let shown = badge(&found.label(), found.icon());
+        let shown = if found == data::CardBadge::Dynamic {
+            self.with_tip(
+                format!("shop-card-badge-tip-{sku}"),
+                crate::ui::tooltip::Tip::text(
+                    dc_intl::t("dCou7i"),
+                    crate::ui::tooltip::Side::Top,
+                ),
+                shown,
+                cx,
+            )
+            .into_any_element()
         } else {
-            dc_intl::tr("Last day to buy").to_uppercase()
-        })
+            shown
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(12.))
+                .left(px(12.))
+                .child(shown)
+                .into_any_element(),
+        )
     }
 
     /// One card. `width` is the outer width (246 on shelves, the column width in grids); the height is 246.
@@ -1360,30 +1537,58 @@ impl Root {
             resolved_variant.sku_id.clone()
         };
         let nitro = self.shop_has_nitro();
-        let orbs_context = self.shop.tab == super::Tab::Orbs || self.shop.filters.orbs_eligible;
-        let orbs_only = resolved_variant.orbs_exclusive();
-        let orb_price = resolved_variant.orb_price(nitro).cloned();
-        let show_orbs = orbs_only || (orbs_context && orb_price.is_some());
+        // `prioritizedCurrency` of the card: Orbs in the Orbs Shop, money while the product is on sale.
+        let sale = super::deals::sale_percent(
+            &self.shop.promotions,
+            &product.sku_id,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let prioritized = if self.shop.tab == super::Tab::Orbs {
+            Some(data::Prioritized::Orbs)
+        } else {
+            sale.map(|_| data::Prioritized::Fiat)
+        };
+        let checkout = resolved_variant.checkout_prices(nitro, self.shop.balance, prioritized);
         let variant_purchased = product.kind == data::KIND_VARIANTS_GROUP
             && product
                 .variants
                 .get(selected_variant)
                 .is_some_and(|v| v.purchased);
-        let owned = variant_purchased || self.shop_owns_sku(&action_sku);
-        let bundle_discount = resolved_variant
-            .bundle_discount(nitro)
-            .filter(|&(_, pct)| pct >= data::Product::MIN_DISCOUNT_PERCENT);
-        let fiat_discount = resolved_variant.fiat_discount(nitro);
-        let price = if show_orbs {
-            orb_price.clone()
+        let ownership = if variant_purchased || self.shop_owns_sku(&action_sku) {
+            data::Ownership::Purchased
         } else {
-            resolved_variant
-                .fiat_price(nitro)
-                .cloned()
-                .or_else(|| orb_price.clone())
+            resolved_variant.ownership(|sku| self.shop_owns_sku(sku))
         };
-        let limited = self.shop_limited_text(&product);
-        let preview = self.shop_preview(&product, "card", 242., false, hovering, window, cx);
+        let purchased = ownership == data::Ownership::Purchased;
+        // Inside the card's 2px borders.
+        let inner = width.unwrap_or(data::CARD) - 4.;
+        let shown_badge =
+            self.shop_card_badge(sku, &resolved_variant, sale, checkout.with_orbs, cx);
+        let preview = self.shop_card_preview(&product, inner, hovering, window, cx);
+        // `faded_t4nHPc`: what the account has is dimmed until the pointer is on it, under a check when all of it is.
+        let resting = crate::ui::motion::value(
+            crate::ui::motion::key(&("shop-card-owned", sku)),
+            if ownership != data::Ownership::None && !hovering {
+                1.
+            } else {
+                0.
+            },
+            crate::ui::motion::Css::new(150., crate::ui::motion::Ease::EaseOut),
+        )
+        .clamp(0., 1.);
+        let check = (purchased && resting > 0.01).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom(px(56.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(resting)
+                .child(icon("checkmark_large", 40., "--interactive-text-active"))
+        });
         // `tb` of module 987421: a bundle with a static foreground does not lift on hover.
         let static_bundle = product.kind == data::KIND_BUNDLE && product.fg_static.is_some();
         let lift = hovering && !static_bundle;
@@ -1401,12 +1606,12 @@ impl Root {
         .clamp(0., 1.);
         // `tg`: the bundle's own backdrop behind the preview, except in the feed.
         let backdrop = (product.kind == data::KIND_BUNDLE && !hide_bundle_background)
-            .then(|| self.shop_cover_at(product.bg_static.as_deref(), 242., 242., (0.5, 0.5)))
+            .then(|| self.shop_cover_at(product.bg_static.as_deref(), inner, CARD_INNER, (0.5, 0.5)))
             .flatten();
         let sku_owned = sku.to_owned();
         let wished = self.shop.wishlist.contains(&action_sku);
         let name_row = |product: &Product| -> AnyElement {
-            let row = text(14., 20., 500., "--text-strong").truncate();
+            let row = text(16., 20., 500., "--text-strong").truncate();
             match product.piece_count() {
                 Some(count) => {
                     let prefix = format!("{count}pc");
@@ -1423,87 +1628,74 @@ impl Root {
                 None => row.child(product.name.clone()).into_any_element(),
             }
         };
-        // `_` of module 140877: owned reads "Acquired", free reads "Free", Nitro reads "Included with Nitro".
-        let price_note = if owned {
-            Some(dc_intl::t("6cfuDj"))
-        } else if resolved_variant
-            .price(data::PRICE_DEFAULT, None)
-            .is_some_and(|price| price.amount == 0)
-        {
-            Some(dc_intl::tr("Free"))
-        } else if resolved_variant.premium_type.is_some() && !show_orbs {
-            Some(dc_intl::tr("Included with Nitro"))
-        } else {
-            None
-        };
-        let price = if price_note.is_some() { None } else { price };
-        let price_row = price.as_ref().map(|price| {
-            let is_orb = price.currency == data::ORB;
-            let shown_pct = bundle_discount.map(|(_, pct)| pct).or_else(|| {
-                (!is_orb)
-                    .then_some(fiat_discount.map(|(_, pct)| pct))
-                    .flatten()
-            });
-            let discount_source = (!is_orb)
-                .then(|| {
-                    fiat_discount.map(|(src, _)| src).or_else(|| {
-                        (nitro && bundle_discount.is_some()).then_some(data::DiscountSource::Nitro)
-                    })
-                })
-                .flatten();
-            // Module 219103: Orbs icon or Nitro/Xbox Game Pass discount icon with tooltip + `(-{pct}%)` when >= 5%.
-            let _aria = shop_price_aria_label(&price.text(), is_orb, shown_pct);
-            let discount_badge = discount_source.map(|src| {
-                let (glyph, tip_key, _aria_key) = match src {
-                    data::DiscountSource::Nitro => ("nitro_wheel", "MPFyJ5", "X3Ekj8"),
-                    data::DiscountSource::ThirdParty => ("storefront_badge", "DePOcS", "DePOcS"),
-                };
-                self.with_tip(
-                    format!("shop-disc-{sku}"),
-                    super::super::tooltip::Tip::text(
-                        dc_intl::t(tip_key),
-                        super::super::tooltip::Side::Top,
-                    ),
-                    div().flex_none().flex().items_center().child(icon(
-                        glyph,
-                        16.,
-                        "--text-default",
-                    )),
-                    cx,
-                )
-            });
-            let original_price = resolved_variant.original_price(nitro);
+        let price_note = resolved_variant.price_note(nitro, ownership);
+        let price = price_note
+            .is_none()
+            .then(|| checkout.prices.first())
+            .flatten();
+        let price_row = price.map(|price| {
+            let percent = resolved_variant
+                .bundle_discount_in(checkout.with_orbs, nitro)
+                .map(|(_, percent)| percent)
+                .filter(|percent| *percent >= data::Product::MIN_DISCOUNT_PERCENT);
+            // Module 219103: the Orbs mark, or the mark of what lowers the account's prices.
+            let mark = if checkout.with_orbs {
+                Some("shop_orb_18")
+            } else if nitro {
+                Some("nitro_wheel")
+            } else {
+                resolved_variant
+                    .fiat_discount(nitro)
+                    .map(|_| "shop_tag")
+            };
+            let tint = if checkout.with_orbs && !checkout.enough_orbs {
+                "--text-muted"
+            } else {
+                "--text-strong"
+            };
+            let before = price.sale_amount.filter(|sale| *sale < price.amount);
+            let paid = data::Price {
+                amount: before.unwrap_or(price.amount),
+                ..price.clone()
+            };
             div()
+                .id(SharedString::from(format!("shop-card-price-{sku}")))
+                .parity("shop-card-price")
+                .aria_label(shop_price_aria_label(
+                    &paid.text(),
+                    checkout.with_orbs,
+                    percent,
+                ))
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .when(is_orb, |row| {
-                    row.child(icon("shop_orb_18", 18., "--text-default"))
-                })
-                .children(discount_badge)
-                .when_some(original_price, |row, orig| {
-                    row.child(strikethrough_price(
-                        format!("shop-orig-price-{sku}"),
-                        &orig.text(),
-                        13.,
-                        18.,
-                        500.,
-                    ))
-                })
-                .child(text(14., 20., 600., "--text-default").child(price.text()))
-                .when_some(shown_pct, |row, percent| {
+                .whitespace_nowrap()
+                .when(before.is_some(), |row| {
                     row.child(
-                        text(14., 20., 600., "--text-feedback-positive")
-                            .child(format!("(-{percent}%)")),
+                        strikethrough_price(
+                            format!("shop-orig-price-{sku}"),
+                            &price.text(),
+                            16.,
+                            20.,
+                            500.,
+                        )
+                        .mr(px(8.)),
+                    )
+                })
+                .children(mark.map(|mark| div().mr(px(4.)).child(icon(mark, 18., tint))))
+                .child(text(16., 20., 600., tint).child(paid.text()))
+                .when_some(percent, |row, percent| {
+                    row.child(
+                        text(16., 20., 600., "--text-feedback-positive")
+                            .child(format!("\u{a0}(-{percent}%)")),
                     )
                 })
         });
         let actions = self.shop_card_actions(
             &resolved_variant,
             &action_sku,
-            show_orbs,
-            orbs_only,
-            owned,
+            ownership,
+            &checkout,
+            prioritized == Some(data::Prioritized::Orbs),
             cx,
         );
         let heart = self.shop_item_wishlist_button(
@@ -1530,52 +1722,45 @@ impl Root {
         );
         let swatches_collapsed = self.shop_variant_swatches(&product, false, Some(4), false, cx);
         let swatches_expanded = self.shop_variant_swatches(&product, true, Some(4), false, cx);
-        let footer_slot = div()
-            .relative()
-            .h(px(20. + 20. * hover_t))
+        // `footerInfoShrinkOnHover_UGbKo5` and `footerButtonContainer_UGbKo5`: the price gives its 24px up while the
+        // buttons take 46px under the name.
+        let price_slot = div()
+            .w_full()
+            .h(px(24. * (1. - hover_t)))
             .overflow_hidden()
-            .when(hover_t < 0.85, |slot| {
-                slot.child(
+            .flex()
+            .items_end()
+            .opacity(1. - hover_t)
+            .children(price_row)
+            .children(price_note.map(|(note, strong)| {
+                let (weight, tint) = if strong {
+                    (600., "--text-strong")
+                } else {
+                    (500., "--text-muted")
+                };
+                text(16., 20., weight, tint)
+                    .truncate()
+                    .child(dc_intl::t(note))
+            }));
+        let button_slot = (hover_t > 0.01).then(|| {
+            div()
+                .relative()
+                .h(px(46. * hover_t))
+                .overflow_hidden()
+                .opacity(hover_t)
+                .child(
                     div()
                         .absolute()
                         .left_0()
                         .right_0()
-                        .bottom_0()
-                        .h(px(20.))
-                        .flex()
-                        .items_center()
-                        .opacity((1. - hover_t * 1.4).clamp(0., 1.))
-                        .children(price_row)
-                        .children(price_note.map(|note| {
-                            text(
-                                16.,
-                                20.,
-                                600.,
-                                if owned {
-                                    "--text-feedback-positive"
-                                } else {
-                                    "--text-strong"
-                                },
-                            )
-                            .child(note)
-                        })),
-                )
-            })
-            .when(hovering || hover_t > 0.01, |slot| {
-                slot.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(-8. * (1. - hover_t)))
+                        .top(px(6. * hover_t + 9.2 * (1. - hover_t)))
                         .h(px(40.))
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .opacity(((hover_t - 0.12) / 0.88).clamp(0., 1.))
                         .children(actions),
                 )
-            });
+        });
         outer
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1588,7 +1773,8 @@ impl Root {
                     .inset_0()
                     .top(px(-6. * lift_t))
                     .bottom(px(6. * lift_t))
-                    .child(preview),
+                    .child(div().size_full().opacity(1. - 0.5 * resting).child(preview))
+                    .children(check),
             )
             .child(footer_gradient(static_bundle))
             .child(
@@ -1601,22 +1787,33 @@ impl Root {
                     .pb(px(12.))
                     .flex()
                     .flex_col()
-                    .gap(px(4. + 3. * hover_t))
-                    .children(if hovering || hover_t > 0.5 {
-                        swatches_expanded
-                    } else {
-                        swatches_collapsed
-                    })
-                    .child(name_row(&product))
-                    .child(footer_slot),
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(name_row(&product))
+                                    .child(price_slot),
+                            )
+                            .children(
+                                if hovering || hover_t > 0.5 {
+                                    swatches_expanded
+                                } else {
+                                    swatches_collapsed
+                                }
+                                .map(|swatches| div().flex_none().child(swatches)),
+                            ),
+                    )
+                    .children(button_slot),
             )
-            // The badge order of module 268959: limited time, (new), Orbs exclusive, Nitro exclusive.
-            .child(match (limited, orbs_only, product.premium_type.is_some()) {
-                (Some(text), _, _) => text_badge(&text),
-                (None, true, _) => orbs_badge(),
-                (None, false, true) => text_badge(&dc_intl::tr("Nitro exclusive").to_uppercase()),
-                _ => div().into_any_element(),
-            })
+            .children(shown_badge)
             .children(wishlist_pile)
             .child(heart)
             .into_any_element()
@@ -1834,55 +2031,31 @@ impl Root {
         )
     }
 
-    /// The hover buttons (`getPurchaseButton` of module 987421): "Use Now" when owned, "Unlock with Nitro" when
-    /// locked behind Nitro, "Claim for <orbs>" in Orbs views/exclusive items, else "Buy for <price>" with gift.
+    /// The hover buttons (`tb` and `tv` of module 987421): what the card offers to do, and the gift button.
     fn shop_card_actions(
         &mut self,
         product: &Product,
         action_sku: &str,
-        show_orbs: bool,
-        orbs_only: bool,
-        owned: bool,
+        ownership: data::Ownership,
+        checkout: &data::CheckoutPrices,
+        orbs_shop: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        use data::CardButton;
         let sku = action_sku.to_owned();
-        let nitro = self.shop_has_nitro();
         let can_use_now = !data::is_fractional_nitro(&sku)
             && sku != data::ORB_BADGE
             && !data::use_now_writes(product).is_empty();
-        let nitro_only_locked = !nitro
-            && product.premium_type.is_some()
-            && product.fiat_price(true).is_some_and(|p| p.amount == 0)
-            && product.fiat_price(false).is_none();
-        let use_mode = owned && can_use_now;
-        let orb_price = product.orb_price(nitro);
-        let has_orb_price = orb_price.is_some();
-        let orbs_redeem = (!use_mode && !owned && !nitro_only_locked && show_orbs)
-            .then_some(orb_price)
-            .flatten()
-            .map(|p| orbs_redeem_row(p.amount, 14., 18., 500., 16., "--white").into_any_element());
-        let label = if use_mode {
-            dc_intl::t("MAS7uK").to_owned()
-        } else if owned {
-            dc_intl::t("KLBTgF").to_owned()
-        } else if nitro_only_locked {
-            dc_intl::t("sEAnVH").to_owned()
-        } else if show_orbs {
-            dc_intl::t("KLBTgF").to_owned()
-        } else {
-            match product.fiat_price(nitro) {
-                Some(price) => {
-                    let text = price.text_exact();
-                    dc_intl::format(
-                        "Xp5WTn",
-                        &[(
-                            "price",
-                            dc_intl::Arg::Str(std::borrow::Cow::Borrowed(&text)),
-                        )],
-                    )
-                }
-                None => dc_intl::t("boqtTA").to_owned(),
+        let button =
+            product.card_button(self.shop_has_nitro(), ownership, can_use_now, checkout);
+        let face = match &button {
+            CardButton::ClaimWithOrbs(amount) => {
+                orbs_redeem_row(*amount, 16., 20., 500., 18., "--white").into_any_element()
             }
+            button => text(16., 20., 500., "--white")
+                .truncate()
+                .child(button.label())
+                .into_any_element(),
         };
         let buy = {
             let sku = sku.clone();
@@ -1891,6 +2064,7 @@ impl Root {
                 .id(SharedString::from(format!("shop-card-buy-{sku}")))
                 .h(px(40.))
                 .flex_1()
+                .min_w(px(0.))
                 .rounded(px(crate::ui::theme_radius(8.)))
                 .bg(color("--background-brand"))
                 .flex()
@@ -1900,28 +2074,33 @@ impl Root {
                 .hover(|button| button.bg(color("--brand-560")))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if use_mode {
-                        this.shop_collected_act(data::CollectedAction::UseNow, &use_product, cx);
-                    } else if owned {
-                        this.shop_open_product(&sku, cx);
-                    } else if nitro_only_locked {
-                        this.open_purchase(false, cx);
-                    } else if show_orbs && has_orb_price {
-                        this.shop_buy_with_orbs(&sku, cx);
-                    } else {
-                        this.shop_buy(&sku, false, cx);
+                    match &button {
+                        CardButton::UseNow => this.shop_collected_act(
+                            data::CollectedAction::UseNow,
+                            &use_product,
+                            cx,
+                        ),
+                        CardButton::EditProfile => this.open_profile_editor(cx),
+                        CardButton::UnlockWithNitro => this.open_purchase(false, cx),
+                        CardButton::ClaimWithOrbs(_) => this.shop_buy_with_orbs(&sku, cx),
+                        CardButton::Details | CardButton::PaymentOptions => {
+                            this.shop_open_product(&sku, cx)
+                        }
+                        CardButton::AddToCollection | CardButton::Buy(_) => {
+                            this.shop_buy(&sku, false, cx)
+                        }
                     }
                 }))
-                .child(orbs_redeem.unwrap_or_else(|| {
-                    text(14., 18., 500., "--white")
-                        .font_weight(FontWeight(500.))
-                        .child(label)
-                        .into_any_element()
-                }))
+                .child(face)
                 .into_any_element()
         };
         let mut out = vec![buy];
-        if !orbs_only {
+        // Module 347722: no gift of what is free, comes with Nitro or costs Orbs.
+        let giftable = product.premium_type.is_none()
+            && !product.is_free()
+            && !product.orbs_exclusive()
+            && !orbs_shop;
+        if giftable {
             let sku = sku.clone();
             let tip = format!("shop-card-gift-tip-{sku}");
             let button = div()
@@ -2326,6 +2505,7 @@ impl Root {
                                             div()
                                                 .id("shop-embed-view-details")
                                                 .flex_1()
+                                                .min_w_0()
                                                 .h(px(36.))
                                                 .rounded(px(crate::ui::theme_radius(8.)))
                                                 .bg(color("--control-secondary-background-default"))
@@ -2336,19 +2516,21 @@ impl Root {
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--text-strong"))
-                                                .child(dc_intl::t("KLBTgF"))
+                                                .child(div().min_w_0().truncate().child(dc_intl::t("KLBTgF")))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.shop_product_embed_preview = None;
                                                     cx.notify();
                                                 })),
                                             cx,
-                                        ),
+                                        )
+                                        .min_w_0(),
                                     )
                                     .when(card.available, |row| {
                                         row.child(
                                             div()
                                                 .id("shop-embed-buy")
                                                 .flex_1()
+                                                .min_w_0()
                                                 .h(px(36.))
                                                 .rounded(px(crate::ui::theme_radius(8.)))
                                                 .bg(color("--control-primary-background-default"))
@@ -2498,6 +2680,9 @@ fn footer_gradient(static_bundle: bool) -> AnyElement {
                 .right_0()
                 .bottom(px(height * low_at))
                 .h(px(height * (high_at - low_at)))
+                .when(low_at == 0., |foot| {
+                    foot.rounded_b(px(crate::ui::theme_radius(CARD_CORNER)))
+                })
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(at(high), 0.),
@@ -2508,38 +2693,41 @@ fn footer_gradient(static_bundle: bool) -> AnyElement {
     gradient.into_any_element()
 }
 
-/// A white pill with black text at the card's top left, as the Orbs pill without its mark.
-fn text_badge(label: &str) -> AnyElement {
+/// The `inverted` badge (`badge_4guu7-`, module 844477): capitals of `text-xs/semibold` in a round pill, 8px at the
+/// sides, its picture 4px before them.
+pub(super) fn badge(label: &str, glyph: Option<&'static str>) -> AnyElement {
     div()
-        .absolute()
-        .top(px(12.))
-        .left(px(12.))
+        .parity("shop-badge")
         .h(px(16.))
-        .px(px(4.))
-        .rounded(px(crate::ui::theme_radius(8.)))
-        .bg(color("--white"))
+        .px(px(8.))
+        .rounded_full()
+        .bg(color("--badge-inverted-background"))
         .flex()
         .items_center()
-        .child(text(12., 16., 600., "--black").child(label.to_owned()))
+        .gap(px(4.))
+        .children(glyph.map(|glyph| icon(glyph, 12., "--badge-inverted-text")))
+        .child(
+            text(12., 16., 600., "--badge-inverted-text")
+                .whitespace_nowrap()
+                .child(dc_intl::uppercase(label)),
+        )
         .into_any_element()
 }
 
-/// The white "ORBS EXCLUSIVE" pill at the card's top left.
+/// The "ORBS EXCLUSIVE" badge at a card's top left.
 pub(super) fn orbs_badge() -> AnyElement {
     div()
         .absolute()
         .top(px(12.))
         .left(px(12.))
-        .h(px(16.))
-        .px(px(8.))
-        .rounded(px(crate::ui::theme_radius(8.)))
-        .bg(color("--white"))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .child(icon("shop_orb_12", 12., "--black"))
-        .child(text(12., 16., 600., "--black").child(dc_intl::t("0TmQRG").to_uppercase()))
+        .child(badge(dc_intl::t("0TmQRG"), Some("shop_orb_12")))
         .into_any_element()
+}
+
+/// Where a frame's preview stands in a card `width` wide inside its borders: left, top, width and height.
+fn frame_box(width: f32) -> (f32, f32, f32, f32) {
+    let frame = (CARD_INNER * 2. / 3.).min(width);
+    ((width - frame) / 2., 12., frame, CARD_INNER - 24.)
 }
 
 fn skeleton_bar(width: f32) -> gpui::Div {
@@ -2631,6 +2819,16 @@ pub(super) fn nameplate_palette_gradient(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_frame_card_is_a_small_profile_and_the_rest_fill_the_card() {
+        // A 278px column: 274px inside the borders, the frame's preview two thirds of the height wide in the middle.
+        let (left, top, width, height) = super::frame_box(274.);
+        assert!((width - 161.33).abs() < 0.01);
+        assert!((left - 56.33).abs() < 0.01);
+        assert_eq!((top, height), (12., 218.));
+        assert_eq!(super::frame_box(100.).2, 100.);
+    }
+
     /// Module 878112: the gift button is named by its call to action and the product.
     #[test]
     fn the_gift_button_names_the_product() {

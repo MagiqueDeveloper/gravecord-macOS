@@ -1242,7 +1242,7 @@ impl Root {
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
-                .child(text)
+                .child(div().min_w_0().child(text))
                 .child(
                     div()
                         .font_weight(FontWeight(400.))
@@ -1820,6 +1820,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
@@ -1959,6 +1960,7 @@ impl Root {
                 .items_center()
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .pl(px(16.))
                         .flex()
@@ -2126,7 +2128,7 @@ impl Root {
                         ),
                     )
                 })
-                .child(slots_line);
+                .child(div().min_w_0().child(slots_line));
             page = page
                 .child(div().mt(px(16.)).flex().child(upload(cx)))
                 .child(

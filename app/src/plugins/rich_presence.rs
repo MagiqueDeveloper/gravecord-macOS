@@ -73,6 +73,188 @@ pub fn jellyfin_auth_header(api_key: &str) -> (String, String) {
     ("Authorization".to_owned(), format!("MediaBrowser Token=\"{api_key}\""))
 }
 
+fn valid_imdb_id(id: &str) -> Option<&str> {
+    let id = id.trim();
+    (id.starts_with("tt")
+        && id.len() > 2
+        && id.as_bytes()[2..].iter().all(u8::is_ascii_digit))
+    .then_some(id)
+}
+
+/// The IMDb ID in a Jellyfin `ProviderIds` object, when it has one.
+pub fn imdb_id(provider_ids: &Value) -> Option<&str> {
+    provider_ids
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("imdb"))
+        .and_then(|(_, value)| value.as_str())
+        .and_then(valid_imdb_id)
+}
+
+/// The Jellyfin session and item that the presence should show, after user and pause filtering.
+fn jellyfin_playing<'a>(body: &'a Value, opts: &Value) -> Option<(&'a Value, &'a Value)> {
+    let sessions = body.as_array()?;
+    let want_user = opts["jf_userId"].as_str().map(str::trim).unwrap_or("");
+    let session = sessions.iter().find(|s| {
+        let has_item = s["NowPlayingItem"].is_object();
+        let user_ok = want_user.is_empty()
+            || s["UserId"].as_str() == Some(want_user)
+            || s["UserName"]
+                .as_str()
+                .is_some_and(|u| u.eq_ignore_ascii_case(want_user));
+        has_item && user_ok
+    })?;
+    let paused = session["PlayState"]["IsPaused"].as_bool().unwrap_or(false);
+    if paused && !opts["jf_showPausedState"].as_bool().unwrap_or(true) {
+        return None;
+    }
+    Some((session, &session["NowPlayingItem"]))
+}
+
+/// What the Jellyfin OMDb poster needs next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JellyfinOmdbLookup {
+    /// An OMDb poster lookup that can be sent now.
+    Request(String),
+    /// The show's IMDb ID has to come from Jellyfin's series record first. `series_url` is that record, and
+    /// `fallback` is the title lookup to use when the record has no IMDb ID.
+    SeriesLookup {
+        series_url: String,
+        fallback: Option<String>,
+    },
+}
+
+fn omdb_api_key(opts: &Value) -> Option<&str> {
+    if opts["jf_privacyMode"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    opts["jf_omdbApiKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
+
+fn omdb_imdb_request(api_key: &str, imdb: &str) -> Option<String> {
+    let imdb = valid_imdb_id(imdb)?;
+    Some(format!(
+        "https://www.omdbapi.com/?apikey={}&i={}",
+        percent_encode(api_key),
+        percent_encode(imdb)
+    ))
+}
+
+fn omdb_series_title_request(api_key: &str, series: &str) -> Option<String> {
+    let series = series.trim();
+    (!series.is_empty()).then(|| {
+        format!(
+            "https://www.omdbapi.com/?apikey={}&t={}&type=series",
+            percent_encode(api_key),
+            percent_encode(series)
+        )
+    })
+}
+
+/// Where to ask OMDb for the poster of what is playing on Jellyfin. Audio, privacy mode, and an empty API key have
+/// no OMDb lookup. For a show's poster, Jellyfin's `/Sessions` item may not carry the show's IMDb ID; in that case the
+/// caller gets the series record to read first.
+pub fn jellyfin_omdb_lookup(body: &Value, opts: &Value) -> Option<JellyfinOmdbLookup> {
+    let api_key = omdb_api_key(opts)?;
+    let (session, item) = jellyfin_playing(body, opts)?;
+    let kind = item["Type"].as_str().unwrap_or("Movie");
+    if kind == "Audio" {
+        return None;
+    }
+    if kind == "Episode" {
+        let series = item["SeriesName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if opts["jf_coverType"].as_str() != Some("series") {
+            if let Some(imdb) = imdb_id(&item["ProviderIds"]) {
+                return omdb_imdb_request(api_key, imdb).map(JellyfinOmdbLookup::Request);
+            }
+            if let (Some(series), Some(season), Some(episode)) = (
+                series,
+                item["ParentIndexNumber"].as_u64(),
+                item["IndexNumber"].as_u64(),
+            ) {
+                return Some(JellyfinOmdbLookup::Request(format!(
+                    "https://www.omdbapi.com/?apikey={}&t={}&type=series&Season={season}&Episode={episode}",
+                    percent_encode(api_key),
+                    percent_encode(series)
+                )));
+            }
+        }
+        if let Some(imdb) = imdb_id(&item["SeriesProviderIds"]) {
+            return omdb_imdb_request(api_key, imdb).map(JellyfinOmdbLookup::Request);
+        }
+        let series_id = item["SeriesId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let user_id = session["UserId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let (Some(series_id), Some(user_id), Some(base)) = (
+            series_id,
+            user_id,
+            jellyfin_base_url(opts["jf_serverUrl"].as_str().unwrap_or("")),
+        ) {
+            return Some(JellyfinOmdbLookup::SeriesLookup {
+                series_url: format!(
+                    "{base}/Users/{}/Items/{}",
+                    percent_encode(user_id),
+                    percent_encode(series_id)
+                ),
+                fallback: series.and_then(|name| omdb_series_title_request(api_key, name)),
+            });
+        }
+        return series
+            .and_then(|name| omdb_series_title_request(api_key, name))
+            .map(JellyfinOmdbLookup::Request);
+    }
+    if let Some(imdb) = imdb_id(&item["ProviderIds"]) {
+        return omdb_imdb_request(api_key, imdb).map(JellyfinOmdbLookup::Request);
+    }
+    let title = item["Name"].as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut query = format!(
+        "https://www.omdbapi.com/?apikey={}&t={}",
+        percent_encode(api_key),
+        percent_encode(title)
+    );
+    if kind == "Movie" {
+        query.push_str("&type=movie");
+    }
+    if let Some(year) = item["ProductionYear"].as_u64().filter(|year| *year > 0) {
+        query.push_str(&format!("&y={year}"));
+    }
+    Some(JellyfinOmdbLookup::Request(query))
+}
+
+/// An OMDb poster lookup using an IMDb ID already read from Jellyfin, such as an episode's series record.
+pub fn jellyfin_omdb_imdb_request(body: &Value, opts: &Value, imdb: &str) -> Option<String> {
+    let api_key = omdb_api_key(opts)?;
+    let (_, item) = jellyfin_playing(body, opts)?;
+    if item["Type"].as_str() == Some("Audio") {
+        return None;
+    }
+    omdb_imdb_request(api_key, imdb)
+}
+
+/// The public poster link in an answer to [`jellyfin_omdb_lookup`]. OMDb reports a miss with `Response: "False"` and
+/// uses `N/A` when it has no poster.
+pub fn omdb_poster_link(body: &Value) -> Option<String> {
+    if body["Response"].as_str() != Some("True") {
+        return None;
+    }
+    let poster = body["Poster"].as_str()?.trim();
+    (poster.starts_with("https://") || poster.starts_with("http://")).then(|| poster.to_owned())
+}
+
 pub fn subsonic_now_playing_url(
     server_url: &str,
     username: &str,
@@ -483,29 +665,25 @@ pub fn parse_statsfm_activity(
     ))
 }
 
+/// The artwork choice for a Jellyfin activity. `Pending` keeps the activity without artwork while the OMDb lookup
+/// runs, so a configured OMDb key does not send a Jellyfin artwork request that will be replaced a moment later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JellyfinPoster {
+    Poster(String),
+    Pending,
+    Fallback,
+}
+
 pub fn parse_jellyfin_activity(
     body: &Value,
     server_url: &str,
     opts: &Value,
     now_ms: i64,
+    poster: JellyfinPoster,
 ) -> Option<Value> {
-    let sessions = body.as_array()?;
-    let want_user = opts["jf_userId"].as_str().map(str::trim).unwrap_or("");
-    let session = sessions.iter().find(|s| {
-        let has_item = s["NowPlayingItem"].is_object();
-        let user_ok = want_user.is_empty()
-            || s["UserId"].as_str() == Some(want_user)
-            || s["UserName"]
-                .as_str()
-                .is_some_and(|u| u.eq_ignore_ascii_case(want_user));
-        has_item && user_ok
-    })?;
-    let item = &session["NowPlayingItem"];
+    let (session, item) = jellyfin_playing(body, opts)?;
     let title = item["Name"].as_str()?;
     let paused = session["PlayState"]["IsPaused"].as_bool().unwrap_or(false);
-    if paused && !opts["jf_showPausedState"].as_bool().unwrap_or(true) {
-        return None;
-    }
     let kind = item["Type"].as_str().unwrap_or("Movie");
     let series = item["SeriesName"].as_str();
     let season = item["ParentIndexNumber"].as_u64();
@@ -577,19 +755,34 @@ pub fn parse_jellyfin_activity(
     };
 
     let mut assets = serde_json::Map::new();
-    if !opts["jf_privacyMode"].as_bool().unwrap_or(false)
-        && let Some(base) = jellyfin_base_url(server_url)
-    {
-        let cover_id = if opts["jf_coverType"].as_str() == Some("series") {
-            item["SeriesId"].as_str().or_else(|| item["Id"].as_str())
+    if !opts["jf_privacyMode"].as_bool().unwrap_or(false) {
+        let poster = if kind == "Audio" {
+            JellyfinPoster::Fallback
         } else {
-            item["Id"].as_str()
+            poster
         };
-        if let Some(id) = cover_id {
-            assets.insert(
-                "large_image".to_owned(),
-                json!(format!("{base}/Items/{id}/Images/Primary")),
-            );
+        match poster {
+            JellyfinPoster::Poster(poster)
+                if poster.starts_with("https://") || poster.starts_with("http://") =>
+            {
+                assets.insert("large_image".to_owned(), json!(poster));
+            }
+            JellyfinPoster::Poster(_) | JellyfinPoster::Pending => {}
+            JellyfinPoster::Fallback => {
+                if let Some(base) = jellyfin_base_url(server_url) {
+                    let cover_id = if opts["jf_coverType"].as_str() == Some("series") {
+                        item["SeriesId"].as_str().or_else(|| item["Id"].as_str())
+                    } else {
+                        item["Id"].as_str()
+                    };
+                    if let Some(id) = cover_id {
+                        assets.insert(
+                            "large_image".to_owned(),
+                            json!(format!("{base}/Items/{id}/Images/Primary")),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -837,6 +1030,222 @@ mod tests {
         assert_eq!(
             jellyfin_auth_header("abc"),
             ("Authorization".to_owned(), "MediaBrowser Token=\"abc\"".to_owned())
+        );
+    }
+
+    fn omdb_url(lookup: Option<JellyfinOmdbLookup>) -> Option<String> {
+        match lookup? {
+            JellyfinOmdbLookup::Request(url) => Some(url),
+            JellyfinOmdbLookup::SeriesLookup { fallback, .. } => fallback,
+        }
+    }
+
+    #[test]
+    fn jellyfin_omdb_looks_up_video_posters_without_leaking_the_key() {
+        let movie = json!([{
+            "UserId": "alice",
+            "NowPlayingItem": {
+                "Type": "Movie", "Name": "The Matrix", "ProductionYear": 1999, "Id": "m1"
+            }
+        }]);
+        let mut opts = json!({
+            "jf_userId": "alice",
+            "jf_showPausedState": true,
+            "jf_privacyMode": false,
+            "jf_coverType": "series",
+            "jf_omdbApiKey": " key with space "
+        });
+        assert_eq!(
+            omdb_url(jellyfin_omdb_lookup(&movie, &opts)).as_deref(),
+            Some("https://www.omdbapi.com/?apikey=key%20with%20space&t=The%20Matrix&type=movie&y=1999")
+        );
+        opts["jf_privacyMode"] = json!(true);
+        assert_eq!(jellyfin_omdb_lookup(&movie, &opts), None);
+        opts["jf_privacyMode"] = json!(false);
+        opts["jf_omdbApiKey"] = json!("");
+        assert_eq!(jellyfin_omdb_lookup(&movie, &opts), None);
+
+        let mut identified = movie.clone();
+        identified[0]["NowPlayingItem"]["ProviderIds"] = json!({"Imdb": "tt0133093"});
+        opts["jf_omdbApiKey"] = json!("key");
+        assert_eq!(
+            omdb_url(jellyfin_omdb_lookup(&identified, &opts)).as_deref(),
+            Some("https://www.omdbapi.com/?apikey=key&i=tt0133093")
+        );
+
+        let episode = json!([{
+            "UserId": "alice",
+            "NowPlayingItem": {
+                "Type": "Episode", "Name": "Pilot", "SeriesName": "Severance",
+                "ParentIndexNumber": 1, "IndexNumber": 2,
+                "ProviderIds": {"Imdb": "tt9000001"}
+            }
+        }]);
+        assert!(
+            omdb_url(jellyfin_omdb_lookup(&episode, &opts))
+                .unwrap()
+                .ends_with("&t=Severance&type=series")
+        );
+        opts["jf_coverType"] = json!("item");
+        assert!(
+            omdb_url(jellyfin_omdb_lookup(&episode, &opts))
+                .unwrap()
+                .ends_with("&i=tt9000001")
+        );
+        let mut unnamed_episode = episode.clone();
+        unnamed_episode[0]["NowPlayingItem"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ProviderIds");
+        assert!(
+            omdb_url(jellyfin_omdb_lookup(&unnamed_episode, &opts))
+                .unwrap()
+                .ends_with("&t=Severance&type=series&Season=1&Episode=2")
+        );
+
+        let audio = json!([{"UserId": "alice", "NowPlayingItem": {"Type": "Audio", "Name": "Song"}}]);
+        assert_eq!(jellyfin_omdb_lookup(&audio, &opts), None);
+    }
+
+    #[test]
+    fn jellyfin_omdb_reads_the_series_imdb_id_instead_of_guessing_the_title() {
+        let mut body = json!([{
+            "UserId": "f02e1ea5f24c4e5990bd73cc6ef3b60a",
+            "NowPlayingItem": {
+                "Type": "Episode", "Name": "Episode 1", "Id": "episode-1",
+                "SeriesName": "Umamusume: Cinderella Gray", "SeriesId": "0201c7db887fa4d36028b5606a8e8b9d",
+                "ParentIndexNumber": 1, "IndexNumber": 1
+            }
+        }]);
+        let mut opts = json!({
+            "jf_userId": "f02e1ea5f24c4e5990bd73cc6ef3b60a",
+            "jf_serverUrl": "https://jellyfin.example",
+            "jf_privacyMode": false,
+            "jf_coverType": "series",
+            "jf_omdbApiKey": "omdb-secret"
+        });
+        let series_url = "https://jellyfin.example/Users/f02e1ea5f24c4e5990bd73cc6ef3b60a/Items/0201c7db887fa4d36028b5606a8e8b9d";
+        let fallback = "https://www.omdbapi.com/?apikey=omdb-secret&t=Umamusume%3A%20Cinderella%20Gray&type=series";
+        assert_eq!(
+            jellyfin_omdb_lookup(&body, &opts),
+            Some(JellyfinOmdbLookup::SeriesLookup {
+                series_url: series_url.to_owned(),
+                fallback: Some(fallback.to_owned())
+            })
+        );
+
+        let series = json!({
+            "Type": "Series", "Name": "Umamusume: Cinderella Gray",
+            "ProviderIds": {"Tmdb": "262700", "Imdb": "tt35437675", "Tvdb": "453673"}
+        });
+        let imdb = imdb_id(&series["ProviderIds"]).unwrap();
+        assert_eq!(imdb, "tt35437675");
+        let omdb = jellyfin_omdb_imdb_request(&body, &opts, imdb).unwrap();
+        assert_eq!(
+            omdb,
+            "https://www.omdbapi.com/?apikey=omdb-secret&i=tt35437675"
+        );
+        assert!(!omdb.contains("Umamusume"));
+
+        // The show's ID is settled from Jellyfin, so the OMDb title spelling no longer matters.
+        assert_eq!(imdb_id(&json!({"Tmdb": "262700"})), None);
+        assert_eq!(imdb_id(&json!({"Imdb": "not-an-id"})), None);
+        assert_eq!(jellyfin_omdb_imdb_request(&body, &opts, "tt35437675").as_deref(), Some(omdb.as_str()));
+        opts["jf_privacyMode"] = json!(true);
+        assert_eq!(jellyfin_omdb_imdb_request(&body, &opts, imdb), None);
+        opts["jf_privacyMode"] = json!(false);
+        opts["jf_omdbApiKey"] = json!("");
+        assert_eq!(jellyfin_omdb_imdb_request(&body, &opts, imdb), None);
+        opts["jf_omdbApiKey"] = json!("omdb-secret");
+
+        // A session item that already carries the show's ID needs no series-record request.
+        body[0]["NowPlayingItem"]["SeriesProviderIds"] = json!({"Imdb": "tt35437675"});
+        assert_eq!(
+            jellyfin_omdb_lookup(&body, &opts),
+            Some(JellyfinOmdbLookup::Request(
+                "https://www.omdbapi.com/?apikey=omdb-secret&i=tt35437675".to_owned()
+            ))
+        );
+        body[0]["NowPlayingItem"]["Type"] = json!("Audio");
+        assert_eq!(jellyfin_omdb_lookup(&body, &opts), None);
+    }
+
+    #[test]
+    fn omdb_poster_is_public_and_follows_the_response_flag() {
+        let poster = "https://m.media-amazon.com/images/M/poster.jpg";
+        assert_eq!(
+            omdb_poster_link(&json!({"Response": "True", "Poster": poster})).as_deref(),
+            Some(poster)
+        );
+        assert_eq!(omdb_poster_link(&json!({"Response": "True", "Poster": "N/A"})), None);
+        assert_eq!(
+            omdb_poster_link(&json!({"Response": "False", "Error": "Movie not found!", "Poster": poster})),
+            None
+        );
+        assert_eq!(omdb_poster_link(&json!({"Response": "True"})), None);
+    }
+
+    #[test]
+    fn jellyfin_uses_omdb_art_only_for_video_while_it_is_allowed() {
+        let body = json!([{
+            "UserId": "alice",
+            "PlayState": {"IsPaused": false, "PositionTicks": 0},
+            "NowPlayingItem": {
+                "Type": "Movie", "Name": "The Matrix", "Id": "movie-1", "SeriesId": "series-1",
+                "RunTimeTicks": 0
+            }
+        }]);
+        let opts = json!({
+            "jf_userId": "alice",
+            "jf_coverType": "series",
+            "jf_showPausedState": true,
+            "jf_privacyMode": false
+        });
+        let poster = "https://m.media-amazon.com/images/M/poster.jpg";
+        let act = parse_jellyfin_activity(
+            &body,
+            "https://jf.local",
+            &opts,
+            0,
+            JellyfinPoster::Poster(poster.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(act["assets"]["large_image"], json!(poster));
+        let fallback =
+            parse_jellyfin_activity(&body, "https://jf.local", &opts, 0, JellyfinPoster::Fallback)
+                .unwrap();
+        assert_eq!(
+            fallback["assets"]["large_image"],
+            json!("https://jf.local/Items/series-1/Images/Primary")
+        );
+        let pending =
+            parse_jellyfin_activity(&body, "https://jf.local", &opts, 0, JellyfinPoster::Pending)
+                .unwrap();
+        assert!(pending["assets"]["large_image"].is_null(), "no Jellyfin art while OMDb is pending");
+        let mut private = opts.clone();
+        private["jf_privacyMode"] = json!(true);
+        let hidden = parse_jellyfin_activity(
+            &body,
+            "https://jf.local",
+            &private,
+            0,
+            JellyfinPoster::Poster(poster.to_owned()),
+        )
+        .unwrap();
+        assert!(hidden["assets"]["large_image"].is_null());
+        let mut audio = body.clone();
+        audio[0]["NowPlayingItem"]["Type"] = json!("Audio");
+        let listening = parse_jellyfin_activity(
+            &audio,
+            "https://jf.local",
+            &opts,
+            0,
+            JellyfinPoster::Poster(poster.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            listening["assets"]["large_image"],
+            json!("https://jf.local/Items/series-1/Images/Primary")
         );
     }
 

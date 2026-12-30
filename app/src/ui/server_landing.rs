@@ -1242,6 +1242,8 @@ impl Root {
                         .items_center()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .flex_1()
                                 .text_size(px(16.))
                                 .line_height(px(20.))
@@ -1255,6 +1257,7 @@ impl Root {
                                 .into_any_element()
                         } else {
                             div()
+                                .flex_none()
                                 .ml(px(8.))
                                 .size(px(20.))
                                 .rounded_full()

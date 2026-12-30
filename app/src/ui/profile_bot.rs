@@ -181,8 +181,8 @@ pub(super) enum AddAppPress {
     OpenApp,
     /// The custom install URL opens in the browser.
     Link(String),
-    /// The OAuth2 modal with these args (`openOAuth2Modal`).
-    Authorize(Value),
+    /// The OAuth2 modal of this install link (`openOAuth2Modal`).
+    Authorize(String),
     Nothing,
 }
 
@@ -190,35 +190,13 @@ pub(super) fn add_app_press(app: &Value, in_bot_dm: bool) -> AddAppPress {
     if in_bot_dm {
         return AddAppPress::OpenApp;
     }
-    let id = app["id"].as_str().unwrap_or_default().to_owned();
     if let Some(url) = app["custom_install_url"].as_str() {
         return AddAppPress::Link(url.to_owned());
     }
-    if integration_install(app) {
-        // `openOAuth2Modal({clientId})`: the modal reads the install params of the integration type; the guild install
-        // is taken when the application has one, else the user install.
-        let config = &app["integration_types_config"];
-        let (kind, params) = ["0", "1"]
-            .into_iter()
-            .find_map(|kind| {
-                let params = &config[kind]["oauth2_install_params"];
-                params.is_object().then_some((kind, params))
-            })
-            .unwrap_or(("0", &Value::Null));
-        return AddAppPress::Authorize(serde_json::json!({
-            "client_id": id,
-            "scopes": params["scopes"],
-            "permissions": params["permissions"],
-            "integration_type": kind,
-        }));
-    }
-    let params = &app["install_params"];
-    if params.is_object() {
-        return AddAppPress::Authorize(serde_json::json!({
-            "client_id": id,
-            "scopes": params["scopes"],
-            "permissions": params["permissions"],
-        }));
+    // `openOAuth2Modal({clientId})` for an application with install types: the modal asks which one, "Add to My Apps"
+    // or "Add to Server", when it has both. Else the modal of the install params' scopes.
+    if integration_install(app) || app["install_params"].is_object() {
+        return AddAppPress::Authorize(add_app_url(app));
     }
     AddAppPress::Nothing
 }
@@ -409,9 +387,8 @@ impl Root {
                 self.open_launcher_app(app.to_owned(), cx);
             }
             AddAppPress::Link(url) => self.follow_link(url, url, cx),
-            AddAppPress::Authorize(args) => {
-                let nonce = format!("profile-add-{app}");
-                self.oauth_begin(nonce, args, cx);
+            AddAppPress::Authorize(url) => {
+                self.open_oauth_link(url, cx);
             }
             AddAppPress::Nothing => {}
         }
@@ -897,6 +874,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
@@ -1462,7 +1440,7 @@ impl Root {
                             .text_color(sec_fg),
                     )
                 })
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         let creator_row = div()
             .id("bot-conjure-creator")
@@ -1669,9 +1647,7 @@ mod tests {
         );
         assert_eq!(
             add_app_press(&params, false),
-            AddAppPress::Authorize(
-                json!({"client_id": "9", "scopes": ["bot", "applications.commands"], "permissions": "8"})
-            )
+            AddAppPress::Authorize(add_app_url(&params))
         );
         let types = json!({"id": "9", "install_params": {"scopes": ["bot"]}, "integration_types_config": {"1": {"oauth2_install_params": {"scopes": ["applications.commands"]}}}});
         assert_eq!(
@@ -1680,13 +1656,19 @@ mod tests {
         );
         assert_eq!(
             add_app_press(&types, false),
-            AddAppPress::Authorize(json!({
-                "client_id": "9",
-                "scopes": ["applications.commands"],
-                "permissions": null,
-                "integration_type": "1",
-            }))
+            AddAppPress::Authorize(add_app_url(&types))
         );
+        // Both install types: the link names neither, so the modal asks.
+        let both = json!({"id": "9", "integration_types_config": {
+            "0": {"oauth2_install_params": {"scopes": ["bot"], "permissions": "8"}},
+            "1": {"oauth2_install_params": {"scopes": ["applications.commands"], "permissions": "0"}},
+        }});
+        let AddAppPress::Authorize(url) = add_app_press(&both, false) else {
+            panic!("an install link");
+        };
+        let args = super::super::oauth::oauth_link_args(&url).unwrap();
+        assert!(super::super::oauth::is_default_install(&args));
+        assert_eq!(super::super::oauth::install_types(&both), vec![1, 0]);
         // In a DM with a bot it is Open App.
         assert_eq!(add_app_press(&params, true), AddAppPress::OpenApp);
         let none = json!({"id": "9", "integration_types_config": {"0": {}}});

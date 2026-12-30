@@ -228,6 +228,7 @@ fn empty_row(id: &'static str, text: &'static str) -> AnyElement {
         .child(icon("billing_empty", 30., "--text-strong"))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
@@ -314,6 +315,7 @@ impl Root {
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
@@ -488,6 +490,7 @@ impl Root {
         let can_pause = !canceled && sub.status == status::ACTIVE && sub.payment_gateway.is_none();
         let sub_for_pause = sub.clone();
         let tools = div()
+            .flex_wrap()
             .absolute()
             .top(px(16.))
             .right(px(20.))
@@ -1253,6 +1256,7 @@ impl Root {
                 .children(rows)
                 .child(
                     div()
+                        .flex_wrap()
                         .mt(px(8.))
                         .flex()
                         .items_center()
@@ -1288,13 +1292,15 @@ impl Root {
                 .into_any_element();
         }
         div()
-            .h(px(76.))
+            .min_h(px(76.))
             .pt(px(29.))
             .flex()
             .items_start()
             .justify_between()
+            .gap(px(8.))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .text_size(px(14.))

@@ -864,6 +864,7 @@ impl Root {
                 let mut style = super::editor_style();
                 style.text = "--text-strong".into();
                 let mut editor = Editor::new(style, cx);
+                editor.set_keeps_text(true);
                 editor.set_scrolling_single_line();
                 editor.set_placeholder(dc_intl::t("UyA6ST").to_owned());
                 editor

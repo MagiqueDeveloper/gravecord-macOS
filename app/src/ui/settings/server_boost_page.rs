@@ -174,6 +174,53 @@ impl Root {
         let icon_image = self.images.get(&format!("guild:{id}")).cloned();
         // `pob/cL`: "No Boosts", "1 Boost", "{n} Boosts".
         let count = dc_intl::t!("pob/cL", subscriptions = boosts);
+        let boosts_line = div()
+            .mt(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            // `mc` of module 158935: the gem is `GUILD_BOOSTING_PINK_REFRESH` (#ff4cd2), not the muted
+            // text.
+            .child(icon("boost_gem", 12., "--guild-boosting-pink-refresh"))
+            .child(text(count, 12., 16., 600., "--text-muted"))
+            .when(tier > 0, |this| {
+                this.child(div().size(px(4.)).rounded_full().bg(color("--text-muted")))
+                    .child(text(
+                        format!("Level {tier}"),
+                        12.,
+                        16.,
+                        600.,
+                        "--text-muted",
+                    ))
+            });
+        let boost_button = div()
+            .flex_none()
+            .mt(px(4.))
+            .id(SharedString::from(format!("boost-this-server-{id}")))
+            .cursor_pointer()
+            // The same flow as the server's own button (module 987144 `g` with this server).
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.boost_server_from(id, true, cx);
+            }))
+            .min_w(px(146.))
+            .px(px(1.))
+            .h(px(32.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(rgba(0x97979f1f))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .child(icon("boost_badge", 16., "--text-strong"))
+            .child(text(
+                dc_intl::tr("Boost this server"),
+                14.,
+                18.,
+                500.,
+                "--text-strong",
+            ));
         at(0., top)
             .w(px(696.))
             .h(px(66.))
@@ -197,52 +244,22 @@ impl Root {
                         this.child(text(acronym(name), 14., 40., 400., "--text-default"))
                     }),
             )
-            .child(at(65., 12.).child(text(name.to_owned(), 16., 20., 600., "--text-default")))
             .child(
-                at(65., 35.)
+                at(65., 12.)
+                    .right(px(11.))
                     .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    // `mc` of module 158935: the gem is `GUILD_BOOSTING_PINK_REFRESH` (#ff4cd2), not the muted text.
-                    .child(icon("boost_gem", 12., "--guild-boosting-pink-refresh"))
-                    .child(text(count, 12., 16., 600., "--text-muted"))
-                    .when(tier > 0, |this| {
-                        this.child(div().size(px(4.)).rounded_full().bg(color("--text-muted")))
-                            .child(text(
-                                format!("Level {tier}"),
-                                12.,
-                                16.,
-                                600.,
-                                "--text-muted",
-                            ))
-                    }),
-            )
-            .child(
-                at(537., 16.)
-                    .id(SharedString::from(format!("boost-this-server-{id}")))
-                    .cursor_pointer()
-                    // The same flow as the server's own button (module 987144 `g` with this server).
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.boost_server_from(id, true, cx);
-                    }))
-                    .w(px(146.))
-                    .h(px(32.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(rgba(0x97979f1f))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .items_start()
                     .gap(px(8.))
-                    .child(icon("boost_badge", 16., "--text-strong"))
-                    .child(text(
-                        dc_intl::tr("Boost this server"),
-                        14.,
-                        18.,
-                        500.,
-                        "--text-strong",
-                    )),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                text(name.to_owned(), 16., 20., 600., "--text-default").truncate(),
+                            )
+                            .child(boosts_line),
+                    )
+                    .child(boost_button),
             )
             .into_any_element()
     }
@@ -357,9 +374,13 @@ impl Root {
                             ),
                     )
                     .child(
-                        at(584., 17.)
+                        div()
+                            .absolute()
+                            .right(px(12.))
+                            .top(px(17.))
                             .id("boost-get-nitro")
-                            .w(px(100.))
+                            .min_w(px(100.))
+                            .px(px(6.))
                             .h(px(32.))
                             .rounded(px(8.))
                             .bg(rgba(0xffffffff))
@@ -669,8 +690,12 @@ impl Root {
         }
         let mut row = head + 75.;
         for (label, values, step) in TABLE {
-            page = page.child(at(16., row).w(px(135.)).child(text(
-                dc_intl::tr(label),
+            let label = dc_intl::tr(label);
+            // A row has room for two lines: a label longer than the English ones also takes the free
+            // space before the first level.
+            let label_width = if label.chars().count() > 24 { 180. } else { 135. };
+            page = page.child(at(16., row).w(px(label_width)).child(text(
+                label,
                 16.,
                 20.,
                 500.,
@@ -695,13 +720,18 @@ impl Root {
         }
         // Recognition cards and the FAQ follow the table.
         let cards_head = row + 16.;
-        page = page.child(at(0., cards_head).child(text(
-            dc_intl::tr("Give your community a Boost & be recognized"),
-            24.,
-            32.,
-            500.,
-            "--text-strong",
-        )));
+        page = page.child(
+            at(0., cards_head).w(px(696.)).child(
+                text(
+                    dc_intl::tr("Give your community a Boost & be recognized"),
+                    24.,
+                    32.,
+                    500.,
+                    "--text-strong",
+                )
+                .truncate(),
+            ),
+        );
         for (index, label) in CARDS.iter().enumerate() {
             let x = (index % 2) as f32 * 356.;
             let y = cards_head + 48. + (index / 2) as f32 * 110.;
@@ -713,13 +743,15 @@ impl Root {
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(solid("--background-surface-high"))
-                    .child(at(0., 62.).w(px(340.)).flex().justify_center().child(text(
-                        dc_intl::tr(label),
-                        14.,
-                        18.,
-                        500.,
-                        "--text-muted",
-                    ))),
+                    .child(
+                        text(dc_intl::tr(label), 14., 18., 500., "--text-muted")
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(12.))
+                            .px(px(12.))
+                            .text_center(),
+                    ),
             );
         }
         let faq_head = cards_head + 48. + 220. + 16.;
@@ -781,6 +813,7 @@ impl Root {
                                 div()
                                     .id(SharedString::from(format!("boost-faq-{index}-question")))
                                     .flex_1()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))

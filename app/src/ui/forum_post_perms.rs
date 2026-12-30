@@ -299,12 +299,14 @@ impl Root {
                                     .gap(px(12.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(10.))
                                             .child(icon("forum_channel", 20., "--icon-strong"))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(20.))
                                                     .line_height(px(24.))
                                                     .font_weight(FontWeight(700.))
@@ -382,12 +384,15 @@ impl Root {
                                                                 .gap(px(8.))
                                                                 .child(
                                                                     div()
+                                                                        .flex_none()
                                                                         .size(px(8.))
                                                                         .rounded_full()
                                                                         .bg(col),
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .min_w_0()
+                                                                        .truncate()
                                                                         .text_size(px(14.))
                                                                         .text_color(color(
                                                                             "--text-strong",

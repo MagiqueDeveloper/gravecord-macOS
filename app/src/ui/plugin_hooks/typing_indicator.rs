@@ -1,6 +1,7 @@
 //! TypingIndicator (Vencord `src/plugins/typingIndicator`, GPL-3.0-or-later): who is typing in a channel, by the
-//! channel's name in the channel list: up to three 16px avatars and the three dots, with the chat's "is typing" line
-//! as the tooltip. Not part of the pinned client.
+//! channel's name in the channel list, and at the end of a thread's row: up to three 16px avatars and the three dots,
+//! with the chat's "is typing" line as the tooltip. With TypingTweaks on, more than three are its line: the first two and
+//! how many others (`buildSeveralUsers`). Not part of the pinned client.
 
 use super::super::tooltip::{Body, Side, Tip};
 use super::super::{Root, color, typing_avatar};
@@ -61,8 +62,13 @@ pub(super) fn shown_users(
         .collect()
 }
 
+/// `buildSeveralUsers({ users: [a, b], count })`.
+fn several(a: &str, b: &str, others: usize) -> String {
+    format!("{a}, {b}, and {others} others are typing...")
+}
+
 impl Root {
-    /// The indicator of a channel row, or nothing.
+    /// The indicator of a channel or thread row, or nothing.
     pub(in crate::ui) fn typing_indicator(
         &self,
         channel: Id,
@@ -131,6 +137,9 @@ impl Root {
                     ("c", name(*c).into()),
                 ],
             ),
+            [a, b, others @ ..] if crate::plugin_on!("TypingTweaks") => {
+                vec![(several(&name(*a), &name(*b), others.len()), None)]
+            }
             _ => dc_intl::format_runs("Q8lUnE", &[]),
         }
         .into_iter()
@@ -190,6 +199,23 @@ use gpui::prelude::FluentBuilder as _;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typing_tweaks_names_two_and_counts_the_rest() {
+        assert_eq!(
+            several("Ivy", "Ben", 3),
+            "Ivy, Ben, and 3 others are typing..."
+        );
+    }
+
+    /// The thread rows draw the indicator too, and FastDeleteChannels' icon after it.
+    #[test]
+    fn a_thread_row_ends_with_the_indicator() {
+        let rows = include_str!("../threads.rs");
+        let indicator = rows.find(".typing_indicator(id, guild, cx)").unwrap();
+        let trash = rows.find(".fast_delete_channel_button(id,").unwrap();
+        assert!(indicator < trash);
+    }
 
     #[test]
     fn the_indicator_leaves_out_who_its_settings_leave_out() {

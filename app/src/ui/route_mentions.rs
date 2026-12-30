@@ -464,21 +464,23 @@ impl Root {
     pub(super) fn open_static_route(&mut self, id: &str, cx: &mut gpui::Context<Self>) {
         let guild = self.current_guild();
         let community = guild.is_some_and(|guild| guild.features.iter().any(|f| f == "COMMUNITY"));
-        match static_target(id, guild.is_some(), community) {
-            StaticTarget::Guide => self.open_guild_guide(cx),
+        let target = static_target(id, guild.is_some(), community);
+        // The page takes the chat's place, whichever chat the chip is in.
+        self.in_main(|this| match target {
+            StaticTarget::Guide => this.open_guild_guide(cx),
             // `CHANNEL_BROWSER` and `CUSTOMIZE_COMMUNITY`: Channels & Roles on its Browse Channels or Customize tab.
             StaticTarget::Browse => {
-                self.open_channels_and_roles(super::channel_browser::Section::Browse, cx)
+                this.open_channels_and_roles(super::channel_browser::Section::Browse, cx)
             }
             StaticTarget::Customize => {
-                self.open_channels_and_roles(super::channel_browser::Section::Customize, cx)
+                this.open_channels_and_roles(super::channel_browser::Section::Customize, cx)
             }
             // `GUILD_ROLE_CONNECTIONS_MODAL_SHOW`: this client has no role connections dialog yet.
             StaticTarget::LinkedRoles => {
                 tracing::info!("linked roles chip: the role connections dialog is not built");
             }
             StaticTarget::Nothing => {}
-        }
+        })
     }
 }
 

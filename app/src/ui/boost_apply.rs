@@ -339,6 +339,7 @@ impl Root {
             style.size = 16.;
             style.line_height = 22.;
             let mut editor = Editor::new(style, cx);
+            editor.set_keeps_text(true);
             editor.set_scrolling_single_line();
             editor.set_text("1");
             editor
@@ -763,6 +764,7 @@ impl Root {
                                 .gap(px(12.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(20.))
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--text-strong"))
@@ -770,6 +772,7 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .flex_none()
                                         .id("boost-select-guild-close")
                                         .size(px(30.))
                                         .rounded(px(6.))

@@ -298,6 +298,8 @@ impl Root {
                         .child(super::settings::radio_dot(picked == Some(index)))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .text_color(color("--text-default"))
@@ -372,6 +374,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(600.))

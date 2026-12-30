@@ -907,7 +907,8 @@ fn connection_url(kind: &str, id: &str, name: &str) -> Option<String> {
         "letterboxd" => format!("https://letterboxd.com/{name}/"),
         "mastodon" => id.to_owned(),
         "domain" => format!("https://{id}/"),
-        _ => return None,
+        // Not in the pinned client: EquiTweaks links Xbox and Epic Games accounts.
+        _ => return super::plugin_hooks::equi_tweaks::platform_url(kind, &enc_id, &name),
     })
 }
 
@@ -2479,13 +2480,15 @@ impl Root {
                         } else {
                             games.len().min(limit)
                         };
-                        let (_, gap) = super::profile_board::game_grid(content_width);
+                        let (columns, gap) = super::profile_board::game_grid(content_width);
                         let (cover, _) = super::profile_board::cover_size(content_width);
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child(div().flex().flex_wrap().gap(px(gap)).children(
+                            .child(super::tile_rows::tile_rows(
+                                columns,
+                                gap,
                                 games.iter().take(shown).map(|entry| {
                                     self.board_game_cover_link(
                                         &key,
@@ -2712,6 +2715,8 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(500.))
@@ -3095,6 +3100,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(subtle)
@@ -3467,8 +3473,7 @@ impl Root {
                         .top(px(72.))
                         .size(px(136.))
                         .rounded_full()
-                        .bg(card_bg)
-                        .child(div().size_full().rounded_full().bg(palette.overlay)),
+                        .bg(palette.ring(card_bg)),
                 )
             })
             .child(
@@ -3662,7 +3667,8 @@ impl Root {
                     )
                     .into_any_element(),
             ),
-            Some(RELATIONSHIP_FRIEND | RELATIONSHIP_INCOMING | RELATIONSHIP_OUTGOING) => Some(
+            // A request that came in is answered in its own box under the names (957383 has no clock button for it).
+            Some(RELATIONSHIP_FRIEND | RELATIONSHIP_OUTGOING) => Some(
                 div()
                     .relative()
                     .child(self.anchor_probe("full-profile-friend"))
@@ -3694,12 +3700,24 @@ impl Root {
             ),
             _ => None,
         };
+        // Message is the first button for a friend and for a request either way.
+        let message_first = !me
+            && matches!(
+                relationship,
+                Some(RELATIONSHIP_FRIEND | RELATIONSHIP_INCOMING | RELATIONSHIP_OUTGOING)
+            );
+        let friend_requests = self.friend_request_notices(
+            &user,
+            super::relationship_write::location::USER_PROFILE_MODAL_V2,
+            &palette,
+            cx,
+        );
         let buttons = div()
             .parity("full-profile-buttons")
             .h(px(32.))
             .flex()
             .gap(px(8.))
-            .when(relationship == Some(RELATIONSHIP_FRIEND) && !me, |d| {
+            .when(message_first, |d| {
                 d.child(
                     div()
                         .id("full-profile-message-primary")
@@ -3791,7 +3809,7 @@ impl Root {
                 ))
             })
             .children(primary)
-            .when(!me && relationship != Some(RELATIONSHIP_FRIEND), |this| {
+            .when(!me && !message_first, |this| {
                 this.child(
                     secondary_button("full-profile-message", "chat_bubble").on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -3916,6 +3934,7 @@ impl Root {
                                     .flex_col()
                                     .gap(px(24.))
                                     .child(bot_names.unwrap_or_else(|| names.into_any_element()))
+                            .children(friend_requests)
                             .when(private_profile, |this| {
                                 this.child(super::profile_board::private_notice(
                                     &private_name,
@@ -4000,6 +4019,7 @@ impl Root {
                 .id(SharedString::from(format!("full-profile-tab-{label}")))
                 .debug_selector(move || format!("full-profile-tab-{which:?}"))
                 .relative()
+                .min_w_0()
                 .h(px(30.))
                 .mb(px(-1.))
                 .cursor_pointer()
@@ -4007,7 +4027,7 @@ impl Root {
                 .line_height(px(14.))
                 .font_weight(FontWeight(600.))
                 .text_color(if selected { strong } else { subtle })
-                .child(label)
+                .child(div().h(px(28.)).truncate().child(label))
                 .when(selected, |this| {
                     this.child(
                         div()

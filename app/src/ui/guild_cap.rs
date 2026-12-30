@@ -189,7 +189,7 @@ impl Root {
                 16.,
                 "--control-connected-text-default",
             ))
-            .child(dc_intl::tr(cta.text))
+            .child(div().min_w_0().truncate().child(dc_intl::tr(cta.text)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if disabled {
                     return;

@@ -6,7 +6,6 @@ pub mod highlight;
 mod languages;
 
 use std::borrow::Cow;
-use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
@@ -367,66 +366,130 @@ fn code_block(source: &str) -> Option<(Option<String>, String, usize)> {
     Some((language, text.to_owned(), consumed))
 }
 
-/// What keeps the first line of `rest`, `line` bytes long, from being one text: an empty range where a code block starts
-/// (the `codeBlock` rule of module 605275 is not bound to the start of a line), or the range of a spoiler that goes on
-/// past the line and holds one. What an escape, inline code or a pair of marks closed in the line takes first is passed
-/// over.
-fn fence_in_line(rest: &str, line: usize) -> Option<Range<usize>> {
-    if !rest[..line].contains("```") {
-        return None;
-    }
+/// How long the text is that `rest` starts with, and whether a code block follows it (the `codeBlock` rule of module
+/// 605275 is not bound to the start of a line). It is the first line, and with it every line that marks or inline code
+/// opened before run into: the rules of module 478676 match over line breaks.
+fn text_extent(rest: &str) -> (usize, bool) {
+    let line_end = |from: usize| rest[from..].find('\n').map_or(rest.len(), |found| from + found);
+    let mut end = line_end(0);
     let mut at = 0;
-    while at < line {
-        let tail = &rest[at..line];
-        if tail.starts_with("```") && code_block(&rest[at..]).is_some() {
-            return Some(at..at);
+    while at < end {
+        let tail = &rest[at..];
+        if tail.starts_with("```") && code_block(tail).is_some() {
+            return (at, true);
         }
-        let taken = if let Some(escaped) = tail.strip_prefix('\\') {
+        at += if let Some(escaped) = tail.strip_prefix('\\') {
             1 + escaped.chars().next().map_or(0, char::len_utf8)
         } else if tail.starts_with('`') {
             inline_code(tail).map_or(1, |(length, _)| length)
-        } else if let Some((mark, end, _)) = mark_at(&rest[..line], at) {
-            mark * 2 + end
+        } else if tail.starts_with("https://") || tail.starts_with("http://") {
+            // An address keeps its underscores.
+            tail.find(char::is_whitespace).unwrap_or(tail.len())
+        } else if let Some((mark, held, _)) = mark_at(rest, at) {
+            mark * 2 + held
         } else {
-            if let Some(body) = rest[at..].strip_prefix("||")
-                && let Some(end) = closing(body, "||")
-                && body[..end]
-                    .find("```")
-                    .is_some_and(|fence| code_block(&body[fence..end]).is_some())
-            {
-                return Some(at..at + end + 4);
-            }
             tail.chars().next().map_or(1, char::len_utf8)
         };
-        at += taken;
+        if at > end {
+            end = line_end(at);
+        }
     }
-    None
+    (end, false)
 }
 
-/// Adds the first line of `rest` as text, up to the code block in it if there is one, and gives back what is left.
+/// Adds the text `rest` starts with, up to the code block in it if there is one, and gives back what is left.
 fn text_line<'a>(rest: &'a str, quoted: bool, blocks: &mut Vec<Block>) -> &'a str {
-    let line = rest.find('\n').unwrap_or(rest.len());
-    let text = |source| {
-        let spans = message_inline(source);
-        if quoted {
-            Block::Quote(spans)
+    let (end, fence) = text_extent(rest);
+    if end > 0 || !fence {
+        push_text(&rest[..end], quoted, blocks);
+    }
+    if fence {
+        &rest[end..]
+    } else {
+        rest.get(end + 1..).unwrap_or("")
+    }
+}
+
+/// Adds `text`, of one line or of the lines a mark runs over. A list between those lines keeps its bullets.
+fn push_text(text: &str, quoted: bool, blocks: &mut Vec<Block>) {
+    let spans = message_inline(text);
+    if quoted {
+        blocks.push(Block::Quote(spans));
+        return;
+    }
+    let lines = if text.contains('\n') {
+        split_lines(&spans)
+    } else {
+        Vec::new()
+    };
+    if !lines.iter().skip(1).any(|line| marked_item(line).is_some()) {
+        blocks.push(Block::Paragraph(spans));
+        return;
+    }
+    let mut held: Option<Vec<Span>> = None;
+    for (at, line) in lines.into_iter().enumerate() {
+        if at > 0
+            && let Some(item) = marked_item(&line)
+        {
+            blocks.extend(held.take().map(Block::Paragraph));
+            blocks.push(item);
+        } else if let Some(held) = held.as_mut() {
+            held.push(Span {
+                text: "\n".into(),
+                style: line.first().map_or(Style::default(), |span| span.style),
+                kind: Kind::Text,
+            });
+            held.extend(line);
         } else {
-            Block::Paragraph(spans)
+            held = Some(line);
         }
-    };
-    let Some(held) = fence_in_line(rest, line) else {
-        blocks.push(text(&rest[..line]));
-        return rest.get(line + 1..).unwrap_or("");
-    };
-    if held.start > 0 {
-        blocks.push(text(&rest[..held.start]));
     }
-    if held.is_empty() {
-        return &rest[held.start..];
+    blocks.extend(held.map(Block::Paragraph));
+}
+
+/// `spans` line by line.
+fn split_lines(spans: &[Span]) -> Vec<Vec<Span>> {
+    let mut lines = vec![Vec::new()];
+    for span in spans {
+        for (at, text) in span.text.split('\n').enumerate() {
+            if at > 0 {
+                lines.push(Vec::new());
+            }
+            if let Some(line) = lines.last_mut()
+                && !text.is_empty()
+            {
+                line.push(Span {
+                    text: text.to_owned(),
+                    ..span.clone()
+                });
+            }
+        }
     }
-    let left = &rest[held.end..];
-    blocks.push(text(&rest[held]));
-    left.strip_prefix('\n').unwrap_or(left)
+    lines
+}
+
+/// The list row a line of a longer text is.
+fn marked_item(line: &[Span]) -> Option<Block> {
+    let first = line.first()?;
+    if first.kind != Kind::Text || first.style.code {
+        return None;
+    }
+    let text: String = line.iter().map(|span| span.text.as_str()).collect();
+    let (indent, number, body) = list_item(&text)?;
+    let mark = text.len() - body.len();
+    let after = first.text.get(mark..)?;
+    let mut spans = line.to_vec();
+    if after.is_empty() {
+        spans.remove(0);
+    } else {
+        spans[0].text = after.to_owned();
+    }
+    let depth = (indent / 2).min(10) as u8;
+    Some(Block::ListItem {
+        depth,
+        number: number.filter(|_| depth == 0),
+        spans,
+    })
 }
 
 /// Adds the code block `rest` starts with, if it does, and gives back what is left.
@@ -454,7 +517,12 @@ fn fenced<'a>(
 /// The lines of a quote, their marks taken off.
 fn quote(text: &str, fix_codeblock_gap: bool, blocks: &mut Vec<Block>) {
     if !text.contains("```") {
-        blocks.extend(text.split('\n').map(|line| Block::Quote(inline(line))));
+        let mut rest = Some(text);
+        while let Some(text) = rest {
+            let (end, _) = text_extent(text);
+            push_text(&text[..end], true, blocks);
+            rest = text.get(end + 1..);
+        }
         return;
     }
     let mut rest = text;
@@ -2229,16 +2297,102 @@ mod tests {
         };
         assert_eq!(
             parse("a ||```js\nx\ny\n```|| b"),
-            [
-                Block::Paragraph(vec![span("a ", false)]),
-                Block::Paragraph(vec![span("x\ny", true)]),
-                Block::Paragraph(vec![span(" b", false)]),
-            ]
+            [Block::Paragraph(vec![
+                span("a ", false),
+                span("x\ny", true),
+                span(" b", false),
+            ])]
         );
         assert_eq!(
             parse("||```x```||"),
             [Block::Paragraph(vec![span("x", true)])]
         );
+    }
+
+    #[test]
+    fn marks_run_over_line_breaks() {
+        let line = |source: &str| Block::Paragraph(inline(source));
+        // One text with its breaks, the marks gone.
+        for (source, text, styled) in [
+            ("**a\nb**", "a\nb", "a\nb"),
+            ("||a\n\nb||", "a\n\nb", "a\n\nb"),
+            ("x ~~a\nb~~ y", "x a\nb y", "a\nb"),
+            ("_a\nb_", "a\nb", "a\nb"),
+            ("*a\nb*", "a\nb", "a\nb"),
+            ("__a\nb__", "a\nb", "a\nb"),
+            ("`a\nb`", "a\nb", "a\nb"),
+        ] {
+            let blocks = parse(&format!("{source}\nnext"));
+            assert_eq!(blocks[1..], [line("next")], "{source:?}");
+            let Block::Paragraph(spans) = &blocks[0] else {
+                panic!("{source:?}: {blocks:?}");
+            };
+            let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+            assert_eq!(joined, text);
+            let held: String = spans
+                .iter()
+                .filter(|span| span.style != Style::default())
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(held, styled);
+        }
+        // A second mark that opens in the last line goes on.
+        assert_eq!(parse("**a\nb** ||c\nd||\n# e").len(), 2);
+        // Quotes the same.
+        let quote = parse("> **a\n> b**\n> c");
+        assert_eq!(quote[1..], [Block::Quote(inline("c"))]);
+        assert!(matches!(&quote[0], Block::Quote(spans) if spans[0].style.bold));
+        // A mark that never closes holds nothing back.
+        assert_eq!(
+            parse("**a\n# b\n- c"),
+            [
+                line("**a"),
+                Block::Heading {
+                    level: 1,
+                    spans: inline("b")
+                },
+                Block::ListItem {
+                    depth: 0,
+                    number: None,
+                    spans: inline("c")
+                },
+            ]
+        );
+        assert_eq!(
+            parse("https://a.test/_x\nhttps://a.test/_ y"),
+            [line("https://a.test/_x"), line("https://a.test/_ y")]
+        );
+    }
+
+    #[test]
+    fn a_list_between_marks_keeps_its_bullets() {
+        let blocks = parse("**Rules\n- one\n- two\nend** more");
+        let bold = |text: &str| inline(&format!("**{text}**"));
+        let item = |text: &str| Block::ListItem {
+            depth: 0,
+            number: None,
+            spans: bold(text),
+        };
+        let mut last = bold("end");
+        last.extend(inline(" more"));
+        assert_eq!(
+            blocks,
+            [
+                Block::Paragraph(bold("Rules")),
+                item("one"),
+                item("two"),
+                Block::Paragraph(last),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_of_open_marks_over_many_lines_is_read_in_no_time() {
+        for source in ["*a\n", "_a\n", "**a\n", "||a\n", "`a\n``", "~~\n__"] {
+            let started = std::time::Instant::now();
+            parse(&source.repeat(4000 / source.len()));
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "{source:?}");
+        }
     }
 
     #[test]

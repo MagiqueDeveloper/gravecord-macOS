@@ -120,6 +120,7 @@ impl Root {
             }
             let editor = cx.new(|cx| {
                 let mut e = Editor::new(super::super::editor_style(), cx);
+                e.set_keeps_text(true);
                 e.set_text(current_hex);
                 e.set_placeholder("313338".to_owned());
                 e
@@ -236,9 +237,17 @@ impl Root {
                                 });
                                 cx.notify();
                             }))
-                            .child(div().size(px(14.)).rounded_full().bg(rgba((c << 8) | 0xff)))
                             .child(
                                 div()
+                                    .flex_none()
+                                    .size(px(14.))
+                                    .rounded_full()
+                                    .bg(rgba((c << 8) | 0xff)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-default"))

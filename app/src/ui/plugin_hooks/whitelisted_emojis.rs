@@ -313,6 +313,8 @@ impl Root {
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(12.))
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--text-default"))

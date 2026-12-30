@@ -117,6 +117,16 @@ pub(super) fn under_lockdown(invites_until: Option<&String>, dms_until: Option<&
 }
 
 impl Root {
+    /// The Create Webhook button of a channel's Integrations page.
+    pub(super) fn create_channel_webhook(&mut self, channel: Id) {
+        let name = WEBHOOK_NAMES[(chrono::Utc::now().timestamp_subsec_nanos() % 2) as usize];
+        self.create_once(
+            format!("channel-webhook-created:{channel}"),
+            format!("/channels/{channel}/webhooks"),
+            serde_json::json!({"name": name}),
+        );
+    }
+
     /// The `server-lockdown` item of module 664967 (the server header menu and the server context menu): shown in a
     /// Community server to a member holding any of `Sz` (`shouldShowIncidentActions` of module 585510), labelled Edit
     /// Security Actions while a pause runs (`isUnderLockdown`) and Security Actions otherwise. `Some(lockdown)` when
@@ -239,8 +249,25 @@ impl Root {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().pl(px(12.)).text_size(px(16.)).text_color(color("--text-default")).child(hours_label))
-                    .child(div().w(px(36.)).pr(px(4.)).flex().justify_center().child(icon("combo_chevron", 20., "--text-strong")))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .flex_1()
+                            .pl(px(12.))
+                            .text_size(px(16.))
+                            .text_color(color("--text-default"))
+                            .child(hours_label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(36.))
+                            .pr(px(4.))
+                            .flex()
+                            .justify_center()
+                            .child(icon("combo_chevron", 20., "--text-strong")),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(open) = this.security_actions.as_mut() {
                             open.select_open = !open.select_open;
@@ -342,6 +369,8 @@ impl Root {
                 .items_center()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .flex_1()
                         .pl(px(8.))
                         .text_size(px(16.))
@@ -478,6 +507,8 @@ impl Root {
                 .bg(color("--background-mod-subtle"))
                 .child(child)
         };
+        // Not in the pinned client: AdvancedPermissions (`plugin_hooks/advanced_permissions.rs`).
+        let simplified = super::plugin_hooks::advanced_permissions::simplified_card();
         div()
             .flex()
             .flex_col()
@@ -559,7 +590,8 @@ impl Root {
                     .mb(px(16.)),
                 )
             })
-            .child(card(
+            .children(self.simplified_permissions_header(simplified, cx))
+            .children(self.simplified_permissions_shown(simplified).then(|| card(
                 div()
                     .flex()
                     .flex_col()
@@ -690,7 +722,7 @@ impl Root {
                         )
                     })
                     .into_any_element(),
-            ))
+            )))
             .child(self.advanced_permissions(channel, cx))
             .into_any_element()
     }
@@ -719,6 +751,7 @@ impl Root {
             .and_then(|body| body.as_array().cloned())
             .unwrap_or_default();
         let now = chrono::Utc::now().timestamp_millis();
+        let extra = super::server_settings_pages::uses_column_extra(cx);
         let guild = self.guild_of_channel(channel);
         let column = |width: f32| div().w(px(width)).flex_none();
         let head = |text: &'static str, width: f32| {
@@ -759,15 +792,16 @@ impl Root {
                     .flex()
                     .items_center()
                     .child(
-                        column(210.)
+                        column(210. - extra)
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(div().size(px(24.)).rounded_full().children(
+                            .child(div().flex_none().size(px(24.)).rounded_full().children(
                                 picture.map(|picture| img(picture).size(px(24.)).rounded_full()),
                             ))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(color("--text-default"))
@@ -779,7 +813,7 @@ impl Root {
                             ),
                     )
                     .child(column(162.).child(self.invite_source_cell(&code, &invite, cx)))
-                    .child(column(68.).child(mono(if max > 0 {
+                    .child(column(68. + extra).child(mono(if max > 0 {
                         format!("{uses}/{max}")
                     } else {
                         uses.to_string()
@@ -903,12 +937,14 @@ impl Root {
                     .when(paused, |row| {
                         row.child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
                                 .child(icon("shop_circle_error", 20., "--yellow-300"))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .text_color(color("--text-default"))
@@ -933,7 +969,7 @@ impl Root {
                     .child(
                         div()
                             .flex()
-                            .child(head(dc_intl::t("EgHyKy"), 203.))
+                            .child(head(dc_intl::t("EgHyKy"), 203. - extra))
                             .child(head(
                                 if has_linked {
                                     dc_intl::t("l7VISQ")
@@ -942,7 +978,7 @@ impl Root {
                                 },
                                 163.,
                             ))
-                            .child(head(dc_intl::t("erWrmA"), 71.))
+                            .child(head(dc_intl::t("erWrmA"), 71. + extra))
                             .child(head(dc_intl::t("1aM27d"), 121.))
                             .child(head(dc_intl::t("LPJmL/"), 102.)),
                     )
@@ -985,6 +1021,7 @@ impl Root {
                 .gap(px(20.))
                 .child(
                     div()
+                        .flex_none()
                         .size(px(40.))
                         .flex()
                         .items_center()
@@ -993,6 +1030,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .flex()
                         .flex_col()
@@ -1030,7 +1068,7 @@ impl Root {
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--control-primary-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         let count = |n: usize, one: &str, many: &str| {
             if n == 1 {
@@ -1075,13 +1113,7 @@ impl Root {
                     count(webhooks, "webhook", "webhooks"),
                     button("channel-create-webhook", "Create Webhook")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let name = WEBHOOK_NAMES[(chrono::Utc::now().timestamp_subsec_nanos() % 2) as usize];
-                            let _ = this.requests.send(Request::Rest {
-                                key: Some(format!("channel-webhook-created:{channel}")),
-                                method: reqwest::Method::POST,
-                                route: format!("/channels/{channel}/webhooks"),
-                                body: Some(serde_json::json!({"name": name})),
-                            });
+                            this.create_channel_webhook(channel);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -1255,9 +1287,12 @@ impl Root {
     /// "Advanced permissions" (`channelPermissionSettingsAdvancedModeOn`): the roles and members with an overwrite,
     /// and for the chosen one every permission of module 558393's spec as deny / pass through / allow.
     fn advanced_permissions(&self, channel: &Channel, cx: &mut Context<Self>) -> AnyElement {
-        let open = crate::storage::get(ADVANCED_KEY)
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
+        // Not in the pinned client: AdvancedPermissions keeps them open and leaves the header out.
+        let forced = super::plugin_hooks::advanced_permissions::simplified_card().is_some();
+        let open = forced
+            || crate::storage::get(ADVANCED_KEY)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
         let header = div()
             .id("channel-permissions-advanced")
             .mt(px(40.))
@@ -1419,7 +1454,7 @@ impl Root {
                     .when(!chosen, |this| {
                         this.hover(|style| style.bg(color("--background-mod-subtle")))
                     })
-                    .child(name.clone())
+                    .child(div().min_w_0().truncate().child(name.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(settings) = this.channel_settings.as_mut() {
                             settings.perm_target = Some(id);
@@ -1641,7 +1676,8 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .child(header)
+            .when(!forced, |this| this.child(header))
+            .when(forced, |this| this.mt(px(16.)))
             .child(div().flex().child(list).child(form))
             .into_any_element()
     }
@@ -1896,6 +1932,7 @@ impl Root {
         }
         let field = cx.new(|cx| {
             let mut editor = crate::editor::Editor::new(super::editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_scrolling_single_line();
             editor.set_placeholder("Role/Member".to_owned());
             editor

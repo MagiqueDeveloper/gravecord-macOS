@@ -1478,6 +1478,7 @@ impl Root {
                 // The slate editor's text is pure white (computed colour of the span in the capture).
                 style.text = "--white".into();
                 let mut editor = Editor::new(style, cx);
+                editor.set_keeps_text(true);
                 editor.set_max_height(px(85.));
                 editor.set_max_utf16(GIFT_MESSAGE_LIMIT);
                 editor.set_text(DEFAULT_GIFT_MESSAGE);
@@ -1743,80 +1744,62 @@ impl Root {
                         ))
                     }),
             )
-            .child(
+            .child(title_row(
                 div()
-                    .relative()
-                    .pt(px(16.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(20.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-strong"))
+                            .child(if show_progress {
+                                wordmark_label
+                            } else {
+                                title_str
+                            }),
+                    )
+                    .when(show_progress && is_group, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .h(px(18.))
+                                .rounded_full()
+                                .bg(rgba(0x9b59f6ff))
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight(700.))
+                                .text_color(color("--white"))
+                                .child("BETA"),
+                        )
+                    })
+                    .children(offer_badge.map(|badge| {
+                        div()
+                            .min_w_0()
+                            .px(px(8.))
+                            .h(px(20.))
+                            .rounded_full()
+                            .bg(color("--control-primary-background-default"))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight(700.))
+                            .text_color(color("--control-primary-text-default"))
+                            .child(div().min_w_0().truncate().child(badge.label()))
+                    })),
+                div()
+                    .id(format!("{id}-close"))
+                    .rounded(px(8.))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(20.))
-                                    .line_height(px(24.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(color("--text-strong"))
-                                    .child(if show_progress {
-                                        wordmark_label
-                                    } else {
-                                        title_str
-                                    }),
-                            )
-                            .when(show_progress && is_group, |row| {
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(6.))
-                                        .h(px(18.))
-                                        .rounded_full()
-                                        .bg(rgba(0x9b59f6ff))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight(700.))
-                                        .text_color(color("--white"))
-                                        .child("BETA"),
-                                )
-                            })
-                            .children(offer_badge.map(|badge| {
-                                div()
-                                    .flex_none()
-                                    .px(px(8.))
-                                    .h(px(20.))
-                                    .rounded_full()
-                                    .bg(color("--control-primary-background-default"))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight(700.))
-                                    .text_color(color("--control-primary-text-default"))
-                                    .child(badge.label())
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(format!("{id}-close"))
-                            .absolute()
-                            .top(px(0.))
-                            .right(px(-16.))
-                            .size(px(40.))
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("modal_close", 20., "--control-icon-only-icon-default"))
-                            .on_click(close),
-                    ),
-            )
+                    .justify_center()
+                    .child(icon("modal_close", 20., "--control-icon-only-icon-default"))
+                    .on_click(close),
+            ))
             .children(breadcrumbs);
         let modal_w = (f32::from(window.viewport_size().width) - 48.).clamp(320., width);
         let modal = div()
@@ -2834,6 +2817,7 @@ impl Root {
                 ))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(12.))
                         .text_color(color("--text-muted"))
                         .child(format!("@{}", user.username)),
@@ -3357,7 +3341,8 @@ impl Root {
         let can_select = !direct_gift || (recipient_user_id.is_some() && remaining >= 0);
         let select = div()
             .id("gift-select")
-            .w(px(100.))
+            .min_w(px(100.))
+            .px(px(16.))
             .h(px(40.))
             .rounded(px(8.))
             .bg(color("--control-primary-background-default"))
@@ -3455,6 +3440,7 @@ impl Root {
             .child(ring)
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .child(
@@ -3602,31 +3588,28 @@ impl Root {
                             .child(div().size(px(8.)).rounded_full().bg(color("--white")))
                     }),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(Self::nitro_text(label, 16., 20., 500., "--text-strong"))
-                    .children(badge.map(|badge| {
-                        div()
-                            .h(px(20.))
-                            .px(px(8.))
-                            .rounded(px(10.))
-                            .bg(color("--status-positive-background"))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight(700.))
-                            .text_color(color("--white"))
-                            .child(format!("{badge} OFF"))
-                    })),
-            )
+            .child(plan_name(
+                Self::nitro_text(label, 16., 20., 500., "--text-strong"),
+                badge.map(|badge| {
+                    div()
+                        .h(px(20.))
+                        .px(px(8.))
+                        .rounded(px(10.))
+                        .bg(color("--status-positive-background"))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(700.))
+                        .text_color(color("--white"))
+                        .child(format!("{badge} OFF"))
+                }),
+            ))
             .child(
                 div()
                     .flex_none()
+                    .max_w(gpui::relative(0.6))
+                    .text_right()
                     .flex()
                     .flex_col()
                     .items_end()
@@ -3859,7 +3842,8 @@ impl Root {
             .child(totals);
         let select = div()
             .id("purchase-select")
-            .w(px(100.))
+            .min_w(px(100.))
+            .px(px(16.))
             .h(px(40.))
             .rounded(px(8.))
             .bg(color("--control-primary-background-default"))
@@ -4040,7 +4024,7 @@ impl Root {
                 } else {
                     "--text-muted"
                 }))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(p) = this.nitro.purchase.as_mut() {
                         p.extra.provider = step;
@@ -4107,7 +4091,7 @@ impl Root {
                         } else {
                             "--text-strong"
                         }))
-                        .child(shown.to_owned()),
+                        .child(div().min_w_0().truncate().child(shown.to_owned())),
                 )
         };
 
@@ -5952,6 +5936,7 @@ impl Root {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_baseline()
                                     .gap(px(6.))
                                     .child(
@@ -5994,6 +5979,8 @@ impl Root {
                     .child(
                         div()
                             .flex_none()
+                            .max_w(gpui::relative(0.6))
+                            .text_right()
                             .flex()
                             .flex_col()
                             .items_end()
@@ -6070,7 +6057,7 @@ impl Root {
                             .justify_between()
                             .text_size(px(13.))
                             .text_color(color("--text-default"))
-                            .child(plan_summary)
+                            .child(div().min_w_0().child(plan_summary))
                             .child(raw_subtotal),
                     )
                     .when(discount_cents > 0, |col| {
@@ -6119,8 +6106,8 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-muted"))
-                                    .child(dc_intl::t("2eh+Co"))
-                                    .child(dc_intl::t("GGn3pp")),
+                                    .child(div().min_w_0().child(dc_intl::t("2eh+Co")))
+                                    .child(div().min_w_0().child(dc_intl::t("GGn3pp"))),
                             )
                             .child(
                                 div()
@@ -6129,7 +6116,7 @@ impl Root {
                                     .justify_between()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
-                                    .child(dc_intl::format(
+                                    .child(div().min_w_0().child(dc_intl::format(
                                         "MR4VnX",
                                         &[(
                                             "renewalDate",
@@ -6137,8 +6124,8 @@ impl Root {
                                                 renewal_date_str.clone(),
                                             )),
                                         )],
-                                    ))
-                                    .child(dc_intl::t("yvUaHi")),
+                                    )))
+                                    .child(div().min_w_0().child(dc_intl::t("yvUaHi"))),
                             )
                             .when(review.is_upgrade, |col| {
                                 let _totals = (
@@ -6170,6 +6157,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
@@ -6368,9 +6356,10 @@ impl Root {
                     .gap(px(6.))
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
-                    .child(dc_intl::t("Paa4v4"))
+                    .child(div().min_w_0().child(dc_intl::t("Paa4v4")))
                     .child(if resent {
                         div()
+                            .min_w_0()
                             .font_weight(FontWeight(600.))
                             .text_color(color("--status-positive"))
                             .child(dc_intl::t("StGVvC"))
@@ -6555,6 +6544,7 @@ impl Root {
         }
         let editor = cx.new(|cx| {
             let mut ed = Editor::new(super::editor_style(), cx);
+            ed.set_keeps_text(true);
             ed.set_scrolling_single_line();
             ed.set_placeholder("Search friends".to_owned());
             ed
@@ -7179,6 +7169,98 @@ impl Root {
             }
         }
         closed
+    }
+}
+
+/// The name of a plan with its discount beside it, or below it when the price leaves too little room for both.
+fn plan_name(name: gpui::Div, badge: Option<gpui::Div>) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(8.))
+        .child(name.min_w_0())
+        .children(badge.map(|badge| badge.flex_none()))
+}
+
+/// The first row of the dialog's header. The 40px close button is 16px outside the row's right end, and the title and
+/// its pills end before it.
+fn title_row(title: gpui::Div, close: gpui::Stateful<gpui::Div>) -> gpui::Div {
+    div()
+        .relative()
+        .pt(px(16.))
+        .flex()
+        .items_center()
+        .child(
+            title
+                .flex_1()
+                .min_w_0()
+                .mr(px(24.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .gap(px(8.)),
+        )
+        .child(close.absolute().top(px(0.)).right(px(-16.)).size(px(40.)))
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod header_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_discount_without_room_goes_below_the_plan(cx: &mut gpui::TestAppContext) {
+        for (room, below) in [(200., false), (110., true)] {
+            let (out, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .w(px(room))
+                    .flex()
+                    .child(plan_name(
+                        div()
+                            .debug_selector(|| "name".into())
+                            .child(div().w(px(90.)).h(px(20.)).child("1")),
+                        Some(
+                            div()
+                                .w(px(80.))
+                                .h(px(20.))
+                                .debug_selector(|| "badge".into()),
+                        ),
+                    ))
+                    .into_any_element()
+            });
+            assert!(out.is_empty(), "{room}: {out:?}");
+            let name = cx.debug_bounds("name").expect("the name");
+            let badge = cx.debug_bounds("badge").expect("the badge");
+            assert_eq!(name.size.width, px(90.), "{room}");
+            assert_eq!(badge.top() >= name.bottom(), below, "{room}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_offer_ends_before_the_close_button(cx: &mut gpui::TestAppContext) {
+        for offer in [90., 600.] {
+            let (_, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .px(px(24.))
+                    .w(px(480.))
+                    .child(title_row(
+                        div().child("Nitro").child(
+                            div()
+                                .min_w_0()
+                                .debug_selector(|| "offer".into())
+                                .child(div().w(px(offer)).h(px(20.))),
+                        ),
+                        div().id("close").debug_selector(|| "close".into()),
+                    ))
+                    .into_any_element()
+            });
+            let pill = cx.debug_bounds("offer").expect("the offer");
+            let close = cx.debug_bounds("close").expect("the button");
+            assert!(pill.right() <= close.left(), "{offer}: {pill:?} {close:?}");
+            assert_eq!(close.size.width, px(40.), "{offer}");
+        }
     }
 }
 

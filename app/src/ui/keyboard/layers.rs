@@ -475,6 +475,11 @@ impl Root {
     }
 
     pub(in crate::ui) fn dismiss_layers_on_navigation(&mut self, cx: &mut Context<Self>) {
+        // The page is the main window's, also when a view beside the chat asks.
+        self.in_main(|this| this.dismiss_layers_of_old_route(cx));
+    }
+
+    fn dismiss_layers_of_old_route(&mut self, cx: &mut Context<Self>) {
         // Sidebar previews can change the displayed channel without adding a history entry.
         let route = (self.route(), self.channel);
         if self

@@ -14,7 +14,7 @@
 //!
 //! GAP: the Notification Log (persisted notifications and its modal), the desktop notification's icon.
 
-use super::super::{Root, color};
+use super::super::{Root, color, regions};
 use dc_state::Id;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -53,6 +53,8 @@ pub(in crate::ui) enum Action {
     OpenQuests,
     /// Adds the running program to the games by hand ("Add it!").
     AddGame(u32),
+    /// `openUserSettings("sessions_panel")` (BetterSessions).
+    OpenDevices,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +64,13 @@ pub(in crate::ui) struct Notification {
     /// The icon's URL (`Root::images` key).
     pub icon: Option<String>,
     pub action: Action,
+}
+
+impl Notification {
+    /// `permanent`: it stays until it is clicked or closed, without the bar. Only BetterSessions' are.
+    fn permanent(&self) -> bool {
+        self.action == Action::OpenDevices
+    }
 }
 
 struct Shown {
@@ -88,6 +97,15 @@ struct Queue {
 
 thread_local! {
     static QUEUE: RefCell<Queue> = RefCell::new(Queue::default());
+}
+
+impl Queue {
+    /// A card with a running timeout is up.
+    fn timed(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|shown| !shown.notification.permanent())
+    }
 }
 
 impl Shown {
@@ -143,14 +161,15 @@ impl Root {
             }
         });
         self.plugin_notification_tick(cx);
-        cx.notify();
+        regions::wake_main(cx);
     }
 
-    /// The bar moves and the timeout runs while a card is up.
+    /// The bar moves and the timeout runs while a card is up. The main view draws the card over its regions, so none
+    /// of them is drawn again for it, and nothing is while the pointer holds the bar still.
     fn plugin_notification_tick(&mut self, cx: &mut Context<Self>) {
         let start = QUEUE.with(|queue| {
             let mut queue = queue.borrow_mut();
-            let start = !queue.ticking && queue.shown.is_some();
+            let start = !queue.ticking && queue.timed();
             if start {
                 queue.ticking = true;
             }
@@ -167,19 +186,29 @@ impl Root {
                 let alive = this
                     .update(cx, |_, cx| {
                         let now = Instant::now();
-                        let alive = QUEUE.with(|queue| {
+                        let (alive, moved) = QUEUE.with(|queue| {
                             let mut queue = queue.borrow_mut();
+                            let mut moved = queue.timed()
+                                && queue
+                                    .shown
+                                    .as_ref()
+                                    .is_some_and(|shown| shown.paused_at.is_none());
                             if queue
                                 .shown
                                 .as_ref()
-                                .is_some_and(|shown| shown.elapsed(now) >= TIMEOUT)
+                                .is_some_and(|shown| {
+                                    !shown.notification.permanent() && shown.elapsed(now) >= TIMEOUT
+                                })
                             {
                                 close(&mut queue);
+                                moved = true;
                             }
-                            queue.ticking = queue.shown.is_some();
-                            queue.ticking
+                            queue.ticking = queue.timed();
+                            (queue.ticking, moved)
                         });
-                        cx.notify();
+                        if moved {
+                            regions::wake_main(cx);
+                        }
                         alive
                     })
                     .unwrap_or(false);
@@ -212,6 +241,7 @@ impl Root {
                 self.open_quests(cx);
             }
             Action::AddGame(pid) => self.add_game(pid, cx),
+            Action::OpenDevices => self.open_devices_panel(cx),
             Action::None => {}
         }
     }
@@ -264,6 +294,7 @@ impl Root {
             .as_ref()
             .and_then(|url| self.images.get(url).cloned());
         let action = notification.action.clone();
+        let permanent = notification.permanent();
         Some(
             gpui::deferred(
                 div()
@@ -292,7 +323,7 @@ impl Root {
                                 }
                             }
                         });
-                        cx.notify();
+                        regions::wake_main(cx);
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         QUEUE.with(|queue| close(&mut queue.borrow_mut()));
@@ -305,7 +336,7 @@ impl Root {
                         cx.listener(|this, _, _, cx| {
                             QUEUE.with(|queue| close(&mut queue.borrow_mut()));
                             this.plugin_notification_tick(cx);
-                            cx.notify();
+                            regions::wake_main(cx);
                         }),
                     )
                     .child(
@@ -327,6 +358,7 @@ impl Root {
                                             .justify_between()
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(16.))
                                                     .line_height(px(20.))
                                                     .font_weight(FontWeight(600.))
@@ -349,7 +381,7 @@ impl Root {
                                                         cx.stop_propagation();
                                                         QUEUE.with(|queue| close(&mut queue.borrow_mut()));
                                                         this.plugin_notification_tick(cx);
-                                                        cx.notify();
+                                                        regions::wake_main(cx);
                                                     }))
                                                     .child(
                                                         gpui::svg()
@@ -367,14 +399,16 @@ impl Root {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .mt_auto()
-                            .h(px(4.))
-                            .rounded(px(5.))
-                            .w(relative(progress))
-                            .bg(color("--brand-500")),
-                    ),
+                    .when(!permanent, |this| {
+                        this.child(
+                            div()
+                                .mt_auto()
+                                .h(px(4.))
+                                .rounded(px(5.))
+                                .w(relative(progress))
+                                .bg(color("--brand-500")),
+                        )
+                    }),
             )
             .with_priority(20)
             .into_any_element(),
@@ -553,7 +587,50 @@ mod tests {
         });
         close(&mut queue);
         assert_eq!(queue.shown.as_ref().unwrap().notification.title, "next");
+        assert!(queue.timed());
+        // A permanent one has no timeout.
+        queue.shown.as_mut().unwrap().notification.action = Action::OpenDevices;
+        assert!(!queue.timed());
         close(&mut queue);
         assert!(queue.shown.is_none());
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::super::super::watched::{in_a_guild, one_channel};
+    use super::*;
+
+    /// The card that counts down redraws the main view, which draws it, and no region. Held by the pointer its bar
+    /// rests, and so does the window.
+    #[test]
+    fn a_card_that_counts_down_redraws_no_region() {
+        in_a_guild(one_channel(), |root, cx, watch| {
+            let tick = |cx: &mut gpui::VisualTestContext| {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+            };
+            watch.take();
+            root.update(cx, |root, cx| {
+                let card = Notification {
+                    title: "t".into(),
+                    body: "b".into(),
+                    icon: None,
+                    action: Action::None,
+                };
+                root.plugin_notify(card, true, cx);
+            });
+            cx.run_until_parked();
+            watch.main_alone("the card comes up");
+            for _ in 0..5 {
+                tick(cx);
+                watch.main_alone("the bar moves");
+            }
+            QUEUE.with(|queue| {
+                queue.borrow_mut().shown.as_mut().unwrap().paused_at = Some(Instant::now());
+            });
+            tick(cx);
+            watch.nothing("the bar rests");
+        });
     }
 }

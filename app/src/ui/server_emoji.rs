@@ -625,6 +625,8 @@ impl Root {
                 .child(colon())
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .px(px(1.))
                         .text_size(px(16.))
                         .line_height(px(20.))
@@ -679,6 +681,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))

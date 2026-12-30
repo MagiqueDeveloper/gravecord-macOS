@@ -25,6 +25,7 @@ mod crawl;
 mod grab;
 mod hitch;
 pub(crate) mod native;
+pub(crate) mod overflow;
 mod pace;
 mod settle;
 mod stream;
@@ -1767,6 +1768,15 @@ pub async fn run(
             // Capture only: the interface language as the Language select would set it, on this run only (nothing is
             // sent). The catalog is loaded before the step returns, so the next frame is in that language.
             ["locale", code] => {
+                let widest = (*code == "widest").then(|| cx.update(overflow::install_widest));
+                let code: &str = match &widest {
+                    Some(Ok(stands_in)) => stands_in,
+                    Some(Err(error)) => {
+                        let _ = writeln!(output, "locale widest: {error}");
+                        continue;
+                    }
+                    None => code,
+                };
                 let loaded = crate::intl::load_now(code);
                 let line = root.update(cx, |root, cx| {
                     let line = root.script_locale(code);
@@ -2432,6 +2442,17 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_member_bulk_bar(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // `members-demo <view|settings|fill|select|list>`: the members table with made-up members.
+            ["members-demo", what] => {
+                let line = cx.update(|cx| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            root.update(cx, |root, cx| root.script_members_demo(what, window, cx))
+                        })
+                        .unwrap_or_default()
+                });
+                let _ = writeln!(output, "{line}");
+            }
             // `text-context [text]`: Standalone Text Selection Context Menu (898811).
             ["text-context", rest @ ..] => {
                 let arg = rest.join(" ");
@@ -2914,6 +2935,10 @@ pub async fn run(
                 let path = PathBuf::from(path);
                 cx.update(|cx| crate::write_capture(cx, window, &path));
                 let _ = writeln!(output, "shot: {}", path.display());
+            }
+            // `overflow <label>`: what the window draws outside its box (`harness/overflow.rs`).
+            ["overflow", label @ ..] => {
+                output.push_str(&overflow::run(&label.join("-"), &log, window, cx));
             }
             ["popout", "shot", path] => {
                 let path = PathBuf::from(path);

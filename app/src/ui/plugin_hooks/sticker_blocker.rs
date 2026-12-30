@@ -99,7 +99,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .child(icon("circle_warning", 20., "--text-muted"))
+                    .child(icon("safety_warning", 20., "--text-muted"))
                     .child(
                         div()
                             .text_size(px(12.))

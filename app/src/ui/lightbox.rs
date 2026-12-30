@@ -263,7 +263,7 @@ fn component_media_item(key: String, media: &dc_state::components::Media) -> Ite
     } else {
         name
     };
-    let animated = filename.to_ascii_lowercase().ends_with(".gif")
+    let animated = media.is_animated()
         || url.contains("animated=true")
         || proxy.contains("animated=true");
     Item {
@@ -973,6 +973,7 @@ impl Root {
             )
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .child(
@@ -1537,7 +1538,7 @@ impl Root {
                 .font_weight(FontWeight(500.))
                 .text_color(midnight("--text-strong"))
                 .child(icon(glyph, 20., "--interactive-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     if *hovered && let Some(open) = this.lightbox.as_mut() {
                         open.details_open = false;

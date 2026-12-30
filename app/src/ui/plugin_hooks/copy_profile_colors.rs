@@ -45,6 +45,13 @@ pub(in crate::ui) fn extract_profile_colors(body: &Value, guild: Option<Id>) -> 
     format_theme_colors(&body["user_profile"]).or_else(|| format_theme_colors(&body["user"]))
 }
 
+/// A row of the plugin: its `ColorIcon` is both the `leadingAccessory` and the `icon` after the label.
+fn color_row(act: Act, label: &str) -> Row {
+    Row::new(act, label)
+        .icon("plugin_copy_colors")
+        .trailing("plugin_copy_colors")
+}
+
 impl Root {
     fn copy_profile_colors_target(&self, target: Target) -> Option<(Id, Option<Id>)> {
         match target {
@@ -72,7 +79,7 @@ impl Root {
         let Some((user, guild)) = self.copy_profile_colors_target(target) else {
             return items;
         };
-        items.push(Entry::Row(Row::new(
+        items.push(Entry::Row(color_row(
             Act::PluginCopyProfileColors,
             "Copy Profile Colors",
         )));
@@ -83,7 +90,7 @@ impl Root {
                 .is_some()
         });
         if has_guild_colors {
-            items.push(Entry::Row(Row::new(
+            items.push(Entry::Row(color_row(
                 Act::PluginCopyServerProfileColors,
                 "Copy Server Profile Colors",
             )));
@@ -162,6 +169,13 @@ mod tests {
     use super::*;
     use crate::ui::plugin_hooks::tests::with_on;
     use serde_json::json;
+
+    #[test]
+    fn the_rows_have_the_clipboard_on_both_sides() {
+        let row = color_row(Act::PluginCopyProfileColors, "Copy Profile Colors");
+        assert_eq!(row.icon, Some("plugin_copy_colors"));
+        assert_eq!(row.trailing, Some("plugin_copy_colors"));
+    }
 
     #[test]
     fn off_state_and_hex_color_formatting_match_original() {

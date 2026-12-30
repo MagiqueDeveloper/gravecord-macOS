@@ -1,0 +1,439 @@
+# Scenes of `cargo xtask overflow` (xtask/src/overflow.rs), which looks for text drawn outside its box.
+# `= name | setup | before each scene` starts one launch; the lines after it are its scenes, `name | steps` or only the
+# steps. `step [a|b|c]` is one scene per word. After its steps a scene is recorded in every language asked for, then
+# `step close` (where the step knows it), Escape and `reset` take the window back.
+# Everything runs headless and inert (GRAVECORD_INERT=1), answered by a local replay. No real name belongs in here.
+
+= settings | window size 1280 720
+settings [account|data-privacy|messaging-permissions|content-social|authorized-apps|devices|connections|notifications|family-center]
+settings [nitro|server-boost|subscriptions|gift-inventory|billing|voice-video|appearance|accessibility|system|language-time]
+settings [registered-games|activity-privacy|clips|game-overlay|connected-apps|developer|gravecord|plugins|themes|updates|report-a-bug|backup-restore]
+settings-account-down | settings account; wait 400; scroll 800 400 -700
+settings-account-end | settings account; wait 400; scroll 800 400 -3000
+settings-data-privacy-down | settings data-privacy; wait 400; scroll 800 400 -600
+settings-data-privacy-end | settings data-privacy; wait 400; scroll 800 400 -4000
+settings-messaging-end | settings messaging-permissions; wait 400; scroll 800 400 -4000
+settings-notifications-down | settings notifications; wait 400; scroll 800 400 -600
+settings-notifications-more | settings notifications; wait 400; scroll 800 400 -1200
+settings-notifications-end | settings notifications; wait 400; scroll 800 400 -5000
+settings-nitro-down | settings nitro; wait 600; scroll 800 400 -600
+settings-nitro-more | settings nitro; wait 600; scroll 800 400 -1200
+settings-nitro-end | settings nitro; wait 600; scroll 800 400 -5000
+settings-boost-down | settings server-boost; wait 600; scroll 800 400 -600
+settings-boost-end | settings server-boost; wait 600; scroll 800 400 -5000
+settings-subscriptions-end | settings subscriptions; wait 400; scroll 800 400 -5000
+settings-gift-end | settings gift-inventory; wait 400; scroll 800 400 -5000
+settings-billing-end | settings billing; wait 400; scroll 800 400 -5000
+settings-voice-1 | settings voice-video; wait 400; scroll 800 400 -500
+settings-voice-2 | settings voice-video; wait 400; scroll 800 400 -1000
+settings-voice-3 | settings voice-video; wait 400; scroll 800 400 -1500
+settings-voice-4 | settings voice-video; wait 400; scroll 800 400 -2100
+settings-voice-end | settings voice-video; wait 400; scroll 800 400 -9000
+settings-appearance-1 | settings appearance; wait 400; scroll 800 400 -500
+settings-appearance-2 | settings appearance; wait 400; scroll 800 400 -1000
+settings-appearance-3 | settings appearance; wait 400; scroll 800 400 -1500
+settings-appearance-end | settings appearance; wait 400; scroll 800 400 -9000
+settings-accessibility-1 | settings accessibility; wait 400; scroll 800 400 -500
+settings-accessibility-2 | settings accessibility; wait 400; scroll 800 400 -1000
+settings-accessibility-end | settings accessibility; wait 400; scroll 800 400 -9000
+settings-system-end | settings system; wait 400; scroll 800 400 -9000
+settings-language-end | settings language-time; wait 400; scroll 800 400 -9000
+settings-games-end | settings registered-games; wait 400; scroll 800 400 -9000
+settings-activity-privacy-end | settings activity-privacy; wait 400; scroll 800 400 -9000
+settings-clips-1 | settings clips; wait 400; scroll 800 400 -500
+settings-clips-end | settings clips; wait 400; scroll 800 400 -9000
+settings-overlay-end | settings game-overlay; wait 400; scroll 800 400 -9000
+settings-developer-end | settings developer; wait 400; scroll 800 400 -9000
+settings-gravecord-1 | settings gravecord; wait 400; scroll 800 400 -500
+settings-gravecord-2 | settings gravecord; wait 400; scroll 800 400 -1000
+settings-gravecord-end | settings gravecord; wait 400; scroll 800 400 -9000
+settings-themes-end | settings themes; wait 400; scroll 800 400 -9000
+settings-plugins-1 | settings plugins; wait 400; scroll 800 400 -600
+settings-plugins-2 | settings plugins; wait 400; scroll 800 400 -1200
+settings-plugins-3 | settings plugins; wait 400; scroll 800 400 -2400
+settings-plugins-end | settings plugins; wait 400; scroll 800 400 -99000
+
+= settings-dialogs | window size 1280 720 | premium none
+mfa [enable|remove|sms-remove|codes-password|codes-key|codes-key-resent|activated|activated-seen|keys|keys2|key-start|key-wait|key-error|key-name|key-rename|key-delete|panel|panel-sms]
+mfa-step [select|totp-only|password|password-shown|password-error|webauthn|webauthn-busy|webauthn-error|webauthn-only|unsupported|webauthn-unavailable|backup|backup-error|totp-ready|totp-busy|totp-error|sms-sent|sms-error|backup-ready|off]
+connect-error [xbox|playstation|crunchyroll]
+connect-open [xbox|playstation|crunchyroll]
+billing-address [us|ca|errors|ca-errors|intl|settings-us|settings-intl]
+cancel-nitro | settings subscriptions; wait 400; cancel-nitro lose
+cancel-nitro-confirm | settings subscriptions; wait 400; cancel-nitro confirm
+cancel-nitro-failed | settings subscriptions; wait 400; cancel-nitro failed
+subscriptions-nitro | premium 2; subscription 511651885459963904 ok; settings subscriptions
+subscriptions-past-due | premium 2; subscription 511651885459963904 past_due; settings subscriptions
+subscriptions-pending | premium 2; subscription 511651885459963904 pending; settings subscriptions
+billing-sources | payment-sources demo; settings billing
+nitro-mgmt [alerts|squad-primary|squad-member|discount|preview-cancel|preview-cancel-expanded|pending-change|welcome-back|plan-change|change-payment|change-payment-error|confirm-price-change|discount-confirm|discount-applied|leave-squad-1|leave-squad-2|cancel-invite|cancel-invite-accepted|invite-squad-1|invite-squad-2|invite-squad-empty|invite-squad-error]
+typing-settings | typing-settings open
+typing-settings-slot | typing-settings open; typing-settings slot 1
+typing-settings-list | typing-settings open; typing-settings list animation open
+typing-settings-text | typing-settings open; typing-settings list text open
+camera-test | settings voice-video; camera-test synthetic; scroll 800 400 -900
+voice-silence-dialog
+partner-reward [locked|claimed|error]
+add-connection [open]
+in-game-auth-check [open|complete]
+payment-auth [open|failed|success|canceled]
+add-payment [open|card]
+payment-picker [default|streamer]
+client-theme-off | settings appearance; client-theme custom 5865f2,eb459e 45 40 dark
+birthday-open | birthday stage; birthday open channel
+birthday-set | birthday stage; birthday open server; birthday set server 1 1 2000
+birthday-confirm | birthday stage; birthday open channel; birthday set channel 1 1 2000; birthday confirm
+birthday-nuf | birthday stage; birthday nuf
+birthday-family | birthday stage; birthday open family-center
+birthday-claim | birthday stage; birthday open claim
+subscription-pause [select|paused|confirm|error]
+accounts-manage | accounts fake 11 alpha; accounts expired 12 bravo; accounts manage
+accounts-add | accounts add
+accounts-toast | accounts toast alpha
+passcode-dialog | passcode dialog
+clear-activity-history [game|watch|listening|error]
+clips-capture-mode [auto|open]
+clips-coachmark [nitro|non-nitro]
+
+= profile-editor | window size 1280 720 | premium 2
+profile-editor-main | profile-editor open
+profile-editor-free | premium none; profile-editor open
+profile-editor-activity | profile-editor open; profile-editor tab activity
+profile-editor-wishlist | profile-editor open; profile-editor tab wishlist
+profile-editor-board | profile-editor open; profile-editor tab board
+profile-editor-server | profile-editor open; profile-editor server first
+profile-editor-server-free | premium none; profile-editor open; profile-editor server first
+profile-editor-servers | profile-editor open; profile-editor server first; profile-editor server list
+profile-editor-banner-color | profile-editor open; profile-editor banner-color
+profile-editor-banner-menu | profile-editor open; profile-editor banner-menu
+profile-editor-avatar-menu | profile-editor open; profile-editor avatar-menu
+profile-editor-styles | profile-editor open; profile-editor styles
+profile-editor-pick [nameplate|decoration|effect|frame] | profile-editor open; profile-editor pick $
+profile-editor-upsell [nameplate|effect|decoration] | premium none; profile-editor open; profile-editor item-upsell $
+profile-editor-try | premium none; profile-editor open; profile-editor try-it-out
+profile-editor-tag | profile-editor open; profile-editor tag-open
+badge-menu [reorder|staff|tenure|hidden]
+tenure-level-up [1|3|5]
+evolving-tenure [subscriber|upsell|other]
+nitro-required [open]
+sticker-upsell [open|trial|video-upload]
+emoji-studio
+
+= nitro | window size 1280 720 | premium none
+go-nitro | go nitro
+go-nitro-down | go nitro; wait 600; scroll 800 400 -700
+go-nitro-more | go nitro; wait 600; scroll 800 400 -1500
+go-nitro-end | go nitro; wait 600; scroll 800 400 -9000
+go-nitro-subscriber | premium 2; go nitro
+go-nitro-subscriber-down | premium 2; go nitro; wait 600; scroll 800 400 -800
+phase3ah [trial-upsell|affinity|guide-bar]
+nitro-upsell [sticker|trial|upload|length|emoji|burst|theme|reverse-trial|trial-ending|sticker-inline|burst-modal|length-modal|burst-32605]
+nitro-confirm [activated|updated|wow-activated|wow-updated|basic|credits|guild|pending]
+nitro-offer-header [trial|two-week|discount|gift-payment|gift-review|payment-error-card|payment-error-guardian|progress-squad|progress-basic|review-discount|review-discount-year|review-downgrade|review-recurring-gift-month|tier-activated|add-card|add-card-error|gift-card-redeem|gift-card-success|trial-fine-print|reverse-trial|fractional-credit]
+nitro-referral [select|remind|sent|error|rowerr|bannererr]
+nitro-resubscribe [confirm|gift|gift-tax|error|success]
+nitro-share-trial [profile|hd|hd-error|confirmed]
+trials-picker [select|ineligible|error|reminder|confirm]
+premium-uncancel [notice|modal|modal-tier1|confirmed]
+premium-announcement [open]
+purchase-waivers [trial|discount|err|unchecked|none]
+purchase-email-auth [pending|resent|error]
+gift-ready [ready|sent|bulk|error]
+gift-card-promo [open]
+gift-promo-notice [open]
+third-party-promo [locked|unlocked|claimed|error]
+picker-upsell [open]
+how-boosting-works [open]
+boost-cancel [confirm|preview|loading|canceled|external|fractional|error]
+boost-uncancel [confirm|credits|error|saved]
+powerup-perk [theme|roles|tag|tag-active|vanity|disable-confirm]
+powerup-level [1|2|3|active|disabled]
+powerup-multi-perk [open]
+powerup-coachmark [level-up|purchasable|expiring]
+boost-apply | boost-apply 2
+boost-apply-next | boost-apply 2; boost-apply next
+boost-apply-success | boost-apply 2; boost-apply success
+
+= shop | window size 1280 720
+go-shop | go shop
+go-shop-down | go shop; wait 800; scroll 800 400 -800
+go-shop-more | go shop; wait 800; scroll 800 400 -2400
+shop-checkout-review [open|closed|paypal]
+shop-collections [promos|vault]
+shop-gift-cta [friend|self|generic|connected|error]
+shop-nagbar [default|nitro]
+shop-embed [buy|orbs|sub-current|unavailable]
+shop-error [open]
+shop-countdown | go shop; shop-countdown 5000
+wishlist-nux [open]
+game-shop-popover [sku|asset|video]
+coupon-complete [storefront|pdp]
+orb-wallet [active|cleared|error|unclaimed|delivered|delivered-gift]
+orb-multiplier [upsell|nitro|xbox]
+game-gift-redeem [success|link|claim|owned|exhausted]
+server-shop [products|subs|empty|preview|product-info|product-info-expanded|product-owned|report|report-submitted]
+server-shop-success [open|error]
+server-subs [storefront|past-due|mobile|not-member|going-away]
+game-server-success [created|downgrade]
+graphic [urgent|turbo-shop-drop]
+storefront-share [open]
+
+= places | window size 1280 720
+friends [all|online|pending|add|implicit]
+friends-popout [all|pending]
+home-active-now [game|xbox|stream|spotify|spotify-party|voice|watch-fixture|empty] | friends online; active-now $
+go-library | go library
+go-discover | go discover
+go-discover-down | go discover; wait 600; scroll 800 400 -800
+go-apps | go apps
+go-apps-down | go apps; wait 600; scroll 800 400 -800
+go-quests | go quests
+go-quests-down | go quests; wait 600; scroll 800 400 -800
+mr-requests | mr add 3 2; mr open
+mr-spam | mr add 3 2; mr open spam
+mr-view | mr add 3 2; mr open; mr view 1
+favorites | favorites on 1568692565136375900; favorites open
+favorites-upsell | favorites limit-upsell
+family-center [on|adult|home|disable|teen|share]
+family-request [open|expired|confirm-age|sent|error]
+family-accept [open]
+family-disconnect [open]
+family-spending-cap [open|clear|normal]
+family-teen-qr [open]
+family-downtime [open|edit]
+icymi [open]
+notification-center [rows|empty]
+inbox | click 1103 16
+new-message | key ctrl-shift-n
+quick-switcher | key ctrl-k
+shortcuts | key ctrl-/
+tray-preview | tray preview
+frames-announcement
+research-survey [active|exit|done|loading]
+changelog [loaded|loading|out-of-date|failed]
+suspended-hub [underage|verified|manual-review|loading|error|success|other-violations|failure|none]
+violation-detail [eligible|coppa|expired|appealed]
+violation-appeal [speed-bump|signal|confirm|sent]
+age-verify-modal [default|stage|manual-review-pending|reset-confirm|retry|incode-picker|incode-fallback|incode-error]
+claim-account [form|required|success|error|pre-purchase]
+verify-email [resend|resent|change]
+verification | verification
+raid-alerts [paused-both|paused-dms|paused-invites|raid|dm-spam|modal]
+checkpoint-2026 [home|intro|voice|messages|servers|emoji|games|squad|summary|share]
+limited-access
+unread-notice-young | unread-notice young
+
+= quests | window size 1280 720
+quest-bar [expand|collapse|console|console-connected|warning|decide]
+quest-menu [open|disclosure|error|unverified]
+quest-promoted [open|blocked|suspended]
+quest-split [connect|connected|error]
+quest-survey [open|video|submitted]
+quest-call-sheet [call-unenrolled|call-progress|call-completed|sheet|sheet-error]
+quest-reward-modal [claimed|collectible|in-game|orbs|loading|error|member-completed|member-progress|member-available|instructions]
+quest-conn-helper [detected|error]
+quest-activity-header [coachmark|popout|unenrolled|unenrolled-modal]
+quest-bounty [card|menu|activity-panel|activity-panel-claim|activity-panel-error]
+video-quest [playing|end|unsupported|bounty|bounty-earned|bounty-error]
+game-leaderboard [podium|empty|sharing|popular|badge-winner|badge-leader]
+game-platform-picker [open]
+game-profile | game-profile 356875570916753438
+library-game-menu [installed|uninstalled|hide|fallback]
+library-launch-menu [open]
+report-issue | report-issue open - Chess
+report-issue-picked | report-issue open - Chess; report-issue pick 1
+
+= server | window size 1280 720 | go guild 1568692564637524109 1568692565136375900; wait 300
+chat | wait 100
+members | click 1000 57
+pins | click 960 57
+threads | click 880 57
+search-focus | click 1150 57
+new-thread
+guild-menu | click 150 57
+guild-icon-menu | rightclick 36 108
+channel-menu | rightclick 141 230
+category-menu | rightclick 130 202
+voice-menu | rightclick 143 304
+mic-menu | click 249 683
+headphones-menu | click 306 683
+user-panel | click 60 683
+composer-plus | click 411 682
+emoji-picker | click 1203 682
+gif-picker | click 1123 682
+sticker-picker | click 1163 682
+slash | click 700 682; type /
+mention | click 700 682; type @
+context-user
+context-self
+context-dm
+context-game-shop-sku
+context-overlay-dm
+context-spotify | context-spotify other popout
+moderation-user-menu [open|completed]
+text-context | text-context some selected words
+link-context | link-context https://example.com
+image-context
+activity-overflow [perms|plain]
+member-action [nickname|remove-timeout|kick|ban|ban-delete-open|ban-delete-7d]
+open-dialog [create-channel|add-server-customize|add-server-join]
+events | click 139 110
+invite | click 351 57
+invite-target [stream|activity|stage|event]
+invite-no-suggestions
+invite-accept [expanded|stream|app|group|friend|error]
+accept-invite [loading|invalid|valid|limit|activity]
+invite-permission
+invite-error | invite-error adult
+standin | standin follow-success
+channel-link [edit|confirm|noperm]
+join-request-page [rejected|submitted|incomplete|withdraw|discard|reject-reason]
+join-request-reject [open]
+grant-access [text|stage|skip]
+command-permissions [lockout|picker]
+view-as-role-picker | view-as-role picker
+view-as-role | view-as-role start everyone
+modview | modview open; modview seed
+lurker-popout [open]
+community-updates-popout [open]
+guild-friends [open]
+guild-room-selector [open]
+guild-theme-nux [guild|personal|error|editor|editor-confirm]
+server-welcome | server-welcome new
+onboarding-flow [cover|connections|prompt|dropdown|dropdown-open|rules]
+onboarding-connections
+onboarding-blocked
+pick-guild-settings [default|onboarding|template|server-tag]
+hub-add-server [choose|templates|new|last|confirm]
+nuf-complete [open]
+nuf-channel-prompt [open|filled]
+template-accept [builtin|github]
+event-rsvp-picker [open]
+app-channel [unconfigured|relaunch|elsewhere|error]
+transfer-ownership [confirm|monetized|protected|pincode|ineligible]
+role-verify [step0|step1|step2]
+role-sub [cards|tip|welcome]
+server-hub [all|admin|locked|empty|no-data|loading|failed|missing|unpublished-member|unpublished-admin|artists|listeners|upsell|leaderboard|podium|sharing|music-sharing]
+icymi-again | icymi open
+schedule-upsell [open]
+soundmoji [nitro|join|default|volume|noperm]
+soundboard-nux [open]
+soundboard-echo [popout|details]
+stickerpopout [open|closed|joined|gone]
+content-warning [everyone|token]
+sensitive-media [manage|restricted|age|expired|confirm]
+safety-tools [actions|tips|about]
+safety-flows [lockdown|refresh|error]
+restricted-profile [blocked|ignored]
+legacy-chat-modal [open]
+iframe-modal [open]
+search-feedback [bad|step2|good]
+share-moment [open]
+activity-share
+share-custom-theme [open]
+feedback [voice|stream|stream-viewer|report|video|activity|block|ignore|summary|used-background|upload|other]
+toast [forwarded|reminder-removed]
+copy-combo [1|5|11]
+gift-coachmark [open|promo|badge-earned|badge-nocount|badge-unearned]
+e2ee-verify [new|verified|devices]
+oauth-success [guild|user|external|error]
+app-sub-cancel [survey|confirm]
+app-guild-sub [open|empty|unavailable]
+app-test-mode [open|proxy|active|error]
+app-widget-state [syncing|connect|reconnect]
+user-activity-card [open]
+game-org-error [open]
+avatar-stack
+nickname | nickname open
+keyboard-dnd [open]
+composer-ai | composer-ai staff; click 411 682
+voice-invite-suggestions [open]
+
+= messages | window size 1280 720; go guild 1568692564637524109 1568692565136375900 | go guild 1568692564637524109 1568692565136375900; wait 300
+messages [calls|history|system|system2|starter|command|reactions|stickers|emoji|alt|avatar|command-feedback|components|components-v2] | messages demo $
+content-demo [roles|code|reactions|join|emoji|links|commands|invite-roles|deeplinks|reply|header|threads|files|embeds|spotify|events|event-list|event-detail|event-detail-missing] | content demo $
+activity-invite [spotify|stream|game|expired|age-restricted|modal-private|modal-search]
+poll [radio|closed|multi] | poll demo $
+poll-create | poll create Which day fits everybody best?|Saturday|Sunday
+poll-results | poll demo closed; poll results
+voice-message | vm demo
+file-card [archive|unknown|title]
+upload-card | attach LICENSE; wait 800
+sending | send hold; click 700 682; type sending fixture; key enter; wait 500
+failed | send fail; click 700 682; type failing fixture; key enter; wait 1500
+slowmode | slowmode fixture 30000
+interaction-components | messages demo components; wait 300; interaction press
+message-menu | content demo reply; wait 500; rightclick 640 600
+gift-embeds | gift-embed 400
+
+= server-settings | window size 1280 720 | go guild 1568692564637524109 1568692565136375900; wait 200
+server-settings [profile|tag|guildtheme|engagement|boostperks|emoji|stickers|soundboard|officialmessages|roles|invites|access|integrations|appdirectory|linkedgameorganization]
+server-settings [safetysetup|auditlog|bans|automod|community|onboarding|insights|welcome|landing|rolesubscriptions|guildproducts|promo|template]
+server-profile-down | server-settings profile; wait 400; scroll 800 400 -700
+server-engagement-down | server-settings engagement; wait 400; scroll 800 400 -500
+server-engagement-end | server-settings engagement; wait 400; scroll 800 400 -5000
+server-boost-end | server-settings boostperks; wait 400; scroll 800 400 -5000
+server-access-end | server-settings access; wait 400; scroll 800 400 -5000
+server-safety-end | server-settings safetysetup; wait 400; scroll 800 400 -5000
+server-automod-end | server-settings automod; wait 400; scroll 800 400 -5000
+server-community-end | server-settings community; wait 400; scroll 800 400 -5000
+server-landing-end | server-settings landing; wait 400; scroll 800 400 -5000
+channel-settings [overview|permissions|invites|integrations]
+channel-overview-end | channel-settings overview; wait 400; scroll 800 400 -5000
+channel-permissions-end | channel-settings permissions; wait 400; scroll 800 400 -5000
+monetization-eligibility
+monetization-terms [open|demonetized|error]
+monetization-team [teams|earn|earn-ineligible|earn-appeal|earn-pending|empty|terms]
+role-icon-upload [upload|error|emoji]
+forum-tag-editor [create|edit]
+forum-default-reaction [open|picker|error]
+forum-post-perms [open|error]
+forum-demo [upsell|book|game]
+web-presence [overview|picker|review]
+emoji-bulk | emoji bulk-errors
+invites-demo | invites demo; server-settings invites
+image-crop | image-crop open guild-icon
+
+= dm | window size 1280 720 | go dm-id 1568693333864480939; wait 400
+dm-chat | wait 100
+dm-profile | click 1000 57
+profile-popout | profile-popout 903573240566399026 447 207 88 22
+full-profile [board|activity|wishlist|friends|servers|github|song-spotlight|data-access] | full-profile 903573240566399026 $
+dm-menu | rightclick 180 330
+profile-demo | profile demo themed; profile-popout 903573240566399026 447 207 88 22
+
+= calls | window size 1280 720; callsim start guild; wait 1200; go guild 1568692564637524109 1568692565136375901; wait 800; callsim join; wait 2500; callsim peer add bob; wait 2000; callsim peer bob stream start 1080p30 motion; wait 1500 | go guild 1568692564637524109 1568692565136375901; wait 500
+call-grid | wait 100
+call-focus | callsim focus bob
+call-watch | callsim watch bob; wait 1500
+tilemenu [stream|user|options] | tilemenu open $ other
+tilemenu-me [user|options] | tilemenu open $ me
+golive | golive open; wait 800
+golive-devices | golive open; wait 500; golive devices-tab
+soundboard | feedback leave-kind
+streamreport | streamreport open other
+av [1001|2002|2003|2004|2005|2006|2013] | av force camera $
+stream-privacy-code [open|loading]
+activity-pip [open|tall|closed]
+callsim-away | go home
+notice-block | tilemenu notice block-feedback
+stage-preview
+
+= dm-call | window size 1280 720 | go dm-id 1568693333864480939; wait 300
+dmcall-incoming | dmcall incoming-modal
+dmcall-outgoing | dmcall outgoing-ring
+dmcall-joined | dmcall fake-join
+dmcall-video | dmcall fake-join video
+dmcall-watch | dmcall fake-join; dmcall fake-live watch
+dmcall-idle | dmcall fake-join; dmcall idle-timeout
+
+= overlay | overlay demo; wait 2500
+overlay-voice-switcher [open|empty]
+overlay-stream-menu [open]
+
+= conjure | window size 1280 720
+conjure-menu [menu|delete|unpublish|remove|publish-dest|safety-hold]
+conjure-aux [patch-notes|patch-notes-failed|copy|remix|shared-ready|shared-info-only|shared-no-access|shared-loading]
+conjure-workspace [open|draw|debug]
+conjure-agent-browser [open|control|denied]
+conjure-secrets [open]

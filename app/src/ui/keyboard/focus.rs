@@ -14,6 +14,7 @@
 use super::{Facts, Route, route_where};
 use crate::editor::is_field;
 use crate::ui::Root;
+use crate::ui::thread_side::SideKind;
 use dc_state::Id;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Keystroke, Window};
 
@@ -458,6 +459,8 @@ pub(in crate::ui) struct State {
     pub(in crate::ui) stops: super::Stops,
     /// Set when switching into a channel/DM so the composer receives focus on sync even for fast A -> B -> A switches.
     pub(in crate::ui) pending_composer_focus: bool,
+    /// The same for the composer of a view beside the chat.
+    pub(in crate::ui) pending_view_focus: Option<crate::ui::thread_side::SideKind>,
     /// The channel whose editor still has to appear in the painted focus tree.
     opening_editor: Option<Id>,
     /// The last text field that took focus, with what had focus before it: where focus goes back when the field's
@@ -635,7 +638,7 @@ impl Root {
         self.guild_menu,
         self.mentions_filter_open,
         // The Apps launcher's focus lock gives focus back to what had it (module 315710).
-        self.slash.launcher.is_some(),
+        self.launcher_open(),
     ]);
 
     /// Everything that sits over the page and gives focus back when it closes: dialogs and menus plus popouts.
@@ -779,7 +782,11 @@ impl Root {
         if self.thread_modal && self.current_guild().is_none() {
             self.thread_modal = false;
         }
-        if self.modify_attachment.is_some() && !self.modify_attachment_valid() {
+        if self.modify_attachment.is_some()
+            && self.in_view(self.layer_views.attachment, |this| {
+                this.modify_attachment_valid()
+            }) != Some(true)
+        {
             self.modify_attachment = None;
         }
         self.prune_poll_voters();
@@ -910,6 +917,10 @@ impl Root {
         let composer_tab = layers == 0 && composer_drawn;
         self.composer
             .update(cx, |editor, cx| editor.set_tab_stop(composer_tab, cx));
+        for side in self.side_views() {
+            side.composer
+                .update(cx, |editor, cx| editor.set_tab_stop(layers == 0, cx));
+        }
         if let Some((_, editor)) = self.editing.as_ref() {
             editor.update(cx, |editor, cx| editor.set_tab_stop(layers == 0, cx));
         }
@@ -939,7 +950,15 @@ impl Root {
             Anchor::Other(ref handle) if is_field(handle) && Anchor::Other(handle.clone()) != anchor_before
         );
         let mut target = if clicked_field { None } else { restore };
-        if (composer_returns(before, now) && self.composer_reachable())
+        // Module 699344 focuses its own text area again after a dialog or an edit: a composer beside the chat that had
+        // the focus keeps it, or gets it back.
+        let beside = before.channel == now.channel
+            && match target.as_ref() {
+                Some(Anchor::Other(handle)) => self.is_view_composer(handle, cx),
+                Some(_) => false,
+                None => self.focused_view(window, cx).is_some(),
+            };
+        if (composer_returns(before, now) && self.composer_reachable() && !beside)
             || pending_composer_takes_focus(
                 pending_composer,
                 now.layers,
@@ -950,6 +969,16 @@ impl Root {
             target = Some(Anchor::Composer);
         } else if layers == 0 && edit_starts(before, now) {
             target = Some(Anchor::Edit);
+        }
+        for kind in [SideKind::Thread, SideKind::Sidebar] {
+            let shown = kind != SideKind::Sidebar || self.sidebar_chat_shown();
+            if let Some(handle) = self.view_takes_focus(kind, cx)
+                && shown
+                && layers == 0
+                && !now.editing
+            {
+                target = Some(Anchor::Other(handle));
+            }
         }
         if let Some(anchor) = target {
             self.restore_anchor(&anchor, window, cx);
@@ -962,7 +991,9 @@ impl Root {
             // search field is gone and the layer count did not change, so nothing gave focus back. A focus handle that is
             // not drawn receives no keys, so Escape would never reach the new layer; the window's own handle takes them.
             window.focus(&self.focus, cx);
-        } else if blurs_composer(&self.anchor_now(window, cx), now.modals > 0, composer_drawn) {
+        } else if blurs_composer(&self.anchor_now(window, cx), now.modals > 0, composer_drawn)
+            || (now.modals > 0 && self.focused_view(window, cx).is_some())
+        {
             // The text area is blurred while a dialog, menu or settings layer is open (699344 `componentDidUpdate`
             // `hasModalOpen`); otherwise it would keep its caret and take what is typed under the layer. A text area
             // that is not drawn (a channel where the user cannot talk, a page without a chat) must not keep focus
@@ -1005,7 +1036,7 @@ impl Root {
         self.watch_undrawn_focus(window, cx);
         self.recheck_live_chat(window, cx);
         self.finish_pending_live_read(window, cx);
-        self.read_side_thread(window.is_window_active(), cx);
+        self.read_side_chats(window.is_window_active(), cx);
         // Channel changes can render a placeholder first. Like FOCUS_CHANNEL_TEXT_AREA
         // (699344), verify the channel again after the new editor has mounted.
         if let Some(channel) = self.keys.opening_editor {
@@ -1137,8 +1168,10 @@ impl Root {
     /// Ends the inline edit without saving and gives the composer focus (Escape in the edit box, module 91624 and
     /// `endEditMessage`).
     pub(in crate::ui) fn end_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The composer of the chat the message is in.
+        let view = self.editing_view(cx);
         self.clear_editing();
-        self.focus_composer(window, cx);
+        self.in_view(view, |this| this.focus_composer(window, cx));
         cx.notify();
     }
 

@@ -686,23 +686,39 @@ impl Root {
         })
     }
 
+    /// The height of [`Self::voice_invite_row`] now and whether it is still moving; none without the row.
+    fn voice_invite_row_height_now(&self, guild: Id, channel: Id) -> Option<(f32, bool)> {
+        if !self.voice_invite_row_eligible(guild, channel) {
+            return None;
+        }
+        let suggestions = &self.vv.invite_suggestions;
+        let (height, animating) =
+            suggestions.row_height_at(Instant::now(), super::motion::reduced());
+        // A row without any height is never painted, so it could not ask for its next frame.
+        let height = if suggestions.closing.is_some() {
+            height
+        } else {
+            height.max(1.)
+        };
+        Some((height, animating))
+    }
+
+    /// The height of [`Self::voice_invite_row`]; none without the row.
+    pub(super) fn voice_invite_row_height(&self, guild: Id, channel: Id) -> Option<f32> {
+        self.voice_invite_row_height_now(guild, channel)
+            .map(|(height, _)| height)
+    }
+
     /// Module 220995: "Invite to Voice" sidebar row under the active voice channel's members.
-    /// Returns `(element, current_animated_height_px)`.
     pub(super) fn voice_invite_row(
         &self,
         guild: Id,
         channel: Id,
         cx: &mut Context<Self>,
-    ) -> Option<(AnyElement, f32)> {
-        if !self.voice_invite_row_eligible(guild, channel) {
-            return None;
-        }
-        let now = Instant::now();
+    ) -> Option<AnyElement> {
+        let (height, height_animating) = self.voice_invite_row_height_now(guild, channel)?;
         let reduced = super::motion::reduced();
-        let (height, height_animating) = self.vv.invite_suggestions.row_height_at(now, reduced);
         let closing = self.vv.invite_suggestions.closing.is_some();
-        // A row without any height is never painted, so it could not ask for its next frame.
-        let height = if closing { height } else { height.max(1.) };
         let row_hovered = self.vv.invite_suggestions.row_hovered;
         let paused = self.vv.invite_suggestions.is_active();
         let timer_started = self.vv.invite_suggestions.timer_started;
@@ -890,13 +906,14 @@ impl Root {
             row = row.track_focus(&handle);
         }
 
-        let wrapper = div()
-            .flex_none()
-            .h(px(height))
-            .overflow_hidden()
-            .child(row)
-            .into_any_element();
-        Some((wrapper, height))
+        Some(
+            div()
+                .flex_none()
+                .h(px(height))
+                .overflow_hidden()
+                .child(row)
+                .into_any_element(),
+        )
     }
 
     /// Module 582904 (`kt`): up to 5 members of `guild` not currently in `channel`'s voice states,

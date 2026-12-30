@@ -428,22 +428,45 @@ pub(super) fn discovery(
             section
         })
         .collect();
+    let mut listed = most_used(rows.iter().copied(), frecency, guild);
+    let count = listed.len();
+    listed.extend(rows.into_iter().cloned());
+    (listed, count)
+}
+
+/// The five most used of `commands`, the most used first.
+pub(super) fn most_used<'a>(
+    commands: impl Iterator<Item = &'a Cmd>,
+    frecency: &Frecency,
+    guild: Option<Id>,
+) -> Vec<Cmd> {
     let ids = frecency.frequent_ids(guild);
-    let mut frequent: Vec<(&Cmd, f64)> = rows
-        .iter()
+    let mut frequent: Vec<(&Cmd, f64)> = commands
         .filter(|command| ids.iter().any(|id| owns(command, id)))
-        .map(|&command| (command, frecency.used(command, guild)))
+        .map(|command| (command, frecency.used(command, guild)))
         .collect();
     frequent.sort_by(|a, b| b.1.total_cmp(&a.1));
     frequent.truncate(FREQUENT_LIMIT);
-    let count = frequent.len();
-    let listed = frequent
+    frequent
         .into_iter()
-        .map(|(command, _)| command)
-        .chain(rows)
-        .cloned()
-        .collect();
-    (listed, count)
+        .map(|(command, _)| command.clone())
+        .collect()
+}
+
+/// An application's commands in the order of module 621377's page: `alphabetical` or by `rank`
+/// (`global_popularity_rank`), those without one last. Returns whether they can be sorted by rank: there is more than
+/// one, and any has a rank.
+pub(super) fn sort_application(
+    commands: &mut [Cmd],
+    alphabetical: bool,
+    rank: impl Fn(&Cmd) -> Option<u64>,
+) -> bool {
+    commands.sort_by(|a, b| collate(a.display_name(), b.display_name()));
+    let sortable = commands.len() > 1 && commands.iter().any(|command| rank(command).is_some());
+    if sortable && !alphabetical {
+        commands.sort_by_key(|command| rank(command).unwrap_or(u64::MAX));
+    }
+    sortable
 }
 
 /// Module 131057's list for the text after the slash: `er` with `COMMAND_OR_APPLICATION`, each command at the better

@@ -774,6 +774,8 @@ pub(crate) fn render_user_activity_actions(
                     .child(icon(ico, 16., "--icon-strong"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))

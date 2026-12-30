@@ -25,6 +25,7 @@
 use super::Root;
 use dc_state::Id;
 use gpui::{AnyElement, IntoElement, ObjectFit, div, img, prelude::*, px};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The fetch key of a frame's product (`/collectibles-products/<sku>`).
@@ -32,21 +33,21 @@ pub(super) const PRODUCT_PREFIX: &str = "frame-product:";
 /// `R.PROFILE_FRAME` of module 575593.
 const COLLECTIBLE_PROFILE_FRAME: i64 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum LayerKind {
     Staple,
     Rail,
     Border,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Anchor {
     Top,
     Bottom,
     Center,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Layer {
     pub id: String,
     pub kind: LayerKind,
@@ -56,7 +57,7 @@ pub(super) struct Layer {
     pub responsive: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Frame {
     pub sku: String,
     pub layers: Vec<Layer>,
@@ -118,6 +119,11 @@ pub(super) fn parse_frame(product: &Value) -> Option<Frame> {
         .as_array()?
         .iter()
         .find(|item| item["type"].as_i64() == Some(COLLECTIBLE_PROFILE_FRAME))?;
+    parse_frame_item(item)
+}
+
+/// One frame item of a product, whatever answer it came in.
+pub(super) fn parse_frame_item(item: &Value) -> Option<Frame> {
     let number = |key: &str| item[key].as_f64().unwrap_or(0.) as f32;
     let layers = item["layers"]
         .as_array()?
@@ -198,6 +204,31 @@ impl Frame {
                 ..FrameMargins::default()
             },
             FrameSurface::Modal => FrameMargins::default(),
+        }
+    }
+}
+
+/// Where the profile card stands in a frame's preview, and its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PreviewCard {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Frame {
+    /// The profile card inside a `width` x `height` preview of the frame (`previewContainer_nDbAqA` of module 395744):
+    /// the overflows, scaled by the whole preview's width over the frame's own, are its padding.
+    pub(super) fn preview_card(&self, width: f32, height: f32) -> PreviewCard {
+        let scale = self.scale(width);
+        let side = self.overflow_horizontal * scale;
+        let top = self.overflow_top * scale;
+        PreviewCard {
+            left: side,
+            top,
+            width: (width - 2. * side).max(0.),
+            height: (height - top - self.overflow_bottom * scale).max(0.),
         }
     }
 }
@@ -414,10 +445,27 @@ impl Root {
         surface: FrameSurface,
         window_height: f32,
     ) -> (Vec<AnyElement>, Vec<AnyElement>) {
-        let (mut back, mut front) = (Vec::new(), Vec::new());
         if !frame_shown(surface, window_height) {
-            return (back, front);
+            return (Vec::new(), Vec::new());
         }
+        frame.draw(width, height, surface, window_height, |layer| {
+            self.images.get(&layer_key(&frame.sku, &layer.id)).cloned()
+        })
+    }
+}
+
+impl Frame {
+    /// The layers over a card `width` wide, those under it and those over it, from the pictures `picture` gives.
+    pub(super) fn draw(
+        &self,
+        width: f32,
+        height: Option<f32>,
+        surface: FrameSurface,
+        window_height: f32,
+        mut picture: impl FnMut(&Layer) -> Option<std::sync::Arc<gpui::Image>>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let (mut back, mut front) = (Vec::new(), Vec::new());
+        let frame = self;
         let scale = frame.scale(width);
         let (left, box_width) = frame.frame_box(width);
         for layer in &frame.layers {
@@ -426,7 +474,7 @@ impl Root {
             {
                 continue;
             }
-            let Some(picture) = self.images.get(&layer_key(&frame.sku, &layer.id)).cloned() else {
+            let Some(picture) = picture(layer) else {
                 continue;
             };
             let natural = natural_size(&picture).unwrap_or((box_width, box_width));
@@ -519,6 +567,19 @@ mod tests {
         assert_eq!(frame.scale(300.), 0.25);
         assert_eq!(frame.frame_box(300.), (-14., 328.));
         assert!(parse_frame(&json!({"items": [{"type": 1}]})).is_none());
+    }
+
+    #[test]
+    fn a_preview_leaves_the_frames_overflows_around_the_card() {
+        // The Shop's 242px card: 161.33 x 218 for the frame (2:3 with 12px above and below).
+        let card = parse_frame(&product())
+            .unwrap()
+            .preview_card(242. * 2. / 3., 218.);
+        let scale = 242. * 2. / 3. / 1200.;
+        assert!((card.left - 56. * scale).abs() < 0.01);
+        assert!((card.top - 304. * scale).abs() < 0.01);
+        assert!((card.width - (1200. - 112.) * scale).abs() < 0.01);
+        assert!((card.height - (218. - 452. * scale)).abs() < 0.01);
     }
 
     #[test]

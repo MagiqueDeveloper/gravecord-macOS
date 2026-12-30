@@ -769,7 +769,7 @@ impl Root {
                     .text_size(px(16.))
                     .text_color(color("--text-default"))
                     .child(icon("stage_channel", 16., "--text-default"))
-                    .child(name),
+                    .child(div().min_w_0().child(name)),
             )
             .child(
                 div()
@@ -827,7 +827,8 @@ impl Root {
 
 impl Root {
     /// Capture only: `open-dialog <name>` opens a dialog whose text field the harness types into
-    /// (`create-channel`, `add-server-customize`, `add-server-join`).
+    /// (`create-channel`, `add-server-customize`, `add-server-join`), or Create Your Server on its first two steps, with
+    /// a server on its way or with an error (`add-server-pick`, `-purpose`, `-loading`, `-name-error`, `-error`).
     #[cfg(feature = "capture")]
     pub(crate) fn script_open_dialog(
         &mut self,
@@ -841,12 +842,22 @@ impl Root {
                 self.open_add_server(window, cx);
                 self.add_server_step(super::add_server::Step::Customize, window, cx);
             }
+            "add-server-pick" => self.open_add_server(window, cx),
+            "add-server-purpose" => {
+                self.open_add_server(window, cx);
+                self.add_server_step(super::add_server::Step::Purpose, window, cx);
+            }
+            "add-server-loading" | "add-server-name-error" | "add-server-error" => {
+                self.open_add_server(window, cx);
+                self.add_server_step(super::add_server::Step::Customize, window, cx);
+                self.script_guild_create(name.trim_start_matches("add-server-"));
+            }
             "add-server-join" => {
                 self.open_add_server(window, cx);
                 self.add_server_step(super::add_server::Step::Join, window, cx);
             }
             _ => {
-                return "usage: open-dialog create-channel|add-server-customize|add-server-join"
+                return "usage: open-dialog create-channel|add-server-pick|add-server-purpose|add-server-customize|add-server-loading|add-server-name-error|add-server-error|add-server-join"
                     .into();
             }
         }

@@ -545,6 +545,8 @@ fn sweeping_keeps_only_the_wanted_files() {
 enum Route {
     /// Answers 200 with everything, whatever range was asked.
     Body(Vec<u8>),
+    /// [`Self::Body`] with an `ETag`.
+    Tagged(Vec<u8>),
     /// Serves the body and honours `Range: bytes=N-`.
     Ranged(Vec<u8>),
     Redirect(String),
@@ -664,6 +666,10 @@ fn handle(
         Some(Route::Truncated(body, sent)) => {
             let _ = stream.write_all(head("200 OK", "", body.len()).as_bytes());
             let _ = stream.write_all(&body[..*sent]);
+        }
+        Some(Route::Tagged(body)) => {
+            let _ = stream.write_all(head("200 OK", "ETag: \"a\"\r\n", body.len()).as_bytes());
+            let _ = stream.write_all(body);
         }
         Some(Route::Body(body)) => {
             let _ = stream.write_all(head("200 OK", "", body.len()).as_bytes());
@@ -2624,6 +2630,40 @@ mod at_launch {
         assert_eq!(launch.progress.phase(), Phase::Start);
         assert!(launch.runs.lock().unwrap().is_empty());
         assert_eq!(files_in(&launch.folder.0), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn the_background_check_takes_the_starts_answer_once() {
+        let json = feed_json("0.5.0", "gravecord-setup.exe", b"setup");
+        let server = Server::start(HashMap::from([(
+            "/update.json",
+            Route::Tagged(json.into_bytes()),
+        )]));
+        let feed = server.url("/update.json");
+        let client = client_for(&feed);
+        let current = version("0.4.0");
+        let ask = || check(&client, &feed, Policy::loopback_for_tests(), &current);
+        ask().await.unwrap();
+        answered_at_start(&feed);
+        assert!(matches!(ask().await.unwrap(), Check::Available(_)));
+        assert_eq!(server.requests().len(), 1);
+        ask().await.unwrap();
+        assert_eq!(server.requests().len(), 2, "only the first check after the start");
+    }
+
+    #[test]
+    fn the_first_start_after_an_update_does_not_ask_again() {
+        let folder = Folder::new("just-updated");
+        let dir = &folder.0;
+        assert!(!just_updated(dir, &version("0.5.0")));
+        std::fs::write(
+            dir.join(ATTEMPT_RECORD),
+            serde_json::to_vec(&tried("0.5.0", "0.4.0")).unwrap(),
+        )
+        .unwrap();
+        assert!(just_updated(dir, &version("0.5.0")));
+        // The install failed and the old version is back: it asks for something newer still.
+        assert!(!just_updated(dir, &version("0.4.0")));
     }
 
     #[tokio::test]

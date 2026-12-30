@@ -213,6 +213,8 @@ impl Root {
             .child(icon(name, 16., token("icon", "default")))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .letter_spacing(px(0.))
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -474,7 +476,7 @@ impl Root {
                     .font_weight(FontWeight(600.))
                     .text_color(onyx("--text-strong"))
                     .whitespace_nowrap()
-                    .child(title),
+                    .child(div().min_w_0().truncate().child(title)),
             )
             // Settings opens the widget's menu at the pointer (modules 51444, 320490).
             .when_some(menu, |this, menu| {

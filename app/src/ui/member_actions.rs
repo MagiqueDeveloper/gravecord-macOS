@@ -214,6 +214,10 @@ pub(super) fn member_patch_keyed(
 }
 
 pub(super) fn member_patch(guild: Id, user: Id, field: &str, value: Value) -> Request {
+    // Not in the pinned client: RelationshipNotifier's `removeRole` (`plugin_hooks/relationship_notifier.rs`).
+    if field == "roles" {
+        super::plugin_hooks::relationship_roles_set(guild, user, &value);
+    }
     Request::Rest {
         key: None,
         method: reqwest::Method::PATCH,
@@ -782,7 +786,7 @@ impl Root {
                             }
                             cx.notify();
                         }))
-                        .child(text)
+                        .child(div().min_w_0().truncate().child(text))
                 }))
         };
         let ban_cfg = (dialog.kind == Kind::Ban)
@@ -966,6 +970,7 @@ impl Root {
                                     .child(label(dc_intl::tr("Reason for Ban")))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .text_size(px(16.))
                                             .line_height(px(20.))
                                             .text_color(color("--text-feedback-critical"))

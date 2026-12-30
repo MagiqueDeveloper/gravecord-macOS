@@ -334,7 +334,7 @@ fn footer_button_shape(
             // `.buttonChildren.loading{opacity:0}` keeps the label's width; the dots sit centred over it
             // (`.spinnerWrapper` absolute, 100% size; `.spinner-md{transform:scale(.9)}`).
             this.relative()
-                .child(div().opacity(0.).child(spec.label.clone()))
+                .child(div().min_w_0().opacity(0.).child(spec.label.clone()))
                 .child(
                     div()
                         .absolute()
@@ -413,11 +413,12 @@ pub(super) fn render_with_input(
     render_sized(spec, 480., false, Some(input), None, cx)
 }
 
-/// Keep a single scroll viewport when a form limits its height even in a tall window.
+/// The medium dialog with an input in its action bar, held to the height of `size-md_dvN-MP`
+/// (`max-height: min(800px, 100%)`, 24px clear of the title bar and the window's bottom): its body scrolls past that.
 pub(super) fn render_with_limited_body(
     spec: Spec,
     input: AnyElement,
-    max_height: f32,
+    viewport_height: f32,
     cx: &mut Context<Root>,
 ) -> AnyElement {
     render_sized_at(
@@ -425,7 +426,7 @@ pub(super) fn render_with_limited_body(
         480.,
         false,
         Some(input),
-        BodyLayout::Padded(Some(max_height)),
+        BodyLayout::Padded(Some(tall_modal_height(viewport_height))),
         1,
         cx,
     )
@@ -465,6 +466,11 @@ pub(super) fn render_over_layers(spec: Spec, cx: &mut Context<Root>) -> AnyEleme
     render_sized_at(spec, 480., false, None, BodyLayout::Padded(None), 4, cx)
 }
 
+/// The large dialog above a layer that is still open under it (the profile editor).
+pub(super) fn render_large_over_layers(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
+    render_sized_at(spec, 680., false, None, BodyLayout::Padded(None), 4, cx)
+}
+
 /// Centered edge-to-edge height-filled dialog above an open layer (`Select an Image` / `User Settings`,
 /// module 491981 `gifPickerContainer_-KEDVj`).
 pub(super) fn render_tall_over_layers(
@@ -482,7 +488,7 @@ fn tall_modal_height(viewport_height: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 enum BodyLayout {
-    /// Standard scrollable body with an optional height limit including padding.
+    /// Standard scrollable body, in a dialog with an optional height limit.
     Padded(Option<f32>),
     /// Pinned `top` pixels from the top edge with fixed `height` and edge-to-edge body.
     Pinned { top: f32, height: f32 },
@@ -576,7 +582,10 @@ fn render_sized_at(
         .occlude()
         .w_full()
         .max_w(px(width))
-        .max_h_full()
+        .map(|this| match layout {
+            BodyLayout::Padded(Some(height)) => this.max_h(px(height)),
+            _ => this.max_h_full(),
+        })
         .pt(px(8.))
         .pb(px(
             if matches!(layout, BodyLayout::Pinned { .. }) && !pinned_bar {
@@ -666,9 +675,8 @@ fn render_sized_at(
                     .overflow_hidden()
                     .child(body)
                     .into_any_element(),
-                BodyLayout::Padded(max_height) => div()
+                BodyLayout::Padded(_) => div()
                     .id(SharedString::from(format!("{}-body", spec.id)))
-                    .when_some(max_height, |this, h| this.max_h(px(h)))
                     .flex_shrink_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
@@ -922,6 +930,8 @@ impl Root {
                             .items_center()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .line_height(px(22.))
                                     .font_weight(FontWeight(500.))
                                     // The name keeps its role colour, as in the chat.

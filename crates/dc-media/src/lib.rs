@@ -91,6 +91,13 @@ pub fn video_capabilities() -> VideoCapabilities {
     }
 }
 
+/// Opens each HEVC and AV1 hardware encoder of this machine once and takes the ones that do not open out of
+/// [`video_capabilities`]: a driver registers encoders its GPU does not have. Blocks for up to a second the first time;
+/// later calls return at once.
+pub fn check_hardware_encoders() {
+    encode::check_hardware_encoders();
+}
+
 /// One encoded video access unit (Annex B for H.264/HEVC, raw OBU temporal unit for AV1), as the encoders hand it over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedFrame {

@@ -177,6 +177,7 @@ pub(super) fn action_button(
         })
         .children(label.map(|label| {
             div()
+                .min_w_0()
                 .text_size(px(text_size))
                 .line_height(px(line))
                 .font_weight(FontWeight(500.))
@@ -228,7 +229,7 @@ pub(in crate::ui) fn status_row(status: &Status) -> gpui::Div {
                         .text_color(color("--text-feedback-positive"))
                         .child(lead.clone())
                 }))
-                .child(status.text.clone()),
+                .child(div().min_w_0().truncate().child(status.text.clone())),
         )
 }
 
@@ -659,6 +660,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(15.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
@@ -695,6 +697,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
@@ -703,6 +706,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("event-rsvp-picker-close")
                             .size(px(24.))
                             .flex()

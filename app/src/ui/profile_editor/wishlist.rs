@@ -533,16 +533,20 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(text(
-                            dc_intl::tr("Suggested items for you"),
-                            12.,
-                            16.,
-                            400.,
-                            "--text-subtle",
-                        ))
+                        .child(
+                            text(
+                                dc_intl::tr("Suggested items for you"),
+                                12.,
+                                16.,
+                                400.,
+                                "--text-subtle",
+                            )
+                            .min_w_0(),
+                        )
                         .when(show_dismiss, |header| {
                             header.child(
                                 div()
+                                    .flex_none()
                                     .id("profile-editor-wishlist-dismiss")
                                     .size(px(20.))
                                     .rounded(px(crate::ui::theme_radius(4.)))

@@ -1,20 +1,23 @@
 //! MoreCommands (Equicord `src/equicordplugins/moreCommands`, GPL-3.0-or-later): its slash commands join the built-in
 //! ones while it is on. A command's `content` is sent as your message; `sendBotMessage` is Clyde's local message; an
 //! error is the Commands API's "An Error occurred while executing command" from "Equicord". `uwuEveryMessage`
-//! uwuifies every message you send or edit (`crate::plugins::outgoing`). Not part of the pinned client.
+//! uwuifies every message you send or edit (`crate::plugins::outgoing`); `uwuButton` is not in Equicord. Not part of the pinned client.
 //!
 //! GAP: `/imgtogif` always answers "No Image specified!": a plugin's command gets no file options, so its image never
 //! arrives (the plugin's own answer without one).
 //! `uwuEverything` (every text of the interface) is idle. `/systeminfo` reads the network as "4g", Chromium's
 //! estimate on a desktop line, and `/gettime` writes the en-US form of `toLocaleString`.
 
-use super::super::Root;
+use super::super::tooltip::{Side, Tip};
+use super::super::{Root, color, icon};
 use super::super::slash::{
     self, BOOLEAN, Builtin, Cmd, Filled, INTEGER, NUMBER, Opt, STRING, built_in, message_option,
     string_value,
 };
 use dc_state::Id;
-use gpui::Context;
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+};
 use rand::Rng as _;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -618,6 +621,54 @@ fn uwuify(message: &str, random: f64) -> String {
     answer.push(' ');
     answer.push_str(pick(ENDINGS, random).copied().unwrap_or(":3"));
     answer
+}
+
+impl Root {
+    /// Not in Equicord: a chat bar button that turns `uwuEveryMessage` on and off, with `uwuButton`.
+    pub(in crate::ui) fn uwu_composer_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if crate::plugins::bypassed() {
+            return None;
+        }
+        let active = crate::plugins::with(|state| {
+            (state.is_on(ID) && state.value(ID, "uwuButton") == Value::Bool(true))
+                .then(|| state.value(ID, "uwuEveryMessage") == Value::Bool(true))
+        })?;
+        let button = div()
+            .id("uwu-composer-button")
+            .size(px(32.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|style| style.bg(color("--background-mod-subtle")))
+            .child(icon(
+                "plugin_uwu",
+                20.,
+                if active {
+                    "--status-positive"
+                } else {
+                    "--interactive-icon-default"
+                },
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tip = None;
+                crate::plugins::update(|state| {
+                    state.set_value(ID, "uwuEveryMessage", &Value::Bool(!active));
+                });
+                cx.notify();
+            }));
+        let tip = if active {
+            "Stop uwuifying messages"
+        } else {
+            "Uwuify every message"
+        };
+        Some(
+            self.with_tip("uwu-composer-tip", Tip::text(tip, Side::Top), button, cx)
+                .into_any_element(),
+        )
+    }
 }
 
 /// `onSend`: with `uwuEveryMessage` every message sent or edited is uwuified.

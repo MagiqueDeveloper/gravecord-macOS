@@ -1248,11 +1248,14 @@ impl Root {
             .picker
             .as_ref()
             .is_some_and(|open| open.target == target)
+            && self.layer_views.picker == self.view()
         {
             self.picker = None;
             cx.notify();
             return;
         }
+        let view = self.view();
+        self.layer_views.picker = view;
         // Module 31498 `shouldShow`: opening the expression picker hides autocomplete.
         self.clear_autocomplete_state();
         self.ensure_emoji_sheet();
@@ -1270,8 +1273,8 @@ impl Root {
             editor.set_placeholder(search_placeholder(target));
             editor
         });
-        let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
-            match event {
+        let events = cx.subscribe(&search, move |this, editor, event: &EditorEvent, cx| {
+            this.in_view(view, |this| match event {
                 EditorEvent::Edited => {
                     let query = editor.read(cx).text().to_owned();
                     if let Some(picker) = this.picker.as_mut() {
@@ -1281,7 +1284,7 @@ impl Root {
                 }
                 EditorEvent::Submit(_) => this.pick_highlighted_emoji(Default::default(), cx),
                 EditorEvent::Cancel => this.picker = None,
-            }
+            });
             cx.notify();
         });
         if nitro_packs::experiment_enabled(self) && nitro_packs::intention_allows_packs(target) {
@@ -1354,6 +1357,7 @@ impl Root {
     ) {
         if let Some(picker) = self.picker.as_ref()
             && picker.target == Target::Composer
+            && self.layer_views.picker == self.view()
         {
             if picker.tab == tab {
                 self.picker = None;
@@ -1561,6 +1565,10 @@ impl Root {
 
     /// A click on an emoji: into the composer, or onto the message. Shift keeps the picker open.
     fn choose_emoji(&mut self, item: Item, keep_open: bool, cx: &mut Context<Self>) {
+        self.in_picker_view(|this| this.choose_emoji_here(item, keep_open, cx));
+    }
+
+    fn choose_emoji_here(&mut self, item: Item, keep_open: bool, cx: &mut Context<Self>) {
         let Some((target, burst)) = self
             .picker
             .as_ref()
@@ -1763,7 +1771,10 @@ impl Root {
             self.picker = None;
         }
         if refocus_composer_after_emoji(target, keep_open) {
-            self.keys.pending_composer_focus = true;
+            match self.view() {
+                None => self.keys.pending_composer_focus = true,
+                view => self.keys.pending_view_focus = view,
+            }
         }
         cx.notify();
     }
@@ -2654,7 +2665,7 @@ impl Root {
         let right = self
             .tip_anchors
             .borrow()
-            .get("composer-box")
+            .get(self.view_key("composer-box"))
             .map_or(f32::from(viewport.width) - 8., |bounds| {
                 f32::from(bounds.right()) + 1.
             })
@@ -2830,10 +2841,11 @@ impl Root {
                 })
                 .child(label)
         };
-        let mut tabs = vec![
-            tab("picker-tab-gifs", "GIFs", Tab::Gifs),
-            tab("picker-tab-stickers", "Stickers", Tab::Stickers),
-        ];
+        let mut tabs: Vec<_> = super::plugin_hooks::favorite_anything::first_tabs()
+            .iter()
+            .map(|&(id, label, which)| tab(id, label, which))
+            .collect();
+        tabs.push(tab("picker-tab-stickers", "Stickers", Tab::Stickers));
         if super::plugin_hooks::more_stickers::on() {
             tabs.push(tab(
                 "picker-tab-more-stickers",
@@ -2842,9 +2854,6 @@ impl Root {
             ));
         }
         tabs.push(tab("picker-tab-emoji", "Emoji", Tab::Emoji));
-        if super::plugin_hooks::favorite_anything::on() {
-            tabs.push(tab("picker-tab-files", "Files", Tab::Files));
-        }
         let show_sort = matches!(picker.target, Target::Composer | Target::Reaction { .. })
             && current == Tab::Emoji
             && !viewing_packs;
@@ -3231,18 +3240,19 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    .on_mouse_down_out(self.on_view(cx, |this, event: &MouseDownEvent, _, cx| {
                         // A press on the composer's own buttons is their toggle (the popout ignores its reference
                         // element), not a dismissal followed by a click that opens it again.
-                        let on_tools =
-                            event.button == gpui::MouseButton::Left
-                                && matches!(
-                                    this.picker.as_ref().map(|picker| &picker.target),
-                                    Some(Target::Composer)
-                                )
-                                && this.tip_anchors.borrow().get("composer-box").is_some_and(
-                                    |bounds| on_composer_tools(*bounds, event.position),
-                                );
+                        let on_tools = event.button == gpui::MouseButton::Left
+                            && matches!(
+                                this.picker.as_ref().map(|picker| &picker.target),
+                                Some(Target::Composer)
+                            )
+                            && this
+                                .tip_anchors
+                                .borrow()
+                                .get(this.view_key("composer-box"))
+                                .is_some_and(|bounds| on_composer_tools(*bounds, event.position));
                         // The closing press goes no further for non-right presses; right-clicks retarget in one click.
                         if !on_tools
                             && this.press_outside(super::keyboard::Layer::Picker, cx)

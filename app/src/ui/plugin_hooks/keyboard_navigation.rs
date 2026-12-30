@@ -260,6 +260,7 @@ impl Root {
         }
         let search = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
+            ed.set_keeps_text(true);
             ed.set_single_line(true);
             ed
         });

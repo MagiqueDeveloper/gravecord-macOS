@@ -81,13 +81,16 @@ pub(in super::super) fn dropdown(
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-strong"))
-                .child(div().flex_1().child(label))
+                .child(div().min_w_0().truncate().flex_1().child(label))
                 .when(picked == Some(index), |row| {
-                    row.child(div().w(px(24.)).flex().justify_center().child(icon(
-                        "select_check",
-                        20.,
-                        "--text-strong",
-                    )))
+                    row.child(
+                        div()
+                            .flex_none()
+                            .w(px(24.))
+                            .flex()
+                            .justify_center()
+                            .child(icon("select_check", 20., "--text-strong")),
+                    )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     pick(this, index, window, cx);

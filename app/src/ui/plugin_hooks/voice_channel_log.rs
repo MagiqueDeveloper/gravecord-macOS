@@ -1,31 +1,30 @@
-//! VoiceChannelLog (`src/equicordplugins/voiceChannelLog`, GPL-3.0-or-later):
-//! captures voice state transitions & soundboard effects into persistent per-channel history,
-//! adds header/channel-menu entrypoints, and renders the Voice Channel Logs modal.
+//! VoiceChannelLog (`src/equicordplugins/voiceChannelLog`, GPL-3.0-or-later): writes down who joins, leaves and moves,
+//! server mutes, cameras, streams, activities and soundboard sounds of the call this account is in, until the app
+//! closes, and shows them in a dialog from the title bar and from a voice channel's menu.
 
-use super::super::tooltip::{Side, Tip};
-use super::super::{Root, color, icon};
-use crate::net::Request;
+use super::super::emoji_popout::Kind as Emoji;
+use super::super::tooltip::{Body, Side, Tip};
+use super::super::{Root, avatar_source, color, icon, modal};
 use crate::plugins::State;
 use crate::plugins::voice_channel_log::{
-    EventKind, LogEntry, LogFilters, VoiceStateSnapshot, append_capped, diff_voice_state,
+    EventKind, LogEntry, LogFilters, Mine, VoiceStateSnapshot, append, describe, elapsed,
 };
 use dc_state::Id;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, deferred, div, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, img, prelude::*, px,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 const ID: &str = "VoiceChannelLog";
-const STORAGE_KEY: &str = "plugin-voice-channel-log";
 
 #[derive(Default)]
 struct LogState {
-    loaded: bool,
-    by_channel: HashMap<u64, Vec<LogEntry>>,
-    snapshots: HashMap<u64, VoiceStateSnapshot>,
+    by_channel: HashMap<Id, Vec<LogEntry>>,
+    mine: Mine,
+    /// The channel whose list is open.
     modal_channel: Option<Id>,
 }
 
@@ -60,146 +59,97 @@ fn read_in(state: &State) -> Option<(LogFilters, String, f32)> {
 }
 
 pub(in crate::ui) fn on() -> bool {
-    !crate::plugins::bypassed() && crate::plugins::with(|s| read_in(s).is_some())
+    crate::plugin_on!("VoiceChannelLog")
 }
 
-pub(in crate::ui) fn filters_and_audio() -> Option<(LogFilters, String, f32)> {
-    if crate::plugins::bypassed() {
+fn settings() -> Option<(LogFilters, String, f32)> {
+    if !on() {
         return None;
     }
     crate::plugins::with(read_in)
-}
-
-fn ensure_loaded(st: &mut LogState) {
-    if st.loaded {
-        return;
-    }
-    st.loaded = true;
-    if let Some(val) = crate::storage::get(STORAGE_KEY)
-        && let Ok(parsed) = serde_json::from_value::<HashMap<u64, Vec<LogEntry>>>(val)
-    {
-        st.by_channel = parsed;
-    }
-}
-
-fn save_history(by_channel: &HashMap<u64, Vec<LogEntry>>) {
-    crate::storage::set(STORAGE_KEY, json!(by_channel));
 }
 
 pub(in crate::ui) fn close_modal() -> bool {
     STATE.with(|c| c.borrow_mut().modal_channel.take().is_some())
 }
 
-fn snapshot_from_json(guild: Option<Id>, data: &Value) -> Option<VoiceStateSnapshot> {
-    let user_id = data["user_id"].as_str()?.parse::<u64>().ok()?;
-    let channel_id = data["channel_id"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok());
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn local(ms: i64) -> chrono::DateTime<chrono::Local> {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .with_timezone(&chrono::Local)
+}
+
+fn id_of(value: &Value) -> Option<Id> {
+    value.as_str()?.parse().ok()
+}
+
+fn snapshot_from_json(data: &Value) -> Option<VoiceStateSnapshot> {
+    let flag = |key: &str| data[key].as_bool().unwrap_or(false);
     Some(VoiceStateSnapshot {
-        user_id,
-        channel_id,
-        guild_id: guild.filter(|&g| g != 0),
-        self_mute: data["self_mute"].as_bool().unwrap_or(false),
-        self_deaf: data["self_deaf"].as_bool().unwrap_or(false),
-        server_mute: data["mute"].as_bool().unwrap_or(false),
-        server_deaf: data["deaf"].as_bool().unwrap_or(false),
-        self_video: data["self_video"].as_bool().unwrap_or(false),
-        self_stream: data["self_stream"].as_bool().unwrap_or(false),
-        requested_to_speak: data["request_to_speak_timestamp"].as_str().is_some(),
+        user_id: id_of(&data["user_id"])?,
+        channel_id: id_of(&data["channel_id"]),
+        server_mute: flag("mute"),
+        server_deaf: flag("deaf"),
+        self_video: flag("self_video"),
+        self_stream: flag("self_stream"),
     })
 }
 
-fn format_time(ts_ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ts_ms)
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_else(|| "--:--:--".to_owned())
+/// The event's icon and the colour of its kind (`iconMap`, `colorMap`).
+fn event_icon(kind: EventKind) -> (&'static str, &'static str) {
+    match kind {
+        EventKind::Join => ("plugin_vcl_join", "--status-positive"),
+        EventKind::Leave => ("plugin_vcl_leave", "--status-danger"),
+        EventKind::MovedAway | EventKind::MovedHere => ("plugin_vcl_join", "--status-warning"),
+        EventKind::ServerMute(_) => ("plugin_vcl_mute", "--status-danger"),
+        EventKind::ServerDeafen(_) => ("plugin_vcl_deafen", "--status-danger"),
+        EventKind::Video(_) => ("plugin_vcl_video", "--status-positive"),
+        EventKind::Stream(_) => ("plugin_vcl_stream", "--text-brand"),
+        EventKind::Activity(_) => ("plugin_vcl_activity", "--text-brand"),
+        EventKind::Soundboard => ("plugin_vcl_soundboard", "--text-brand"),
+    }
 }
 
-fn describe_entry(root: &Root, entry: &LogEntry) -> String {
-    match entry.kind {
-        EventKind::Join => "Joined the voice channel".to_owned(),
-        EventKind::Leave => "Left the voice channel".to_owned(),
-        EventKind::Move => {
-            let other = entry
-                .other_channel_id
-                .and_then(|id| root.channel_name_of(id))
-                .unwrap_or_else(|| {
-                    entry
-                        .other_channel_id
-                        .map_or_else(|| "another channel".to_owned(), |id| format!("#{id}"))
-                });
-            format!("Moved ({other})")
-        }
-        EventKind::Mute(on) => if on {
-            "Muted microphone"
-        } else {
-            "Unmuted microphone"
-        }
-        .to_owned(),
-        EventKind::Deafen(on) => if on { "Deafened" } else { "Undeafened" }.to_owned(),
-        EventKind::ServerMute(on) => if on { "Server muted" } else { "Server unmuted" }.to_owned(),
-        EventKind::ServerDeafen(on) => if on {
-            "Server deafened"
-        } else {
-            "Server undeafened"
-        }
-        .to_owned(),
-        EventKind::Video(on) => if on {
-            "Turned camera on"
-        } else {
-            "Turned camera off"
-        }
-        .to_owned(),
-        EventKind::Stream(on) => if on {
-            "Started screenshare"
-        } else {
-            "Stopped screenshare"
-        }
-        .to_owned(),
-        EventKind::RequestToSpeak(on) => if on {
-            "Requested to speak"
-        } else {
-            "Cleared speak request"
-        }
-        .to_owned(),
-        EventKind::Soundboard => {
-            let name = entry
-                .sound_id
-                .as_deref()
-                .and_then(|sid| {
-                    root.soundboard
-                        .defaults
-                        .iter()
-                        .chain(root.soundboard.guilds.values().flatten())
-                        .find(|s| s.id == sid)
-                        .map(|s| s.name.as_str())
-                })
-                .unwrap_or("soundboard sound");
-            format!("Played {name}")
-        }
-    }
+/// Writes `entry` down for `channel`.
+fn write(channel: Id, entry: LogEntry) {
+    STATE.with_borrow_mut(|state| {
+        append(state.by_channel.entry(channel).or_default(), entry);
+    });
 }
 
 impl Root {
-    fn channel_name_of(&self, channel_id: Id) -> Option<String> {
-        self.stores.guilds.iter().find_map(|g| {
-            g.channels
-                .iter()
-                .find(|c| c.id == channel_id)
-                .map(|c| c.name.clone())
-        })
+    /// Follows the call this account is in and the plugin's switch (`VOICE_CHANNEL_SELECT`, `start`, `stop`).
+    pub(in crate::ui) fn voice_channel_log_observe(&self) {
+        let channel = on()
+            .then(|| self.call.as_ref().map(|call| call.channel))
+            .flatten();
+        self.voice_channel_log_select(channel);
+    }
+
+    fn voice_channel_log_select(&self, channel: Option<Id>) {
+        if STATE.with_borrow(|state| state.mine.channel == channel) {
+            return;
+        }
+        let Some((filters, _, _)) = settings() else {
+            STATE.with_borrow_mut(|state| state.mine = Mine::default());
+            return;
+        };
+        let now = now_ms();
+        let event = STATE.with_borrow_mut(|state| state.mine.select(channel, now));
+        if let Some((channel, kind)) = event
+            && filters.allows(kind)
+            && let Some(me) = self.stores.current_user.as_ref()
+        {
+            write(channel, LogEntry::new(now, me.id, kind));
+        }
     }
 
     pub(in crate::ui) fn open_voice_channel_log(&mut self, channel_id: Id, cx: &mut Context<Self>) {
-        STATE.with(|c| {
-            let mut st = c.borrow_mut();
-            ensure_loaded(&mut st);
-            st.modal_channel = Some(channel_id);
-        });
+        STATE.with_borrow_mut(|state| state.modal_channel = Some(channel_id));
         cx.notify();
     }
 
@@ -207,162 +157,146 @@ impl Root {
         &self,
         user: Id,
     ) -> Option<VoiceStateSnapshot> {
-        let (&guild_id, state) =
-            self.stores.voice_states.iter().find_map(|(gid, list)| {
-                list.iter().find(|s| s.user_id == user).map(|s| (gid, s))
-            })?;
+        let state = self
+            .stores
+            .voice_states
+            .values()
+            .find_map(|list| list.iter().find(|s| s.user_id == user))?;
         Some(VoiceStateSnapshot {
             user_id: state.user_id,
             channel_id: Some(state.channel_id),
-            guild_id: (guild_id != 0).then_some(guild_id),
-            self_mute: state.self_mute,
-            self_deaf: state.self_deaf,
             server_mute: state.mute,
             server_deaf: state.deaf,
             self_video: state.self_video,
             self_stream: state.self_stream,
-            requested_to_speak: state.request_to_speak_timestamp.is_some(),
         })
     }
 
     pub(in crate::ui) fn voice_channel_log_on_voice_state(
         &self,
-        guild: Option<Id>,
         data: &Value,
-        prev_snapshot: Option<VoiceStateSnapshot>,
+        before: Option<VoiceStateSnapshot>,
     ) {
-        let Some((filters, _, _)) = filters_and_audio() else {
+        let Some((filters, _, _)) = settings() else {
             return;
         };
-        let Some(after) = snapshot_from_json(guild, data) else {
+        self.voice_channel_log_observe();
+        let Some(after) = snapshot_from_json(data) else {
             return;
         };
-        if filters.ignore_blocked && self.is_blocked(after.user_id) {
+        let user = after.user_id;
+        if self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == user)
+            || (filters.ignore_blocked && self.is_blocked(user))
+        {
             return;
         }
-        let user_name = self
-            .stores
-            .users
-            .get(&after.user_id)
-            .map(|u| u.display_name().to_owned())
-            .unwrap_or_else(|| after.user_id.to_string());
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            ensure_loaded(&mut st);
-            let before = st.snapshots.get(&after.user_id).cloned().or(prev_snapshot);
-            let entries = diff_voice_state(now_ms, &user_name, before.as_ref(), &after);
-            if after.channel_id.is_some() {
-                st.snapshots.insert(after.user_id, after.clone());
-            } else {
-                st.snapshots.remove(&after.user_id);
+        let now = now_ms();
+        let events =
+            STATE.with_borrow(|state| state.mine.voice_state(before.as_ref(), &after, now));
+        for (channel, kind) in events {
+            if filters.allows(kind) {
+                write(channel, LogEntry::new(now, user, kind));
             }
-            let mut changed = false;
-            for entry in entries {
-                if filters.allows(entry.kind, false) {
-                    let list = st.by_channel.entry(entry.channel_id).or_default();
-                    append_capped(list, entry);
-                    changed = true;
-                }
-            }
-            if changed {
-                save_history(&st.by_channel);
-            }
-        });
+        }
     }
 
-    pub(in crate::ui) fn voice_channel_log_on_effect(&self, data: &Value) {
-        let Some((filters, _, _)) = filters_and_audio() else {
+    pub(in crate::ui) fn voice_channel_log_on_activity(
+        &self,
+        instance: &super::super::activity_launch::Instance,
+    ) {
+        let Some((filters, _, _)) = settings() else {
             return;
         };
-        let Some(channel_id) = data["channel_id"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
+        let Some(channel) = instance
+            .channel_id
+            .as_deref()
+            .and_then(|id| id.parse::<Id>().ok())
+            .filter(|_| filters.activity)
         else {
             return;
         };
-        let Some(user_id) = data["user_id"].as_str().and_then(|s| s.parse::<u64>().ok()) else {
+        self.voice_channel_log_observe();
+        let app = &instance.application_id;
+        let events = STATE.with_borrow_mut(|state| {
+            state
+                .mine
+                .activity(channel, app, &instance.people(), |user| {
+                    filters.ignore_blocked && self.is_blocked(user)
+                })
+        });
+        let now = now_ms();
+        for (user, kind) in events {
+            let mut entry = LogEntry::new(now, user, kind);
+            entry.app = Some(app.clone());
+            write(channel, entry);
+        }
+    }
+
+    pub(in crate::ui) fn voice_channel_log_on_effect(&self, data: &Value) {
+        let Some((filters, _, _)) = settings() else {
             return;
         };
-        let Some(sound_id) = data["sound_id"]
+        let (Some(channel), Some(user)) = (id_of(&data["channel_id"]), id_of(&data["user_id"]))
+        else {
+            return;
+        };
+        let Some(sound) = data["sound_id"]
             .as_str()
             .map(str::to_owned)
             .or_else(|| data["sound_id"].as_u64().map(|n| n.to_string()))
         else {
             return;
         };
-        let blocked = self.is_blocked(user_id);
-        if !filters.allows(EventKind::Soundboard, blocked) {
+        self.voice_channel_log_observe();
+        if !filters.allows(EventKind::Soundboard)
+            || STATE.with_borrow(|state| state.mine.channel != Some(channel))
+            || (filters.ignore_blocked && self.is_blocked(user))
+        {
             return;
         }
-        let user_name = self
-            .stores
-            .users
-            .get(&user_id)
-            .map(|u| u.display_name().to_owned())
-            .unwrap_or_else(|| user_id.to_string());
-        let entry = LogEntry {
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            channel_id,
-            guild_id: data["guild_id"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok()),
-            user_id,
-            user_name,
-            kind: EventKind::Soundboard,
-            other_channel_id: None,
-            sound_id: Some(sound_id),
-            sound_emoji: data["emoji"]["name"].as_str().map(str::to_owned),
-        };
-        STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            ensure_loaded(&mut st);
-            let list = st.by_channel.entry(channel_id).or_default();
-            append_capped(list, entry);
-            save_history(&st.by_channel);
-        });
+        let mut entry = LogEntry::new(now_ms(), user, EventKind::Soundboard);
+        entry.sound = Some(sound);
+        entry.emoji = data["emoji"]["name"]
+            .as_str()
+            .map(|name| (id_of(&data["emoji"]["id"]), name.to_owned()));
+        write(channel, entry);
     }
 
-    pub(in crate::ui) fn voice_channel_log_toolbar_button(
+    /// The title bar's button while in a call (`OpenLogsButton`).
+    pub(in crate::ui) fn voice_channel_log_button(
         &self,
-        _channel: Option<Id>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !on() {
             return None;
         }
-        let voice_open = self
-            .current_channel()
-            .filter(|c| {
-                matches!(
-                    c.kind,
-                    dc_state::ChannelKind::Voice | dc_state::ChannelKind::Other(13)
-                )
-            })
-            .map(|c| c.id);
-        let target_ch = voice_open.or_else(|| self.call.as_ref().map(|c| c.channel))?;
-        Some(
-            self.header_stop(
-                self.with_tip(
-                    "voice-channel-log",
-                    Tip::text("View Voice Channel Logs", Side::Bottom),
-                    div()
-                        .id("voice-channel-log-btn")
-                        .size(px(32.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .child(icon("voice_channel", 20., "--text-muted")),
-                    cx,
-                ),
-                "voice-channel-log",
-                cx,
-            )
+        let channel = self.call.as_ref()?.channel;
+        let button = div()
+            .id("voice-channel-log-button")
+            .size(px(24.))
+            .mr(px(12.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|style| style.bg(color("--background-mod-normal")))
+            .child(icon("plugin_vcl_logs", 18., "--icon-muted"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.tip = None;
-                this.open_voice_channel_log(target_ch, cx);
-            }))
+                this.open_voice_channel_log(channel, cx);
+            }));
+        Some(
+            self.with_tip(
+                "voice-channel-log-tip",
+                Tip::text("Voice Channel Logs", Side::Bottom),
+                button,
+                cx,
+            )
             .into_any_element(),
         )
     }
@@ -372,255 +306,332 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let channel_id = STATE.with(|c| c.borrow().modal_channel)?;
-        let entries: Vec<LogEntry> = STATE.with(|c| {
-            let mut st = c.borrow_mut();
-            ensure_loaded(&mut st);
-            st.by_channel.get(&channel_id).cloned().unwrap_or_default()
+        let (entries, since) = STATE.with_borrow(|state| {
+            (
+                state
+                    .by_channel
+                    .get(&channel_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                state.mine.since_ms,
+            )
         });
-        let audio_cfg = filters_and_audio();
-        let file_ext = audio_cfg
-            .as_ref()
-            .map(|(_, ext, _)| ext.clone())
-            .unwrap_or_else(|| ".ogg".to_owned());
-        let volume = audio_cfg.as_ref().map_or(0.5, |(_, _, v)| *v);
-        let ch_name = self
-            .channel_name_of(channel_id)
-            .unwrap_or_else(|| format!("#{channel_id}"));
+        let place = self
+            .stores
+            .guilds
+            .iter()
+            .find_map(|guild| {
+                let channel = guild.channels.iter().find(|c| c.id == channel_id)?;
+                Some((Some(guild.id), channel.name.clone()))
+            })
+            .or_else(|| {
+                let dm = self
+                    .stores
+                    .private_channels
+                    .iter()
+                    .find(|c| c.id == channel_id)?;
+                Some((None, self.private_channel_name(dm)))
+            });
+        let (guild, name) = place.unwrap_or_default();
+        let mut day = String::new();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (ix, entry) in entries.iter().enumerate() {
+            let time = local(entry.timestamp_ms);
+            let date = time.format("%a %b %d %Y").to_string();
+            if date != day {
+                rows.push(date_line(&date));
+                day = date;
+            }
+            rows.push(self.voice_channel_log_row(
+                ix,
+                entry,
+                time.format("%-I:%M %p").to_string(),
+                since,
+                guild,
+                cx,
+            ));
+        }
+        let body = if rows.is_empty() {
+            div()
+                .py(px(48.))
+                .px(px(32.))
+                .flex()
+                .justify_center()
+                .text_size(px(14.))
+                .text_color(color("--text-muted"))
+                .child("No logs to display.")
+        } else {
+            div().py(px(8.)).flex().flex_col().children(rows)
+        };
+        let spec = modal::Spec {
+            id: "voice-channel-log",
+            title: format!("{name} logs").into(),
+            subtitle: None,
+            body: Some(body.into_any_element()),
+            buttons: vec![modal::button(
+                "voice-channel-log-clear",
+                "Clear logs",
+                modal::Tone::Critical,
+                move |_, _, cx| {
+                    STATE.with_borrow_mut(|state| state.by_channel.remove(&channel_id));
+                    cx.notify();
+                },
+            )],
+            close: Box::new(|_: &mut Root, _, cx| {
+                close_modal();
+                cx.notify();
+            }),
+        };
+        Some(modal::render_large(spec, cx))
+    }
 
-        Some(
-            deferred(
+    /// `VoiceChannelLogEntryComponent`.
+    fn voice_channel_log_row(
+        &self,
+        ix: usize,
+        entry: &LogEntry,
+        time: String,
+        since: Option<i64>,
+        guild: Option<Id>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let user = entry.user_id;
+        let known = self.stores.users.get(&user);
+        let name = known.map_or_else(|| "Unknown".to_owned(), |user| user.display_name().to_owned());
+        let picture = guild
+            .and_then(|guild| self.stores.members.get(guild, user)?.avatar_url(guild))
+            .map(|url| (format!("vcl-avatar:{url}"), url))
+            .or_else(|| known.map(avatar_source));
+        let picture = picture.and_then(|(key, url)| {
+            let here = self.images.get(&key).cloned();
+            if here.is_none() {
+                self.want_image(key, url, cx);
+            }
+            here
+        });
+        let app = entry
+            .app
+            .as_ref()
+            .and_then(|app| self.activities.names.get(app).cloned())
+            .unwrap_or_else(|| "Unknown activity".to_owned());
+        let text = describe(entry.kind, &app);
+        let avatar = div()
+            .id(SharedString::from(format!("vcl-avatar-{ix}")))
+            .size(px(32.))
+            .flex_none()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.8))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.tip = None;
+                close_modal();
+                this.open_full_profile(user, window, cx);
+            }))
+            .map(|avatar| match picture {
+                Some(picture) => avatar.child(img(picture).size(px(32.)).rounded_full()),
+                None => avatar.bg(color("--background-mod-normal")),
+            });
+        let (event, tint) = event_icon(entry.kind);
+        let mut actions: Vec<AnyElement> = Vec::new();
+        if let Some(sound) = entry.sound.clone() {
+            let saved = sound.clone();
+            actions.push(self.voice_channel_log_action(
+                format!("vcl-play-{ix}"),
+                "Play sound",
+                "plugin_vcl_play",
+                move |this, _| {
+                    let volume = settings().map_or(0.5, |(_, _, volume)| f64::from(volume));
+                    this.soundboard_play(&sound, volume, None, 1.);
+                },
+                cx,
+            ));
+            actions.push(self.voice_channel_log_action(
+                format!("vcl-save-{ix}"),
+                "Save sound",
+                "plugin_vcl_save",
+                move |this, cx| {
+                    let kind = settings().map_or_else(|| ".ogg".to_owned(), |(_, kind, _)| kind);
+                    this.download_sound_as(&saved, Some(format!("{saved}{kind}")), cx);
+                },
+                cx,
+            ));
+        }
+        if let Some(app) = entry.app.as_ref().and_then(|app| app.parse::<Id>().ok()) {
+            actions.push(self.voice_channel_log_action(
+                format!("vcl-app-{ix}"),
+                "View activity",
+                "plugin_vcl_view",
+                move |this, cx| {
+                    close_modal();
+                    this.open_discover(super::super::discover::Place::App(app), cx);
+                },
+                cx,
+            ));
+        }
+        let emoji = entry.emoji.as_ref().map(|(id, name)| {
+            let kind = match id {
+                Some(id) => Emoji::Custom {
+                    id: *id,
+                    name: name.clone(),
+                },
+                None => Emoji::Standard(name.clone()),
+            };
+            self.emoji_picture_at(&kind, false, 16., &format!("vcl-emoji-{ix}"))
+        });
+        div()
+            .id(SharedString::from(format!("vcl-row-{ix}")))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .py(px(8.))
+            .px(px(16.))
+            .min_h(px(44.))
+            .rounded(px(4.))
+            .hover(|style| style.bg(color("--background-mod-subtle")))
+            .child(
                 div()
-                    .id("vcl-modal-backdrop")
-                    .occlude()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(rgba(0x0000_0099))
+                    .flex_none()
+                    .min_w(px(72.))
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .text_color(color("--text-muted"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(15.6))
+                            .child(time),
+                    )
+                    .children(elapsed(since, entry.timestamp_ms).map(|elapsed| {
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(13.))
+                            .child(elapsed)
+                    })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(20.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _, _, cx| {
-                            close_modal();
-                            cx.notify();
-                        }),
+                    .child(icon(event, 18., tint)),
+            )
+            .child(self.with_tip(
+                format!("vcl-avatar-tip-{ix}"),
+                Tip::body(Body::Text(name.clone().into()), Side::Top),
+                avatar,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("vcl-name-{ix}")))
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-strong"))
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.tip = None;
+                                close_modal();
+                                this.open_full_profile(user, window, cx);
+                            }))
+                            .child(name),
                     )
                     .child(
                         div()
-                            .id("vcl-modal-card")
-                            .occlude()
-                            .w(px(540.))
-                            .max_h(px(580.))
-                            .rounded(px(12.))
-                            .bg(color("--modal-background"))
-                            .border_1()
-                            .border_color(color("--border-subtle"))
                             .flex()
-                            .flex_col()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .items_center()
+                            .gap(px(6.))
+                            .children(emoji)
                             .child(
                                 div()
-                                    .p(px(16.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(color("--border-subtle"))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight(700.))
-                                            .text_color(color("--text-strong"))
-                                            .child(format!("Voice Channel Log — {ch_name}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .children((!entries.is_empty()).then(|| {
-                                                super::action_chip(
-                                                    "vcl-clear",
-                                                    "Clear Logs",
-                                                    false,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |_this, _, _, cx| {
-                                                    STATE.with(|c| {
-                                                        let mut st = c.borrow_mut();
-                                                        st.by_channel.remove(&channel_id);
-                                                        save_history(&st.by_channel);
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                            }))
-                                            .child(
-                                                div()
-                                                    .id("vcl-close")
-                                                    .size(px(28.))
-                                                    .rounded(px(6.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(color("--background-mod-subtle"))
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                                        close_modal();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(icon(
-                                                        "modal_close",
-                                                        16.,
-                                                        "--interactive-icon-default",
-                                                    )),
-                                            ),
-                                    ),
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .text_color(color("--text-subtle"))
+                                    .child(text),
                             )
-                            .child(
-                                div()
-                                    .id("vcl-scroll")
-                                    .overflow_y_scroll()
-                                    .p(px(12.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .when(entries.is_empty(), |this| {
-                                        this.child(
-                                            div()
-                                                .py(px(24.))
-                                                .text_center()
-                                                .text_size(px(13.))
-                                                .text_color(color("--text-muted"))
-                                                .child("No voice events logged for this channel yet."),
-                                        )
-                                    })
-                                    .children(entries.into_iter().enumerate().map(|(idx, entry)| {
-                                        let desc = describe_entry(self, &entry);
-                                        let time = format_time(entry.timestamp_ms);
-                                        let sound_id = entry.sound_id.clone();
-                                        let ext = file_ext.clone();
-                                        div()
-                                            .id(SharedString::from(format!("vcl-row-{idx}")))
-                                            .px(px(10.))
-                                            .py(px(8.))
-                                            .rounded(px(8.))
-                                            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .min_w(px(0.))
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.))
-                                                            .font_weight(FontWeight(600.))
-                                                            .text_color(color("--text-default"))
-                                                            .truncate()
-                                                            .child(format!(
-                                                                "[{}] {}",
-                                                                time, entry.user_name
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.))
-                                                            .text_color(color("--text-muted"))
-                                                            .truncate()
-                                                            .child(desc),
-                                                    ),
-                                            )
-                                            .when_some(sound_id, |row, sid| {
-                                                let play_sid = sid.clone();
-                                                let dl_sid = sid.clone();
-                                                row.child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(4.))
-                                                        .child(
-                                                            super::action_chip(
-                                                                SharedString::from(format!(
-                                                                    "vcl-play-{idx}"
-                                                                )),
-                                                                "Play",
-                                                                true,
-                                                                false,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.soundboard_play(
-                                                                        &play_sid,
-                                                                        f64::from(volume),
-                                                                        None,
-                                                                        1.,
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            super::action_chip(
-                                                                SharedString::from(format!(
-                                                                    "vcl-dl-{idx}"
-                                                                )),
-                                                                "Save",
-                                                                false,
-                                                                false,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let ext_clean =
-                                                                        ext.trim_start_matches('.');
-                                                                    let _ = this.requests.send(
-                                                                        Request::DownloadAll {
-                                                                            files: vec![(
-                                                                                vec![format!(
-                                                                                    "https://cdn.discordapp.com/soundboard-sounds/{dl_sid}"
-                                                                                )],
-                                                                                format!(
-                                                                                    "{dl_sid}.{ext_clean}"
-                                                                                ),
-                                                                            )],
-                                                                            archive: format!(
-                                                                                "{dl_sid}.zip"
-                                                                            ),
-                                                                            key: String::new(),
-                                                                        },
-                                                                    );
-                                                                    this.put_app_toast(
-                                                                        format!(
-                                                                            "Downloading sound {dl_sid}.{ext_clean}..."
-                                                                        ),
-                                                                        true,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                        ),
-                                                )
-                                            })
-                                    })),
-                            ),
+                            .when(!actions.is_empty(), |line| {
+                                line.child(
+                                    div()
+                                        .ml(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .children(actions),
+                                )
+                            }),
                     ),
             )
-            .with_priority(18)
-            .into_any_element(),
-        )
+            .into_any_element()
     }
+
+    /// One of the 24px buttons after an entry's text.
+    fn voice_channel_log_action(
+        &self,
+        id: String,
+        label: &'static str,
+        glyph: &'static str,
+        run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let button = div()
+            .id(SharedString::from(id.clone()))
+            .size(px(24.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(color("--background-mod-subtle")))
+            .child(icon(glyph, 16., "--interactive-icon-default"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tip = None;
+                run(this, cx);
+                cx.notify();
+            }));
+        self.with_tip(
+            format!("{id}-tip"),
+            Tip::text(label, Side::Top),
+            button,
+            cx,
+        )
+        .into_any_element()
+    }
+}
+
+/// The day between two entries, on a line.
+fn date_line(date: &str) -> AnyElement {
+    let line = || div().flex_1().h(px(1.)).bg(color("--border-subtle"));
+    div()
+        .flex()
+        .items_center()
+        .my(px(8.))
+        .mx(px(16.))
+        .text_size(px(12.))
+        .font_weight(FontWeight(700.))
+        .text_color(color("--text-muted"))
+        .child(line())
+        .child(div().px(px(8.)).child(date.to_uppercase()))
+        .child(line())
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn off_state_and_all_filters_follow_voice_channel_log() {
@@ -633,26 +644,82 @@ mod tests {
         assert_eq!(ext, ".ogg");
         assert!((vol - 0.5).abs() < 1e-4);
 
-        state.set_value(ID, "logJoinLeave", &json!(false));
-        state.set_value(ID, "logSoundboard", &json!(false));
-        state.set_value(ID, "logMuteDeafen", &json!(false));
-        state.set_value(ID, "logVideo", &json!(false));
-        state.set_value(ID, "logStream", &json!(false));
-        state.set_value(ID, "logActivity", &json!(false));
+        for key in [
+            "logJoinLeave",
+            "logSoundboard",
+            "logMuteDeafen",
+            "logVideo",
+            "logStream",
+            "logActivity",
+        ] {
+            state.set_value(ID, key, &json!(false));
+        }
         state.set_value(ID, "ignoreBlockedUsers", &json!(true));
         state.set_value(ID, "soundboardFileType", &json!(".mp3"));
         state.set_value(ID, "soundboardVolume", &json!(0.85));
-        let (f2, ext2, vol2) = read_in(&state).unwrap();
-        assert!(
-            !f2.join_leave
-                && !f2.soundboard
-                && !f2.mute_deafen
-                && !f2.video
-                && !f2.stream
-                && !f2.activity
+        let (f, ext, vol) = read_in(&state).unwrap();
+        assert_eq!(
+            f,
+            LogFilters {
+                ignore_blocked: true,
+                ..LogFilters::default()
+            }
         );
-        assert!(f2.ignore_blocked);
-        assert_eq!(ext2, ".mp3");
-        assert!((vol2 - 0.85).abs() < 1e-4);
+        assert_eq!(ext, ".mp3");
+        assert!((vol - 0.85).abs() < 1e-4);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root::ME;
+    use super::*;
+    use serde_json::json;
+
+    fn kinds(channel: Id) -> Vec<(Id, EventKind)> {
+        STATE.with_borrow(|state| {
+            state
+                .by_channel
+                .get(&channel)
+                .into_iter()
+                .flatten()
+                .map(|entry| (entry.user_id, entry.kind))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn events_of_the_open_call_only_reach_its_list() {
+        super::super::test_root::run(ID, |root, cx| {
+            let state = |user: &str, channel: Value| json!({ "user_id": user, "channel_id": channel });
+            let sound =
+                |channel: &str| json!({ "user_id": "20", "channel_id": channel, "sound_id": "5" });
+            // Somebody else's call.
+            root.voice_channel_log_on_voice_state(&state("20", json!("30")), None);
+            assert!(kinds(30).is_empty());
+            root.fake_dm_call(30, cx);
+            root.voice_channel_log_observe();
+            assert_eq!(kinds(30), [(ME, EventKind::Join)]);
+            STATE.with_borrow_mut(|state| state.mine.since_ms = Some(0));
+            root.voice_channel_log_on_voice_state(&state("20", json!("30")), None);
+            root.voice_channel_log_on_voice_state(&state("21", json!("42")), None);
+            root.voice_channel_log_on_effect(&sound("30"));
+            root.voice_channel_log_on_effect(&sound("42"));
+            root.call = None;
+            root.voice_channel_log_observe();
+            assert_eq!(
+                kinds(30),
+                [
+                    (ME, EventKind::Join),
+                    (20, EventKind::Join),
+                    (20, EventKind::Soundboard),
+                    (ME, EventKind::Leave),
+                ]
+            );
+            assert!(kinds(42).is_empty());
+            root.open_voice_channel_log(30, cx);
+            assert!(root.voice_channel_log_dialog(cx).is_some());
+            assert!(close_modal());
+        });
     }
 }

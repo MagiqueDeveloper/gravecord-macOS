@@ -677,8 +677,11 @@ impl Root {
             .line_height(px(40.))
             .font_weight(FontWeight(600.))
             .text_color(color("--text-strong"))
-            .child(guild.name.clone())
-            .children(super::tooltip::badge_image(guild).map(|badge| img(badge).size(px(24.))));
+            .child(div().min_w_0().truncate().child(guild.name.clone()))
+            .children(
+                super::tooltip::badge_image(guild)
+                    .map(|badge| img(badge).flex_none().size(px(24.))),
+            );
         let header = div()
             .w(px(width))
             .mt(px(-16.))

@@ -849,7 +849,7 @@ impl Root {
                                 .when(!unlocked, |this| {
                                     this.child(icon("access_lock", 8., sub_color))
                                 })
-                                .child(requirement),
+                                .child(div().min_w_0().child(requirement)),
                         )
                     }),
             )
@@ -1011,7 +1011,7 @@ impl Root {
         } else {
             tabs(&earnable, cx)
         };
-        let grid = |tabs: Vec<AnyElement>| div().flex().flex_wrap().gap(px(8.)).children(tabs);
+        let grid = |tabs: Vec<AnyElement>| super::tile_rows::tile_rows(4, 8., tabs);
         let left_footer_label = if other {
             dc_intl::t("msyp90")
         } else {
@@ -1538,7 +1538,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(text_color)
-                                .child(label)
+                                .child(div().min_w_0().truncate().child(label))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.badge_cta_pressed(action, cx)
                                 }))

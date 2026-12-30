@@ -497,6 +497,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_wrap()
                                 .mt(px(16.))
                                 .w_full()
                                 .flex()
@@ -1038,6 +1039,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x00000080))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1047,6 +1049,8 @@ impl Root {
                     .child(
                         div()
                             .id("orb-wallet-popout")
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .aria_label(balance_aria)
                             .w(px(340.))
                             .rounded(px(12.))
@@ -1197,14 +1201,10 @@ impl Root {
                                     .flex_col()
                                     .gap(px(10.))
                                     .child(
-                                        div()
-                                            .px(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
+                                        challenges_header()
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(12.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(color("--text-muted"))
@@ -1212,6 +1212,7 @@ impl Root {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .id("orb-wallet-multiplier-pill")
                                                     .cursor_pointer()
                                                     .hover(|s| s.opacity(0.9))
@@ -1314,6 +1315,7 @@ impl Root {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .justify_center()
                                             .gap(px(6.))
@@ -1423,6 +1425,50 @@ impl Root {
                 cx.notify();
                 "orb-wallet: active".to_owned()
             }
+        }
+    }
+}
+
+/// The title of the challenges and the multiplier pill, which goes below a title that leaves it no room.
+fn challenges_header() -> gpui::Div {
+    div()
+        .px(px(4.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod header_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn the_pill_goes_below_a_long_title(cx: &mut gpui::TestAppContext) {
+        for (title, below) in [(110., false), (175., true)] {
+            let (out, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                challenges_header()
+                    .w(px(314.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .debug_selector(|| "title".into())
+                            .child(div().w(px(title)).child("1")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "pill".into())
+                            .w(px(184.))
+                            .child("1"),
+                    )
+                    .into_any_element()
+            });
+            assert!(out.is_empty(), "{title}: {out:?}");
+            let bounds = ["title", "pill"].map(|name| cx.debug_bounds(name).unwrap());
+            assert_eq!(bounds[0].size.width, px(title));
+            assert_eq!(bounds[1].top() >= bounds[0].bottom(), below, "{title}");
         }
     }
 }

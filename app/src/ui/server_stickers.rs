@@ -701,7 +701,7 @@ impl Root {
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
-                .child(text)
+                .child(div().min_w_0().child(text))
                 .when(required, |this| {
                     this.child(
                         div()
@@ -774,7 +774,7 @@ impl Root {
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-default"))
-                .child(dialog.file_name.clone())
+                .child(div().min_w_0().truncate().child(dialog.file_name.clone()))
                 .into_any_element()
         } else {
             let shown = (!dialog.file_name.is_empty()).then(|| dialog.file_name.clone());
@@ -1720,7 +1720,7 @@ impl Root {
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
                 .text_color(gpui::rgba(0x000000ff))
-                .child(text)
+                .child(div().min_w_0().truncate().child(text))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_perks(super::server_boost::Perks::Banner, cx);
                     cx.notify();

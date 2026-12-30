@@ -75,6 +75,11 @@ impl Root {
     }
 
     fn open_context_of(&mut self, focused: &FocusHandle, cx: &mut Context<Self>) -> bool {
+        // A message is acted on in the chat its row is in.
+        if let Some((view, message)) = self.keys.stops.focused_message(focused) {
+            return self.with_rows_of(view, |this| this.open_context_of_row(message, cx))
+                == Some(true);
+        }
         let Some(stop) = self
             .keys
             .stops
@@ -93,19 +98,7 @@ impl Root {
         };
         let at = centre(bounds);
         match stop {
-            Stop::Message(id) => {
-                let Some(channel) = self.channel else {
-                    return false;
-                };
-                let own = self
-                    .stores
-                    .messages
-                    .get(&channel)
-                    .and_then(|list| list.iter().find(|message| message.id == id))
-                    .zip(self.stores.current_user.as_ref())
-                    .is_some_and(|(message, me)| message.author.id == me.id);
-                self.open_menu(Anchor::Pointer(at), id, own, cx);
-            }
+            Stop::Message(id) => return self.open_context_of_row(id, cx),
             Stop::Guild(id) => self.open_context_menu(Target::Guild(id), at, cx),
             Stop::Channel(id) => self.open_context_menu(Target::Channel(id), at, cx),
             Stop::Category(id) => self.open_context_menu(Target::Category(id), at, cx),
@@ -114,6 +107,24 @@ impl Root {
                 self.open_context_menu(Target::User { user, guild }, at, cx);
             }
         }
+        true
+    }
+
+    /// The menu of `message`, whose row has the focus in the chat standing in.
+    fn open_context_of_row(&mut self, message: Id, cx: &mut Context<Self>) -> bool {
+        let key = self.copy_name(bounds_key(Stop::Message(message)).into());
+        let bounds = self.tip_anchors.borrow().get(&key).copied();
+        let (Some(bounds), Some(channel)) = (bounds, self.channel) else {
+            return false;
+        };
+        let own = self
+            .stores
+            .messages
+            .get(&channel)
+            .and_then(|list| list.iter().find(|known| known.id == message))
+            .zip(self.stores.current_user.as_ref())
+            .is_some_and(|(known, me)| known.author.id == me.id);
+        self.open_menu(Anchor::Pointer(centre(bounds)), message, own, cx);
         true
     }
 }

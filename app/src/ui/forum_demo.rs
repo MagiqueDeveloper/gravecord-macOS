@@ -704,6 +704,7 @@ impl Root {
         let _aria = dc_intl::t(example.aria_key);
 
         let footer = div()
+            .flex_wrap()
             .px(px(24.))
             .py(px(16.))
             .border_t_1()

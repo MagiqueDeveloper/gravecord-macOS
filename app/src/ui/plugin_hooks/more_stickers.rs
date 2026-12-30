@@ -192,7 +192,7 @@ impl Root {
                             .px(px(8.))
                             .flex()
                             .items_center()
-                            .child(title_editor.clone()),
+                            .child(div().min_w_0().truncate().child(title_editor.clone())),
                     )
                     .child(
                         div()
@@ -481,6 +481,16 @@ impl Root {
         ctrl: bool,
         cx: &mut Context<Self>,
     ) {
+        self.in_picker_view(|this| this.more_stickers_choose(sticker, shift, ctrl, cx));
+    }
+
+    fn more_stickers_choose(
+        &mut self,
+        sticker: &MoreSticker,
+        shift: bool,
+        ctrl: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(channel) = self.channel else {
             return;
         };
@@ -555,9 +565,11 @@ impl Root {
                 && let Some(path) = cache_sticker_upload(&filename, &bytes)
             {
                 if stage_in_composer {
-                    self.attach_files(vec![path], cx);
+                    self.in_chat_of(channel, |this| this.attach_files(vec![path], cx));
                 } else {
-                    let reply = self.take_channel_reply(channel);
+                    let reply = self
+                        .in_chat_of(channel, |this| this.take_channel_reply(channel))
+                        .flatten();
                     self.start_local_send(
                         channel,
                         String::new(),

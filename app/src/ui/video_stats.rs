@@ -229,7 +229,7 @@ impl Root {
                 .flex()
                 .justify_between()
                 .mb(px(4.))
-                .child(div().mr(px(8.)).child(label))
+                .child(div().min_w_0().mr(px(8.)).child(label))
                 .child(
                     div()
                         .mr(px(8.))

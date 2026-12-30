@@ -287,6 +287,7 @@ impl Root {
             .gap(px(24.))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
@@ -331,6 +332,8 @@ impl Root {
             .children(hash.map(|glyph| super::icon(glyph, 16., "--interactive-text-default")))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
@@ -346,11 +349,18 @@ impl Root {
                     .child(category)
             }))
             .child(div().flex_1())
-            .child(div().w(px(36.)).flex().justify_center().child(super::icon(
-                "select_chevron",
-                20.,
-                "--interactive-text-active",
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(36.))
+                    .flex()
+                    .justify_center()
+                    .child(super::icon(
+                        "select_chevron",
+                        20.,
+                        "--interactive-text-active",
+                    )),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if disabled {
                     return;
@@ -462,6 +472,7 @@ impl Root {
                     .child(super::create_channel::radio(picked))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
@@ -700,6 +711,8 @@ otherwise only online members and voice channels will be provided."),
                 .gap(px(8.))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-strong"))

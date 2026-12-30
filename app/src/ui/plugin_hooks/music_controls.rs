@@ -2,6 +2,7 @@
 //! renders the Spotify and Tidal player & synced lyrics bars above the account panel in `user_panel`,
 //! manages Tidal WebSocket subscription, lyrics fetching/translation, and plugin card actions.
 
+use super::super::context_menu::Target;
 use super::super::{Root, color};
 use super::action_chip;
 use crate::net::Request;
@@ -13,11 +14,11 @@ use crate::plugins::music_controls::{
 use crate::spotify::{Command, Operation};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, img, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, img, px, svg,
 };
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const ID: &str = "MusicControls";
@@ -34,7 +35,25 @@ thread_local! {
     static STATUS_NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
     static TIDAL_TICK_MS: RefCell<Option<(String, i64)>> = const { RefCell::new(None) };
     static LAST_LYRICS_LANG: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The volume chosen in the cover's menu, shown until the player has answered with its own.
+    static CHOSEN_VOLUME: Cell<Option<ChosenVolume>> = const { Cell::new(None) };
 }
+
+#[derive(Clone, Copy)]
+struct ChosenVolume {
+    tidal: bool,
+    percent: u8,
+    at: std::time::Instant,
+    /// Counts the choices, so only the last one of a drag is sent.
+    turn: u64,
+}
+
+/// `debounce` of the original's volume slider.
+const VOLUME_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long a chosen volume stands in for the player's.
+const VOLUME_HELD: std::time::Duration = std::time::Duration::from_secs(5);
+/// `--vc-spotify-green`.
+const GREEN: u32 = 0x1db954;
 
 pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
@@ -154,6 +173,18 @@ fn live_position_ms(
     }
 }
 
+/// The Spotify green with `alpha`.
+fn green(alpha: u32) -> gpui::Hsla {
+    gpui::rgba((GREEN << 8) | alpha).into()
+}
+
+/// The volume the cover's menu shows: the one just chosen there, else the player's.
+fn shown_volume(chosen: Option<ChosenVolume>, tidal: bool, now: std::time::Instant, player: u8) -> u8 {
+    chosen
+        .filter(|chosen| chosen.tidal == tidal && now.duration_since(chosen.at) < VOLUME_HELD)
+        .map_or(player, |chosen| chosen.percent)
+}
+
 fn send_spotify(root: &Root, operation: Operation) {
     let _ = root.requests.send(Request::Spotify(Command::Perform {
         request: 0,
@@ -169,6 +200,48 @@ fn send_tidal(root: &Root, payload: Value) {
 }
 
 impl Root {
+    /// The volume in the menu of the player's cover (`AlbumContextMenu`).
+    pub(in crate::ui) fn music_volume(&self, tidal: bool) -> u8 {
+        let player = if tidal {
+            TIDAL_STATE.with(|state| state.borrow().volume)
+        } else {
+            self.stores.spotify.snapshot().map_or(100, |snap| snap.volume_percent)
+        };
+        shown_volume(CHOSEN_VOLUME.get(), tidal, std::time::Instant::now(), player)
+    }
+
+    /// Sets the player's volume once the slider rests.
+    pub(in crate::ui) fn set_music_volume(&mut self, tidal: bool, percent: u32, cx: &mut Context<Self>) {
+        let percent = percent.min(100) as u8;
+        let turn = CHOSEN_VOLUME.get().map_or(0, |chosen| chosen.turn) + 1;
+        CHOSEN_VOLUME.set(Some(ChosenVolume {
+            tidal,
+            percent,
+            at: std::time::Instant::now(),
+            turn,
+        }));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(VOLUME_DEBOUNCE).await;
+            let _ = this.update(cx, |this, _| {
+                if CHOSEN_VOLUME.get().is_none_or(|chosen| chosen.turn != turn) {
+                    return;
+                }
+                if tidal {
+                    send_tidal(this, json!({"action": "volume", "volume": percent.max(1)}));
+                } else if let Some(snap) = this.stores.spotify.snapshot() {
+                    let operation = Operation::Volume {
+                        account: snap.account_id.clone(),
+                        percent,
+                        device: snap.device_id.clone(),
+                    };
+                    send_spotify(this, operation);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Custom settings card section: Spotify / Tidal headings, Purge Lyrics Cache button, TidaLuna setup note.
     pub(in crate::ui) fn music_controls_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let cached = lyrics_cache_count();
@@ -185,6 +258,7 @@ impl Root {
                     .gap(px(8.))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -447,12 +521,6 @@ impl Root {
                 let dev_rep = snap.device_id.clone();
                 let account_seek = snap.account_id.clone();
                 let dev_seek = snap.device_id.clone();
-                let account_vd = snap.account_id.clone();
-                let dev_vd = snap.device_id.clone();
-                let account_vu = snap.account_id.clone();
-                let dev_vu = snap.device_id.clone();
-                let vol_down = snap.volume_percent.saturating_sub(10);
-                let vol_up = snap.volume_percent.saturating_add(10).min(100);
                 let open_track = spotify_open_url("track", &track.id, use_spotify_uris());
                 let cur_repeat = snap.repeat_state.clone();
                 let cur_shuffle = snap.shuffle;
@@ -569,27 +637,9 @@ impl Root {
                         );
                         cx.notify();
                     }),
-                    cx.listener(move |this, _, _, cx| {
-                        send_spotify(
-                            this,
-                            Operation::Volume {
-                                account: account_vd.clone(),
-                                percent: vol_down,
-                                device: dev_vd.clone(),
-                            },
-                        );
-                        cx.notify();
-                    }),
-                    cx.listener(move |this, _, _, cx| {
-                        send_spotify(
-                            this,
-                            Operation::Volume {
-                                account: account_vu.clone(),
-                                percent: vol_up,
-                                device: dev_vu.clone(),
-                            },
-                        );
-                        cx.notify();
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(Target::MusicCover { tidal: false }, event.position, cx);
                     }),
                 ));
             }
@@ -650,8 +700,6 @@ impl Root {
                 let restart_prev =
                     should_restart_on_previous(pos, previous_button_restarts_track());
                 let hover_only = hover_controls();
-                let td_vol_down = tidal.volume.saturating_sub(10).max(1);
-                let td_vol_up = tidal.volume.saturating_add(10).min(100);
 
                 panels.push(self.render_player_card(
                     "mc-tidal",
@@ -699,11 +747,9 @@ impl Root {
                         let next_secs = ((pos + 10_000).min(dur) as f64 / 1000.0).round() as i64;
                         send_tidal(this, json!({"action": "seek", "time": next_secs}));
                     }),
-                    cx.listener(move |this, _, _, _| {
-                        send_tidal(this, json!({"action": "volume", "volume": td_vol_down}));
-                    }),
-                    cx.listener(move |this, _, _, _| {
-                        send_tidal(this, json!({"action": "volume", "volume": td_vol_up}));
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(Target::MusicCover { tidal: true }, event.position, cx);
                     }),
                 ));
             }
@@ -780,65 +826,75 @@ impl Root {
         on_shuffle: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
         on_repeat: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
         on_seek: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-        on_vol_down: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-        on_vol_up: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+        on_cover_menu: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> AnyElement {
         let group = SharedString::from(format!("{id}-group"));
-        let ctrl_btn = |suffix: &str, glyph: &str, active: bool| {
+        let bar_group = SharedString::from(format!("{id}-bar-group"));
+        // `.vc-spotify-button`: 32px with 2px on both sides; Shuffle and Repeat have 22px icons and, when on, the
+        // green at 10% behind them, at 20% under the pointer.
+        let ctrl_btn = |suffix: &'static str, icon: &str, size: f32, active: bool| {
+            let group = SharedString::from(format!("{id}-{suffix}"));
             div()
-                .id(SharedString::from(format!("{id}-{suffix}")))
-                .size(px(24.))
-                .rounded(px(4.))
+                .id(group.clone())
+                .group(group.clone())
+                .relative()
+                .flex_none()
+                .size(px(32.))
+                .mx(px(2.))
+                .rounded(px(8.))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(|s| s.bg(color("--background-mod-normal")))
-                .text_size(px(12.))
-                .font_weight(FontWeight(700.))
-                .text_color(if active {
-                    color("--brand-500")
-                } else {
-                    color("--interactive-text-default")
+                .when(active, |button| button.bg(green(0x1a)))
+                .hover(move |s| {
+                    s.bg(if active {
+                        green(0x33)
+                    } else {
+                        color("--background-mod-strong").into()
+                    })
                 })
-                .child(glyph.to_owned())
+                .child(
+                    svg()
+                        .path(SharedString::from(format!("icons/music_controls_{icon}.svg")))
+                        .size(px(size))
+                        .text_color(color("--interactive-icon-default"))
+                        .group_hover(group, |s| s.text_color(color("--interactive-icon-hover"))),
+                )
         };
         let controls = div()
             .flex()
             .items_center()
-            .justify_between()
+            .justify_center()
             .mt(px(4.))
             .when(hover_only, |d| {
                 d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
             })
-            .child(ctrl_btn("shuffle", "SHF", shuffle).on_click(on_shuffle))
+            .child(ctrl_btn("shuffle", "shuffle", 22., shuffle).on_click(on_shuffle))
+            .child(ctrl_btn("prev", "previous", 24., false).on_click(on_prev))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(ctrl_btn("prev", "|<", false).on_click(on_prev))
-                    .child(
-                        ctrl_btn("play", if is_playing { "||" } else { ">" }, true)
-                            .on_click(on_play),
-                    )
-                    .child(ctrl_btn("next", ">|", false).on_click(on_next)),
+                ctrl_btn("play", if is_playing { "pause" } else { "play" }, 24., false)
+                    .on_click(on_play),
             )
+            .child(ctrl_btn("next", "next", 24., false).on_click(on_next))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(ctrl_btn("vdown", "-", false).on_click(on_vol_down))
-                    .child(
-                        ctrl_btn(
-                            "repeat",
-                            if repeat_mode == "track" { "R1" } else { "REP" },
-                            repeat_mode != "off",
+                ctrl_btn("repeat", "repeat", 22., repeat_mode != "off")
+                    // `.vc-spotify-repeat-1`, in the middle of the icon.
+                    .when(repeat_mode == "track", |button| {
+                        button.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(9.))
+                                .line_height(px(9.))
+                                .text_color(color("--interactive-icon-default"))
+                                .child("1"),
                         )
-                        .on_click(on_repeat),
-                    )
-                    .child(ctrl_btn("vup", "+", false).on_click(on_vol_up)),
+                    })
+                    .on_click(on_repeat),
             );
 
         div()
@@ -859,6 +915,7 @@ impl Root {
                     .child(
                         div()
                             .id(SharedString::from(format!("{id}-open")))
+                            .on_mouse_down(MouseButton::Right, on_cover_menu)
                             .size(px(32.))
                             .rounded(px(4.))
                             .overflow_hidden()
@@ -914,6 +971,7 @@ impl Root {
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-bar")))
+                    .group(bar_group.clone())
                     .w_full()
                     .cursor_pointer()
                     .on_click(on_seek)
@@ -931,7 +989,8 @@ impl Root {
                                 div()
                                     .h_full()
                                     .w(gpui::relative(pct))
-                                    .bg(color("--brand-500")),
+                                    .bg(color("--interactive-icon-active"))
+                                    .group_hover(bar_group, |s| s.bg(green(0xff))),
                             ),
                     )
                     .child(
@@ -952,6 +1011,24 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_volume_stands_in_until_the_player_answers() {
+        let now = std::time::Instant::now();
+        let chosen = Some(ChosenVolume { tidal: false, percent: 30, at: now, turn: 1 });
+        assert_eq!(shown_volume(chosen, false, now, 80), 30);
+        assert_eq!(shown_volume(chosen, true, now, 80), 80, "the other player keeps its own");
+        assert_eq!(shown_volume(chosen, false, now + VOLUME_HELD, 80), 80);
+        assert_eq!(shown_volume(None, false, now, 80), 80);
+    }
+
+    #[test]
+    fn every_button_has_its_icon() {
+        for name in ["shuffle", "previous", "play", "pause", "next", "repeat"] {
+            let path = format!("{}/assets/icons/music_controls_{name}.svg", env!("CARGO_MANIFEST_DIR"));
+            assert!(std::path::Path::new(&path).exists(), "{path}");
+        }
+    }
 
     #[test]
     fn off_state_disables_player_and_lyrics_hooks() {

@@ -192,7 +192,7 @@ impl Root {
         }
         self.composer
             .update(cx, |composer, _| composer.set_text(text));
-        self.slowmode_emphasis = Some(Instant::now());
+        self.slowmode_emphasis = Some((channel, Instant::now()));
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |_, cx| cx.notify());
@@ -277,7 +277,7 @@ impl Root {
         );
         let foreground = if self
             .slowmode_emphasis
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            .is_some_and(|(held, at)| held == channel_id && at.elapsed() < Duration::from_secs(1))
         {
             "--text-feedback-critical"
         } else {
@@ -305,7 +305,7 @@ impl Root {
                     ])))
                     .text_color(color(foreground))
                     .child(icon("slowmode", 12., foreground))
-                    .child(label),
+                    .child(div().min_w_0().child(label)),
             );
         Some(
             // `.cooldownWrapper_bbCgC2`: a flex sibling of the typing text in the footer row, `margin-inline-start:
@@ -407,23 +407,28 @@ pub(super) fn typing_overflows(text_width: f32, box_width: f32) -> bool {
 }
 
 thread_local! {
-    /// The last resize check of the typing row (620014's `x` state).
-    static TYPING_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The typing rows (one for each chat on screen) whose last resize check found the names too long (620014's `x`
+    /// state).
+    static TYPING_OVERFLOW: std::cell::RefCell<std::collections::HashSet<&'static str>> =
+        std::cell::RefCell::default();
 }
 
-/// Whether the typing row's names overflowed at its last layout.
-pub(super) fn typing_overflow() -> bool {
-    TYPING_OVERFLOW.with(std::cell::Cell::get)
+/// Whether the names of the typing row `row` overflowed at its last layout.
+pub(super) fn typing_overflow(row: &'static str) -> bool {
+    TYPING_OVERFLOW.with_borrow(|known| known.contains(row))
 }
 
 /// The row is gone: the next one starts unmeasured, as a newly mounted 620014 does.
-pub(super) fn typing_overflow_reset() {
-    TYPING_OVERFLOW.with(|known| known.set(false));
+pub(super) fn typing_overflow_reset(row: &'static str) {
+    TYPING_OVERFLOW.with_borrow_mut(|known| known.remove(row));
 }
 
 /// The resize observer of the `typingDots` box: measures the full sentence (`runs`, bold names at 600) in the row's
 /// text style against the box and redraws when the outcome changes.
-pub(super) fn typing_measure(runs: Vec<(String, Option<Box<str>>)>) -> impl IntoElement {
+pub(super) fn typing_measure(
+    row: &'static str,
+    runs: Vec<(String, Option<Box<str>>)>,
+) -> impl IntoElement {
     gpui::canvas(
         move |bounds, window, _| {
             let style = window.text_style();
@@ -454,7 +459,14 @@ pub(super) fn typing_measure(runs: Vec<(String, Option<Box<str>>)>) -> impl Into
                 .shape_line(crate::inline::one_line(&text), size, &spans, None)
                 .width;
             let overflow = typing_overflows(f32::from(width), f32::from(bounds.size.width));
-            if TYPING_OVERFLOW.with(|known| known.replace(overflow)) != overflow {
+            let changed = TYPING_OVERFLOW.with_borrow_mut(|known| {
+                if overflow {
+                    known.insert(row)
+                } else {
+                    known.remove(row)
+                }
+            });
+            if changed {
                 window.refresh();
             }
         },

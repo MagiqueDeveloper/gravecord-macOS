@@ -39,13 +39,19 @@ pub(super) fn spectators(count: usize) -> String {
     dc_intl::format("BR7Tno", &[("numViewers", count.into())])
 }
 
-/// The tooltip of the compact control (`c` of `M`): the names while there are fewer than `MAX_VISIBLE`, else the count.
-pub(super) fn compact_label(names: &[String]) -> String {
+/// `v(ACTIVITY, n)`.
+fn activity_users(count: usize) -> String {
+    dc_intl::format("TCM94S", &[("numUsers", count.into())])
+}
+
+/// The tooltip of the compact control (`c` of `M`): the names while there are fewer than `MAX_VISIBLE`, else what
+/// `many` says of the count.
+fn compact_label(names: &[String], many: fn(usize) -> String) -> String {
     let Some(last) = names.last() else {
-        return spectators(0);
+        return many(0);
     };
     if names.len() >= MAX_VISIBLE {
-        return spectators(names.len());
+        return many(names.len());
     }
     let first = names[0].clone();
     let second = names.get(1).cloned().unwrap_or_default();
@@ -92,6 +98,48 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let users = self.stream_viewer_users(owner);
+        self.compact_count(
+            "stream-viewers-compact",
+            &users,
+            channel,
+            spectators,
+            // `rightTrayIcon_ScIiLS`.
+            (16., Side::Top),
+            cx,
+        )
+    }
+
+    /// The same control of an activity in the floating window (`participant.type === ACTIVITY`): who is in it, or
+    /// nothing while the client knows none of them.
+    pub(super) fn activity_users_compact(
+        &self,
+        users: &[Id],
+        channel: Id,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let users: Vec<User> = users
+            .iter()
+            .filter_map(|id| self.stream_viewer(*id))
+            .collect();
+        self.compact_count(
+            "activity-pip-users",
+            &users,
+            channel,
+            activity_users,
+            (0., Side::Bottom),
+            cx,
+        )
+    }
+
+    fn compact_count(
+        &self,
+        id: &'static str,
+        users: &[User],
+        channel: Id,
+        many: fn(usize) -> String,
+        (margin, side): (f32, Side),
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if users.is_empty() {
             return None;
         }
@@ -99,11 +147,12 @@ impl Root {
             .iter()
             .map(|user| self.reactor_display_name(channel, user))
             .collect();
-        let label = compact_label(&names);
+        let label = compact_label(&names, many);
         let target = div()
-            .id("stream-viewers-compact")
+            .id(id)
+            .debug_selector(move || id.to_owned())
             .relative()
-            .ml(px(16.))
+            .ml(px(margin))
             .flex()
             .flex_grow_0()
             .items_center()
@@ -121,8 +170,8 @@ impl Root {
             );
         Some(
             self.with_tip(
-                "stream-viewers-compact-tip",
-                Tip::body(Body::Text(label.into()), Side::Top),
+                format!("{id}-tip"),
+                Tip::body(Body::Text(label.into()), side),
                 target,
                 cx,
             )
@@ -239,12 +288,17 @@ mod tests {
 
     #[test]
     fn the_compact_tooltip_names_up_to_two_viewers_then_counts() {
-        assert_eq!(compact_label(&names(&["bob"])), "bob");
-        assert_eq!(compact_label(&names(&["bob", "carol"])), "bob and carol");
+        assert_eq!(compact_label(&names(&["bob"]), spectators), "bob");
+        assert_eq!(compact_label(&names(&["bob", "carol"]), spectators), "bob and carol");
         assert_eq!(
-            compact_label(&names(&["bob", "carol", "dave"])),
+            compact_label(&names(&["bob", "carol", "dave"]), spectators),
             "Spectators - 3"
         );
         assert_eq!(spectators(12), "Spectators - 12");
+        assert_eq!(compact_label(&names(&["bob", "carol"]), activity_users), "bob and carol");
+        assert_eq!(
+            compact_label(&names(&["bob", "carol", "dave"]), activity_users),
+            dc_intl::format("TCM94S", &[("numUsers", 3usize.into())])
+        );
     }
 }

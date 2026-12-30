@@ -1439,6 +1439,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
@@ -2095,7 +2096,7 @@ impl Root {
     }
 
     /// Module 989433 `hK`: a copy named "{name} copy" (numbered until free), with the role's settings.
-    fn duplicate_role(&mut self, guild: Id, role: Id) {
+    pub(super) fn duplicate_role(&mut self, guild: Id, role: Id) {
         let Some(source) = self.role_value(guild, role) else {
             return;
         };
@@ -2115,6 +2116,14 @@ impl Root {
         let colors = source["colors"].clone();
         let mut held = source;
         held["name"] = Value::String(name.clone());
+        let sent = self.create_once(
+            format!("{}{guild}", super::server_roles::ROLE_CREATED_PREFIX),
+            format!("/guilds/{guild}/roles"),
+            serde_json::json!({"name": name, "color": color, "colors": colors, "permissions": "0"}),
+        );
+        if !sent {
+            return;
+        }
         if let Some(state) = self
             .server_settings
             .as_mut()
@@ -2122,12 +2131,6 @@ impl Root {
         {
             state.duplicating = Some(held);
         }
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{}{guild}", super::server_roles::ROLE_CREATED_PREFIX)),
-            method: reqwest::Method::POST,
-            route: format!("/guilds/{guild}/roles"),
-            body: Some(serde_json::json!({"name": name, "color": color, "colors": colors, "permissions": "0"})),
-        });
     }
 
     /// The copy exists: it takes the source's settings (`updateRole`). True when this creation was a duplicate.
@@ -2201,6 +2204,8 @@ impl Root {
                     .child(icon(icon_name, 20., tint))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .whitespace_nowrap()
                             .text_size(px(14.))
                             .line_height(px(18.))
@@ -2455,7 +2460,7 @@ impl Root {
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
             .text_color(color("--text-strong"))
-            .child(text)
+            .child(div().min_w_0().child(text))
             .when(required, |this| {
                 this.child(
                     div()
@@ -2612,6 +2617,7 @@ impl Root {
                                 .whitespace_nowrap()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(16.))
                                         .line_height(px(22.))
                                         .font_weight(FontWeight(500.))
@@ -2706,6 +2712,7 @@ impl Root {
                 .gap(px(14.))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         // GAP: `button-outline-primary-text` is white in the dark capture; no light-theme measure.
@@ -2752,6 +2759,8 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
@@ -3093,6 +3102,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -3227,6 +3237,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(24.))
                             .font_weight(FontWeight(500.))
@@ -3498,6 +3509,8 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .ml(px(8.))
                                 .text_size(px(14.))
                                 .line_height(px(18.))
@@ -3506,6 +3519,8 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .ml(px(8.))
                                 .text_size(px(14.))
                                 .line_height(px(18.))
@@ -3861,6 +3876,8 @@ impl Root {
                     ))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .ml(px(8.))
                             .text_size(px(14.))
                             .line_height(px(18.))
@@ -3870,6 +3887,8 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .ml(px(4.))
                             .flex_1()
                             .text_size(px(14.))

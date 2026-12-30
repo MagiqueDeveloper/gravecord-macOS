@@ -1,5 +1,5 @@
 //! BetterSessions (`src/plugins/betterSessions/index.tsx`, GPL-3.0-or-later):
-//! session label formatting, custom session names cache serialization, and unseen detection.
+//! what a session is called and drawn with, the names kept for them, and which ones are new.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -48,34 +48,59 @@ pub(crate) fn os_accent_rgb(os: &str) -> Option<u32> {
     }
 }
 
-/// Syncs incoming session hashes against `account_map`, returning newly discovered display names.
-pub(crate) fn reconcile_sessions(
-    account_map: &mut BTreeMap<String, SavedSession>,
-    fetched: &[(String, String, String)],
+/// `GetPlatformIcon`: the badge on the device's tile.
+pub(crate) fn platform_icon(platform: &str) -> &'static str {
+    match platform {
+        "Discord Android" | "Discord iOS" | "Discord Client" | "Discord VR" => "plugin_bs_discord",
+        "Android Chrome" | "Chrome iOS" | "Chrome" => "plugin_bs_chrome",
+        "Edge" => "plugin_bs_edge",
+        "Firefox" => "plugin_bs_firefox",
+        "Internet Explorer" => "plugin_bs_ie",
+        "Opera Mini" | "Opera" => "plugin_bs_opera",
+        "Mobile Safari" | "Safari" => "plugin_bs_safari",
+        "BlackBerry" | "Facebook Mobile" | "Android Mobile" => "safety_phone",
+        _ => "plugin_bs_unknown",
+    }
+}
+
+/// `checkNewSessions`: the hashes not known yet are kept as new and returned. The sessions of the very first check are
+/// kept without a word.
+pub(crate) fn note_new_sessions(
+    known: &mut BTreeMap<String, SavedSession>,
+    hashes: &[String],
 ) -> Vec<String> {
-    let first_seed = account_map.is_empty();
-    let mut newly_detected = Vec::new();
-    for (hash, os, platform) in fetched {
-        if hash.is_empty() {
+    let first = known.is_empty();
+    let mut found = Vec::new();
+    for hash in hashes.iter().filter(|hash| !hash.is_empty()) {
+        if known.contains_key(hash) {
             continue;
         }
-        if let Some(existing) = account_map.get_mut(hash) {
-            existing.is_new = false;
-        } else {
-            let mark_new = !first_seed;
-            account_map.insert(
-                hash.clone(),
-                SavedSession {
-                    name: String::new(),
-                    is_new: mark_new,
-                },
-            );
-            if mark_new {
-                newly_detected.push(default_session_name(os, platform));
-            }
+        known.insert(
+            hash.clone(),
+            SavedSession {
+                name: String::new(),
+                is_new: !first,
+            },
+        );
+        if !first {
+            found.push(hash.clone());
         }
     }
-    newly_detected
+    found
+}
+
+/// `USER_SETTINGS_ACCOUNT_RESET_AND_CLOSE_FORM`: the listed sessions are known, those gone are forgotten and none is
+/// new any more. An empty list forgets nothing.
+pub(crate) fn sessions_seen(known: &mut BTreeMap<String, SavedSession>, hashes: &[String]) {
+    for hash in hashes.iter().filter(|hash| !hash.is_empty()) {
+        known.entry(hash.clone()).or_default();
+    }
+    if !hashes.is_empty() {
+        known.retain(|hash, _| hashes.contains(hash));
+    }
+    for session in known.values_mut() {
+        session.is_new = false;
+    }
 }
 
 #[cfg(test)]
@@ -83,7 +108,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn custom_name_gets_asterisk_and_new_sessions_trigger_only_after_seed() {
+    fn a_custom_name_gets_an_asterisk() {
         assert_eq!(
             display_session_name(Some("Work Laptop"), "Windows", "Discord Client"),
             "Work Laptop*"
@@ -92,20 +117,25 @@ mod tests {
             display_session_name(None, "Linux", "Chrome"),
             "Linux \u{b7} Chrome"
         );
-        let mut map = BTreeMap::new();
-        let first = reconcile_sessions(
-            &mut map,
-            &[("h1".into(), "Windows".into(), "Discord Client".into())],
+    }
+
+    #[test]
+    fn a_session_is_new_until_the_settings_close() {
+        let hashes = |list: &[&str]| list.iter().map(|hash| hash.to_string()).collect::<Vec<_>>();
+        let mut known = BTreeMap::new();
+        assert!(note_new_sessions(&mut known, &hashes(&["h1"])).is_empty());
+        assert_eq!(
+            note_new_sessions(&mut known, &hashes(&["h1", "h2"])),
+            ["h2"]
         );
-        assert!(first.is_empty());
-        let second = reconcile_sessions(
-            &mut map,
-            &[
-                ("h1".into(), "Windows".into(), "Discord Client".into()),
-                ("h2".into(), "iOS".into(), "Discord iOS".into()),
-            ],
-        );
-        assert_eq!(second, ["iOS \u{b7} Discord iOS"]);
-        assert!(map["h2"].is_new);
+        assert!(known["h2"].is_new);
+        assert!(note_new_sessions(&mut known, &hashes(&["h1", "h2"])).is_empty());
+        assert!(known["h2"].is_new);
+        sessions_seen(&mut known, &[]);
+        assert_eq!(known.len(), 2);
+        assert!(!known["h2"].is_new);
+        sessions_seen(&mut known, &hashes(&["h2", "h3"]));
+        assert_eq!(known.keys().collect::<Vec<_>>(), ["h2", "h3"]);
+        assert!(!known["h3"].is_new);
     }
 }

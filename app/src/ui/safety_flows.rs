@@ -175,6 +175,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_wrap()
                         .mt(px(8.))
                         .flex()
                         .gap(px(10.))
@@ -392,6 +393,7 @@ impl Root {
                                                 .gap(px(12.))
                                                 .child(
                                                     div()
+                                                        .flex_none()
                                                         .size(px(40.))
                                                         .rounded_full()
                                                         .bg(color("--background-brand"))
@@ -405,6 +407,7 @@ impl Root {
                                                 )
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .flex()
                                                         .flex_col()
                                                         .child(
@@ -437,6 +440,8 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.))
                         .child(
                             div()
                                 .id("sf-parent-toggle-invite")
@@ -496,6 +501,7 @@ impl Root {
             let main_pane: AnyElement = match state.task_type {
                 SafetyFlowTaskType::AppStoreParentalRevocation => div()
                     .flex_1()
+                    .min_w_0()
                     .p(px(32.))
                     .flex()
                     .flex_col()

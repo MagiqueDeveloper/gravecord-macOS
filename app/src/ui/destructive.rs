@@ -363,12 +363,18 @@ impl Root {
                                 }
                                 Then::MarkRead(reads) => this.mark_read_bulk(&reads, cx),
                                 Then::SendText { channel, content } => {
-                                    if this.channel == Some(channel) {
-                                        // The held text leaves the box, as Content Warning's confirm does: the next
-                                        // Enter must not send it a second time.
-                                        this.composer.update(cx, |editor, _| editor.clear_sent());
-                                        this.send(content);
-                                    } else {
+                                    let sent = this.in_chat_of(channel, |this| {
+                                        let here = this.channel == Some(channel);
+                                        if here {
+                                            // The held text leaves the box, as Content Warning's confirm does: the
+                                            // next Enter must not send it a second time.
+                                            this.composer
+                                                .update(cx, |editor, _| editor.clear_sent());
+                                            this.send(content.clone());
+                                        }
+                                        here
+                                    });
+                                    if sent != Some(true) {
                                         // The question outlived the view: the text still goes where it was typed, and
                                         // the box that is open now holds another channel's draft, so it stays.
                                         let content = this.fake_nitro_outgoing(&content).0;

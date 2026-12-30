@@ -172,6 +172,8 @@ pub(crate) struct VideoSender {
     next_keyframe: Instant,
     last_fir: Option<(u32, u8)>,
     recovery_asked: Option<Instant>,
+    /// How old the last keyframe gets before the sender asks for one of its own accord.
+    recovery_gap: Duration,
     /// The server's `keyframe_interval` (voice op 4 or 14), in milliseconds; 0 leaves keyframes to the encoder and the
     /// viewers' requests.
     keyframe_every: Option<Duration>,
@@ -291,6 +293,9 @@ pub(crate) const CALL_START_BITRATE: u32 = 600_000;
 const CALL_MAX_BITRATE: u32 = 10_000_000;
 /// `PacingController::kMaxEarlyProbeProcessing`: a probe burst may leave this much before it is due.
 const MAX_EARLY_PROBE: Duration = Duration::from_millis(1);
+/// The first and the longest wait of [`VideoSender::recovery_keyframe_due`]. Our own rule.
+const RECOVERY_GAP: Duration = Duration::from_secs(5);
+const RECOVERY_GAP_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct VideoSenderSnapshot {
@@ -361,6 +366,7 @@ impl VideoSender {
             next_keyframe: now,
             last_fir: None,
             recovery_asked: None,
+            recovery_gap: RECOVERY_GAP,
             keyframe_every: None,
             last_keyframe: None,
             keyframe_queued: None,
@@ -480,6 +486,7 @@ impl VideoSender {
         self.codec = codec;
         self.payload_type = payload_type;
         self.rtx_payload_type = rtx_payload_type;
+        self.expect_recovery();
         self.clear();
     }
 
@@ -669,20 +676,30 @@ impl VideoSender {
         }
     }
 
+    /// A new viewer, or a new codec: what they need may be lost, so the gap starts short again.
+    pub fn expect_recovery(&mut self) {
+        self.recovery_gap = RECOVERY_GAP;
+    }
+
     /// A lost first picture can leave an entire Go Live session waiting if the
-    /// relay never forwards PLI. Bound the gap without requesting on each tick.
+    /// relay never forwards PLI. Each request doubles the gap up to
+    /// [`RECOVERY_GAP_MAX`]: every five seconds is a periodic keyframe, which
+    /// holds the bandwidth estimate of a slow link on its floor
+    /// (`video::lossy::a_screen_share_without_periodic_keyframes_keeps_its_estimate_near_the_link`).
     pub fn recovery_keyframe_due(&mut self, now: Instant) -> bool {
-        const GAP: Duration = Duration::from_secs(5);
         if self.keyframe_every.is_some()
             || self.keyframe_queued.is_some()
-            || self.since_keyframe(now).is_none_or(|age| age < GAP)
+            || self
+                .since_keyframe(now)
+                .is_none_or(|age| age < self.recovery_gap)
             || self
                 .recovery_asked
-                .is_some_and(|at| now.saturating_duration_since(at) < GAP)
+                .is_some_and(|at| now.saturating_duration_since(at) < self.recovery_gap)
         {
             return false;
         }
         self.recovery_asked = Some(now);
+        self.recovery_gap = (self.recovery_gap * 2).min(RECOVERY_GAP_MAX);
         true
     }
 
@@ -1471,11 +1488,22 @@ mod tests {
         sender.keyframe_queued = None;
         assert!(sender.recovery_keyframe_due(at(6)));
         assert!(!sender.recovery_keyframe_due(at(7)));
+        // The gap doubles, up to a minute.
         sender.last_keyframe = Some(at(8));
-        assert!(!sender.recovery_keyframe_due(at(12)));
-        assert!(sender.recovery_keyframe_due(at(13)));
+        assert!(!sender.recovery_keyframe_due(at(17)));
+        assert!(sender.recovery_keyframe_due(at(18)));
+        for (last, due) in [(20, 40), (41, 81), (82, 142), (143, 203)] {
+            sender.last_keyframe = Some(at(last));
+            assert!(!sender.recovery_keyframe_due(at(due - 1)), "{due}");
+            assert!(sender.recovery_keyframe_due(at(due)), "{due}");
+        }
+        // A new viewer starts it over.
+        sender.expect_recovery();
+        sender.last_keyframe = Some(at(210));
+        assert!(!sender.recovery_keyframe_due(at(214)));
+        assert!(sender.recovery_keyframe_due(at(215)));
         sender.set_keyframe_interval(30_000);
-        assert!(!sender.recovery_keyframe_due(at(20)));
+        assert!(!sender.recovery_keyframe_due(at(400)));
     }
 
     /// A viewer asks again and again while a large keyframe drains at a low rate; the sender answers once.

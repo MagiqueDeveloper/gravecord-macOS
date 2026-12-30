@@ -1,6 +1,7 @@
 //! The call bar's two chevron menus: the Share button's while we stream (`manage-streams`, module 848362, with the
 //! stream's own items of module 600125 in their `minimal` order: Stop Streaming, Change Stream, Stream Quality, Share
-//! Stream Audio) and the camera button's (the devices and Video Settings). The Share menu is measured in
+//! Stream Audio) and the camera button's (`video-device-context`, module 28499: the cameras in a submenu, Preview
+//! Camera and Video Settings), which the voice panel's camera button opens too. The Share menu is measured in
 //! `design/dom/popouts/stream-chevron-menu-darker-cozy.json`: 182.34px wide, centred over the button, 8px above it.
 //!
 //! Report Problem (module 74329) sits in its own bottom group, opening `stream_report` (module 956215).
@@ -11,13 +12,15 @@
 
 use super::go_live::{self, Prefs, Tint};
 use super::motion::{PopKind, PopSide, Popout as _};
+use super::settings::voice_camera::{cameras, chosen};
 use super::voice_view::{MENU_MAX_WIDTH, menu_slot};
-use super::{Root, color};
+use super::Root;
+use dc_media::camera::CameraDevice;
 use dc_media::screen::Resolution;
 use dc_tokens::Theme;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, MouseDownEvent, Pixels, Point, SharedString,
-    deferred, div, prelude::*, px, rgba,
+    AnyElement, Context, IntoElement, MouseDownEvent, Pixels, Point, SharedString, deferred, div,
+    prelude::*, px, rgba,
 };
 
 /// `menu_M3qk4j` of the share menu: the rows (164.34) and 8px of padding and the border either side.
@@ -29,6 +32,12 @@ const SHARE_PANEL: &str = "voice-share-menu";
 const SHARE_ORIGIN: &str = "voice-share-origin";
 const QUALITY_PANEL: &str = "voice-quality-menu";
 const QUALITY_ROW: &str = "vmenu-stream-quality";
+/// `fixed_M3qk4j`: the camera menu.
+const CAMERA_WIDTH: f32 = 220.;
+/// Anchors of the camera menu, its submenu and the row between them.
+const CAMERA_PANEL: &str = "voice-camera-menu";
+const CAMERAS_PANEL: &str = "voice-cameras-menu";
+const CAMERA_ROW: &str = "vmenu-cameras";
 
 /// `midnight`: the call container carries `theme-midnight`, whatever the app's own theme is.
 fn mid(name: &str) -> gpui::Rgba {
@@ -698,130 +707,301 @@ impl Root {
         .into_any_element()
     }
 
-    /// The camera button's chevron: the devices (the chosen one checked) and Video Settings.
+    /// The camera button's menu over the call bar (its chevron and a right click), in the call view's palette.
     pub(super) fn camera_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let devices = dc_voice::camera_devices();
-        let chosen = crate::storage::get("audio.video_device")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .filter(|id| !id.is_empty())
-            .or_else(|| devices.first().map(|device| device.id.clone()));
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for (index, device) in devices.iter().enumerate() {
-            let id = device.id.clone();
-            let on = chosen.as_deref() == Some(device.id.as_str());
-            rows.push(
-                div()
-                    .id(gpui::SharedString::from(format!("vmenu-camera-{index}")))
-                    .min_h(px(36.))
-                    .p(px(8.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(color("--interactive-background-hover")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.vv.menu = None;
-                        this.choose_camera(id.clone(), cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child(device.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .flex_none()
-                            .rounded_full()
-                            .border_2()
-                            .border_color(if on {
-                                color("--brand-500")
-                            } else {
-                                color("--interactive-icon-default")
-                            })
-                            .when(on, |this| this.bg(color("--brand-500"))),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if rows.is_empty() {
-            rows.push(
-                div()
-                    .h(px(36.))
-                    .p(px(8.))
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .text_color(color("--text-muted"))
-                    .child(super::settings::voice_camera::no_cameras_label())
-                    .into_any_element(),
-            );
-        }
-        // `change-video-background` (module 855187): "Preview Camera" while the camera is off, "Change Video
-        // Background" while it is on and the engine has the background filter.
-        let camera_on = self.call.as_ref().is_some_and(|call| call.camera);
-        if !devices.is_empty() && (!camera_on || self.video_background_shown()) {
-            rows.push(Self::menu_separator(true));
-            rows.push(self.vmenu_row(
-                "vmenu-preview-camera",
-                Some(if camera_on {
-                    "vbg_blur"
-                } else {
-                    "voice_view_preview"
-                }),
-                if camera_on {
-                    dc_intl::tr("Change Video Background")
-                } else {
-                    dc_intl::tr("Preview Camera")
-                },
-                None,
-                true,
-                cx,
-                |this, _, cx| {
-                    this.vv.menu = None;
-                    this.open_camera_preview(cx);
-                },
-            ));
-        }
-        rows.push(Self::menu_separator(true));
-        rows.push(self.vmenu_row(
-            "vmenu-video-settings",
-            Some("voice_view_gear"),
-            dc_intl::tr("Video Settings"),
-            None,
-            true,
-            cx,
-            |this, _, cx| {
-                this.vv.menu = None;
-                this.open_settings_section("Voice & Video", cx);
-            },
-        ));
-        let height = 36. * (rows.len() as f32 - 1.) + 17. + 16.;
-        let Some((left, top)) = self.menu_at("call-camera-group", MENU_MAX_WIDTH, height) else {
+        self.camera_menu_over("call-camera-group", self.call_origin(), mid, 2, cx)
+    }
+
+    /// The same menu over the voice panel's camera button (module 375341 `TO`: `onContextMenu` opens it), in the
+    /// app's own theme.
+    pub(super) fn camera_panel_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.camera_menu_over("voice-camera", (0., 0.), go_live::app_tint, 3, cx)
+    }
+
+    /// `video-device-context` (module 28499) centred 8px over `button`. `origin` is where the view that draws it
+    /// starts in the window.
+    fn camera_menu_over(
+        &self,
+        button: &str,
+        origin: (f32, f32),
+        tint: Tint,
+        priority: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let devices = cameras();
+        let Some(anchor) = self.tip_anchors.borrow().get(button).copied() else {
             return Vec::new();
         };
-        vec![
+        if devices.is_empty() {
+            return Vec::new();
+        }
+        let chosen = chosen(&devices);
+        let camera_on = self.call.as_ref().is_some_and(|call| call.camera);
+        let mut height = 18.;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for row in camera_rows(camera_on, self.video_background_shown()) {
+            height += row.height();
+            rows.push(match row {
+                CameraRow::Devices => go_live::caret_row_with(
+                    CAMERA_ROW,
+                    dc_intl::tr("Camera"),
+                    devices
+                        .iter()
+                        .find(|device| Some(&device.id) == chosen.as_ref())
+                        .map(|device| device.name.clone()),
+                    self.vv.cameras_open,
+                    tint,
+                    cx,
+                    |this, open, cx| {
+                        this.vv.cameras_open = open;
+                        cx.notify();
+                    },
+                )
+                .relative()
+                .child(self.anchor_probe(CAMERA_ROW))
+                .into_any_element(),
+                CameraRow::Separator => go_live::separator(tint),
+                CameraRow::Preview | CameraRow::ChangeBackground => {
+                    let preview = row == CameraRow::Preview;
+                    go_live::icon_row(
+                        "vmenu-preview-camera",
+                        if preview {
+                            "voice_view_preview"
+                        } else {
+                            "vbg_blur"
+                        },
+                        if preview {
+                            dc_intl::tr("Preview Camera")
+                        } else {
+                            dc_intl::tr("Change Video Background")
+                        },
+                        false,
+                        tint,
+                        cx,
+                        |this, cx| {
+                            this.close_camera_menu(cx);
+                            this.open_camera_preview(cx);
+                        },
+                    )
+                    .on_hover(leave_cameras(cx))
+                    .into_any_element()
+                }
+                CameraRow::Settings => go_live::icon_row(
+                    "vmenu-video-settings",
+                    "voice_view_gear",
+                    dc_intl::tr("Video Settings"),
+                    false,
+                    tint,
+                    cx,
+                    |this, cx| {
+                        this.close_camera_menu(cx);
+                        this.open_settings_category("Voice & Video", "Camera", cx);
+                    },
+                )
+                .on_hover(leave_cameras(cx))
+                .into_any_element(),
+            });
+        }
+        let (viewport_width, viewport_height) = self.viewport;
+        let top = super::audio_menu::popout_top(
+            f32::from(anchor.top()),
+            f32::from(anchor.bottom()),
+            height,
+            8.,
+            viewport_height,
+        );
+        let left = (f32::from(anchor.center().x) - CAMERA_WIDTH / 2.)
+            .min(viewport_width - CAMERA_WIDTH - 8.)
+            .max(8.);
+        // Over the button the menu keeps its bottom edge, so a camera name on two lines makes it reach higher.
+        let over = top + height <= f32::from(anchor.top());
+        let slot = div()
+            .absolute()
+            .left(px(left - origin.0))
+            .w(px(CAMERA_WIDTH))
+            .flex()
+            .flex_col()
+            .map(|slot| {
+                if over {
+                    slot.top(px(8. - origin.1))
+                        .h(px(top + height - 8.))
+                        .justify_end()
+                } else {
+                    slot.top(px(top - origin.1))
+                }
+            });
+        let mut out = vec![
             deferred(
-                menu_slot(left, top).justify_center().child(
-                    self.menu_panel(240., true)
-                        .id("voice-camera-menu")
+                slot.child(
+                    go_live::menu_frame(CAMERA_PANEL, tint)
+                        .flex_none()
+                        .w(px(CAMERA_WIDTH))
+                        .child(self.anchor_probe(CAMERA_PANEL))
+                        .popout(CAMERA_PANEL, PopKind::Fade, PopSide::Top)
                         .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.close_call_popup(event, cx);
+                            this.press_outside_cameras(event, cx);
                         }))
                         .children(rows),
                 ),
             )
-            .with_priority(2)
+            .with_priority(priority)
             .into_any_element(),
-        ]
+        ];
+        if self.vv.cameras_open
+            && let Some(row) = self.tip_anchors.borrow().get(CAMERA_ROW).copied()
+        {
+            out.push(self.cameras_submenu(devices, row, origin, tint, priority + 1, cx));
+        }
+        out
     }
+
+    /// The Camera row's submenu: a radio row for each camera, the one in use checked. A choice leaves the menu open.
+    fn cameras_submenu(
+        &self,
+        devices: Vec<CameraDevice>,
+        row: gpui::Bounds<Pixels>,
+        origin: (f32, f32),
+        tint: Tint,
+        priority: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chosen = chosen(&devices);
+        let height = 18. + 36. * devices.len() as f32;
+        let (viewport_width, viewport_height) = self.viewport;
+        let top = (f32::from(row.top()) - 9.)
+            .min(viewport_height - 8. - height)
+            .max(8.);
+        let right = f32::from(row.right()) + 4.;
+        let slot = div()
+            .absolute()
+            .top(px(top - origin.1))
+            .w(px(MENU_MAX_WIDTH))
+            .flex()
+            .items_start();
+        // Beside the row at its right, at its left when the window ends before.
+        let slot = if right + MENU_MAX_WIDTH <= viewport_width - 8. {
+            slot.left(px(right - origin.0))
+        } else {
+            slot.left(px(
+                f32::from(row.left()) - 4. - MENU_MAX_WIDTH - origin.0
+            ))
+            .justify_end()
+        };
+        let rows: Vec<AnyElement> = devices
+            .into_iter()
+            .enumerate()
+            .map(|(index, device)| {
+                let checked = chosen.as_ref() == Some(&device.id);
+                let id = device.id;
+                go_live::radio_row(
+                    ("vmenu-camera", index),
+                    div()
+                        .child(SharedString::from(device.name))
+                        .into_any_element(),
+                    None,
+                    checked,
+                    tint,
+                    cx,
+                    move |this, cx| this.choose_camera(id.clone(), cx),
+                )
+                .into_any_element()
+            })
+            .collect();
+        deferred(
+            slot.child(
+                go_live::menu_frame(CAMERAS_PANEL, tint)
+                    .flex_none()
+                    .min_w(px(SUBMENU_WIDTH))
+                    .max_w(px(MENU_MAX_WIDTH))
+                    .child(self.anchor_probe(CAMERAS_PANEL))
+                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.press_outside_cameras(event, cx);
+                    }))
+                    .children(rows),
+            ),
+        )
+        .with_priority(priority)
+        .into_any_element()
+    }
+
+    /// A press outside the camera menu and its submenu closes both.
+    fn press_outside_cameras(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let inside = {
+            let anchors = self.tip_anchors.borrow();
+            let inside = |key: &str| {
+                anchors
+                    .get(key)
+                    .is_some_and(|bounds| bounds.contains(&event.position))
+            };
+            inside(CAMERA_PANEL) || (self.vv.cameras_open && inside(CAMERAS_PANEL))
+        };
+        if inside {
+            return;
+        }
+        self.vv.cameras_open = false;
+        if self.panel.popout == Some(super::voice_panel::Popout::Camera) {
+            self.close_panel_popout(cx);
+        } else {
+            self.close_call_popup(event, cx);
+        }
+    }
+
+    fn close_camera_menu(&mut self, cx: &mut Context<Self>) {
+        self.vv.menu = None;
+        self.vv.cameras_open = false;
+        if self.panel.popout == Some(super::voice_panel::Popout::Camera) {
+            self.close_panel_popout(cx);
+        }
+        cx.notify();
+    }
+}
+
+/// Hovering a row without a submenu closes the open one, as the official menu's focus moves.
+fn leave_cameras(
+    cx: &mut Context<Root>,
+) -> impl Fn(&bool, &mut gpui::Window, &mut gpui::App) + 'static {
+    cx.listener(|this, inside: &bool, _, cx| {
+        if *inside && this.vv.cameras_open {
+            this.vv.cameras_open = false;
+            cx.notify();
+        }
+    })
+}
+
+/// The rows of the camera button's menu (module 28499 with `minimal`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraRow {
+    /// `videoinput-devices`: "Camera" over the camera in use, with the submenu of cameras (module 270816).
+    Devices,
+    Separator,
+    /// `change-video-background` (module 855187) while the camera is off, and while it is on.
+    Preview,
+    ChangeBackground,
+    /// `video-settings`.
+    Settings,
+}
+
+impl CameraRow {
+    fn height(self) -> f32 {
+        match self {
+            CameraRow::Devices => 52.,
+            CameraRow::Separator => 17.,
+            CameraRow::Preview | CameraRow::ChangeBackground | CameraRow::Settings => 36.,
+        }
+    }
+}
+
+/// The menu's rows: Change Video Background needs the engine's background filter (`background`), Preview Camera does
+/// not.
+fn camera_rows(camera_on: bool, background: bool) -> Vec<CameraRow> {
+    let mut rows = vec![CameraRow::Devices, CameraRow::Separator];
+    if !camera_on {
+        rows.push(CameraRow::Preview);
+    } else if background {
+        rows.push(CameraRow::ChangeBackground);
+    }
+    rows.push(CameraRow::Settings);
+    rows
 }
 
 #[cfg(test)]
@@ -835,6 +1015,23 @@ mod tests {
             guild_tier: None,
             stream_quality_bypass: false,
         }
+    }
+
+    #[test]
+    fn the_camera_menu_has_the_official_rows() {
+        use CameraRow::*;
+        // Preview Camera shows without the background filter, Change Video Background does not.
+        assert_eq!(
+            camera_rows(false, false),
+            [Devices, Separator, Preview, Settings]
+        );
+        assert_eq!(camera_rows(true, false), [Devices, Separator, Settings]);
+        assert_eq!(
+            camera_rows(true, true),
+            [Devices, Separator, ChangeBackground, Settings]
+        );
+        let height: f32 = camera_rows(false, true).iter().map(|row| row.height()).sum();
+        assert_eq!(height, 52. + 17. + 36. + 36.);
     }
 
     #[test]

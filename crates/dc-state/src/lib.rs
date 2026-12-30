@@ -2641,6 +2641,12 @@ pub fn split_silent_prefix(content: &str) -> (bool, &str) {
 }
 
 impl Message {
+    /// `canDeleteOwnMessage` (module 383233): `user` wrote the message, or ran the command it answers with an app of
+    /// their own account.
+    pub fn is_deletable_by(&self, user: Id) -> bool {
+        self.author.id == user || self.extra.own_app_user == Some(user)
+    }
+
     /// The forwarded copy drawn inside a forward: this message with the snapshot's content, attachments, embeds,
     /// flags, components, timestamp and stickers in place of its own, no reactions, no edit and no snapshot (`A` of
     /// module 387408), and the snapshot's `soundboard_sounds` for its soundmoji (module 470020 reads them there).
@@ -3047,6 +3053,9 @@ pub struct Session {
     pub session_id: String,
     pub active: bool,
     pub activities: Vec<Value>,
+    pub status: String,
+    /// `client_info.client`: "desktop", "web", "mobile", …, and "unknown" for the entry that sums up the rest.
+    pub client: String,
 }
 
 impl Session {
@@ -3058,6 +3067,8 @@ impl Session {
             .map(|session| Self {
                 session_id: text(&session["session_id"]).unwrap_or_default(),
                 active: session["active"].as_bool().unwrap_or(false),
+                status: text(&session["status"]).unwrap_or_default(),
+                client: text(&session["client_info"]["client"]).unwrap_or_default(),
                 activities: session["activities"]
                     .as_array()
                     .cloned()
@@ -4049,7 +4060,22 @@ impl Stores {
                         guild.guild_space_channel = Some(channel);
                     }
                 }
-                None => self.add_private_channel(data),
+                // An update can list the people as the one who made the change sees them: that person left out, the
+                // account itself among them. The people of a known channel change by recipient events alone.
+                None => match id(&data["id"]).filter(|_| name == "CHANNEL_UPDATE").and_then(|channel| {
+                    self.private_channels.iter().find(|known| known.id == channel)
+                }) {
+                    Some(known) => {
+                        let people: Vec<String> = known.recipients.iter().map(Id::to_string).collect();
+                        let mut data = data.clone();
+                        if let Some(fields) = data.as_object_mut() {
+                            fields.remove("recipients");
+                            fields.insert("recipient_ids".to_owned(), json!(people));
+                        }
+                        self.add_private_channel(&data);
+                    }
+                    None => self.add_private_channel(data),
+                },
             },
             "CHANNEL_DELETE" => {
                 if let Some(channel) = id(&data["id"]) {
@@ -4101,7 +4127,8 @@ impl Stores {
                         .find(|known| known.id == channel)
                     {
                         if name == "CHANNEL_RECIPIENT_ADD" {
-                            if !known.recipients.contains(&user) {
+                            let own = self.current_user.as_ref().is_some_and(|me| me.id == user);
+                            if !own && !known.recipients.contains(&user) {
                                 known.recipients.push(user);
                             }
                         } else {

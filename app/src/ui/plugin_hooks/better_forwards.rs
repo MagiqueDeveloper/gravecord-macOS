@@ -741,7 +741,7 @@ impl Root {
                 .child(icon)
                 .child(text(name, unknown))
                 .child(arrow())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(self.on_row(cx, move |this, _, _, cx| {
                     // `transitionTo(/channels/{guild ?? @me}/{channel}/{message})`.
                     match original {
                         Some(original) => this.jump_to_message_id(channel, original, true, None),

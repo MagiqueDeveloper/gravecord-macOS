@@ -138,7 +138,13 @@ pub(super) fn ds_button(
                 .flex_none()
                 .text_color(color(text))
         }))
-        .child(div().whitespace_nowrap().child(label.into()))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
 }
 
 /// Module 402216 `Ay` in its round shape (`liveBadge` over module 805251's `notification` badge), as the channel list

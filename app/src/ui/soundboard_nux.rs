@@ -275,7 +275,7 @@ impl Root {
                 16.,
                 "--control-primary-text-default",
             ))
-            .child(dc_intl::t("6EJvHt"))
+            .child(div().min_w_0().truncate().child(dc_intl::t("6EJvHt")))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 // `onClick: () => { t(); g(TAKE_ACTION) }`: the call bar's picker opens, the tip is dismissed.

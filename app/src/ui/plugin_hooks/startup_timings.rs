@@ -74,6 +74,7 @@ impl Root {
                             .text_size(px(12.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .w(px(64.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
@@ -87,6 +88,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .text_color(color("--text-default"))
                                     .child(r.label),

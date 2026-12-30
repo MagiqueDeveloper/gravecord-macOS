@@ -1,9 +1,8 @@
 //! BiggerStreamPreview (Vencord `src/plugins/biggerStreamPreview`, GPL-3.0-or-later): the user menu of someone who
-//! is streaming ends with a separator and "View Stream Preview" (with a screen icon); it opens the stream's preview
-//! picture (`ApplicationStreamPreviewStore.getPreviewURL`) at 1280 by 720 in the picture viewer. A preview not
-//! fetched yet is asked for (`GET /streams/<key>/preview`) and opens when it arrives.
-//!
-//! GAP: the same row on a stream tile's own menu (`stream-context`). Not part of the pinned client.
+//! is streaming, and the menu of a stream's tile (`stream-context`), end with a separator and "View Stream Preview"
+//! (with `ScreenshareIcon`); it opens the stream's preview picture (`ApplicationStreamPreviewStore.getPreviewURL`) at
+//! 1280 by 720 in the picture viewer. A preview not fetched yet is asked for (`GET /streams/<key>/preview`) and opens
+//! when it arrives. Not part of the pinned client.
 
 use super::super::Root;
 use super::super::context_menu::{Act, Entry, Row, Target};
@@ -33,6 +32,11 @@ impl Root {
         })
     }
 
+    /// Whether a menu of `user` or their stream has the row.
+    pub(in crate::ui) fn stream_preview_offered(&self, user: Id) -> bool {
+        on() && self.stream_of(user).is_some()
+    }
+
     /// The user menu with the plugin's row at its end; as it is with the plugin off or nobody streaming.
     pub(in crate::ui) fn with_stream_preview_row(
         &self,
@@ -42,12 +46,14 @@ impl Root {
         let Target::User { user, .. } = target else {
             return items;
         };
-        if !on() || self.stream_of(user).is_none() {
+        if !self.stream_preview_offered(user) {
             return items;
         }
         items.push(Entry::Separator);
         items.push(Entry::Row(
-            Row::new(Act::PluginViewStreamPreview, "View Stream Preview").icon("golive_tab_screen"),
+            Row::new(Act::PluginViewStreamPreview, "View Stream Preview")
+                .icon("plugin_screenshare")
+                .trailing("plugin_screenshare"),
         ));
         items
     }
@@ -79,5 +85,35 @@ impl Root {
         if let Some(url) = self.stream_previews.url(key).map(str::to_owned) {
             self.open_plain_picture(url.clone(), url, (1280, 720), cx);
         }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root;
+    use super::*;
+    use crate::ui::call_menus::Item;
+    use serde_json::json;
+
+    /// The menu of a stream's tile ends with the row, as the user menu does.
+    #[test]
+    fn a_stream_tile_offers_its_preview() {
+        test_root::run(ID, |root, _| {
+            assert!(root.stream_preview_items(20).is_empty());
+            root.stores.dispatch(
+                "VOICE_STATE_UPDATE",
+                &json!({"guild_id": "40", "channel_id": "42", "user_id": "20", "session_id": "v",
+                    "self_stream": true}),
+            );
+            let items = root.stream_preview_items(20);
+            assert!(matches!(
+                items.as_slice(),
+                [Item::Separator, Item::Line(line)] if line.label == "View Stream Preview"
+            ));
+            crate::plugins::update_on_this_thread(|state| {
+                state.set_enabled(ID, false);
+            });
+            assert!(root.stream_preview_items(20).is_empty());
+        });
     }
 }

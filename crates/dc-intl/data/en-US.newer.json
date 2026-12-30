@@ -117,6 +117,137 @@
     ],
     "yFm1cC": [
       "Typing text"
+    ],
+    "w6lmZW": [
+      "Select by List"
+    ],
+    "57SgYx": [
+      "Select Members by List"
+    ],
+    "X7ClgM": [
+      "Paste up to ",
+      [
+        2,
+        "max"
+      ],
+      " user IDs or usernames, separated by commas, spaces, or new lines."
+    ],
+    "qQBqNv": [
+      "User IDs or usernames"
+    ],
+    "oQQn8z": [
+      "Couldn’t look up members. Try again."
+    ],
+    "4v3Uck": [
+      [
+        6,
+        "count",
+        {
+          "one": [
+            "Found ",
+            [
+              7
+            ],
+            " member"
+          ],
+          "other": [
+            "Found ",
+            [
+              7
+            ],
+            " members"
+          ]
+        },
+        0,
+        "cardinal"
+      ],
+      ". Not matched: ",
+      [
+        1,
+        "unmatched"
+      ]
+    ],
+    "J63jJO": [
+      [
+        1,
+        "entry"
+      ],
+      " (not a member of this server)"
+    ],
+    "wCQ7ar": [
+      [
+        1,
+        "entry"
+      ],
+      " (matches more than one member)"
+    ],
+    "s5752J": [
+      [
+        1,
+        "entry"
+      ],
+      " (no member found)"
+    ],
+    "AKXptd": [
+      [
+        6,
+        "count",
+        {
+          "one": [
+            "Found ",
+            [
+              7
+            ],
+            " member"
+          ],
+          "other": [
+            "Found ",
+            [
+              7
+            ],
+            " members"
+          ]
+        },
+        0,
+        "cardinal"
+      ]
+    ],
+    "hPpw6H": [
+      "Find Members"
+    ],
+    "b6K+9r": [
+      "Select ",
+      [
+        6,
+        "count",
+        {
+          "one": [
+            [
+              7
+            ],
+            " Member"
+          ],
+          "other": [
+            [
+              7
+            ],
+            " Members"
+          ]
+        },
+        0,
+        "cardinal"
+      ]
+    ],
+    "BGdrAB": [
+      "Enter at least one user ID or username"
+    ],
+    "8B1n+M": [
+      "Enter ",
+      [
+        2,
+        "max"
+      ],
+      " entries or fewer"
     ]
   }
 }

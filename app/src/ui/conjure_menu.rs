@@ -189,6 +189,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
@@ -237,6 +238,7 @@ impl Root {
                     .child(div().flex().flex_col().gap(px(8.)).children(rows))
                     .child(
                         div()
+                            .flex_wrap()
                             .mt(px(4.))
                             .flex()
                             .justify_end()
@@ -387,6 +389,7 @@ impl Root {
                     })
                     .child(
                         div()
+                            .flex_wrap()
                             .mt(px(8.))
                             .flex()
                             .justify_end()

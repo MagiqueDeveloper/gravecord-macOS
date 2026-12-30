@@ -676,7 +676,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child(dc_intl::t("PuLLzP"))
+                        .child(div().min_w_0().truncate().child(dc_intl::t("PuLLzP")))
                         .into_any_element()
                 } else {
                     self.submenu_item(

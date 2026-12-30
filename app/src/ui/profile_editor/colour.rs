@@ -401,14 +401,7 @@ impl Root {
                 )
                 .when(!role, |this| {
                     // `suggestedColors_BorJ2C`: wrapped, centred, 12px apart.
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_center()
-                            .gap(px(12.))
-                            .children(swatches),
-                    )
+                    this.child(crate::ui::tile_rows::tile_rows(5, 12., swatches).items_center())
                 }),
         )
     }

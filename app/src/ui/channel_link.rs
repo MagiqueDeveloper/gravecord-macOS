@@ -196,13 +196,14 @@ impl Root {
                 .child(text.to_owned())
         };
 
+        let extra = super::server_settings_pages::uses_column_extra(cx);
         let content = div()
             .flex()
             .gap(px(20.))
             .items_center()
             .child(
                 div()
-                    .w(px(190.))
+                    .w(px(190. - extra))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -220,6 +221,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
@@ -278,7 +280,7 @@ impl Root {
             )
             .child(
                 div()
-                    .w(px(48.))
+                    .w(px(48. + extra))
                     .flex_none()
                     .child(mono(dc_intl::t("jHpxwo"))),
             )
@@ -440,6 +442,7 @@ impl Root {
                     )
                     .into_any_element();
                 let footer = div()
+                    .flex_wrap()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -537,6 +540,7 @@ impl Root {
                     })
                     .into_any_element();
                 let footer = div()
+                    .flex_wrap()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -663,6 +667,7 @@ impl Root {
                     .gap(px(12.))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
@@ -671,6 +676,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("channel-link-x")
                             .size(px(32.))
                             .rounded(px(8.))

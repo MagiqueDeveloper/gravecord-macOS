@@ -288,6 +288,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(strong)

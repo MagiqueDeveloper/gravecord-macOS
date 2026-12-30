@@ -631,6 +631,8 @@ impl Root {
                     .pb(px(4.))
                     .child(
                         div()
+                            .max_w_full()
+                            .truncate()
                             .text_size(px(9.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--white"))
@@ -1103,6 +1105,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_wrap()
                                 .px(px(20.))
                                 .py(px(14.))
                                 .bg(color("--modal-footer-background"))

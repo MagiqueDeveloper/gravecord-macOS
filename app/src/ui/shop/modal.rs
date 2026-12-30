@@ -299,6 +299,8 @@ impl Root {
                                 div()
                                     .id("wishlist-nux-view")
                                     .flex_1()
+                                    .min_w_0()
+                                    .px(px(8.))
                                     .h(px(40.))
                                     .rounded(px(8.))
                                     .border_1()
@@ -311,6 +313,8 @@ impl Root {
                                     .justify_center()
                                     .child(
                                         text(14., 18., 600., "--text-strong")
+                                            .min_w_0()
+                                            .truncate()
                                             .child(dc_intl::t("TxBQzD")),
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -328,6 +332,8 @@ impl Root {
                                 div()
                                     .id("wishlist-nux-done")
                                     .flex_1()
+                                    .min_w_0()
+                                    .px(px(8.))
                                     .h(px(40.))
                                     .rounded(px(8.))
                                     .bg(color("--control-primary-background-default"))
@@ -337,7 +343,10 @@ impl Root {
                                     .items_center()
                                     .justify_center()
                                     .child(
-                                        text(14., 18., 600., "--control-primary-text-default").child(dc_intl::t("tM4PUv")),
+                                        text(14., 18., 600., "--control-primary-text-default")
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(dc_intl::t("tM4PUv")),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.shop.wishlist_nux_sku = None;
@@ -1209,7 +1218,7 @@ impl Root {
             .map(|u| u.username.clone())
             .unwrap_or_default();
         let presence = if !self.stores.status.is_empty() {
-            self.stores.status.clone()
+            self.live_status().to_owned()
         } else {
             current_user
                 .as_ref()
@@ -1583,6 +1592,7 @@ impl Root {
                         .child(avatar(32., chat_avatar, chat_deco))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .child(
@@ -1598,6 +1608,7 @@ impl Root {
                                 )
                                 .child(
                                     text(16., 22., 400., "--text-default")
+                                        .truncate()
                                         .child(dc_intl::tr("Look at my beautiful decoration")),
                                 ),
                         ),
@@ -2822,6 +2833,8 @@ mod window_tests {
     }
 
     fn highlighted_avatar(cx: &mut TestAppContext) {
+        // The test beside this one switches AlwaysAnimate on.
+        crate::plugins::update_on_this_thread(|state| state.set_enabled("AlwaysAnimate", false));
         let (requests, _queue) = crate::net::request_channel();
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));

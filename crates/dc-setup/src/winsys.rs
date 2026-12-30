@@ -649,6 +649,43 @@ pub fn ask_to_close(exe: &Path, wait: Duration) -> bool {
     running_pids(exe).is_empty()
 }
 
+/// How long ended copies may take to be gone.
+const END_WAIT: Duration = Duration::from_secs(5);
+
+/// [`ask_to_close`], and ends what is still there after `wait`: the app saves its state first when it is asked to
+/// quit, so a copy that stays that long hangs in its last steps. False only for a copy that cannot be ended (one that
+/// runs as administrator).
+pub fn close_or_end(exe: &Path, wait: Duration) -> bool {
+    if ask_to_close(exe, wait) {
+        return true;
+    }
+    end_running(exe);
+    let start = Instant::now();
+    loop {
+        let alive = running(exe);
+        if alive.is_empty() {
+            return true;
+        }
+        if start.elapsed() >= END_WAIT {
+            return false;
+        }
+        wait_for_exit(&alive, Duration::from_millis(100));
+    }
+}
+
+/// Ends the copies known to run `exe`. One whose path cannot be read might be another program.
+fn end_running(exe: &Path) {
+    use windows::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
+    for process in running(exe).into_iter().filter(|process| process.known) {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, process.pid) {
+                let handle = OwnedHandle(handle);
+                let _ = TerminateProcess(handle.raw(), 0);
+            }
+        }
+    }
+}
+
 /// Waits until one of `processes` has gone, at most `most`.
 fn wait_for_exit(processes: &[Running], most: Duration) {
     use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForMultipleObjects};
@@ -1202,6 +1239,35 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(class, NORMAL_PRIORITY_CLASS.0);
+    }
+
+    #[test]
+    fn a_copy_that_does_not_close_is_ended_and_others_are_left_alone() {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let scratch = std::env::temp_dir().join(format!("gc-setup-end-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let start = |name: &str| {
+            let exe = scratch.join(name);
+            std::fs::copy(system.join("PING.EXE"), &exe).unwrap();
+            // It has no window, so nothing it is sent closes it.
+            let child = std::process::Command::new(&exe)
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            (exe, child)
+        };
+        let (stuck, mut stuck_child) = start("stuck.exe");
+        let (other, mut other_child) = start("other.exe");
+        assert!(!ask_to_close(&stuck, Duration::from_millis(300)));
+        assert!(close_or_end(&stuck, Duration::from_millis(300)));
+        assert!(running(&stuck).is_empty());
+        let other_runs = !running(&other).is_empty();
+        let _ = other_child.kill();
+        let _ = (stuck_child.wait(), other_child.wait());
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(other_runs);
     }
 
     #[test]

@@ -690,6 +690,41 @@ fn lookup_where(keystroke: &Keystroke, bound: impl Fn(&Entry, &Combo) -> bool) -
         })
 }
 
+/// The key press a web page reports, as gpui would tell it.
+pub(super) fn page_keystroke(press: &dc_webhost::KeyPress) -> Keystroke {
+    Keystroke {
+        modifiers: gpui::Modifiers {
+            platform: press.platform,
+            control: press.ctrl,
+            alt: press.alt,
+            shift: press.shift,
+            ..Default::default()
+        },
+        key: press.key.clone(),
+        key_char: None,
+    }
+}
+
+/// Whether a web page that has the keyboard leaves this key to the app: a combination with Command, Ctrl or Alt the app has a
+/// shortcut for. Ctrl+Enter sends in many pages, and the developer tools' shortcut does nothing here. What text fields
+/// use (Ctrl+A, C, V, X, Z, Y, words with the arrows) is in no bind of the table.
+pub(super) fn page_leaves(press: &dc_webhost::KeyPress) -> bool {
+    (press.platform || press.ctrl || press.alt)
+        && press.key != "enter"
+        && lookup_where(&page_keystroke(press), |_, _| true)
+            .is_some_and(|hit| hit.entry.action != A::BrowserDevtools)
+}
+
+/// Whether the shortcut acts without anything to look at or to type in: the page it was pressed in stays in front.
+pub(super) fn page_stays_in_front(press: &dc_webhost::KeyPress) -> bool {
+    lookup_where(&page_keystroke(press), |_, _| true).is_some_and(|hit| {
+        matches!(
+            hit.entry.action,
+            A::ToggleMute | A::ToggleDeafen | A::ZoomIn | A::ZoomOut | A::ZoomReset
+        )
+    })
+}
+
 /// What the window knows when a key arrives, for `route`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Facts {
@@ -838,6 +873,42 @@ mod tests {
         };
         let full: &'static str = Box::leak(format!("{prefix}-{rest}").into_boxed_str());
         stroke(full)
+    }
+
+    #[test]
+    fn a_page_keeps_its_keys_and_leaves_the_apps_shortcuts() {
+        let press = |source: &'static str| {
+            let stroke = match source.strip_prefix("mod-") {
+                Some(rest) => primary_stroke(rest),
+                _ => stroke(source),
+            };
+            dc_webhost::KeyPress {
+                platform: stroke.modifiers.platform,
+                ctrl: stroke.modifiers.control,
+                alt: stroke.modifiers.alt,
+                shift: stroke.modifiers.shift,
+                key: stroke.key,
+            }
+        };
+        let back = if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" };
+        for key in [
+            "mod-k", "alt-up", "alt-down", back, "alt-shift-down", "mod-alt-up", "ctrl-tab",
+            "ctrl-shift-tab", "mod-1", "mod-shift-m", "mod-shift-d", "mod-=", "mod--", "mod-0",
+            "mod-,", "mod-/", "mod-r", "mod-shift-]",
+        ] {
+            assert!(page_leaves(&press(key)), "{key}");
+        }
+        for key in [
+            "a", "shift-a", "enter", "mod-enter", "escape", "shift-escape", "backspace",
+            "mod-backspace", "mod-a", "mod-c", "mod-v", "mod-shift-v", "mod-x", "mod-z",
+            "mod-shift-z", "mod-y", "up", "left", "mod-left", "mod-shift-right", "mod-home",
+            "pageup", "shift-pagedown", "space", "tab", "shift-tab", "f1", "f11", "alt-f4",
+            "mod-alt-i",
+        ] {
+            assert!(!page_leaves(&press(key)), "{key}");
+        }
+        assert!(page_stays_in_front(&press("mod-shift-m")));
+        assert!(!page_stays_in_front(&press("mod-k")));
     }
 
     #[test]

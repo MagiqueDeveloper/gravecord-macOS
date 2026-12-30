@@ -367,7 +367,7 @@ async fn requests_are_refused_with_the_official_errors() {
     );
     assert_eq!(unknown["nonce"], "n1");
 
-    for cmd in ["GET_GUILDS", "AUTHORIZE", "SUBSCRIBE", "SET_VOICE_SETTINGS"] {
+    for cmd in ["GET_GUILDS", "INVITE_BROWSER", "GET_USER", "SET_VOICE_SETTINGS"] {
         let refused = rig.client.command(cmd, json!({})).await;
         assert_eq!(refused["evt"], "ERROR", "{cmd}");
         assert_eq!(
@@ -466,6 +466,133 @@ async fn handshakes_of_one_application_wait_for_a_token() {
     assert!(readies[1] >= Duration::from_millis(250), "{readies:?}");
 }
 
+/// One handshake per `window`.
+fn slow_config(window: Duration) -> Config {
+    Config {
+        throttle_capacity: 1,
+        throttle_window: window,
+        ..Config::default()
+    }
+}
+
+fn connect(shared: &Arc<Shared>, stop: &watch::Receiver<bool>) -> Client<tokio::io::DuplexStream> {
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (shared, stop) = (shared.clone(), stop.clone());
+    tokio::spawn(async move { serve(theirs, &shared, stop).await });
+    Client::new(ours)
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_while_it_waits_costs_the_next_handshake_nothing() {
+    let (events_tx, mut events) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared::new(
+        Arc::new(Games),
+        events_tx,
+        slow_config(Duration::from_secs(3)),
+    ));
+    let (_stop_tx, stop) = watch::channel(false);
+    let mut first = connect(&shared, &stop);
+    first.handshake().await;
+    // Three clients give up before their turn; each is noticed at once, not when its token comes.
+    for _ in 0..3 {
+        let mut gone = connect(&shared, &stop);
+        gone.send(Opcode::Handshake, json!({"v": 1, "client_id": "100"}))
+            .await;
+        tokio::task::yield_now().await;
+        drop(gone);
+    }
+    let mut left = 0;
+    while left < 3 {
+        let event = tokio::time::timeout(Duration::from_millis(1500), events.recv()).await;
+        if matches!(event.expect("noticed at once"), Some(Event::Disconnected { .. })) {
+            left += 1;
+        }
+    }
+    let mut last = connect(&shared, &stop);
+    last.send(Opcode::Handshake, json!({"v": 1, "client_id": "100"}))
+        .await;
+    let ready = tokio::time::timeout(Duration::from_millis(5500), last.recv()).await;
+    assert_eq!(ready.expect("the next token is its own").unwrap().1["evt"], "READY");
+}
+
+#[tokio::test]
+async fn a_waiting_client_gets_its_pong_and_its_early_request_is_kept() {
+    let (events_tx, _events) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared::new(
+        Arc::new(Games),
+        events_tx,
+        slow_config(Duration::from_secs(1)),
+    ));
+    let (stop_tx, stop) = watch::channel(false);
+    connect(&shared, &stop).handshake().await;
+    let mut client = connect(&shared, &stop);
+    client
+        .send(Opcode::Handshake, json!({"v": 1, "client_id": "100"}))
+        .await;
+    client
+        .send(
+            Opcode::Frame,
+            json!({"cmd": "SET_ACTIVITY", "nonce": "early",
+                "args": {"pid": 1, "activity": {"state": "ab"}}}),
+        )
+        .await;
+    client.send(Opcode::Ping, json!(7)).await;
+    assert_eq!(client.recv().await.unwrap(), (Opcode::Pong, json!(7)));
+    assert_eq!(client.recv().await.unwrap().1["evt"], "READY");
+    assert_eq!(client.recv().await.unwrap().1["nonce"], "early");
+    // A server that stops says goodbye to a client that still waits.
+    let mut waiting = connect(&shared, &stop);
+    waiting
+        .send(Opcode::Handshake, json!({"v": 1, "client_id": "100"}))
+        .await;
+    waiting.send(Opcode::Ping, json!(8)).await;
+    waiting.recv().await.unwrap();
+    stop_tx.send(true).unwrap();
+    assert_eq!(waiting.closed_with().await, (1000, "User logged out".into()));
+}
+
+/// An application lookup that never answers.
+struct Silent;
+
+impl Directory for Silent {
+    fn application(&self, _: &str) -> BoxFuture<'_, Option<Value>> {
+        Box::pin(std::future::pending())
+    }
+    fn assets(&self, _: &str) -> BoxFuture<'_, Option<Vec<Value>>> {
+        Box::pin(async { None })
+    }
+    fn external_assets(&self, _: &str, _: Vec<String>) -> BoxFuture<'_, Option<Vec<Value>>> {
+        Box::pin(async { None })
+    }
+    fn current_user(&self) -> Option<Value> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_that_never_answers_ends_in_a_close_frame() {
+    let (events_tx, _events) = mpsc::unbounded_channel();
+    let config = Config {
+        application_timeout: Duration::from_millis(50),
+        ..Config::default()
+    };
+    let shared = Arc::new(Shared::new(Arc::new(Silent), events_tx, config));
+    let (_stop_tx, stop) = watch::channel(false);
+    let mut client = connect(&shared, &stop);
+    client
+        .send(Opcode::Handshake, json!({"v": 1, "client_id": "100"}))
+        .await;
+    assert_eq!(
+        client.closed_with().await,
+        (4000, "Invalid Client ID".into())
+    );
+    // A client id that is no snowflake is refused without a lookup.
+    let mut odd = connect(&shared, &stop);
+    odd.send(Opcode::Handshake, json!({"v": 1, "client_id": "1/../2"}))
+        .await;
+    assert_eq!(odd.closed_with().await, (4000, "Invalid Client ID".into()));
+}
+
 #[cfg(windows)]
 mod pipe {
     use super::*;
@@ -526,11 +653,32 @@ mod pipe {
                     kinds.push("gone");
                     break;
                 }
-                Some(Event::InviteBrowser { .. }) => {}
+                Some(_) => {}
                 None => break,
             }
         }
         assert_eq!(kinds, ["connected", "set", "set", "clear", "gone"]);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clients_that_open_and_close_at_once_leave_the_pipe_serving() {
+        let names = names("blink");
+        let (server, _events) = start(&names);
+        for _ in 0..40 {
+            // Between two instances the name can be busy for a moment.
+            if let Ok(client) = ClientOptions::new().open(&names[0]) {
+                drop(client);
+            }
+            tokio::task::yield_now().await;
+        }
+        let mut game = loop {
+            match ClientOptions::new().open(&names[0]) {
+                Ok(client) => break Client::new(client),
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        assert_eq!(game.handshake().await["evt"], "READY");
         server.shutdown().await;
     }
 
@@ -650,7 +798,7 @@ mod socket {
                     kinds.push("gone");
                     break;
                 }
-                Some(Event::InviteBrowser { .. }) => {}
+                Some(_) => {}
                 None => break,
             }
         }

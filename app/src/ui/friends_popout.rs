@@ -190,7 +190,7 @@ impl Root {
                 } else {
                     "--text-muted"
                 }))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.friends_popout.tab = target;
                     this.friends_popout

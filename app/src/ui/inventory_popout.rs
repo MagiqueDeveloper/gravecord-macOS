@@ -976,6 +976,8 @@ impl Root {
                                 format!("inventory-popout-user-{id}"),
                                 author,
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .id("inventory-popout-name")
                                     .text_size(px(14.))
                                     .line_height(px(18.))
@@ -1000,6 +1002,8 @@ impl Root {
                             } else {
                                 Some(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .font_weight(FontWeight(500.))

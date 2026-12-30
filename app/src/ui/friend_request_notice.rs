@@ -1,4 +1,4 @@
-//! The DM profile's friend request parts (module 289287 `oE`):
+//! The friend request parts of a profile: the DM's (module 289287 `oE`), the card (395377) and the big one (957383).
 //!
 //! * The friend request notice (module 477534) in an `Overlay` of module 946356, once for a pending incoming friend
 //!   request and once for every pending incoming Game Friend request (922590 `fi`): "**X** sent you a friend
@@ -210,25 +210,26 @@ impl Root {
         }
     }
 
-    /// The friend request notices of the DM profile, in `oE`'s order: the friend request, then each Game Friend
-    /// request.
+    /// The friend request notices of a profile, under its names: the friend request, then each Game Friend request.
+    /// `place` is where the profile is (`relationship_write::location`): the DM's sidebar, the card or the big one.
     pub(super) fn friend_request_notices(
         &self,
         user: &User,
+        place: &'static str,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut notices = Vec::new();
         if self.stores.relationships.get(&user.id) == Some(&PENDING_INCOMING) {
             let origin = self.stores.relationship_origin_apps.get(&user.id).copied();
-            notices.extend(self.friend_request_notice(user, origin, false, palette, cx));
+            notices.extend(self.friend_request_notice(user, origin, false, place, palette, cx));
         }
         for app in self
             .stores
             .game_relationships
             .applications_for_user(user.id, PENDING_INCOMING)
         {
-            notices.extend(self.friend_request_notice(user, Some(app), true, palette, cx));
+            notices.extend(self.friend_request_notice(user, Some(app), true, place, palette, cx));
         }
         notices
     }
@@ -238,9 +239,12 @@ impl Root {
         user: &User,
         application: Option<Id>,
         game: bool,
+        place: &'static str,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // The big profile (`MODAL_V2`): both buttons are secondary and the box pads 12 (`profileBanner_s3DB6Y`).
+        let modal = place == super::relationship_write::location::USER_PROFILE_MODAL_V2;
         let name = user.display_name().to_owned();
         let record = match application {
             Some(app) => Some(self.public_application(app)?),
@@ -273,14 +277,14 @@ impl Root {
                     application.unwrap_or_default()
                 ),
                 dc_intl::t("Zcibdf"),
-                true,
+                !modal,
                 palette,
             )
             .on_click(
                 cx.listener(move |this, _, _, cx| match application.filter(|_| game) {
                     Some(app) => this.answer_game_request(user_id, app, true),
                     // `maybeConfirmFriendRequestAccept` (module 393426, the stranger confirmation of 691464).
-                    None => this.accept_friend_request(user_id, super::relationship_write::location::USER_PROFILE_SIDEBAR, cx),
+                    None => this.accept_friend_request(user_id, place, cx),
                 }),
             );
         let ignore = self
@@ -319,7 +323,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .py(px(10.))
+                        .py(px(if modal { 12. } else { 10. }))
                         .px(px(12.))
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -426,8 +430,10 @@ impl Root {
         let eye = id.starts_with("friend-request-view");
         let family = if primary { "primary" } else { "secondary" };
         let token = |part: &str| palette.token(&format!("--control-{family}-{part}"));
+        let selector = id.clone();
         div()
             .id(id)
+            .debug_selector(move || selector.to_string())
             .flex_none()
             .h(px(32.))
             .min_w(px(60.))
@@ -554,6 +560,8 @@ impl Root {
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .whitespace_nowrap()
                         .font_weight(FontWeight(600.))
                         .child(format!("{name}{}", comma.unwrap_or_default())),
@@ -659,5 +667,139 @@ mod tests {
             game_relationship_route(7, 9),
             "/users/@me/game-relationships/7/9"
         );
+    }
+}
+
+/// The box in the big profile and in the card of someone whose friend request came in.
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use crate::net::{RequestQueue, request_channel};
+    use gpui::{Bounds, Entity, Modifiers, VisualTestContext, point};
+
+    const USER: Id = 9;
+    const ACCEPT: &str = "friend-request-accept-0";
+    const IGNORE: &str = "friend-request-ignore-0";
+
+    /// A window with the profile of someone the viewer has `relationship` with: the big one, or the card.
+    fn with_profile(
+        relationship: u64,
+        big: bool,
+        test: impl FnOnce(Entity<Root>, RequestQueue, &mut VisualTestContext) + Send + 'static,
+    ) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut cx = gpui::TestAppContext::single();
+                super::super::motion::force_reduced(Some(true));
+                let (requests, queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "me"},
+                            "guilds": [],
+                            "private_channels": [],
+                            "relationships": [{
+                                "id": USER.to_string(), "type": relationship,
+                                "user": {"id": USER.to_string(), "username": "someone", "global_name": "Some One"},
+                            }],
+                        }),
+                    );
+                    root.stores.merge_user(
+                        &json!({"id": USER.to_string(), "username": "someone", "global_name": "Some One"}),
+                    );
+                    root.stores.relationships.insert(USER, relationship);
+                    root.fetched.insert(
+                        format!("profile:{USER}"),
+                        json!({
+                            "user": {"id": USER.to_string(), "username": "someone", "global_name": "Some One"},
+                            "user_profile": {"bio": ""},
+                        }),
+                    );
+                    if big {
+                        root.open_full_profile_modal(USER, cx);
+                    } else {
+                        let anchor = Bounds::new(point(px(300.), px(200.)), gpui::size(px(40.), px(40.)));
+                        root.open_profile(USER, anchor, false, cx);
+                    }
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                test(root, queue, cx);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn press(id: &'static str, cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("no {id}")).center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// The writes to the relationship sent since the profile opened: the method and the place named with it.
+    fn writes(queue: &mut RequestQueue) -> Vec<(String, Option<String>)> {
+        std::iter::from_fn(|| queue.try_recv())
+            .filter_map(|request| match request {
+                Request::RestWithContext { method, route, context, .. }
+                    if route == format!("/users/@me/relationships/{USER}") =>
+                {
+                    Some((method.to_string(), context["location"].as_str().map(str::to_owned)))
+                }
+                Request::Rest { method, route, .. }
+                    if route == format!("/users/@me/relationships/{USER}") =>
+                {
+                    Some((method.to_string(), None))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn accept_in_the_big_profile_and_the_card_names_its_place() {
+        for (big, place) in [(true, "user profile modal v2"), (false, "user profile popout")] {
+            with_profile(PENDING_INCOMING, big, move |root, mut queue, cx| {
+                writes(&mut queue);
+                press(ACCEPT, cx);
+                assert_eq!(writes(&mut queue), [("PUT".to_owned(), Some(place.to_owned()))]);
+                assert!(cx.debug_bounds(ACCEPT).is_none(), "the box goes once it is answered");
+                root.read_with(cx, |root, _| {
+                    assert_eq!(root.stores.relationships.get(&USER), Some(&1));
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn ignore_takes_the_request_away() {
+        for big in [true, false] {
+            with_profile(PENDING_INCOMING, big, |root, mut queue, cx| {
+                writes(&mut queue);
+                press(IGNORE, cx);
+                assert_eq!(writes(&mut queue), [("DELETE".to_owned(), None)]);
+                root.read_with(cx, |root, _| {
+                    assert_eq!(root.stores.relationships.get(&USER), None);
+                });
+            });
+        }
+    }
+
+    /// The big profile answers a request in its box: no clock button beside Message. One the viewer sent keeps it.
+    #[test]
+    fn only_a_request_you_sent_has_the_clock_button_in_the_big_profile() {
+        for (relationship, clock) in [(PENDING_INCOMING, false), (4, true), (1, true)] {
+            with_profile(relationship, true, move |root, _queue, cx| {
+                assert_eq!(cx.debug_bounds(ACCEPT).is_some(), relationship == PENDING_INCOMING);
+                root.read_with(cx, |root, _| {
+                    let anchors = root.tip_anchors.borrow();
+                    assert_eq!(anchors.contains_key("full-profile-friend"), clock);
+                });
+            });
+        }
     }
 }

@@ -438,6 +438,7 @@ impl Root {
                     .size_full()
                     .bg(gpui::rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -643,6 +644,7 @@ impl Root {
             // Footer actions: Dismiss (`XDpS4K`) + Keep Nitro (`2+luBl`)
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))

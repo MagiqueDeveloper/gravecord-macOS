@@ -297,7 +297,11 @@ impl Root {
                                                     .child(icon(ic, 16., "--text-muted")),
                                             )
                                         })
-                                        .child(SharedString::from(display_name)),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .child(SharedString::from(display_name)),
+                                        ),
                                 )
                                 .when(!b.description.is_empty(), |col| {
                                     col.child(
@@ -575,9 +579,10 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().size(px(10.)).rounded_full().bg(gpui::rgb(dot)))
+                        .child(div().flex_none().size(px(10.)).rounded_full().bg(gpui::rgb(dot)))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
@@ -658,6 +663,7 @@ impl Root {
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
@@ -821,6 +827,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-strong"))
@@ -828,6 +835,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("role-sub-close")
                                     .size(px(32.))
                                     .rounded(px(8.))

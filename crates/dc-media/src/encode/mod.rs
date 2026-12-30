@@ -67,11 +67,11 @@ pub(crate) struct Config {
     pub content: Content,
 }
 
-/// Probes whether this machine has a hardware video encoder registered for `codec`.
+/// Whether this machine has a hardware video encoder registered for `codec` that is not known to stay shut.
 pub(crate) fn probe_hardware_encode(codec: VideoCodec) -> bool {
     #[cfg(windows)]
     {
-        mf::probe_hardware_encoder(codec)
+        !refused::is(codec) && mf::probe_hardware_encoder(codec)
     }
     #[cfg(target_os = "macos")]
     {
@@ -81,6 +81,87 @@ pub(crate) fn probe_hardware_encode(codec: VideoCodec) -> bool {
     {
         let _ = codec;
         false
+    }
+}
+
+/// The encoders that were tried and did not open.
+#[cfg(windows)]
+mod refused {
+    use super::VideoCodec;
+    use std::{
+        sync::{Mutex, PoisonError},
+        time::{Duration, Instant},
+    };
+
+    /// How long a refusal met in a running share counts. A driver that restarts refuses for seconds, not for good.
+    const LASTS: Duration = Duration::from_secs(600);
+
+    static UNTIL: Mutex<Vec<(VideoCodec, Option<Instant>)>> = Mutex::new(Vec::new());
+
+    fn note(codec: VideoCodec, until: Option<Instant>) {
+        let mut list = UNTIL.lock().unwrap_or_else(PoisonError::into_inner);
+        match list.iter_mut().find(|(known, _)| *known == codec) {
+            // Already refused for good.
+            Some((_, None)) => {}
+            Some(entry) => entry.1 = until,
+            None => list.push((codec, until)),
+        }
+    }
+
+    pub(super) fn for_good(codec: VideoCodec) {
+        note(codec, None);
+    }
+
+    pub(super) fn for_now(codec: VideoCodec) {
+        note(codec, Some(Instant::now() + LASTS));
+    }
+
+    pub(super) fn is(codec: VideoCodec) -> bool {
+        UNTIL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(known, until)| {
+                *known == codec && until.is_none_or(|until| Instant::now() < until)
+            })
+    }
+}
+
+/// See [`crate::check_hardware_encoders`].
+pub(crate) fn check_hardware_encoders() {
+    #[cfg(windows)]
+    {
+        static CHECKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        CHECKED.get_or_init(|| {
+            for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+                if !mf::probe_hardware_encoder(codec) {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let opened = mf::Encoder::new_with_options(
+                    Config {
+                        codec,
+                        width: 1280,
+                        height: 720,
+                        fps: 30,
+                        bitrate: 2_000_000,
+                        max_bytes: 4 * 1024 * 1024,
+                        profile: Profile::Main,
+                        content: Content::Screen,
+                    },
+                    mf::OpenOptions::default(),
+                );
+                if opened.is_err() {
+                    refused::for_good(codec);
+                }
+                tracing::debug!(
+                    codec = codec.label(),
+                    opens = opened.is_ok(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "checked hardware video encoder"
+                );
+            }
+        });
     }
 }
 
@@ -125,8 +206,9 @@ impl Config {
     }
 }
 
-/// The group of pictures of a screen share: 65 535 pictures, 18 minutes at 60 fps.
-const SCREEN_GOP: u32 = u16::MAX as u32;
+/// The group of pictures of a screen share: 65 520 pictures, 18 minutes at 60 fps. Chromium's `kMaxGopSize`: Intel's
+/// firmware counts it in 16 bits, and the top of that range could wrap.
+const SCREEN_GOP: u32 = 65_520;
 
 #[cfg(test)]
 thread_local! {
@@ -189,6 +271,12 @@ pub(crate) struct Encoder {
     origin: std::time::Instant,
     /// The hardware encoder refused a live rate change once: from then on it is reopened only for large moves.
     live_refused: bool,
+    /// When such an encoder was last reopened for a new rate.
+    #[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(dead_code))]
+    rate_reopened_at: Option<std::time::Instant>,
+    /// When the hardware encoder last failed while it ran.
+    #[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(dead_code))]
+    failed_at: Option<std::time::Instant>,
     /// An oversized picture was dropped; the next accepted picture forces a keyframe.
     oversized_keyframe: bool,
     /// Optional GOP length override (`Some(0)` = encoder default, `Some(n)` = n frames).
@@ -252,6 +340,8 @@ impl Encoder {
                             retry_interval: HARDWARE_RETRY,
                             origin: std::time::Instant::now(),
                             live_refused: false,
+                            rate_reopened_at: None,
+                            failed_at: None,
                             oversized_keyframe: false,
                             gop_override,
                             clips_preset: false,
@@ -328,6 +418,8 @@ impl Encoder {
                     retry_interval: HARDWARE_RETRY,
                     origin: std::time::Instant::now(),
                     live_refused: false,
+                    rate_reopened_at: None,
+                    failed_at: None,
                     oversized_keyframe: false,
                     gop_override,
                     clips_preset,
@@ -342,6 +434,7 @@ impl Encoder {
                     "hardware encoder unavailable: {error}"
                 );
                 if config.codec != VideoCodec::H264 {
+                    refused::for_now(config.codec);
                     return Err(error);
                 }
             }
@@ -377,6 +470,8 @@ impl Encoder {
             retry_interval: HARDWARE_RETRY,
             origin: std::time::Instant::now(),
             live_refused: false,
+            rate_reopened_at: None,
+            failed_at: None,
             oversized_keyframe: false,
             gop_override,
             clips_preset: false,
@@ -502,11 +597,27 @@ impl Encoder {
     /// Gives the running encoder the rate it should have now. Both encoders spend their rate per picture at the
     /// configured frame rate whatever the timestamps say (`hardware_rate_follows_sample_time_when_capture_slows`), so
     /// they are given the target scaled to the input rate; openh264 follows it only in large steps, since each change
-    /// restarts it. A hardware encoder that refused a live change is kept at the target.
+    /// restarts it. So does a hardware encoder that refused a live change, or took one and did not follow it.
     fn update_rate(&mut self) -> Result<bool> {
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        #[cfg(windows)]
+        if !self.clips_preset
+            && !self.live_refused
+            && let Some(hardware) = self.hardware.as_ref()
+            && hardware.ignores_rate()
+        {
+            tracing::warn!(
+                codec = self.config.codec.label(),
+                given = self.bitrate,
+                target = self.target,
+                opened = hardware.opened_bitrate(),
+                "hardware video encoder keeps the rate it was opened at; reopening it for large changes"
+            );
+            self.live_refused = true;
+            self.bitrate = hardware.opened_bitrate();
+        }
+        #[cfg(target_os = "macos")]
         let paced = !self.clips_preset && !(self.hardware.is_some() && self.live_refused);
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        #[cfg(not(target_os = "macos"))]
         let paced = !self.clips_preset;
         let bitrate = if paced {
             paced_rate(self.target, self.config.fps, self.input_fps())
@@ -520,7 +631,14 @@ impl Encoder {
         if let Some(hardware) = self.hardware.as_mut() {
             if self.live_refused {
                 // Each reopen costs a session and a keyframe: follow only the large moves, as for openh264.
-                if !crate::screen::software_rate_change(self.bitrate, bitrate) {
+                let halved = u64::from(self.target) * 100 < u64::from(self.applied_target) * 60;
+                if !crate::screen::software_rate_change(self.bitrate, bitrate)
+                    || !reopen_for_rate(
+                        self.bitrate < bitrate,
+                        halved,
+                        self.rate_reopened_at.map(|at| at.elapsed()),
+                    )
+                {
                     return Ok(false);
                 }
             } else {
@@ -535,15 +653,25 @@ impl Encoder {
                 tracing::debug!(
                     bitrate,
                     target = self.target,
-                    "hardware H.264 encoder refused live bitrate change; reopening at target"
+                    "hardware video encoder refused a live rate change; reopening it"
                 );
                 self.live_refused = true;
             }
-            // Reopen a native encoder that refuses a live change, at the caller's target (a paced rate it refused may
-            // be beyond what it opens at; pacing is off from now on); release the scarce session first.
+            // Release the scarce session first. A paced rate may be beyond what it opens at; the target is not.
             self.hardware = None;
-            let config = self.current_config();
-            match self.open_hw(config) {
+            self.rate_reopened_at = Some(std::time::Instant::now());
+            let at_target = self.current_config();
+            let opened = match self.open_hw(Config {
+                bitrate,
+                ..at_target
+            }) {
+                Ok(hardware) => {
+                    self.bitrate = bitrate;
+                    Ok(hardware)
+                }
+                Err(_) => self.open_hw(at_target),
+            };
+            match opened {
                 Ok(hardware) => {
                     #[cfg(windows)]
                     if !hardware.uses_d3d11() {
@@ -668,7 +796,13 @@ impl Encoder {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!("hardware H.264 encoder failed ({error}); using openh264")
+                    if self.reopen_after_failure(&error) {
+                        return Ok(None);
+                    }
+                    tracing::warn!(
+                        codec = self.config.codec.label(),
+                        "hardware video encoder failed ({error}); giving it up"
+                    )
                 }
             }
             self.fall_back()?;
@@ -776,12 +910,56 @@ impl Encoder {
                 }
             }
             Err(error) => {
+                if self.reopen_after_failure(&error) {
+                    return if self.uses_d3d11() {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    };
+                }
                 tracing::warn!(
-                    "D3D11 hardware H.264 encoder failed ({error}); falling back to CPU path"
+                    codec = self.config.codec.label(),
+                    "D3D11 hardware video encoder failed ({error}); falling back to CPU path"
                 );
                 self.disable_d3d11()?;
                 Err(error)
             }
+        }
+    }
+
+    /// Opens the encoder that just failed once more, as it was. A display change or a driver restart breaks a running
+    /// session and not the encoder; one that fails again within [`REOPEN_GRACE`] is given up by the caller. The next
+    /// picture is then a keyframe.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn reopen_after_failure(&mut self, error: &Error) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .failed_at
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) < REOPEN_GRACE)
+        {
+            return false;
+        }
+        // Release the scarce session before opening its replacement.
+        self.hardware = None;
+        let config = self.current_config();
+        match self.open_hw(config) {
+            Ok(hardware) => {
+                #[cfg(windows)]
+                if !hardware.uses_d3d11() {
+                    self.d3d11_manager = None;
+                }
+                tracing::warn!(
+                    codec = self.config.codec.label(),
+                    "hardware video encoder failed ({error}); opened it again"
+                );
+                self.hardware = Some(hardware);
+                self.empty_run = 0;
+                self.last_output = std::time::Instant::now();
+                self.oversized_keyframe = true;
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -931,7 +1109,13 @@ impl Encoder {
                 }
                 Ok(None) => return Ok(None),
                 Err(error) => {
-                    tracing::warn!("hardware H.264 encoder failed ({error}); using openh264");
+                    if self.reopen_after_failure(&error) {
+                        return Ok(None);
+                    }
+                    tracing::warn!(
+                        codec = self.config.codec.label(),
+                        "hardware video encoder failed ({error}); giving it up"
+                    );
                     self.fall_back()?;
                     self.oversized_keyframe = true;
                 }
@@ -1039,6 +1223,19 @@ fn input_fps(inputs: &std::collections::VecDeque<std::time::Duration>, configure
         })
         .flatten();
     fast.map_or(windowed, |fast| fast.max(windowed))
+}
+
+/// Whether an encoder that takes a new rate only by being reopened may be reopened now, `since` its last one. Every
+/// reopen is a pause and a keyframe for the viewers: room to grow waits longest, and a target that fell far (`halved`)
+/// hardly at all, since what is sent above it only queues. Our own rule.
+#[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn reopen_for_rate(grows: bool, halved: bool, since: Option<std::time::Duration>) -> bool {
+    let wait = match (grows, halved) {
+        (_, true) => 2,
+        (false, _) => 5,
+        (true, _) => 10,
+    };
+    since.is_none_or(|since| since >= std::time::Duration::from_secs(wait))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1287,6 +1484,179 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// Rate steps on a running session, at a steady 60 and at a slow 24 pictures a second: each step's own rate, a
+    /// second after the change, against the target. Prints them all, then asserts that every step was followed.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens the machine's hardware encoders"]
+    fn hardware_follows_rate_steps() {
+        let (w, h) = (1280u32, 720u32);
+        // Faint noise that moves: an encoder spends whatever it may on it, and can also leave nearly all of it out.
+        // Strong noise costs several Mb/s at the coarsest quantizer, whatever the target.
+        let noise: Vec<u8> = (0..(w * h * 3 / 2 + 4096) as usize)
+            .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as u8 / 16 + 120)
+            .collect();
+        let mut wrong = Vec::new();
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            for fps in [60u64, 24] {
+                let config = Config {
+                    codec,
+                    fps: 60,
+                    bitrate: 2_000_000,
+                    ..config(w, h)
+                };
+                let Ok(mut encoder) = Encoder::new(config) else {
+                    println!("{} does not open", codec.label());
+                    continue;
+                };
+                if encoder.backend() != Backend::Hardware {
+                    println!("{} opens in software only", codec.label());
+                    continue;
+                }
+                let mut picture = 0u64;
+                for target in [2_000_000u32, 6_000_000, 1_000_000, 3_000_000] {
+                    encoder.set_bitrate(target).unwrap();
+                    let mut bytes = 0;
+                    for i in 0..fps * 3 {
+                        let shift = (picture * 37 % 4096) as usize;
+                        let at = std::time::Duration::from_micros(picture * 1_000_000 / fps);
+                        let mut outputs: Vec<Output> = encoder
+                            .encode_at(
+                                &noise[shift..shift + (w * h * 3 / 2) as usize],
+                                Chroma::Interleaved,
+                                picture == 0,
+                                at,
+                            )
+                            .unwrap()
+                            .into_iter()
+                            .collect();
+                        while let Some(output) = encoder.take_pending_output().unwrap() {
+                            outputs.push(output);
+                        }
+                        if i >= fps {
+                            bytes += outputs.iter().map(|o| o.data.len()).sum::<usize>();
+                        }
+                        picture += 1;
+                    }
+                    let got = bytes as f64 * 8. / 2.;
+                    println!(
+                        "{} at {fps} fps: target {} kb/s, sent {:.0} kb/s, reopens for rate: {}",
+                        codec.label(),
+                        target / 1000,
+                        got / 1000.,
+                        encoder.live_refused
+                    );
+                    if !(0.6..1.6).contains(&(got / f64::from(target))) {
+                        wrong.push(format!("{} at {fps} fps: {target} {got}", codec.label()));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Pictures whose size says little about the rate, a still one and noise that costs more than the rate at the
+    /// coarsest quantizer, do not make an encoder that follows its rate look like one that does not.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens the machine's hardware encoders"]
+    fn still_and_noisy_pictures_do_not_reopen_the_hardware() {
+        let (w, h) = (1280u32, 720u32);
+        let size = (w * h * 3 / 2) as usize;
+        let noise: Vec<u8> = (0..size + 4096)
+            .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as u8 / 3 + 80)
+            .collect();
+        let mut wrong = Vec::new();
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            for moves in [false, true] {
+                let config = Config {
+                    codec,
+                    fps: 60,
+                    bitrate: 2_000_000,
+                    ..config(w, h)
+                };
+                let Ok(mut encoder) = Encoder::new(config) else {
+                    println!("{} does not open", codec.label());
+                    continue;
+                };
+                let mut picture = 0u64;
+                for target in [2_000_000u32, 6_000_000, 1_000_000, 8_000_000, 3_000_000] {
+                    encoder.set_bitrate(target).unwrap();
+                    let mut bytes = 0;
+                    for _ in 0..60 * 4 {
+                        let shift = if moves {
+                            (picture * 37 % 4096) as usize
+                        } else {
+                            0
+                        };
+                        let at = std::time::Duration::from_micros(picture * 1_000_000 / 60);
+                        let output = encoder
+                            .encode_at(
+                                &noise[shift..shift + size],
+                                Chroma::Interleaved,
+                                picture == 0,
+                                at,
+                            )
+                            .unwrap();
+                        bytes += output.map_or(0, |output| output.data.len());
+                        while let Some(output) = encoder.take_pending_output().unwrap() {
+                            bytes += output.data.len();
+                        }
+                        picture += 1;
+                    }
+                    println!(
+                        "{} moving {moves}: target {} kb/s, sent {} kb/s, reopens for rate: {}",
+                        codec.label(),
+                        target / 1000,
+                        bytes * 8 / 4 / 1000,
+                        encoder.live_refused
+                    );
+                    if encoder.live_refused {
+                        wrong.push((codec.label(), moves, target));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens the machine's hardware encoders"]
+    fn the_codecs_offered_are_the_ones_that_open() {
+        let registered: Vec<_> = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+            .into_iter()
+            .map(|codec| (codec.label(), mf::probe_hardware_encoder(codec)))
+            .collect();
+        let started = std::time::Instant::now();
+        check_hardware_encoders();
+        println!(
+            "registered {registered:?}, offered {:?}, checked in {:?}",
+            crate::video_capabilities(),
+            started.elapsed()
+        );
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            let opens = Encoder::new(Config {
+                codec,
+                ..config(1280, 720)
+            })
+            .is_ok();
+            assert_eq!(opens, probe_hardware_encode(codec), "{}", codec.label());
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_only_takes_a_rate_by_reopening_is_not_reopened_all_the_time() {
+        let after = |seconds| Some(std::time::Duration::from_secs(seconds));
+        assert!(reopen_for_rate(true, false, None));
+        assert!(!reopen_for_rate(true, false, after(9)));
+        assert!(reopen_for_rate(true, false, after(10)));
+        assert!(!reopen_for_rate(false, false, after(4)));
+        assert!(reopen_for_rate(false, false, after(5)));
+        assert!(!reopen_for_rate(false, true, after(1)));
+        assert!(reopen_for_rate(false, true, after(2)));
     }
 
     #[test]

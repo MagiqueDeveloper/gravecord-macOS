@@ -459,7 +459,7 @@ fn signal_age(seconds: i64) -> String {
 
 /// The countdown of module 576470 with `showUnits` and `stopAtOneSec` (`Tf` of module 5377): days (left out at none),
 /// hours, minutes and seconds, two digits each with its unit; one second once less than 1.2 seconds are left.
-fn timeout_left(now_ms: i64, deadline_ms: i64) -> String {
+pub(super) fn timeout_left(now_ms: i64, deadline_ms: i64) -> String {
     let mut parts = [0i64, 0, 0, 1];
     if now_ms + 1_200 <= deadline_ms {
         let mut left = deadline_ms - now_ms;
@@ -550,7 +550,14 @@ fn card_status_dot(status: &str) -> impl IntoElement {
 /// The words and icon of a join source (`v` of module 589935 over `getEnhancedMember`, mapped by module 11541 `h`):
 /// `None` when the source is unknown (no type, or type 0).
 fn join_label(entry: &serde_json::Value) -> Option<(String, Option<&'static str>)> {
-    let kind = entry["join_source_type"].as_u64()?;
+    join_source_label(entry["join_source_type"].as_u64()?, entry)
+}
+
+/// The same for a source whose type the caller has settled.
+pub(super) fn join_source_label(
+    kind: u64,
+    entry: &serde_json::Value,
+) -> Option<(String, Option<&'static str>)> {
     let code = entry["source_invite_code"].as_str();
     let label = match kind {
         1 => dc_intl::t("HumZAi").to_owned(),
@@ -1179,6 +1186,7 @@ impl Root {
             }))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
@@ -1307,6 +1315,7 @@ impl Root {
             .child(icon_view)
             .child(
                 div()
+                    .min_w_0()
                     .flex_1()
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -1794,7 +1803,13 @@ impl Root {
                                     "--text-brand",
                                     dc_intl::t("k7Kqj7").to_owned(),
                                 ));
-                            line.child(div().size(px(4.)).rounded_full().bg(color("--icon-muted")))
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(4.))
+                                    .rounded_full()
+                                    .bg(color("--icon-muted")),
+                            )
                                 .child(self.with_tip(
                                     format!("mod-view-elevated-{flag}"),
                                     super::tooltip::Tip::text(
@@ -1806,14 +1821,20 @@ impl Root {
                                 ))
                         })
                         .when(moderator, |line| {
-                            line.child(div().size(px(4.)).rounded_full().bg(color("--icon-muted")))
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(4.))
+                                    .rounded_full()
+                                    .bg(color("--icon-muted")),
+                            )
                                 .child(text(
                                     12.,
                                     16.,
                                     400.,
                                     "--text-muted",
                                     dc_intl::t("IfqUEM").to_owned(),
-                                ))
+                                ).min_w_0())
                         });
                     let count = dc_intl::format("KmJI4A", &[("roleCount", ids.len().into())]);
                     list = list.child(
@@ -1971,6 +1992,21 @@ impl Root {
             .into_any_element()
     }
 
+    /// The panel as it slides in and out beside a page of its server.
+    pub(super) fn mod_view_side(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use super::motion::side_panel::{Slot, snap, step, wrap};
+        if !self.mod_view_here() {
+            snap(Slot::ModView, false, 0.);
+            return None;
+        }
+        let frame = step(Slot::ModView, true, 480.)?;
+        Some(wrap(frame, self.mod_view_panel(window, cx)?))
+    }
+
     /// The panel itself, beside the chat in place of the member list.
     pub(super) fn mod_view_panel(
         &self,
@@ -2015,7 +2051,7 @@ impl Root {
             .as_ref()
             .is_some_and(|me| me.id == user_id)
         {
-            self.stores.status.clone()
+            self.live_status().to_owned()
         } else {
             self.stores
                 .known_status(user_id)
@@ -2071,6 +2107,7 @@ impl Root {
                     .child(
                         // `memberNameAndTagContainer_ebzPvR`: its top is the avatar's (names at y 52 and 76).
                         div()
+                            .min_w_0()
                             .self_start()
                             .flex()
                             .flex_col()
@@ -2338,6 +2375,8 @@ impl Root {
                         })
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .font_weight(FontWeight(500.))

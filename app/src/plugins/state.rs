@@ -100,6 +100,14 @@ impl State {
         true
     }
 
+    /// The ids of the plugins that are on (own switch), with the default ones.
+    pub(crate) fn on_ids(&self) -> Vec<&'static str> {
+        DEFS.iter()
+            .map(|def| def.id)
+            .filter(|id| self.enabled(id))
+            .collect()
+    }
+
     /// Ported plugins that are on (own switch), counting the default ones.
     pub(crate) fn enabled_count(&self) -> usize {
         DEFS.iter().filter(|def| self.enabled(def.id)).count()

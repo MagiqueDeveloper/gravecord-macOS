@@ -112,6 +112,7 @@ impl Root {
             ),
         ];
         window.focus(&name.read(cx).focus_handle(cx), cx);
+        self.layer_views.attachment = self.view();
         self.modify_attachment = Some(ModifyAttachment {
             post,
             index,
@@ -124,6 +125,12 @@ impl Root {
     }
 
     fn save_modify_attachment(&mut self, cx: &mut Context<Self>) {
+        self.in_view(self.layer_views.attachment, |this| {
+            this.save_modified_here(cx);
+        });
+    }
+
+    fn save_modified_here(&mut self, cx: &mut Context<Self>) {
         self.sync_channel_attachments();
         let Some(open) = self.modify_attachment.take() else {
             return;
@@ -150,7 +157,9 @@ impl Root {
     }
 
     pub(super) fn on_pending_file_removed(&mut self, removed: usize) {
-        self.on_modify_file_removed(None, removed);
+        if self.layer_views.attachment == self.view() {
+            self.on_modify_file_removed(None, removed);
+        }
     }
 
     pub(super) fn on_modify_file_removed(&mut self, post: Option<Id>, removed: usize) {
@@ -238,7 +247,7 @@ impl Root {
                     .text_color(color("--text-default"))
                     .child("Mark as spoiler"),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(self.on_view(cx, |this, _, _, cx| {
                 if let Some(open) = this.modify_attachment.as_mut() {
                     open.spoiler = !open.spoiler;
                 }

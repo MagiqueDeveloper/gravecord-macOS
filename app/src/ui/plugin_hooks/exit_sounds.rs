@@ -150,6 +150,7 @@ impl Root {
             .gap(px(8.))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(13.))
                     .text_color(super::super::color("--text-muted"))
                     .child(label),

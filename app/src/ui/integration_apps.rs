@@ -258,7 +258,7 @@ impl Root {
                 .line_height(px(18.))
                 .text_color(color("--control-secondary-text-default"))
                 .child(icon(glyph, 16., "--control-secondary-text-default"))
-                .child(label)
+                .child(div().min_w_0().child(label))
         };
         let mut tags: Vec<gpui::Div> = Vec::new();
         if let Some((_, verified)) = &app.bot
@@ -355,6 +355,7 @@ impl Root {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(12.))
                                                     .line_height(px(16.))
                                                     .text_color(color("--text-default"))
@@ -440,6 +441,7 @@ impl Root {
                 .child(icon(glyph, 24., "--interactive-text-default").mr(px(8.)))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
@@ -490,6 +492,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-strong"))
@@ -537,13 +540,17 @@ impl Root {
                         cx.notify();
                     })),
             )
-            .child(div().w(px(18.)).flex().justify_center().child(icon(
-                "settings_chevron",
-                12.,
-                "--text-muted",
-            )))
             .child(
                 div()
+                    .flex_none()
+                    .w(px(18.))
+                    .flex()
+                    .justify_center()
+                    .child(icon("settings_chevron", 12., "--text-muted")),
+            )
+            .child(
+                div()
+                    .min_w_0()
                     .text_color(color("--text-strong"))
                     .child(app.name.clone()),
             );
@@ -567,6 +574,7 @@ impl Root {
             })
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -594,6 +602,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(12.))
                                             .line_height(px(16.))
                                             .text_color(color("--text-default"))

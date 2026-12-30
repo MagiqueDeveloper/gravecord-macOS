@@ -1263,10 +1263,8 @@ impl Root {
                         .text_color(tint.unwrap_or_else(|| color("--background-brand"))),
                 ),
         );
-        let mut preview = div().size(px(AVATAR)).flex().flex_wrap().gap(px(2.));
-        for (index, guild_id) in folder.guilds.iter().take(4).enumerate() {
-            preview = preview.child(self.mini(*guild_id, 19., index, 13.));
-        }
+        let minis = folder.guilds.iter().take(4).enumerate();
+        let preview = mini_grid(minis.map(|(index, id)| self.mini(*id, 19., index, 13.)));
         let preview_half = if let Some((image, size_pct, solid)) = self.custom_folder_icon(id, cx) {
             let icon_px = AVATAR * (size_pct as f32 / 100.0);
             div()
@@ -1274,6 +1272,8 @@ impl Root {
                 .size(px(FOLDER))
                 .p(px(4.))
                 .rounded(px(folder_outer_radius))
+                // An icon may be up to twice the tile.
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1282,6 +1282,7 @@ impl Root {
                 }))
                 .child(
                     img(image)
+                        .flex_none()
                         .size(px(icon_px))
                         .rounded(px(folder_radius_or(8.))),
                 )
@@ -1488,6 +1489,11 @@ pub(super) fn drop_line(height: f32, width: f32) -> gpui::Div {
 /// A server image with the one rounded corner of its quarter of a folder preview.
 trait MapCorner {
     fn map_corner(self, corner: usize, outer: f32) -> Self;
+}
+
+/// The 2x2 grid of `folderPreview_RTMSuZ`: 19px tiles 2px apart in 40px.
+fn mini_grid(tiles: impl Iterator<Item = AnyElement>) -> gpui::Div {
+    super::tile_rows::tile_rows(2, 2., tiles).size(px(AVATAR))
 }
 
 /// A folder's corner radius: the official literal (`.folderPreviewGuildIcon_RTMSuZ`, `.folderPreviewWrapper_RTMSuZ`),
@@ -1712,6 +1718,36 @@ mod tests {
         far.add(0.);
         assert_eq!(far.take(), Some((2. * AVATAR + GAP, 4.)));
         assert_eq!(far.take(), None);
+    }
+
+    struct Minis;
+
+    impl gpui::Render for Minis {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            mini_grid((0..4).map(|index| {
+                div()
+                    .size(px(19.))
+                    .flex_none()
+                    .debug_selector(move || format!("mini-{index}"))
+                    .into_any_element()
+            }))
+        }
+    }
+
+    /// A display at 125, 150 or 175 % with the app's zoom on top: the four servers stay two by two.
+    #[gpui::test]
+    fn a_closed_folder_is_a_grid_at_every_scale(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Minis);
+        let window = cx.update(|window, _| window.window_handle());
+        for scale in [0.8375, 0.875, 0.9375, 1., 1.25, 1.35, 1.4, 1.5625, 1.875, 1.925, 2.1875] {
+            cx.simulate_window_scale_factor_change(window, scale);
+            cx.run_until_parked();
+            let [a, b, c, d] = ["mini-0", "mini-1", "mini-2", "mini-3"]
+                .map(|name| cx.debug_bounds(name).expect("a tile"));
+            assert!(a.top() == b.top() && c.top() == d.top(), "{scale}");
+            assert!(a.left() == c.left() && b.left() == d.left(), "{scale}");
+            assert!(a.right() < b.left() && a.bottom() < c.top(), "{scale}");
+        }
     }
 
     fn row(id: Id, folder: bool, parent: Option<Id>, top: f32, height: f32) -> RowRect {

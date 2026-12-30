@@ -152,6 +152,8 @@ impl Root {
             .child(leading)
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .when(centered, |this| this.mt(px(1.)))
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -490,7 +492,7 @@ impl Root {
                     .as_ref()
                     .is_some_and(|me| me.id == answer.user_id)
                 {
-                    self.stores.status.clone()
+                    self.live_status().to_owned()
                 } else {
                     self.stores.status(answer.user_id).to_owned()
                 };
@@ -515,6 +517,8 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))

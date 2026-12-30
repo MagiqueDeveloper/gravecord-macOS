@@ -310,23 +310,30 @@ pub(super) fn collect_unread_channels(
                         dc_state::permissions::can_in_channel(guild, channel, me, required)
                     })
             };
-            let mut channels: Vec<&dc_state::Channel> = guild.channels.iter().collect();
-            channels.sort_by_key(|channel| place(channel));
-            let guild_channels = channels
-                .into_iter()
+            // The page asks on every frame: the few unread channels are picked first, and only those are checked for
+            // permissions and put in order.
+            let mut channels: Vec<&dc_state::Channel> = guild
+                .channels
+                .iter()
                 .filter(|channel| {
                     matches!(
                         channel.kind,
                         dc_state::ChannelKind::Text | dc_state::ChannelKind::Other(5)
                     )
                 })
-                .filter(move |channel| channel_ok(channel))
                 .filter(|channel| stores.is_unread(channel.id))
+                .filter(|channel| channel_ok(channel))
+                .collect();
+            channels.sort_by_cached_key(|channel| place(channel));
+            let guild_channels = channels
+                .into_iter()
                 .map(move |channel| (Some(guild.id), channel.id));
             let guild_threads = guild
                 .threads
                 .iter()
-                .filter(|thread| thread.joined && !thread.archived)
+                .filter(|thread| {
+                    thread.joined && !thread.archived && stores.is_unread(thread.id)
+                })
                 .filter(move |thread| {
                     let thread_muted = (thread.muted
                         && thread.mute_end.is_none_or(|end| end > now))
@@ -336,7 +343,7 @@ pub(super) fn collect_unread_channels(
                         .iter()
                         .find(|ch| ch.id == thread.parent_id)
                         .is_some_and(channel_ok);
-                    !thread_muted && parent_ok && stores.is_unread(thread.id)
+                    !thread_muted && parent_ok
                 })
                 .map(move |thread| (Some(guild.id), thread.id));
             guild_channels.chain(guild_threads).collect::<Vec<_>>()
@@ -740,6 +747,8 @@ impl Root {
                 .gap(px(8.))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .flex_1()
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -749,6 +758,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_none()
                         .size(px(20.))
                         .rounded(px(4.))
                         .border_1()
@@ -987,6 +997,7 @@ impl Root {
                             .child(icon(lead_icon, 12., "--channels-default"))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-default"))
@@ -1265,6 +1276,7 @@ impl Root {
                     })
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -1381,6 +1393,7 @@ impl Root {
                     .items_end()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.67))
                             .font_weight(FontWeight(500.))
@@ -1389,6 +1402,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .ml(px(3.5))
                             .text_size(px(12.))
                             .line_height(px(16.))
@@ -1430,6 +1444,8 @@ impl Root {
                     ))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -1980,34 +1996,47 @@ impl Root {
         self.inbox_message(message, cx)
     }
 
-    /// One unread channel: the header with Notification Settings, Mark As Read and Collapse, then its new messages
-    /// under their date line.
-    fn unread_card(
-        &self,
-        guild: Option<Id>,
-        channel: Id,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    /// The fetched messages of an unread channel that are new, oldest first and not parsed yet.
+    fn unread_raw(&self, guild: Option<Id>, channel: Id) -> Vec<(u64, &Value)> {
         let joined = guild
             .and_then(|id| self.stores.guild(id))
             .map_or(0, Guild::joined_snowflake);
         let acked = self.stores.read_states.acked(channel, joined);
-        let mut messages: Vec<Message> = self
+        let mut messages: Vec<(u64, &Value)> = self
             .fetched
             .get(&format!("{UNREAD_PREFIX}{channel}"))
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(Message::from_value)
-            .filter(|message| message.id > acked)
+            .map(|message| (raw_id(message), message))
+            .filter(|(id, _)| *id > acked)
             .collect();
-        messages.sort_by_key(|message| message.id);
-        let first = messages.first()?.clone();
-        let last = messages
-            .last()
-            .map(|message| message.id)
-            .unwrap_or(first.id);
+        messages.sort_by_key(|(id, _)| *id);
+        messages
+    }
+
+    /// One unread channel: the header with Notification Settings, Mark As Read and Collapse, then its new messages
+    /// under their date line. `top` is where the card starts in the page, `None` when that is not known yet.
+    fn unread_card(
+        &self,
+        guild: Option<Id>,
+        channel: Id,
+        messages: &[(u64, &Value)],
+        top: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let first = messages
+            .iter()
+            .find_map(|(_, message)| Message::from_value(message))?;
+        let last = messages.last().map_or(first.id, |(id, _)| *id);
         let collapsed = self.inbox_collapsed.contains(&channel);
+        let rows = if collapsed {
+            Vec::new()
+        } else {
+            self.unread_rows(messages, top, cx)
+        };
+        let ids: Vec<u64> = messages.iter().map(|(id, _)| *id).collect();
+        let heights = self.inbox_window.borrow().messages.clone();
         let mut buttons = Vec::new();
         if let Some(guild) = guild {
             buttons.push(self.inbox_button(
@@ -2074,6 +2103,13 @@ impl Root {
                 .when(!collapsed, |this| {
                     this.child(
                         div()
+                            // The date line, then a row for each message.
+                            .on_children_prepainted(move |bounds, _, _| {
+                                let mut heights = heights.borrow_mut();
+                                for (id, bounds) in ids.iter().zip(bounds.iter().skip(1)) {
+                                    heights.insert(*id, f32::from(bounds.size.height));
+                                }
+                            })
                             .pr(px(16.))
                             .pb(px(16.))
                             .border_t_1()
@@ -2102,15 +2138,54 @@ impl Root {
                                             .child(date),
                                     ),
                             )
-                            .children(
-                                messages
-                                    .iter()
-                                    .map(|message| self.unread_message(message, cx)),
-                            ),
+                            .children(rows),
                     )
                 })
                 .into_any_element(),
         )
+    }
+
+    /// The rows of a card's messages. One far from the view is not parsed or drawn: a box of its last height keeps
+    /// its place, with the margins the row has.
+    fn unread_rows(
+        &self,
+        messages: &[(u64, &Value)],
+        card_top: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ids: Vec<u64> = messages.iter().map(|(id, _)| *id).collect();
+        let shown = {
+            let window = self.inbox_window.borrow();
+            rows_in_view(
+                &ids,
+                &window.messages.borrow(),
+                card_top.map(|top| top + UNREAD_CARD_HEADER),
+                self.inbox_view(),
+                UNREAD_MESSAGE_GAP,
+            )
+        };
+        messages
+            .iter()
+            .zip(shown)
+            .map(|((_, raw), shown)| match shown {
+                Some(height) => {
+                    let row = div().h(px(height));
+                    if raw["type"].as_u64() == Some(USER_JOIN) {
+                        row.mt(px(17.)).into_any_element()
+                    } else {
+                        row.my(px(UNREAD_MESSAGE_GAP)).into_any_element()
+                    }
+                }
+                None => {
+                    #[cfg(test)]
+                    self.inbox_window.borrow_mut().drawn.push(raw_id(raw));
+                    Message::from_value(raw).map_or_else(
+                        || div().into_any_element(),
+                        |message| self.unread_message(&message, cx),
+                    )
+                }
+            })
+            .collect()
     }
 
     /// Mark As Read on a card: ack its newest message, and drop the card.
@@ -2218,15 +2293,7 @@ impl Root {
                 } else {
                     None
                 };
-                let ids: Vec<u64> = raw
-                    .iter()
-                    .map(|message| {
-                        message["id"]
-                            .as_str()
-                            .and_then(|id| id.parse().ok())
-                            .unwrap_or_default()
-                    })
-                    .collect();
+                let ids: Vec<u64> = raw.iter().map(|message| raw_id(message)).collect();
                 let shown = self.inbox_rows_in_view(tab, &ids);
                 raw.into_iter()
                     .zip(shown)
@@ -2251,21 +2318,48 @@ impl Root {
             }
             InboxTab::Keywords => self.keyword_notify_page_cards(cx),
             InboxTab::Unreads => {
+                let tutorial = crate::storage::get(TUTORIAL_SEEN).is_none();
+                let unread_list = self.unread_channels();
+                if unread_list.is_empty() {
+                    return tutorial
+                        .then(|| self.unreads_tutorial(cx))
+                        .into_iter()
+                        .chain([self.inbox_empty(dc_intl::t("6XMM+D"), dc_intl::t("BiUJC6"))])
+                        .collect();
+                }
+                let cards: Vec<_> = unread_list
+                    .into_iter()
+                    .map(|(guild, channel)| (guild, channel, self.unread_raw(guild, channel)))
+                    .filter(|(_, _, messages)| !messages.is_empty())
+                    .collect();
+                // A folded card is another row than the open one: its height says nothing about the other's.
+                let ids: Vec<u64> = tutorial
+                    .then_some(0)
+                    .into_iter()
+                    .chain(cards.iter().map(|(_, channel, _)| {
+                        let folded = self.inbox_collapsed.contains(channel);
+                        channel | (u64::from(folded) << 63)
+                    }))
+                    .collect();
+                let shown = self.inbox_rows_in_view(tab, &ids);
+                let tops = self.inbox_window.borrow().tops.clone();
+                let mut rows = shown.into_iter().zip(tops);
                 let mut list = Vec::new();
-                if crate::storage::get(TUTORIAL_SEEN).is_none() {
+                if tutorial {
+                    rows.next();
                     list.push(self.unreads_tutorial(cx));
                 }
-                let unread_list = self.unread_channels();
-                let cards: Vec<AnyElement> = unread_list
-                    .iter()
-                    .copied()
-                    .filter_map(|(guild, channel)| self.unread_card(guild, channel, cx))
-                    .collect();
-                if cards.is_empty() && unread_list.is_empty() {
-                    list.push(self.inbox_empty(dc_intl::t("6XMM+D"), dc_intl::t("BiUJC6")));
-                } else {
-                    list.extend(cards);
-                }
+                list.extend(cards.iter().zip(rows).map(
+                    |((guild, channel, messages), (shown, top))| match shown {
+                        Some(height) => div()
+                            .mb(px(MENTION_GAP))
+                            .h(px(height))
+                            .into_any_element(),
+                        None => self
+                            .unread_card(*guild, *channel, messages, top, cx)
+                            .unwrap_or_else(|| div().into_any_element()),
+                    },
+                ));
                 list
             }
         }
@@ -2327,15 +2421,21 @@ impl Root {
         }
         window.tab = Some(tab);
         window.ids = ids.to_vec();
-        let height = f32::from(scroll.bounds().size.height);
-        let top = -f32::from(scroll.offset().y);
+        window.tops = row_tops(ids, &window.heights, first_top, MENTION_GAP);
         rows_in_view(
             ids,
             &window.heights,
             first_top,
-            (top, top + height),
+            self.inbox_view(),
             MENTION_GAP,
         )
+    }
+
+    /// The span of the inbox's page in view.
+    fn inbox_view(&self) -> (f32, f32) {
+        let height = f32::from(self.inbox_scroll.bounds().size.height);
+        let top = -f32::from(self.inbox_scroll.offset().y);
+        (top, top + height)
     }
 
     /// "Load more messages" under the Mentions list while more may follow (`hasMore_OeC0C1`, `margin-bottom: 16px`,
@@ -2595,6 +2695,20 @@ impl Root {
 /// The space under each mention card (`box_0JZW4Z`: `margin-bottom: var(--space-16)`).
 const MENTION_GAP: f32 = 16.;
 
+/// About where the first message of an unread card starts under the card's top: its header and the date line.
+const UNREAD_CARD_HEADER: f32 = 80.;
+
+/// The space between two messages of an unread card.
+const UNREAD_MESSAGE_GAP: f32 = 12.;
+
+/// The id of a message as the API sent it, 0 without one.
+fn raw_id(message: &Value) -> u64 {
+    message["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .unwrap_or_default()
+}
+
 /// The rows of a long page drawn last frame and the heights they were laid out at, so that rows far from the view
 /// can be left out.
 #[derive(Default)]
@@ -2602,6 +2716,32 @@ pub(super) struct PageWindow {
     tab: Option<InboxTab>,
     ids: Vec<u64>,
     heights: std::collections::HashMap<u64, f32>,
+    /// Where each row starts in the page, as far as the rows above it were measured.
+    tops: Vec<Option<f32>>,
+    /// The heights of the messages inside the unread cards.
+    messages: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, f32>>>,
+    /// The messages of unread cards drawn since a test last looked.
+    #[cfg(test)]
+    drawn: Vec<u64>,
+}
+
+/// Where each row starts, `None` from the first one that follows a row never measured.
+fn row_tops(
+    ids: &[u64],
+    heights: &std::collections::HashMap<u64, f32>,
+    first_top: Option<f32>,
+    gap: f32,
+) -> Vec<Option<f32>> {
+    let mut y = first_top;
+    ids.iter()
+        .map(|id| {
+            let top = y;
+            y = top
+                .zip(heights.get(id))
+                .map(|(top, height)| top + height + gap);
+            top
+        })
+        .collect()
 }
 
 /// Which rows to draw, `first_top` being where the first row starts in the page and `view` the span of the page in
@@ -2616,14 +2756,10 @@ fn rows_in_view(
 ) -> Vec<Option<f32>> {
     let reach = view.1 - view.0;
     let (from, to) = (view.0 - reach, view.1 + reach);
-    let mut y = first_top;
     ids.iter()
-        .map(|id| {
-            let (Some(top), Some(&height)) = (y, heights.get(id)) else {
-                y = None;
-                return None;
-            };
-            y = Some(top + height + gap);
+        .zip(row_tops(ids, heights, first_top, gap))
+        .map(|(id, top)| {
+            let (top, &height) = (top?, heights.get(id)?);
             (top + height < from || top > to).then_some(height)
         })
         .collect()
@@ -2682,7 +2818,7 @@ impl Root {
         let item = |id: SharedString, text: &'static str| {
             div()
                 .id(id)
-                .h(px(34.))
+                .min_h(px(34.))
                 .p(px(8.))
                 .rounded(px(2.))
                 .cursor_pointer()
@@ -3160,5 +3296,138 @@ mod layout_tests {
         let scroll = laid_out(2, cx);
         assert!((f32::from(scroll.bounds().size.height) - (2. * 136. + 16.)).abs() < 0.5);
         assert_eq!(f32::from(scroll.max_offset().y), 0.);
+    }
+}
+
+/// The Unreads page of a whole root view (gpui's test context comes with the capture feature).
+#[cfg(all(test, feature = "capture"))]
+mod unreads_page_tests {
+    use super::*;
+    use gpui::{AvailableSpace, Entity, Render, ScrollHandle, TestAppContext, point, size};
+    use serde_json::json;
+
+    const CARDS: u64 = 12;
+    const MESSAGES: u64 = 25;
+    const FIRST_ID: u64 = 1_400_000_000_000_000_000;
+
+    fn message(channel: u64, n: u64) -> Value {
+        let content = "words of a message ".repeat(1 + (n as usize * 7) % 12);
+        json!({
+            "id": (FIRST_ID + channel * 1000 + n).to_string(),
+            "channel_id": channel.to_string(),
+            "author": {"id": "20", "username": "someone"},
+            "content": if n % 6 == 5 { String::new() } else { content },
+            "timestamp": "2026-12-28T10:00:00+00:00",
+            "type": if n % 6 == 5 { USER_JOIN } else { 0 },
+        })
+    }
+
+    fn unread_root(root: &mut Root) {
+        let channels: Vec<Value> = (0..CARDS)
+            .map(|n| {
+                let id = 100 + n;
+                json!({"id": id.to_string(), "name": format!("c{n}"), "type": 0, "position": n,
+                    "last_message_id": (FIRST_ID + id * 1000 + MESSAGES).to_string()})
+            })
+            .collect();
+        let allowed = dc_state::permissions::VIEW_CHANNEL
+            | dc_state::permissions::READ_MESSAGE_HISTORY;
+        root.stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "10", "username": "me"},
+                "guilds": [{
+                    "id": "1", "name": "g", "owner_id": "99",
+                    "roles": [{"id": "1", "name": "@everyone", "permissions": allowed.to_string()}],
+                    "members": [{"user": {"id": "10", "username": "me"}, "roles": []}],
+                    "channels": channels,
+                }],
+            }),
+        );
+        for channel in 100..100 + CARDS {
+            let page: Vec<Value> = (0..MESSAGES).map(|n| message(channel, n)).collect();
+            root.fetched
+                .insert(format!("{UNREAD_PREFIX}{channel}"), Value::Array(page));
+        }
+    }
+
+    #[test]
+    fn a_long_unreads_page_draws_the_messages_near_the_view_and_keeps_its_height() {
+        // The root view is deeper than the default test thread's stack in a debug build.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| long_page_body(&mut TestAppContext::single()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// The page in a view of its own: what it draws asks for the view it is in.
+    struct Page {
+        root: Entity<Root>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let page = self
+                .root
+                .update(cx, |root, cx| root.inbox_page(InboxTab::Unreads, cx));
+            div()
+                .w(px(560.))
+                .h(px(500.))
+                .flex()
+                .flex_col()
+                .child(page_scroller(&self.scroll, page))
+        }
+    }
+
+    fn long_page_body(cx: &mut TestAppContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update(cx, |root, _| unread_root(root));
+        let scroll = root.update(cx, |root, _| root.inbox_scroll.clone());
+        let view = cx.update(|_, cx| {
+            cx.new(|_| Page {
+                root: root.clone(),
+                scroll: scroll.clone(),
+            })
+        });
+        let mut draw = |offset: f32| -> usize {
+            scroll.set_offset(point(px(0.), px(-offset)));
+            root.update(cx, |root, _| root.inbox_window.borrow_mut().drawn.clear());
+            let room = size(
+                AvailableSpace::Definite(px(560.)),
+                AvailableSpace::Definite(px(500.)),
+            );
+            cx.draw(point(px(0.), px(0.)), room, |_, _| {
+                div().size_full().child(view.clone())
+            });
+            root.update(cx, |root, _| root.inbox_window.borrow().drawn.len())
+        };
+        let places = || -> Vec<(f32, f32)> {
+            (0..)
+                .map_while(|index| scroll.bounds_for_item(index))
+                .map(|bounds| (f32::from(bounds.top()), f32::from(bounds.size.height)))
+                .collect()
+        };
+        let all = (CARDS * MESSAGES) as usize;
+        assert_eq!(draw(0.), all, "nothing is measured yet");
+        let (whole, end) = (places(), f32::from(scroll.max_offset().y));
+        assert!(end > 5000., "the page is {end} long");
+        for part in 0..=8 {
+            let drawn = draw(end * part as f32 / 8.);
+            assert!(drawn > 5, "{drawn} messages drawn at {part}/8");
+            assert!(drawn < all / 4, "{drawn} messages drawn at {part}/8");
+            for (index, (now, first)) in places().iter().zip(&whole).enumerate() {
+                assert!(
+                    (now.0 - first.0).abs() < 1. && (now.1 - first.1).abs() < 1.,
+                    "row {index} moved from {first:?} to {now:?} at {part}/8"
+                );
+            }
+            assert!((f32::from(scroll.max_offset().y) - end).abs() < 1.);
+        }
     }
 }

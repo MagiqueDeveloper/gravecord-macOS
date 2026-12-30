@@ -201,6 +201,61 @@ pub enum Update {
     TokenRenewed(Token),
 }
 
+impl Update {
+    /// What kind of update it is, for the log.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::SpotifyReply { .. } => "spotify reply",
+            Self::SpotifySyncConfirmed { .. } => "spotify sync confirmed",
+            Self::SpotifySyncFailed { .. } => "spotify sync failed",
+            Self::MfaStep(..) => "mfa step",
+            Self::ReadyAhead(..) => "ready ahead",
+            Self::GatewayConnected(..) => "gateway connected",
+            Self::GatewayReconnecting { .. } => "gateway reconnecting",
+            Self::System(..) => "system",
+            Self::GatewayReset => "gateway reset",
+            Self::Rpc(..) => "rpc",
+            Self::Games(..) => "games",
+            Self::OverlayFocus(..) => "overlay focus",
+            Self::NotificationClicked(..) => "notification clicked",
+            Self::Tray(..) => "tray",
+            Self::Updater => "updater",
+            Self::SpotifySocket { .. } => "spotify socket",
+            Self::Spinner(..) => "spinner",
+            Self::Slowmode { .. } => "slowmode",
+            Self::SlowmodeRejected { .. } => "slowmode rejected",
+            Self::SendResult { .. } => "send result",
+            Self::SendProgress { .. } => "send progress",
+            Self::Dispatch { .. } => "dispatch",
+            Self::Messages { .. } => "messages",
+            Self::MessagesLoaded { .. } => "messages loaded",
+            Self::MessagesFailed { .. } => "messages failed",
+            Self::MessagesRateLimited { .. } => "messages rate limited",
+            Self::Image { .. } => "image",
+            Self::Images(..) => "images",
+            Self::EmojiSheetReady => "emoji sheet ready",
+            Self::EmojiSheetStale => "emoji sheet stale",
+            Self::Voice(..) => "voice",
+            Self::PushToTalk(..) => "push to talk",
+            Self::RawMouseButton { .. } => "raw mouse button",
+            Self::RawModifierKey { .. } => "raw modifier key",
+            Self::KeybindPortal => "keybind portal",
+            Self::ClipSaveKey => "clip save key",
+            Self::Keybind { .. } => "keybind",
+            Self::Stream { .. } => "stream",
+            Self::ImageFailed { .. } => "image failed",
+            Self::SettingsWritten(..) => "settings written",
+            Self::Fetched { .. } => "fetched",
+            Self::DetectablesCdn { .. } => "detectables cdn",
+            Self::SaveFailed { .. } => "save failed",
+            Self::ReactFailed { .. } => "react failed",
+            Self::AuthFailed => "auth failed",
+            Self::LimitedAccess => "limited access",
+            Self::TokenRenewed(..) => "token renewed",
+        }
+    }
+}
+
 /// The key of a message edit's answer: `message-edit:{channel}:{message}`.
 pub const EDIT_KEY: &str = "message-edit:";
 

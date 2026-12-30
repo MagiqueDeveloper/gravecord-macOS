@@ -305,7 +305,7 @@ pub(in crate::ui) fn status_banner(
                 .text_size(px(13.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--control-primary-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     handler(this, cx);
                 }))
@@ -397,6 +397,7 @@ pub(super) fn age_verification_modal_layout(
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(18.))
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(700.))
@@ -405,6 +406,7 @@ pub(super) fn age_verification_modal_layout(
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .id("age-verify-close")
                                 .size(px(28.))
                                 .rounded(px(6.))
@@ -561,6 +563,7 @@ impl Root {
                 .gap(px(12.))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(14.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
@@ -829,6 +832,7 @@ impl Root {
                                 })
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(14.))
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(600.))
@@ -874,6 +878,7 @@ impl Root {
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -984,6 +989,7 @@ impl Root {
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -1209,6 +1215,7 @@ impl Root {
                                 .gap(px(10.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex_1()
                                         .flex()
                                         .flex_col()
@@ -1264,8 +1271,10 @@ impl Root {
                     .children(top_notice)
                     .child(
                         div()
+                            .id("suspended-safety-hub-body")
                             .flex_1()
                             .min_h(px(0.))
+                            .overflow_y_scroll()
                             .flex()
                             .justify_center()
                             .p(px(24.))

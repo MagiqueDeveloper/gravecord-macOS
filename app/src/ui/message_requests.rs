@@ -628,7 +628,7 @@ impl Root {
                     this.message_requests.tab = which;
                     cx.notify();
                 }))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         div()
             .parity_below("chat-header", 1.)
@@ -761,7 +761,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--channels-default"))
-                    .child(title)
+                    .child(div().min_w_0().child(title))
                     .when(staff && count > 0, |this| {
                         this.child(
                             div()

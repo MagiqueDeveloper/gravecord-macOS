@@ -411,6 +411,63 @@ pub(super) fn picks_error(count: u64, required: bool, min: u64, max: u64) -> Opt
     (count > max).then(|| dc_intl::t!("LDvfRP", count = max))
 }
 
+/// The kinds of [`notice`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Notice {
+    Critical,
+    Warning,
+    Info,
+}
+
+/// An inline notice (`container_0v8Ae1`): radius 8, padding 12, the icon and 14/18 text 8 apart.
+pub(super) fn notice(text: String, kind: Notice) -> gpui::Div {
+    let (background, border, glyph, tint) = match kind {
+        Notice::Critical => (
+            "--background-feedback-mod-critical",
+            "--inlinenotice-border-critical",
+            "login_error",
+            "--icon-feedback-critical",
+        ),
+        Notice::Warning => (
+            "--background-feedback-mod-warning",
+            "--inlinenotice-border-warning",
+            "warning_triangle",
+            "--icon-feedback-warning",
+        ),
+        Notice::Info => (
+            "--background-feedback-mod-info",
+            "--inlinenotice-border-info",
+            "circle_info",
+            "--icon-feedback-info",
+        ),
+    };
+    div()
+        .p(px(12.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(color(border))
+        .bg(color(background))
+        .flex()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_none()
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .child(icon(glyph, 16., tint)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .text_color(color("--text-strong"))
+                .child(text),
+        )
+}
+
 impl Root {
     /// The store holds a new modal: the form for it is made.
     pub(super) fn open_interaction_modal(&mut self, cx: &mut Context<Self>) {
@@ -655,6 +712,7 @@ impl Root {
                                                             .gap(px(4.))
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
                                                                     .text_size(px(14.))
                                                                     .line_height(px(18.))
                                                                     .font_weight(FontWeight(600.))
@@ -1426,50 +1484,14 @@ impl Root {
             .into_any_element()
     }
 
-    /// An inline notice (`container_0v8Ae1`): radius 8, padding 12, the icon and 14/18 text 8 apart.
+    /// A notice at the top of the form.
     fn modal_callout(&self, text: String, critical: bool) -> AnyElement {
-        let (background, border, glyph, tint) = if critical {
-            (
-                "--background-feedback-mod-critical",
-                "--inlinenotice-border-critical",
-                "login_error",
-                "--icon-feedback-critical",
-            )
+        let kind = if critical {
+            Notice::Critical
         } else {
-            (
-                "--background-feedback-mod-warning",
-                "--inlinenotice-border-warning",
-                "warning_triangle",
-                "--icon-feedback-warning",
-            )
+            Notice::Warning
         };
-        div()
-            .mb(px(16.))
-            .p(px(12.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(color(border))
-            .bg(color(background))
-            .flex()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(18.))
-                    .flex()
-                    .items_center()
-                    .child(icon(glyph, 16., tint)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .text_color(color("--text-strong"))
-                    .child(text),
-            )
-            .into_any_element()
+        notice(text, kind).mb(px(16.)).into_any_element()
     }
 
     /// Capture only (`interaction fill`): puts "Ada" into every text field of the open form.

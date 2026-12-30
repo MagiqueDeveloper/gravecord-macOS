@@ -391,6 +391,7 @@ pub(crate) fn window_closed(window: u64, cx: &mut App) {
 /// Reads what the windows painted since the last call and drops the decoded copies that are due: gpui's cached pixels
 /// and the picture's atlas texture. Whether a later sweep may still have something to drop.
 pub(super) fn sweep(cx: &mut App) -> bool {
+    let _step = gpui::turns::step("picture sweep", gpui::turns::Detail::None);
     let now = Instant::now();
     let background = super::voice_video::client_unfocused(cx);
     let (dropped, more, reconcile, released) = CACHE.with(|cache| {

@@ -475,6 +475,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -495,6 +496,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("changelog-close")
                                     .size(px(28.))
                                     .flex()
@@ -544,6 +546,7 @@ impl Root {
                                             .gap(px(8.))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(accent)
@@ -654,6 +657,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
                                     .child(dc_intl::t("EjVVI7")),
@@ -674,6 +678,7 @@ impl Root {
                     .size_full()
                     .bg(rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {

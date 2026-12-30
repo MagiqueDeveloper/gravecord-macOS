@@ -3,8 +3,7 @@
 //! button 104x40 at its centre; the select is 40px high under a "Camera" label, the help line under it).
 //!
 //! The chosen device is stored in `audio.video_device`, as the call's camera button reads it. Test Video opens the
-//! camera on a worker (the open can take seconds), shows its pictures, and closes it again on Stop Testing or when the
-//! page goes away.
+//! camera on a worker (the open can take seconds), shows its pictures, and closes it again when the page goes away.
 //!
 //! Video Background (None, Blur, Custom and the presets) is in [`background`]: its grid, the stored choice, and the
 //! hand-over to the camera processing of `dc_media::background`, which both Test Video and the call's camera run.
@@ -15,6 +14,7 @@ pub(in crate::ui) use background::BackgroundPage;
 
 use super::client_theme::solid;
 use super::{ButtonKind, Root, button, color, mask_icon};
+use crate::ui::tooltip::{Side, Tip};
 use crate::ui::video_tiles::render_image_mirrored;
 use dc_media::Picture;
 use dc_media::camera::{Camera, CameraDevice};
@@ -80,6 +80,66 @@ pub(in crate::ui) fn no_cameras_label() -> &'static str {
     dc_intl::tr("No Video Devices")
 }
 
+/// The cameras the menus, the select and the preview offer.
+#[cfg(not(feature = "capture"))]
+pub(in crate::ui) fn cameras() -> Vec<CameraDevice> {
+    dc_voice::camera_devices()
+}
+
+/// The same, listed now.
+#[cfg(not(feature = "capture"))]
+fn cameras_now() -> Vec<CameraDevice> {
+    dc_voice::camera_devices_now()
+}
+
+#[cfg(feature = "capture")]
+thread_local! {
+    /// The made-up cameras a script or a test lists instead of this machine's.
+    static LISTED: std::cell::RefCell<Option<Vec<CameraDevice>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Capture builds: a script or a test names the cameras, none of which exists.
+#[cfg(feature = "capture")]
+pub(in crate::ui) fn list_cameras_as(names: &[&str]) {
+    let devices = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| CameraDevice {
+            id: format!("fixture:{index}"),
+            name: (*name).to_owned(),
+        })
+        .collect();
+    LISTED.with(|listed| *listed.borrow_mut() = Some(devices));
+}
+
+/// Whether the cameras are made up: none of them is ever opened.
+#[cfg(feature = "capture")]
+fn made_up_cameras() -> bool {
+    LISTED.with(|listed| listed.borrow().is_some())
+}
+
+#[cfg(not(feature = "capture"))]
+fn made_up_cameras() -> bool {
+    false
+}
+
+/// The cameras the menus, the select and the preview offer.
+#[cfg(feature = "capture")]
+pub(in crate::ui) fn cameras() -> Vec<CameraDevice> {
+    LISTED
+        .with(|listed| listed.borrow().clone())
+        .unwrap_or_else(dc_voice::camera_devices)
+}
+
+/// The same, listed now.
+#[cfg(feature = "capture")]
+fn cameras_now() -> Vec<CameraDevice> {
+    LISTED
+        .with(|listed| listed.borrow().clone())
+        .unwrap_or_else(dc_voice::camera_devices_now)
+}
+
 /// The stored camera id, if it is still one of `devices`; else the first device.
 pub(in crate::ui) fn chosen(devices: &[CameraDevice]) -> Option<String> {
     crate::storage::get("audio.video_device")
@@ -136,8 +196,9 @@ impl Root {
         cx.notify();
     }
 
-    /// Capture harness: `camera-test synthetic` shows the synthetic picture in the preview; `camera-test state` reports
-    /// the listed cameras, the select's text and the preview.
+    /// Capture harness: `camera-test synthetic` shows the synthetic picture in the preview; `camera-test cameras` lists
+    /// made-up cameras; `camera-test preview` opens the preview dialog; `camera-test state` reports the listed cameras,
+    /// the select's text and the preview.
     #[cfg(feature = "capture")]
     pub(crate) fn script_camera_test(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
         match arg {
@@ -145,12 +206,24 @@ impl Root {
                 self.camera_test_synthetic(cx);
                 "synthetic".to_owned()
             }
+            // Three cameras that do not exist, for the menus and the select.
+            "cameras" => {
+                list_cameras_as(&["Desk Camera", "Capture Card", "Virtual Camera"]);
+                cx.notify();
+                "3 cameras".to_owned()
+            }
+            // The preview dialog over the synthetic picture; no device is opened.
+            "preview" => {
+                self.open_camera_preview(cx);
+                self.camera_test_synthetic(cx);
+                "preview".to_owned()
+            }
             "stop" => {
                 self.camera_test_stop(cx);
                 "stopped".to_owned()
             }
             "state" => {
-                let devices = dc_voice::camera_devices();
+                let devices = cameras();
                 let selected = chosen(&devices);
                 let label = devices
                     .iter()
@@ -170,7 +243,7 @@ impl Root {
         }
     }
 
-    /// Closes the test camera and gives its image back (leaving the page, Stop Testing, a call's camera starting). The
+    /// Closes the test camera and gives its image back (leaving the page, a call's camera starting). The
     /// camera closes on a worker, as [`CameraPage::closing`].
     pub(in crate::ui) fn camera_test_stop(&mut self, cx: &mut Context<Self>) {
         self.voice.camera.call_preview = false;
@@ -192,7 +265,7 @@ impl Root {
     }
 
     pub(in crate::ui) fn camera_test_start(&mut self, cx: &mut Context<Self>) {
-        let devices = dc_voice::camera_devices();
+        let devices = cameras();
         self.camera_test_start_with(&devices, cx);
     }
 
@@ -226,6 +299,7 @@ impl Root {
         let sink = latest.clone();
         let watched = latest.clone();
         let closing = self.voice.camera.closing.take();
+        let made_up = made_up_cameras();
         let mirror = !crate::ui::plugin_hooks::equi_tweaks::no_mirrored_camera();
         let task = cx.spawn(async move |this, cx| {
             if let Some(closing) = closing {
@@ -234,7 +308,7 @@ impl Root {
             let opened = cx
                 .background_executor()
                 .spawn(async move {
-                    if crate::inert::skip("camera") {
+                    if made_up || crate::inert::skip("camera") {
                         return Err(dc_media::Error::Unsupported("camera capture"));
                     }
                     Camera::start(device.as_deref(), move |frame| sink.store(frame.preview))
@@ -318,7 +392,8 @@ impl Root {
         cx.notify();
     }
 
-    /// `camera_video_preview`: the picture, and Test Video over an empty box.
+    /// `camera_video_preview` (module 565133 `sq`): the picture, or Test Video in an empty box. The test has no button
+    /// to stop it; it ends when the page goes away. A camera that failed can be tried again.
     pub(super) fn camera_preview_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let test = self.voice.camera.test.as_ref();
         let in_call = self.call.as_ref().is_some_and(|call| call.camera);
@@ -326,6 +401,7 @@ impl Root {
         let running = test.is_some() || from_call;
         let image = self.camera_test_image();
         let message = test.and_then(|test| test.error.clone());
+        let failed = message.is_some();
         div()
             .h(px(236.))
             .py(px(8.))
@@ -347,6 +423,17 @@ impl Root {
                             .rounded(px(3.))
                             .object_fit(gpui::ObjectFit::Contain)
                     }))
+                    .when(running, |this| {
+                        // `camera_3LYQ5J` is the 387x218 picture; the spinner covers it and not the box beside it.
+                        this.children(self.video_background_loading_veil().map(|veil| {
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .justify_center()
+                                .child(div().relative().w(px(387.)).h_full().child(veil))
+                        }))
+                    })
                     .children(message.map(|message| {
                         div()
                             .absolute()
@@ -360,42 +447,53 @@ impl Root {
                             .text_color(color("--text-muted"))
                             .child(message)
                     }))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(running, |this| this.items_end().pb(px(16.)))
-                            .child(
-                                div()
-                                    .id("camera-test")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let from_call = this.voice.camera.call_preview
-                                            && this.call.as_ref().is_some_and(|call| call.camera);
-                                        if this.voice.camera.test.is_some() || from_call {
-                                            this.camera_test_stop(cx);
-                                        } else {
-                                            this.camera_test_start(cx);
-                                        }
-                                    }))
-                                    .child(button(
-                                        "camera-test-button",
-                                        if running {
-                                            dc_intl::tr("Stop Testing")
-                                        } else {
-                                            dc_intl::tr("Test Video")
-                                        },
-                                        if running {
-                                            ButtonKind::Secondary
-                                        } else {
-                                            ButtonKind::Primary
-                                        },
-                                    )),
-                            ),
-                    ),
+                    .when(!running || failed, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(failed, |this| this.items_end().pb(px(16.)))
+                                .child(self.camera_test_button(cx)),
+                        )
+                    }),
             )
+            .into_any_element()
+    }
+
+    /// Test Video; without a camera it is off and its tooltip says why (`8jSzSe`).
+    fn camera_test_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = button(
+            "camera-test-button",
+            dc_intl::tr("Test Video"),
+            ButtonKind::Primary,
+        );
+        let in_call = self.call.as_ref().is_some_and(|call| call.camera);
+        if in_call || !self.voice.camera.devices.is_empty() || !cameras().is_empty() {
+            return div()
+                .id("camera-test")
+                .on_click(cx.listener(|this, _, _, cx| this.camera_test_start(cx)))
+                .child(button)
+                .into_any_element();
+        }
+        // The cover keeps the pointer from the button under it.
+        let cover = self
+            .with_tip(
+                "camera-test-unavailable",
+                Tip::text(dc_intl::t("8jSzSe"), Side::Top),
+                div().size_full(),
+                cx,
+            )
+            .absolute()
+            .inset_0()
+            .cursor_not_allowed()
+            .occlude();
+        div()
+            .relative()
+            .child(div().opacity(0.5).child(button))
+            .child(cover)
             .into_any_element()
     }
 
@@ -405,7 +503,7 @@ impl Root {
         bare: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let devices = dc_voice::camera_devices();
+        let devices = cameras();
         let selected = chosen(&devices);
         let open = self.voice.camera.open;
         let name = devices
@@ -427,7 +525,7 @@ impl Root {
             .items_center()
             .gap(px(8.))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.voice.camera.devices = dc_voice::camera_devices_now();
+                this.voice.camera.devices = cameras_now();
                 this.voice.camera.open = !this.voice.camera.open;
                 if this.voice.camera.open {
                     this.voice
@@ -452,6 +550,8 @@ impl Root {
                     .child(mask_icon("voice_member_camera", 20., "--text-default"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .ml(px(8.))
                             .text_color(color("--text-default"))
                             .child(name),
@@ -631,13 +731,15 @@ impl Root {
             .h(px(242.))
             .rounded(px(4.))
             .overflow_hidden()
-            .bg(solid("--background-base-low"))
+            // `cameraPreview_xC6zgi`.
+            .bg(color("--background-mod-normal"))
             .children(image.map(|image| {
                 gpui::img(image)
                     .size_full()
                     .rounded(px(4.))
                     .object_fit(gpui::ObjectFit::Contain)
             }))
+            .children(self.video_background_loading_veil())
             .children(message.map(|message| {
                 div()
                     .absolute()

@@ -691,7 +691,7 @@ impl Root {
             .line_height(px(16.))
             .font_weight(FontWeight(600.))
             .text_color(color("--text-subtle"))
-            .child(title.to_owned())
+            .child(div().min_w_0().child(title.to_owned()))
             .children(end)
             .into_any_element();
         rule.into_iter().chain([header]).collect()

@@ -55,7 +55,7 @@ fn sub_header(text: &'static str, needed: bool) -> gpui::Div {
         .line_height(px(18.6562))
         .font_weight(FontWeight(500.))
         .text_color(color("--text-muted"))
-        .child(text)
+        .child(div().min_w_0().child(text))
         .when(needed, |this| this.child(required().mt(px(2.))))
 }
 
@@ -82,7 +82,7 @@ fn small_button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Di
         .line_height(px(18.))
         .font_weight(FontWeight(500.))
         .text_color(color("--control-secondary-text-default"))
-        .child(text)
+        .child(div().min_w_0().truncate().child(text))
 }
 
 /// A removable chip: a tag, or a chosen subcategory.
@@ -104,6 +104,8 @@ fn chip(
         .items_center()
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
@@ -112,6 +114,7 @@ fn chip(
         )
         .child(
             div()
+                .flex_none()
                 .id(SharedString::from(format!("{id}-remove")))
                 .size(px(24.))
                 .flex()
@@ -897,6 +900,8 @@ impl Root {
             .gap(px(8.))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-strong"))

@@ -315,7 +315,9 @@ impl Root {
             }
             Action::VibeWithWumpus | Action::OpenAppDirectory => return false,
             Action::RecordVoiceMessage => {
-                let started = self.voice_recording_enabled() && self.voice_record_shortcut(cx);
+                let view = self.focused_view(window, cx);
+                let started = self.voice_recording_enabled()
+                    && self.in_view(view, |this| this.voice_record_shortcut(cx)) == Some(true);
                 if started {
                     window.focus(&self.focus, cx);
                 }
@@ -806,11 +808,27 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The picker of the text area with the focus, else the chat's; an open one closes where it is.
+        let view = self
+            .focused_view(window, cx)
+            .or(self.layer_views.picker.filter(|_| self.picker.is_some()));
+        self.in_view(view, |this| {
+            this.toggle_expression_picker_here(action, window, cx);
+        });
+    }
+
+    fn toggle_expression_picker_here(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Module 989161 `nf`: the shortcuts open nothing while the text area is disabled.
-        if !self.composer_reachable() || self.composer_disabled() {
+        if (self.view().is_none() && !self.composer_reachable()) || self.composer_disabled() {
             return;
         }
-        let Some(bounds) = self.tip_anchors.borrow().get("composer-box").copied() else {
+        let key = self.view_key("composer-box");
+        let Some(bounds) = self.tip_anchors.borrow().get(key).copied() else {
             return;
         };
         let at = point(bounds.left(), bounds.top() - px(9.));

@@ -58,6 +58,8 @@ if [[ -n $GRAVECORD_PREBUILT ]]; then
   pkgver=${GRAVECORD_PKGVER:?GRAVECORD_PKGVER names the prebuilt version}
   source=()
   sha256sums=()
+  # The release build's binary is stripped already, and looking for others among a thousand icons takes minutes.
+  options+=('!strip')
 else
   makedepends=('git' 'rustup' 'clang' 'cmake' 'nasm' 'pkgconf' 'vulkan-headers' 'libx11')
   _repo=${GRAVECORD_REPO:-$url.git}

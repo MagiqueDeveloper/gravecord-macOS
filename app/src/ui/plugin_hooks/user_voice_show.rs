@@ -12,9 +12,8 @@
 //!
 //! The tooltip also shows the speaker and the avatars of who is in the channel (`UserSummaryItem`, at most 13). The
 //! profile popout and the full profile show the indicator after the name too (`showInUserProfileModal`, the original's
-//! nickname icon).
-//!
-//! GAP: the Friends list's action button.
+//! nickname icon). A friend's row in the Friends list has it as the first of its round buttons, before Message
+//! (`isActionButton`, 20px, also `showInMemberList`).
 
 use super::super::tooltip::{Body, Side, Tip};
 use super::super::{Root, color};
@@ -22,8 +21,8 @@ use crate::plugins::State;
 use dc_state::Id;
 use dc_state::permissions::{CONNECT, VIEW_CHANNEL};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, svg,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, div, px, svg,
 };
 use serde_json::Value;
 use std::cell::Cell;
@@ -83,10 +82,10 @@ impl Glyph {
 
     fn icon(self) -> &'static str {
         match self {
-            Glyph::Locked => "icons/plugin_uvs_locked.svg",
-            Glyph::Deaf => "icons/plugin_uvs_deaf.svg",
-            Glyph::Muted => "icons/plugin_uvs_muted.svg",
-            Glyph::Speaker => "icons/plugin_uvs_speaker.svg",
+            Glyph::Locked => "plugin_uvs_locked",
+            Glyph::Deaf => "plugin_uvs_deaf",
+            Glyph::Muted => "plugin_uvs_muted",
+            Glyph::Speaker => "plugin_uvs_speaker",
         }
     }
 }
@@ -140,14 +139,6 @@ impl Root {
         if !self.can_in_channel(&channel, VIEW_CHANNEL) {
             return None;
         }
-        if super::equi_tweaks::hide_voice_indicator_for_muted_channels()
-            && self
-                .stores
-                .guild_settings
-                .channel_muted(guild, channel.id, chrono::Utc::now())
-        {
-            return None;
-        }
         let locked = !self.can_in_channel(&channel, CONNECT);
         Some(Spot {
             guild,
@@ -165,6 +156,48 @@ impl Root {
         place: Place,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let key = format!("uvs-{place:?}-{user}");
+        let plain = |glyph: &str, key: String| {
+            div()
+                .id(SharedString::from(key))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(color("--interactive-icon-default"))
+                .hover(|style| style.text_color(color("--interactive-icon-hover")))
+                .child(
+                    svg()
+                        .path(format!("icons/{glyph}.svg"))
+                        .size(px(16.))
+                        .flex_none(),
+                )
+        };
+        let indicator = self.user_voice_button(user, place, key, plain, cx)?;
+        Some(indicator.ml(px(4.)).into_any_element())
+    }
+
+    /// The indicator as the first round button of a friend's row; `action` draws such a button from its icon and key.
+    pub(in crate::ui) fn user_voice_friend_action(
+        &self,
+        user: Id,
+        action: impl FnOnce(&'static str, String) -> Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let key = format!("uvs-friend-{user}");
+        self.user_voice_button(user, Place::MemberList, key, action, cx)
+            .map(IntoElement::into_any_element)
+    }
+
+    fn user_voice_button(
+        &self,
+        user: Id,
+        place: Place,
+        key: String,
+        draw: impl FnOnce(&'static str, String) -> Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         if !self.shows_presence(user) {
             return None;
         }
@@ -173,21 +206,12 @@ impl Root {
         }
         let spot = self.user_voice_spot(user)?;
         let (guild, channel, locked) = (spot.guild, spot.channel, spot.locked);
-        let key = format!("uvs-{place:?}-{user}");
-        let button = div()
-            .id(SharedString::from(key.clone()))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_color(color("--interactive-icon-default"))
-            .hover(|style| style.text_color(color("--interactive-icon-hover")))
-            .child(svg().path(spot.glyph.icon()).size(px(16.)).flex_none())
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+        let button = draw(spot.glyph.icon(), key.clone()).on_click(cx.listener(
+            move |this, event: &gpui::ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.user_voice_clicked(guild, channel, locked, event.click_count(), cx);
-            }));
+            },
+        ));
         let label = if guild == 0 {
             spot.name.clone()
         } else {
@@ -225,9 +249,7 @@ impl Root {
                 ),
                 button,
                 cx,
-            )
-            .ml(px(4.))
-            .into_any_element(),
+            ),
         )
     }
 
@@ -300,5 +322,43 @@ mod tests {
         assert_eq!(Glyph::of(false, true, true), Glyph::Deaf);
         assert_eq!(Glyph::of(false, false, true), Glyph::Muted);
         assert_eq!(Glyph::of(false, false, false), Glyph::Speaker);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root;
+    use super::*;
+    use serde_json::json;
+
+    /// A friend in a voice channel gets a round speaker button in the Friends list, under the member list's switch.
+    #[test]
+    fn a_friend_in_voice_has_a_speaker_button_in_the_friends_list() {
+        test_root::run(ID, |root, cx| {
+            let drawn = |root: &Root, cx: &mut Context<Root>| {
+                let mut icon = None;
+                let button = root.user_voice_friend_action(
+                    20,
+                    |name, key| {
+                        icon = Some(name);
+                        div().id(SharedString::from(key))
+                    },
+                    cx,
+                );
+                assert_eq!(button.is_some(), icon.is_some());
+                icon
+            };
+            assert_eq!(drawn(root, cx), None);
+            root.stores.dispatch(
+                "VOICE_STATE_UPDATE",
+                &json!({"guild_id": "40", "channel_id": "42", "user_id": "20", "session_id": "v",
+                    "self_mute": true, "self_deaf": false, "mute": false, "deaf": false}),
+            );
+            assert_eq!(drawn(root, cx), Some("plugin_uvs_muted"));
+            crate::plugins::update_on_this_thread(|state| {
+                state.set_value(ID, "showInMemberList", &json!(false));
+            });
+            assert_eq!(drawn(root, cx), None);
+        });
     }
 }

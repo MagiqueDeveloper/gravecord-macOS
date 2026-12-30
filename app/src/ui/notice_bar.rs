@@ -349,9 +349,9 @@ impl Root {
                 .line_height(px(36.))
                 .font_weight(FontWeight(500.))
                 .text_color(text)
-                .child(dc_intl::tr(
+                .child(div().min_w_0().truncate().child(dc_intl::tr(
                     "Your voice has been disconnected because you connected at another location.",
-                ))
+                )))
                 // `button_Q02kKo`: 24px, a 1px border in the notice's text colour, 3px corners, 10px from the text.
                 .child(
                     div()
@@ -545,7 +545,7 @@ impl Root {
                             }))
                     })
                     .when(submitting, |btn| btn.opacity(0.6))
-                    .child(join_label),
+                    .child(div().min_w_0().truncate().child(join_label)),
             )
             .into_any_element()
     }
@@ -641,7 +641,7 @@ impl Root {
             .line_height(px(36.))
             .font_weight(FontWeight(500.))
             .text_color(color("--white"))
-            .child(dc_intl::t("iEgBXp"))
+            .child(div().min_w_0().truncate().child(dc_intl::t("iEgBXp")))
             .child(
                 div()
                     .id("streamer-mode-disable")
@@ -712,10 +712,11 @@ impl Root {
             .line_height(px(36.))
             .font_weight(FontWeight(500.))
             .text_color(color("--white"))
-            .child(icon("nitro_wheel", 18., "--white"))
-            .child(copy)
+            .child(icon("nitro_wheel", 18., "--white").flex_none())
+            .child(div().min_w_0().truncate().child(copy))
             .child(
                 div()
+                    .flex_none()
                     .id("app-notice-premium-uncancel-cta")
                     .ml(px(6.))
                     .h(px(24.))
@@ -852,7 +853,7 @@ impl Root {
             .line_height(px(36.))
             .font_weight(FontWeight(500.))
             .text_color(color("--white"))
-            .child(dc_intl::t("0klLS7"))
+            .child(div().min_w_0().truncate().child(dc_intl::t("0klLS7")))
             .child(
                 div()
                     .id("app-notice-block-feedback")

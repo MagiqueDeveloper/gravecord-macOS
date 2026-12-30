@@ -43,6 +43,7 @@ impl Root {
         self.ring_audio.end();
         self.stores.calls.connection_closed();
         self.end_game_time();
+        self.sidebar_chat_session_ended(cx);
         self.save_categories();
         self.clips_end_session();
         if self.call.is_some() {

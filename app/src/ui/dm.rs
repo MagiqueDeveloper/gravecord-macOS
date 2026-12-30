@@ -99,7 +99,7 @@ pub(super) fn small_button(
         .text_color(color(text))
         .when(enabled, |this| this.cursor_pointer())
         .when(!enabled, |this| this.opacity(0.5))
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 /// A run of a message drawn between flex children: its edge spaces kept as no-break spaces, as the line wraps.
@@ -112,6 +112,11 @@ pub(super) fn spaced(text: &str) -> String {
         &text[start..end],
         "\u{a0}".repeat(text.len() - end)
     )
+}
+
+/// One word of a line that wraps word by word. A sentence without spaces is one word: it breaks inside the line.
+pub(super) fn line_word(word: impl Into<SharedString>) -> gpui::Div {
+    div().max_w_full().child(word.into())
 }
 
 impl Root {
@@ -262,8 +267,10 @@ impl Root {
                             this.child(
                                 div()
                                     .mt(px(8.))
-                                    .h(px(32.))
+                                    .min_h(px(32.))
                                     .flex()
+                                    .flex_wrap()
+                                    .gap_y(px(8.))
                                     .items_center()
                                     .when(mutual > 0, |this| {
                                         this.child(
@@ -302,7 +309,7 @@ impl Root {
                                                 ),
                                         )
                                     })
-                                    .child(div().ml(px(4.)).flex().gap(px(8.)).children(buttons)),
+                                    .child(div().ml(px(4.)).min_w_0().flex().flex_wrap().gap(px(8.)).children(buttons)),
                             )
                         }),
                 )
@@ -519,7 +526,7 @@ impl Root {
                     format!("pin-notice-message-{}", message.id),
                     super::message_part("yIDvPL", &[("username", "".into())], 1),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(self.on_row(cx, move |this, _, _, cx| {
                     let Some(target) = target else {
                         return;
                     };
@@ -611,7 +618,7 @@ impl Root {
         }
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         let (sticker, format_type) = welcome_sticker(me, message.id);
-        let interacting = self.hovered == Some(message.id);
+        let interacting = self.hovered_here() == Some(message.id);
         let art = self.sticker_art(
             sticker,
             dc_state::stickers::Format::from_wire(format_type),
@@ -872,7 +879,7 @@ impl Root {
                     // rather than pushing an entire sentence down a line.
                     line = line.children(
                         text.split_inclusive(' ')
-                            .map(|word| div().child(spaced(word))),
+                            .map(|word| line_word(spaced(word))),
                     );
                     continue;
                 }
@@ -1048,5 +1055,32 @@ mod tests {
         );
         let (sticker, _) = welcome_sticker(None, 1_568_999_739_821_785_150);
         assert!(sticker > 0);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod line_tests {
+    use super::*;
+
+    /// Japanese has no spaces: the whole sentence after a name is one word of the line.
+    #[gpui::test]
+    fn a_sentence_without_spaces_breaks_inside_the_line(cx: &mut gpui::TestAppContext) {
+        let sentence = "は1週間にわたりディスカバリーの活動要件を満たせませんでした。";
+        let (out, cx) = crate::harness::overflow::sticking_out(cx, move || {
+            div()
+                .w(px(300.))
+                .flex()
+                .flex_wrap()
+                .line_height(px(22.))
+                .child(line_word("name"))
+                .child(line_word(sentence).debug_selector(|| "sentence".into()))
+                .into_any_element()
+        });
+        assert!(out.is_empty(), "{out:?}");
+        let sentence = cx.debug_bounds("sentence").expect("the sentence").size;
+        assert!(
+            sentence.width <= px(300.) && sentence.height >= px(44.),
+            "{sentence:?}"
+        );
     }
 }

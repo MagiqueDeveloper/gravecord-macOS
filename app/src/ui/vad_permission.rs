@@ -67,6 +67,10 @@ impl Root {
         let Some(call) = self.call.as_ref() else {
             return true;
         };
+        // Not in the pinned client: NoPushToTalk (Equicord `src/equicordplugins/noPushToTalk`).
+        if crate::plugin_on!("NoPushToTalk") {
+            return true;
+        }
         let server_channel = self.stores.guild(call.guild).and_then(|guild| {
             let channel = guild
                 .channels
@@ -112,9 +116,36 @@ impl Root {
         true
     }
 
-    /// The connection's mute: the account's choice, deafen, or a missing Use Voice Activity (`t7` of 754712).
-    pub(super) fn engine_mute(&self) -> bool {
+    /// The mute told to the server (`isSelfMute`): the account's choice, deafen, or a missing Use Voice Activity.
+    pub(super) fn announced_mute(&self) -> bool {
         effective_self_mute(self.self_mute, self.self_deaf, self.vad.has_permission)
+    }
+
+    /// The connection's mute (`t7` of 754712): [`Self::announced_mute`], or a Push to Mute key held down
+    /// (`isSelfMutedTemporarily`), which only this client knows of.
+    pub(super) fn engine_mute(&self) -> bool {
+        self.temporary_mute || self.announced_mute()
+    }
+
+    /// `AUDIO_SET_TEMPORARY_SELF_MUTE`: a Push to Mute key went down or up. The sound is `Nd` of module 375341: the
+    /// push to talk ones the other way round, in Voice Activity, while not muted anyway.
+    pub(super) fn set_temporary_mute(&mut self, held: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.temporary_mute, held) == held {
+            return;
+        }
+        self.clips_sync_mic_muted();
+        if let Some(call) = &self.call {
+            call.controls.set_self_mute(self.engine_mute());
+            if let Some(sound) = super::voice_sounds::temporary_mute_sound(
+                held,
+                self.voice_activity_mode(),
+                self.announced_mute(),
+            ) && !crate::sounds::is_sound_disabled(if held { "mute" } else { "unmute" })
+            {
+                crate::sounds::play_event(sound);
+            }
+        }
+        cx.notify();
     }
 
     fn apply_engine_mute(&self) {

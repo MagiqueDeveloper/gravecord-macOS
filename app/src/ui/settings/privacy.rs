@@ -550,7 +550,8 @@ impl Root {
                 .absolute()
                 .top(px(28.))
                 .left_0()
-                .w(px(220.))
+                .min_w(px(220.))
+                .max_w(px(320.))
                 .p(px(8.))
                 .rounded(px(8.))
                 .border_1()
@@ -571,7 +572,7 @@ impl Root {
                         .hover(|style| style.bg(crate::ui::color("--background-mod-normal")))
                         .text_size(px(14.))
                         .text_color(crate::ui::color("--text-default"))
-                        .child(dc_intl::tr(label))
+                        .child(div().min_w_0().truncate().child(dc_intl::tr(label)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.settings_extra.activity_sort = which;
                             this.setting_choices
@@ -622,6 +623,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .relative()
                             .child(
                                 div()

@@ -310,6 +310,9 @@ pub struct ChannelWindow<T = crate::Message> {
     /// chat), which cannot load newer messages back, so its newest ones are not cut while that view is scrolled up
     /// until the window passes [`BESIDE_ONLY_LIMIT`].
     pub shown_beside_only: bool,
+    /// Not in the pinned client: more than one chat shows the channel (SidebarChat). What one of them is far from can
+    /// be what another one shows, so neither end is cut until the window passes [`BESIDE_ONLY_LIMIT`].
+    pub shown_twice: bool,
     // Window snapshots are cloned by the UI. Share the times, allocating
     // only for channels where we actually received a live message.
     arrivals: Option<Arc<BTreeMap<Id, u64>>>,
@@ -336,6 +339,7 @@ impl<T> Default for ChannelWindow<T> {
             at_bottom: false,
             anchor_message_id: None,
             shown_beside_only: false,
+            shown_twice: false,
             arrivals: None,
             before: Cache {
                 messages: Vec::new(),
@@ -410,9 +414,18 @@ impl<T: Windowed> ChannelWindow<T> {
         self.error = true;
     }
 
+    /// How many messages stay in any case while more than one chat shows the channel.
+    fn kept_for_two(&self) -> usize {
+        if self.shown_twice {
+            BESIDE_ONLY_LIMIT
+        } else {
+            0
+        }
+    }
+
     /// `ChannelMessages.truncateTop(keep)`: the oldest messages go to the before cache.
     pub fn truncate_top(&mut self, array: &mut Vec<T>, keep: usize) {
-        if array.len() <= keep {
+        if array.len() <= keep.max(self.kept_for_two()) {
             return;
         }
         let cut = array.len() - keep;
@@ -472,7 +485,7 @@ impl<T: Windowed> ChannelWindow<T> {
 
     /// `ChannelMessages.truncateBottom(keep)`: the newest go to the after cache and the window detaches.
     pub fn truncate_bottom(&mut self, array: &mut Vec<T>, keep: usize) {
-        if array.len() <= keep {
+        if array.len() <= keep.max(self.kept_for_two()) {
             return;
         }
         let removed = array.split_off(keep);
@@ -1377,6 +1390,28 @@ mod tests {
         assert_eq!(array.len(), 121);
         assert_eq!(array.first(), Some(&M(1)));
         assert_eq!(array.last(), Some(&M(200)));
+    }
+
+    #[test]
+    fn a_window_two_chats_show_is_cut_at_neither_end_before_its_ceiling() {
+        for at_bottom in [true, false] {
+            let mut window = ready();
+            window.at_bottom = at_bottom;
+            window.shown_twice = true;
+            let mut array = range(1, 120);
+            assert!(window.receive_message(&mut array, M(200)));
+            assert!(!window.has_more_after);
+            assert_eq!(array.len(), 121);
+            assert_eq!(array.first(), Some(&M(1)));
+            assert_eq!(array.last(), Some(&M(200)));
+        }
+        let mut window = ready();
+        window.at_bottom = true;
+        window.shown_twice = true;
+        let mut array = range(1, BESIDE_ONLY_LIMIT as u64);
+        assert!(window.receive_message(&mut array, M(10_000)));
+        assert_eq!(array.len(), TRUNCATE_KEEP);
+        assert_eq!(array.last(), Some(&M(10_000)));
     }
 
     #[test]

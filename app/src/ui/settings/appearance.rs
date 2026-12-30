@@ -8,8 +8,8 @@ use super::swatches::SWATCHES;
 use super::{Root, button, color, mask_icon};
 use dc_tokens::Theme;
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, Image, ImageFormat, IntoElement, Pixels,
-    SharedString, Window, div, img, point, prelude::*, px,
+    AnyElement, BoxShadow, Context, FontWeight, Image, ImageFormat, IntoElement, SharedString,
+    Window, div, img, point, prelude::*, px,
 };
 use std::sync::Arc;
 
@@ -299,11 +299,8 @@ impl Root {
                 (None, _) => img(branding::preview(set)).size(px(32.)).into_any_element(),
             };
             let kept = custom.is_some();
-            div()
+            icon_tile()
                 .id(SharedString::from(format!("icon-set-{}", set.name())))
-                .flex_1()
-                .h(px(64.))
-                .px(px(16.))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color(if set == selected {
@@ -312,9 +309,6 @@ impl Root {
                     "--border-subtle"
                 }))
                 .bg(solid("--background-surface-high"))
-                .flex()
-                .items_center()
-                .gap(px(12.))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if set == IconSet::Custom && !kept {
@@ -328,7 +322,7 @@ impl Root {
                 .child(picture)
                 .child(
                     div()
-                        .flex_1()
+                        .flex_auto()
                         .child(label)
                         .when(kept, |column| {
                             column.child(
@@ -365,7 +359,7 @@ impl Root {
                         crate::branding::PRODUCT_NAME
                     )
                 }))
-            .child(div().flex().gap(px(12.)).children(options)).into_any_element()
+            .child(icon_row().children(options)).into_any_element()
     }
 
     /// Asks for a picture and wears a small copy of it on the Home button.
@@ -558,12 +552,8 @@ impl Root {
         let body = dc_intl::tr(
             "Create your own custom theme to make Discord uniquely yours. Only with Nitro.",
         );
-        let widest = |window: &mut Window, text: &str, size: f32, weight: f32| {
-            text.split_whitespace()
-                .map(|word| super::render::measure_text(window, word, size, weight))
-                .fold(px(0.), Pixels::max)
-        };
-        let column_min = widest(window, title, 20., 600.).max(widest(window, body, 14., 400.));
+        let column_min = super::render::longest_word(window, title, 20., 600.)
+            .max(super::render::longest_word(window, body, 14., 400.));
         let banner = self.images.get("theme_upsell_banner").cloned();
         div()
             .py(px(8.))
@@ -1031,6 +1021,58 @@ fn upsell_title() -> &'static str {
     match dc_intl::locale() {
         "en-US" | "en-GB" => "Make your Discord look *juuusst* right",
         _ => dc_intl::t("CARxAC"),
+    }
+}
+
+/// The tiles of the icon set share the row evenly. A long name takes more of it, and a tile that finds no room for its
+/// name goes to the next row.
+fn icon_row() -> gpui::Div {
+    div().flex().flex_wrap().gap(px(12.))
+}
+
+fn icon_tile() -> gpui::Div {
+    div()
+        .flex_1()
+        .h(px(64.))
+        .px(px(16.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod icon_tile_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_tile_is_never_narrower_than_its_name(cx: &mut gpui::TestAppContext) {
+        for (names, last_below) in [
+            ([70., 60., 60.], false),
+            ([70., 140., 120.], false),
+            ([70., 200., 190.], true),
+        ] {
+            let (out, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                icon_row()
+                    .w(px(696.))
+                    .children(names.into_iter().enumerate().map(|(index, name)| {
+                        icon_tile()
+                            .debug_selector(move || format!("tile{index}"))
+                            .child(div().flex_none().size(px(32.)))
+                            .child(div().flex_auto().child(div().w(px(name)).child("1")))
+                            .child(div().flex_none().size(px(20.)))
+                    }))
+                    .into_any_element()
+            });
+            assert!(out.is_empty(), "{names:?}: {out:?}");
+            let tiles = ["tile0", "tile1", "tile2"].map(|tile| cx.debug_bounds(tile).unwrap());
+            for (tile, name) in tiles.iter().zip(names) {
+                assert!(tile.size.width >= px(name + 108.), "{names:?}: {tile:?}");
+            }
+            assert_eq!(tiles[2].top() > tiles[0].top(), last_below, "{names:?}");
+            if names[1] == 60. {
+                assert_eq!(tiles.map(|tile| tile.size.width), [px(224.); 3]);
+            }
+        }
     }
 }
 

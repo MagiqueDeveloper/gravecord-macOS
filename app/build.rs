@@ -8,13 +8,13 @@
 mod version_info;
 
 fn main() {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=assets/branding/gravecord/app/gravecord.ico");
         println!("cargo:rerun-if-changed=app.rc");
         println!("cargo:rerun-if-changed=../crates/dc-release/src/version_info.rs");
         println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_VERSION");
-        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
         std::fs::copy(
             "assets/branding/gravecord/app/gravecord.ico",
             out.join("gravecord.ico"),
@@ -38,6 +38,7 @@ fn main() {
             .manifest_optional()
             .unwrap();
     }
+    icons(&out);
     provenance();
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("windows-msvc") {
@@ -47,6 +48,34 @@ fn main() {
     } else if target.ends_with("apple-darwin") {
         println!("cargo:rustc-link-arg-bins=-Wl,-stack_size,0x800000");
     }
+}
+
+/// `assets/icons` and the home button's own picture as one block of bytes, `icons.bin`, with the paths in order and
+/// where each begins and ends, for `src/icon_pack.rs`.
+fn icons(out: &std::path::Path) {
+    const HOME: &str = "branding/gravecord/ui/rail_home.svg";
+    println!("cargo:rerun-if-changed=assets/icons");
+    println!("cargo:rerun-if-changed=assets/{HOME}");
+    let mut files: Vec<(String, std::path::PathBuf)> = std::fs::read_dir("assets/icons")
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (format!("icons/{name}"), entry.path())
+        })
+        .collect();
+    files.push((HOME.to_owned(), format!("assets/{HOME}").into()));
+    files.sort();
+    let mut bytes = Vec::new();
+    let mut places = format!("static PLACES: [(&str, u32, u32); {}] = [\n", files.len());
+    for (name, path) in files {
+        let begin = bytes.len();
+        bytes.extend(std::fs::read(path).unwrap());
+        places.push_str(&format!("    ({name:?}, {begin}, {}),\n", bytes.len()));
+    }
+    places.push_str("];\n");
+    std::fs::write(out.join("icons.bin"), bytes).unwrap();
+    write_if_changed(&out.join("icons.rs"), &places);
 }
 
 /// The commit this build comes from, its commit date (`YYYY-MM-DD`), and whether the tree had changes, as

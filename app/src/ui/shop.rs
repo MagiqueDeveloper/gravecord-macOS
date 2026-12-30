@@ -32,7 +32,7 @@ use crate::{
 use data::{Category, Filters, Home, Product, Sort};
 use gpui::{
     AnyElement, Context, Entity, Focusable, IntoElement, ScrollHandle, SharedString, Subscription,
-    Window, deferred, div, img, point, prelude::*, px, relative,
+    Window, deferred, div, img, point, prelude::*, px,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -113,7 +113,8 @@ pub(super) struct State {
     /// The Featured and Orbs Shop answers, shared with each frame's build instead of copied into it.
     pub home: std::rc::Rc<Home>,
     pub orbs: std::rc::Rc<Home>,
-    pub collections: Vec<Category>,
+    /// The collections of the Browse page's current page (`catalog_page`), and how many there are on all of them.
+    pub collections: std::rc::Rc<Vec<Category>>,
     pub collections_total: u64,
     pub products: HashMap<String, Product>,
     pub balance: Option<i64>,
@@ -133,8 +134,13 @@ pub(super) struct State {
     pub sort_chosen: bool,
     pub filters_open: bool,
     pub sort_open: bool,
-    /// The search answer of the Browse page: sku ids and whether more pages exist.
-    pub results: Option<(Vec<String>, bool)>,
+    /// The search answer of the Browse page: the sku ids of the page at `results_offset`, and how many the search
+    /// found.
+    pub results: Option<Vec<String>>,
+    pub results_total: u64,
+    pub results_offset: u32,
+    /// How many cards a page of results has: five rows of the grid as it was last laid out, 0 before that.
+    pub page_size: u32,
     pub feed: Vec<String>,
     pub modal: Option<String>,
     /// The slide of a bundle the modal previews (`selectedBundleSlide`).
@@ -160,7 +166,11 @@ pub(super) struct State {
     pub hover_card: Option<String>,
     /// The scroll of the product modal's body.
     pub modal_scroll: ScrollHandle,
-    pub catalog_pages: u32,
+    /// The catalog's page in view, from 0, and the page `collections` belongs to.
+    pub catalog_page: u32,
+    pub catalog_shown: Option<u32>,
+    /// The collection whose catalog banner the pointer is on.
+    pub hover_banner: Option<String>,
     pub results_key: String,
     /// When the Shop was last opened, and when each of its pictures was asked for and first drawn (milliseconds
     /// after asking, milliseconds after opening): the loading times the harness reports.
@@ -261,11 +271,15 @@ impl State {
         if !self.orbs.blocks.is_empty() || !self.orbs.categories.is_empty() {
             self.orbs = std::rc::Rc::default();
         }
-        self.collections = Vec::new();
+        self.collections = Default::default();
         self.collections_total = 0;
-        self.catalog_pages = 0;
+        self.catalog_page = 0;
+        self.catalog_shown = None;
+        self.hover_banner = None;
         self.collection = None;
         self.results = None;
+        self.results_total = 0;
+        self.results_offset = 0;
         self.results_key = String::new();
         self.feed = Vec::new();
         self.storefronts = HashMap::new();
@@ -490,8 +504,12 @@ impl Root {
         if let Some(user) = self.stores.current_user.as_ref().map(|user| user.id) {
             self.shop_request("shop:profile", data::own_profile_route(user));
         }
+        if self.nitro.sources.is_none() {
+            // The storefront's reads name the payment source and its country (`f` of module 371794).
+            self.refresh_payment_sources();
+        }
         if self.shop.tab == Tab::Browse {
-            self.shop_browse_enter();
+            self.shop_browse_mount();
         }
         if let Some(app) = self.shop.game_shop.as_ref().map(|view| view.app.clone()) {
             self.shop_request(
@@ -519,7 +537,36 @@ impl Root {
         }
     }
 
+    /// A read of the storefront's collections or products, with the country and payment source its prices are for.
+    pub(super) fn shop_storefront_request(&mut self, key: &str, route: &str) {
+        if self.requested.contains(key) {
+            return;
+        }
+        let source = self
+            .nitro
+            .sources
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .and_then(|list| list.iter().find(|source| source["default"] == true));
+        let subscription = self
+            .premium_subscription()
+            .and_then(|subscription| subscription.payment_source_id);
+        let country = source
+            .and_then(|source| source["country"].as_str())
+            .or(self.nitro.country_code.as_deref())
+            .or(self.stores.location_metadata.get_country_code());
+        let route = data::with_billing(
+            route,
+            country,
+            subscription
+                .as_deref()
+                .or_else(|| source.and_then(|source| source["id"].as_str())),
+        );
+        self.shop_request(key, route);
+    }
+
     pub(super) fn shop_set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.shop.collection = None;
         self.shop.tab = tab;
         self.shop.anim_visible.borrow_mut().clear();
         self.shop.game_shop = None;
@@ -530,7 +577,7 @@ impl Root {
         match tab {
             Tab::Featured => self.shop_request("shop:home", data::shop_home_route("home")),
             Tab::Orbs => self.shop_request("shop:orbs", data::shop_home_route("orbs")),
-            Tab::Browse => self.shop_browse_enter(),
+            Tab::Browse => self.shop_browse_mount(),
             Tab::GameServers => self.shop_game_servers_enter(),
         }
         cx.notify();
@@ -699,7 +746,7 @@ impl Root {
         for chunk in missing.chunks(100) {
             let key = format!("shop:skus:{}:{}", chunk[0], chunk.len());
             self.shop.sku_batches.insert(key.clone(), chunk.to_vec());
-            self.shop_request(&key, data::products_route(chunk));
+            self.shop_storefront_request(&key, &data::products_route(chunk));
         }
     }
 
@@ -907,23 +954,22 @@ impl Root {
             }
             _ if key.starts_with("shop:collections:") => {
                 self.shop_seed_effects(&body);
-                let (categories, total) = data::parse_collections(&body);
-                for category in &categories {
-                    remember(self, &category.products);
-                }
-                self.shop.collections.extend(categories);
-                self.shop.collections_total = total;
+                self.shop_catalog_answered(key, &body);
             }
             _ if key.starts_with("shop:search:") => {
-                let (skus, more) = data::parse_search(&body);
-                self.shop_need_products(&skus);
-                if key == self.shop.results_key {
-                    self.shop.results = Some((skus, more));
-                }
+                self.shop_search_answered(key);
             }
             _ if key.starts_with("shop:skus:") => {
                 let products = data::parse_products(&body);
                 remember(self, &products);
+                // A sku whose card is another product's: the product is found under both (module 821925).
+                let aliased = data::aliased_products(&body);
+                for (sku, product) in &aliased {
+                    self.shop
+                        .products
+                        .entry(sku.clone())
+                        .or_insert_with(|| product.clone());
+                }
                 self.shop_seed_effects(&body);
                 let touched_wishlist = products.iter().any(|product| {
                     self.shop.wishlist.contains(&product.sku_id)
@@ -938,7 +984,7 @@ impl Root {
                     self.persist_wishlist_cache();
                 }
                 if let Some(asked) = self.shop.sku_batches.get(key) {
-                    let absent = data::absent_skus(asked, &products);
+                    let absent = data::absent_skus(asked, &products, &aliased);
                     self.shop.absent.extend(absent);
                 }
                 tracing::debug!(
@@ -1216,20 +1262,16 @@ impl Root {
         self.shop.events = Some(events);
     }
 
-    /// Lets the filters pick the sort while the shopper has not (`userHasSelectedSort`).
-    pub(super) fn shop_default_sort(&mut self) {
-        if !self.shop.sort_chosen {
-            self.shop.sort = self.shop.filters.default_sort();
-        }
-    }
-
     /// Runs a search on the Browse page, or clears it.
     pub(super) fn shop_search(&mut self, text: &str, cx: &mut Context<Self>) {
         self.shop.filters.search = text.chars().take(256).collect();
-        self.shop_default_sort();
-        if self.shop.tab != Tab::Browse {
+        // `updateFilters` of module 365491: a search is sorted by relevance, whatever was picked before.
+        self.shop.sort_chosen = false;
+        self.shop.resort();
+        if self.shop.tab != Tab::Browse || self.shop.collection.is_some() {
             self.shop_set_tab(Tab::Browse, cx);
         } else {
+            self.shop.scroll.set_offset(point(px(0.), px(0.)));
             self.shop_browse_enter();
         }
         cx.notify();
@@ -1243,9 +1285,10 @@ impl Root {
         &self,
         origin: ShopErrorOrigin,
         error_message: Option<&str>,
-        retry_key: &'static str,
+        retry_key: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let retry_key = retry_key.to_owned();
         let light = super::theme() == dc_tokens::Theme::Light;
         let art_url = if light {
             "https://discord.com/assets/9afc0a2d5f56c719.svg"
@@ -1333,9 +1376,13 @@ impl Root {
                     .child(dc_intl::t("+hivLW"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.shop.load_error = None;
-                        this.shop_forget(retry_key);
-                        this.fetch_failures.remove(retry_key);
-                        this.open_shop(cx);
+                        this.shop_forget(&retry_key);
+                        this.fetch_failures.remove(&retry_key);
+                        if this.shop_active() {
+                            this.shop_enter(cx);
+                        } else {
+                            this.open_shop(cx);
+                        }
                     })),
             )
             .into_any_element()
@@ -1472,25 +1519,35 @@ impl Root {
         }
         let in_game_shop = self.shop.game_shop.is_some() && !self.shop.wishlist_open;
         let scroll = self.shop.scroll.clone();
+        let browsing = self.shop.tab == Tab::Browse && !in_game_shop && !self.shop.wishlist_open;
         let active_key = match self.shop.tab {
-            Tab::Featured => "shop:home",
-            Tab::Orbs => "shop:orbs",
-            Tab::Browse => "shop:collections:0",
-            Tab::GameServers => "shop:gameservers:catalog",
+            Tab::Featured => "shop:home".to_owned(),
+            Tab::Orbs => "shop:orbs".to_owned(),
+            Tab::Browse => self.shop_catalog_key(),
+            Tab::GameServers => "shop:gameservers:catalog".to_owned(),
         };
+        // A search that failed says so itself; the catalog's failure is not the search's.
+        let searching = browsing && !self.shop.shows_catalog();
         let has_load_error = self.shop.load_error.is_some()
-            || (self.fetch_failures.contains_key(active_key)
-                && !self.fetched.contains_key(active_key));
+            || (!searching
+                && self.fetch_failures.contains_key(&active_key)
+                && !self.fetched.contains_key(&active_key));
+        if browsing && !has_load_error && self.shop.collection.is_none() {
+            return self.shop_browse_page(window, cx);
+        }
         let body = if has_load_error {
             let msg = self.shop.load_error.clone();
-            self.shop_load_error_view(ShopErrorOrigin::ShopPage, msg.as_deref(), active_key, cx)
+            self.shop_load_error_view(ShopErrorOrigin::ShopPage, msg.as_deref(), &active_key, cx)
         } else {
             match self.shop.tab {
                 _ if self.shop.wishlist_open => self.shop_wishlist_page(window, cx),
                 _ if in_game_shop => self.shop_game_body(window, cx),
                 Tab::Featured => self.shop_featured(false, window, cx),
                 Tab::Orbs => self.shop_featured(true, window, cx),
-                Tab::Browse => self.shop_browse(window, cx),
+                Tab::Browse => {
+                    let collection = self.shop.collection.clone().unwrap_or_default();
+                    self.shop_collection_page(&collection, window, cx)
+                }
                 Tab::GameServers => self.shop_game_servers(window, cx),
             }
         };
@@ -1672,6 +1729,7 @@ impl Root {
         let (visible, overflow) = self.shop_nav_split(window);
         let mut nav = div()
             .parity("shop-nav")
+            .min_w_0()
             .h(px(48.))
             .ml(px(44.))
             .flex()
@@ -1785,7 +1843,7 @@ impl Root {
             .id(SharedString::from(format!("shop-nav-{id}")))
             .group(SharedString::from(format!("shop-nav-{id}")))
             .relative()
-            .flex_none()
+            .min_w_0()
             .h_full()
             .flex()
             .items_center()
@@ -1796,14 +1854,15 @@ impl Root {
             })
             .child(
                 text(16., 20., 500., "--text-default")
-                    .flex()
-                    .items_center()
+                    .min_w_0()
+                    .truncate()
                     .child(label),
             )
             .when(beta, |item| item.child(div().w(px(8.))).child(beta_badge()))
             .when(menu.is_some(), |item| {
                 item.child(
                     div()
+                        .flex_none()
                         .w(px(20.))
                         .flex()
                         .justify_end()
@@ -2338,7 +2397,7 @@ impl Root {
                 this.toggle_orb_wallet(cx);
             }))
             .child(icon("shop_orb_18", 20., "--text-default"))
-            .child(text(16., 20., 600., "--text-default").child(amount.to_string()))
+            .child(text(16., 20., 600., "--text-default").child(dc_intl::number(amount as f64)))
             // `.notificationBadge_0XT54_`: an 8px brand dot at top -1px, inset-inline-end -1px, ringed by a 2px
             // outline of the page's background.
             .when(unread, |pill| {
@@ -2396,6 +2455,7 @@ impl Root {
             font.features = super::kerning();
             font.weight = gpui::FontWeight(500.);
             font.letter_spacing = super::ui_letter_spacing();
+            font.fallbacks = Some(crate::intl::font_fallbacks());
             let run = gpui::TextRun {
                 len: promotion.title.len(),
                 font,
@@ -2419,6 +2479,10 @@ impl Root {
                 promotion: Some(promotion.clone()),
             });
         }
+        // The widths above are of the English names; another language's names are as much wider as they measure.
+        for option in &mut options {
+            option.width += extra_width(window, option.label, dc_intl::tr(option.label));
+        }
         options
     }
 
@@ -2438,7 +2502,8 @@ impl Root {
             - self.theme_layout_inset()
             - self.docked_title_width();
         let widths: Vec<f32> = options.iter().map(|option| option.width).collect();
-        let last = data::last_visible(&widths, NAV_MORE_WIDTH, 32., row);
+        let more = NAV_MORE_WIDTH + extra_width(window, "More", dc_intl::tr("More"));
+        let last = data::last_visible(&widths, more, 32., row);
         if last + 1 >= options.len() {
             return (options, Vec::new());
         }
@@ -2683,7 +2748,7 @@ impl Root {
             self.shop.filters.collabs = label == "Collabs";
             // `setOfferEligibleFilter`: the search sends `promotion_filter=true`.
             self.shop.filters.offer_eligible = label == OFFER_ELIGIBLE;
-            self.shop_default_sort();
+            self.shop.resort();
         }
         if let Some(tab) = tab {
             self.shop_set_tab(tab, cx);
@@ -2735,6 +2800,7 @@ impl Root {
                             div()
                                 .id("shop-balance-quests")
                                 .h(px(32.))
+                                .px(px(12.))
                                 .rounded(px(crate::ui::theme_radius(8.)))
                                 .bg(color("--background-brand"))
                                 .flex()
@@ -2747,6 +2813,8 @@ impl Root {
                                 }))
                                 .child(
                                     text(14., 18., 500., "--white")
+                                        .min_w_0()
+                                        .truncate()
                                         .child(dc_intl::tr("Open Quest Home")),
                                 ),
                         ),
@@ -2775,47 +2843,47 @@ impl Root {
 
     // ---- shared drawing helpers ----
 
-    /// A catalog banner: `object-fit: cover; object-position: left` (`catalogBannerImage` of module 296329). An
-    /// image wider than its box keeps its left edge and its height; any other is covered from the centre.
-    pub(super) fn shop_cover_left(
+    /// [`Self::shop_cover_at`] with the box's own corners `radius` round and the picture `grown` times its size about
+    /// the middle of the box: a clip cuts corners square.
+    pub(super) fn shop_cover_round(
         &mut self,
         url: Option<&str>,
-        box_aspect: f32,
+        (width, height): (f32, f32),
+        anchor: (f32, f32),
+        radius: f32,
+        grown: f32,
     ) -> Option<AnyElement> {
         let url = url?;
-        let image = self.shop_img_box(url, 865., 865. / box_aspect)?;
-        let aspect = if let Some(&cached) = self.shop.img_aspect.get(url) {
-            Some(cached)
-        } else {
-            let measured = image::ImageReader::new(std::io::Cursor::new(image.bytes()))
-                .with_guessed_format()
-                .ok()
-                .and_then(|reader| reader.into_dimensions().ok())
-                .filter(|(width, height)| *width > 0 && *height > 0)
-                .map(|(width, height)| width as f32 / height as f32);
-            if let Some(ratio) = measured {
-                self.shop.img_aspect.insert(url.to_owned(), ratio);
-            }
-            measured
-        };
-        match aspect {
-            Some(aspect) if aspect > box_aspect => Some(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .h_full()
-                    .w(relative(aspect / box_aspect))
-                    .child(img(image).size_full().object_fit(gpui::ObjectFit::Fill))
-                    .into_any_element(),
-            ),
-            _ => Some(
-                img(image)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Cover)
-                    .into_any_element(),
-            ),
-        }
+        self.shop_img_box(url, width, height);
+        let (aspect, image) = self.shop_img_aspect(url)?;
+        let (left, top, drawn_width, drawn_height) = data::grown_rect(
+            data::cover_rect(width, height, aspect, anchor),
+            (width, height),
+            grown,
+        );
+        Some(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    let Some(data) = image.clone().use_render_image(window, cx) else {
+                        return;
+                    };
+                    gpui::note_painted_image(window, &image, &data);
+                    let drawn = gpui::Bounds::new(
+                        bounds.origin + point(px(left), px(top)),
+                        gpui::size(px(drawn_width), px(drawn_height)),
+                    );
+                    let corners = gpui::Corners::all(px(radius));
+                    let _ = window.paint_image(bounds, drawn, corners, data, 0, false);
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(width))
+            .h(px(height))
+            .into_any_element(),
+        )
     }
 
     /// The width over height of a picture, read from its header once.
@@ -2879,6 +2947,15 @@ impl Root {
 
 /// The width of the More button in the header row (measured in the official header).
 const NAV_MORE_WIDTH: f32 = 58.09;
+
+/// How much wider the `shown` name of a tab is than its English name (nothing in English).
+fn extra_width(window: &Window, english: &str, shown: &str) -> f32 {
+    if shown == english {
+        return 0.;
+    }
+    let measure = |text: &str| super::threads::measure_text(window, text, 16., 500.);
+    measure(shown) - measure(english)
+}
 
 /// One option of the header row: where it goes, its menu if it has one and its measured width.
 #[derive(Clone, Debug)]
@@ -3057,5 +3134,26 @@ mod nagbar_tests {
         // Second click toggles closed immediately.
         state.toggle_menu(Menu::GameShops);
         assert_eq!(state.menu_open, None);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    /// A longer name takes more of the header row, so that More takes the last tabs before the search field does.
+    #[test]
+    fn a_longer_tab_name_moves_the_last_tabs_into_more() {
+        let mut cx = TestAppContext::single();
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            assert_eq!(extra_width(window, "Browse", "Browse"), 0.);
+            let extra = extra_width(window, "Orbs Shop", "Магазин товаров за Orbs");
+            assert!(extra > 0.);
+            let last = |orbs: f32| data::last_visible(&[62., 73., orbs, 149.], 58., 32., 460.);
+            assert_eq!(last(72.), 3);
+            assert!(last(72. + extra) < 3);
+        });
     }
 }

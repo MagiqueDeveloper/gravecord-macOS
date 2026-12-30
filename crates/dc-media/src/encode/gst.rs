@@ -45,18 +45,29 @@ impl Drop for Encoder {
 }
 
 /// The element's properties for `config`: constant rate, a keyframe every `gop` pictures, no B-frames and no
-/// lookahead, which add a frame or more of latency a call cannot afford.
-fn configure(element: &str, encoder: &gst::Element, config: Config, gop: u32) {
+/// lookahead, which add a frame or more of latency a call cannot afford. False for an encoder whose driver offers no
+/// rate control: Intel's low power one takes a fixed quality only while the GPU's HuC firmware is not loaded, and a
+/// call's stream must keep to its rate.
+#[must_use]
+fn configure(element: &str, encoder: &gst::Element, config: Config, gop: u32) -> bool {
     let kbps = (config.bitrate / 1000).max(1);
     let set = |name: &str, value: gst::glib::Value| {
         if encoder.find_property(name).is_some() {
             encoder.set_property_from_value(name, &value);
         }
     };
+    // The VA elements list only what the driver can do, and setting a value that is not listed panics.
     let choose = |name: &str, nick: &str| {
-        if encoder.find_property(name).is_some() {
+        let takes = encoder
+            .find_property(name)
+            .is_some_and(|property| lists(property.value_type(), nick));
+        if takes {
             encoder.set_property_from_str(name, nick);
         }
+        takes
+    };
+    let rated = |name: &str| {
+        encoder.find_property(name).is_none() || choose(name, "cbr") || choose(name, "vbr")
     };
     set("bitrate", kbps.to_value());
     match element {
@@ -67,12 +78,12 @@ fn configure(element: &str, encoder: &gst::Element, config: Config, gop: u32) {
             // still about 17 seconds between keyframes at 60 fps.
             set("key-int-max", gop.min(1024).to_value());
             set("b-frames", 0u32.to_value());
-            choose("rate-control", "cbr");
+            return rated("rate-control");
         }
         "vaapih264enc" => {
             set("keyframe-period", gop.to_value());
             set("max-bframes", 0u32.to_value());
-            choose("rate-control", "cbr");
+            return rated("rate-control");
         }
         "nvh264enc" | "nvautogpuh264enc" => {
             set("gop-size", (gop as i32).to_value());
@@ -87,7 +98,7 @@ fn configure(element: &str, encoder: &gst::Element, config: Config, gop: u32) {
         "vulkanh264enc" => {
             set("idr-period", gop.to_value());
             set("b-frames", 0u32.to_value());
-            choose("rate-control", "cbr");
+            return rated("rate-control");
         }
         "x264enc" => {
             set("key-int-max", gop.to_value());
@@ -96,6 +107,18 @@ fn configure(element: &str, encoder: &gst::Element, config: Config, gop: u32) {
             choose("speed-preset", "ultrafast");
         }
         _ => {}
+    }
+    true
+}
+
+/// Whether a property of this type has the value named `nick`; true for a type that is no list of values.
+fn lists(kind: gst::glib::Type, nick: &str) -> bool {
+    if let Some(values) = gst::glib::EnumClass::with_type(kind) {
+        values.value_by_nick(nick).is_some()
+    } else if let Some(values) = gst::glib::FlagsClass::with_type(kind) {
+        values.value_by_nick(nick).is_some()
+    } else {
+        true
     }
 }
 
@@ -198,7 +221,9 @@ impl Encoder {
         let encoder = gst::ElementFactory::make(element)
             .build()
             .map_err(|_| unavailable("missing"))?;
-        configure(element, &encoder, config, gop);
+        if !configure(element, &encoder, config, gop) {
+            return Err(unavailable("the driver offers no rate control"));
+        }
         // Baseline for the camera, Main for the screen; constrained-baseline also takes the Main pictures' place
         // where an encoder offers nothing else, as viewers decode both.
         let profile = match config.profile {
@@ -426,5 +451,27 @@ mod tests {
             "{keyframes:?}"
         );
         assert!(outputs.windows(2).all(|pair| pair[0].at < pair[1].at));
+    }
+
+    /// A value the element does not list is told apart before it is set, for enums and for flags.
+    #[test]
+    fn a_value_the_element_lacks_is_not_taken() {
+        if gst::init().is_err() {
+            return;
+        }
+        let Some(factory) = gst::ElementFactory::find("x264enc") else {
+            return;
+        };
+        let encoder = factory.create().build().expect("x264enc is made");
+        for (name, nick, listed) in [
+            ("speed-preset", "ultrafast", true),
+            ("speed-preset", "cbr", false),
+            ("tune", "zerolatency", true),
+            ("tune", "cbr", false),
+            ("bitrate", "cbr", true),
+        ] {
+            let kind = encoder.find_property(name).expect(name).value_type();
+            assert_eq!(lists(kind, nick), listed, "{name}={nick}");
+        }
     }
 }

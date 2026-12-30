@@ -1,6 +1,7 @@
 //! CallTimer (Vencord `src/plugins/callTimer`, GPL-3.0-or-later): how long you have been in your voice connection,
 //! under the channel name of the connection panel, and with `allCallTimers` how long everyone has been in their voice
-//! channel, by their row in the channel list. Not part of the pinned client.
+//! channel, by their row in the channel list. With `showInHoverCard` a voice row's hover card says how long the person
+//! has been in the channel, by the server's `connected_at`. Not part of the pinned client.
 //!
 //! Join times are the original's `userJoinTimes`: a person's time starts when the client first sees them in a voice
 //! channel or sees them move to another one, and ends when they leave. The original follows `VOICE_STATE_UPDATES`
@@ -28,6 +29,7 @@ pub(super) struct Settings {
     role_color: bool,
     track_self: bool,
     seconds: bool,
+    hover_card: bool,
 }
 
 impl Settings {
@@ -43,6 +45,7 @@ impl Settings {
             role_color: flag("showRoleColor"),
             track_self: flag("trackSelf"),
             seconds: flag("showSeconds"),
+            hover_card: flag("showInHoverCard"),
         })
     }
 }
@@ -86,6 +89,33 @@ pub(super) fn format_duration_ms(ms: u64, human: bool, seconds: bool) -> String 
         res += &format!("{}{}", format(s), unit("s"));
     }
     res
+}
+
+/// `formatDuration(ms, human)` of Vencord's `utils/text.ts`.
+fn format_duration(ms: u64, human: bool) -> String {
+    let (days, hours) = (ms / 86_400_000, ms % 86_400_000 / 3_600_000);
+    let (minutes, seconds) = (ms % 3_600_000 / 60_000, ms % 60_000 / 1000);
+    let part = |n: u64, unit: &str| {
+        if human {
+            format!("{n}{unit}")
+        } else {
+            format!("{n:02}")
+        }
+    };
+    let mut parts = Vec::new();
+    if days > 0 || hours > 0 {
+        parts.push(part(hours, "h"));
+    }
+    if !parts.is_empty() || minutes > 0 || !human {
+        parts.push(part(minutes, "m"));
+    }
+    parts.push(part(seconds, "s"));
+    let time = parts.join(if human { " " } else { ":" });
+    if days > 0 {
+        format!("{days}d {time}")
+    } else {
+        time
+    }
 }
 
 /// `userJoinTimes`: each person's voice channel and when they were first seen in it.
@@ -196,6 +226,33 @@ impl Root {
         )
     }
 
+    /// `renderHoverTimer`: "In voice for <time>" in the hover card of a voice row.
+    pub(in crate::ui) fn call_timer_hover(
+        &self,
+        guild: Id,
+        channel: Id,
+        user: Id,
+    ) -> Option<AnyElement> {
+        let settings = current().filter(|settings| settings.hover_card)?;
+        let since = self
+            .stores
+            .voice_members(guild, channel)
+            .iter()
+            .find(|state| state.user_id == user)?
+            .connected_at?
+            .saturating_mul(1000);
+        note_shown();
+        let time = format_duration(now_ms().saturating_sub(since), settings.human);
+        Some(
+            div()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .text_color(color("--text-voice-connected"))
+                .child(format!("In voice for {time}"))
+                .into_any_element(),
+        )
+    }
+
     /// `renderTimer` with `allCallTimers`: by a person's voice row, the clock icon with the time in its tooltip, or
     /// with `showWithoutHover` the time itself under the name (bold, mono, 11px). Not for yourself unless `trackSelf`.
     pub(in crate::ui) fn call_timer_row(
@@ -268,6 +325,37 @@ mod tests {
         assert_eq!(format_duration_ms(3_723_000, false, false), "01:02");
         assert_eq!(format_duration_ms(12_000, false, false), "00:00");
         assert_eq!(format_duration_ms(125_000, true, false), "0h 2m");
+    }
+
+    #[test]
+    fn hover_card_durations_format_as_vencord() {
+        assert_eq!(format_duration(12_000, false), "00:12");
+        assert_eq!(format_duration(12_000, true), "12s");
+        assert_eq!(format_duration(3_723_000, false), "01:02:03");
+        assert_eq!(format_duration(90_061_000, false), "1d 01:01:01");
+        assert_eq!(format_duration(86_400_000, true), "1d 0h 0m 0s");
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn the_hover_card_opens_for_the_time_alone() {
+        super::super::test_root::run(ID, |root, cx| {
+            root.stores.dispatch(
+                "VOICE_STATE_UPDATE",
+                &json!({"guild_id": "40", "channel_id": "42", "user_id": "20", "session_id": "s",
+                    "connected_at": now_ms() / 1000}),
+            );
+            let target = super::super::super::voice_user_popout::VoiceUserTarget {
+                guild: 40,
+                channel: 42,
+                user: 20,
+            };
+            assert!(root.voice_user_card(target, cx).is_some());
+            crate::plugins::update_on_this_thread(|state| {
+                state.set_value(ID, "showInHoverCard", &json!(false));
+            });
+            assert!(root.voice_user_card(target, cx).is_none());
+        });
     }
 
     #[test]

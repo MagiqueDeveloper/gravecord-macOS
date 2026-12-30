@@ -734,6 +734,7 @@ impl Root {
         };
         let url = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_single_line(true);
             editor.set_placeholder("https://example.com/image.png".to_owned());
             editor.set_text(&shown);

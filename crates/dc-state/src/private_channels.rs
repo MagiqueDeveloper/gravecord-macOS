@@ -160,6 +160,33 @@ mod tests {
     }
 
     #[test]
+    fn a_group_update_from_another_persons_view_keeps_its_people() {
+        let mut stores = Stores {
+            current_user: crate::User::from_value(&json!({"id":"1","username":"me"})),
+            ..Stores::default()
+        };
+        stores.dispatch(
+            "CHANNEL_CREATE",
+            &json!({"id":"10","type":3,"owner_id":"2","recipients":[
+                {"id":"2","username":"owner"},{"id":"3","username":"friend"}]}),
+        );
+        // The owner renamed the group: the list is theirs, without them and with the account.
+        stores.dispatch(
+            "CHANNEL_UPDATE",
+            &json!({"id":"10","type":3,"name":"new","owner_id":"2","recipients":[
+                {"id":"1","username":"me"},{"id":"3","username":"friend"}]}),
+        );
+        let channel = &stores.private_channels[0];
+        assert_eq!(channel.name.as_deref(), Some("new"));
+        assert_eq!(channel.recipients, [2, 3]);
+        stores.dispatch(
+            "CHANNEL_RECIPIENT_ADD",
+            &json!({"channel_id":"10","user":{"id":"1","username":"me"}}),
+        );
+        assert_eq!(stores.private_channels[0].recipients, [2, 3]);
+    }
+
+    #[test]
     fn partial_private_channel_updates_preserve_fields_and_separate_request_flags() {
         let mut stores = Stores::default();
         stores.dispatch(

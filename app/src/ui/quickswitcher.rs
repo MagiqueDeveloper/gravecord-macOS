@@ -2606,6 +2606,8 @@ impl Root {
                             .text_color(color("--text-strong"))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-feedback-positive"))
                                     .child(dc_intl::tr("Protip:")),

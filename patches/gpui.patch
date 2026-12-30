@@ -1,8 +1,16 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..e2bb05e 100644
+index 75da2eb..5fc69bb 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
-@@ -963,6 +963,7 @@ pub struct App {
+@@ -44,6 +44,7 @@ pub use visual_test_context::*;
+ use crate::InspectorElementRegistry;
+ use crate::asset_cache::CachedLoad;
+ use crate::subscription::SingleSubscriberSet;
++use crate::turns;
+ use crate::{
+     Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
+     AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
+@@ -963,6 +964,7 @@ pub struct App {
          FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
      pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
      pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
@@ -10,7 +18,7 @@ index 75da2eb..e2bb05e 100644
      #[cfg(any(feature = "inspector", debug_assertions))]
      pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
      #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -983,6 +984,8 @@ pub struct App {
+@@ -983,6 +985,8 @@ pub struct App {
      pub(crate) accessibility_force_disabled: bool,
      pending_updates: usize,
      quit_mode: QuitMode,
@@ -19,7 +27,7 @@ index 75da2eb..e2bb05e 100644
      quitting: bool,
  
      // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
-@@ -1057,6 +1060,7 @@ impl App {
+@@ -1057,6 +1061,7 @@ impl App {
                  tracked_entities: FxHashMap::default(),
                  window_invalidators_by_entity: FxHashMap::default(),
                  current_window_by_entity: FxHashMap::default(),
@@ -27,7 +35,7 @@ index 75da2eb..e2bb05e 100644
                  event_listeners: SubscriberSet::new(),
                  release_listeners: SubscriberSet::new(),
                  keystroke_observers: SingleSubscriberSet::new(),
-@@ -1084,6 +1088,8 @@ impl App {
+@@ -1084,6 +1089,8 @@ impl App {
                  #[cfg(any(feature = "inspector", debug_assertions))]
                  inspector_element_registry: InspectorElementRegistry::default(),
                  quit_mode: QuitMode::default(),
@@ -36,7 +44,7 @@ index 75da2eb..e2bb05e 100644
                  quitting: false,
                  cursor_hide_mode: CursorHideMode::default(),
                  reduce_motion: false,
-@@ -1093,8 +1099,8 @@ impl App {
+@@ -1093,8 +1100,8 @@ impl App {
  
                  #[cfg(any(test, feature = "test-support", debug_assertions))]
                  name: None,
@@ -47,7 +55,7 @@ index 75da2eb..e2bb05e 100644
  
                  #[cfg(any(test, gpui_leak_detection))]
                  _ref_counts,
-@@ -1341,9 +1347,23 @@ impl App {
+@@ -1341,9 +1348,23 @@ impl App {
  
      /// Gracefully quit the application via the platform's standard routine.
      pub fn quit(&self) {
@@ -71,7 +79,7 @@ index 75da2eb..e2bb05e 100644
      /// Switches the platform between headless and windowed modes.
      ///
      /// On Linux, headless means no display server: windows opened afterwards lay out and handle
-@@ -1417,10 +1437,37 @@ impl App {
+@@ -1417,10 +1438,37 @@ impl App {
  
      /// Schedules all windows in the application to be redrawn. This can be called
      /// multiple times in an update cycle and still result in a single redraw.
@@ -109,7 +117,7 @@ index 75da2eb..e2bb05e 100644
      #[inline(always)]
      pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
          self.start_update();
-@@ -1624,6 +1671,11 @@ impl App {
+@@ -1624,6 +1672,11 @@ impl App {
                      // where DispatchTree::root_node_id asserts on empty nodes
                      let clear = window.draw(cx);
                      clear.clear(cx);
@@ -121,7 +129,7 @@ index 75da2eb..e2bb05e 100644
  
                      cx.window_handles.insert(id, window.handle);
                      cx.windows.get_mut(id).unwrap().replace(Box::new(window));
-@@ -1866,6 +1918,9 @@ impl App {
+@@ -1866,6 +1919,9 @@ impl App {
  
      /// Writes data to the platform clipboard.
      pub fn write_to_clipboard(&self, item: ClipboardItem) {
@@ -131,7 +139,7 @@ index 75da2eb..e2bb05e 100644
          self.platform.write_to_clipboard(item)
      }
  
-@@ -1942,7 +1997,11 @@ impl App {
+@@ -1942,7 +1998,11 @@ impl App {
      }
  
      /// Directs the platform's default browser to open the given URL.
@@ -144,7 +152,7 @@ index 75da2eb..e2bb05e 100644
          self.platform.open_url(url);
      }
  
-@@ -2033,6 +2092,11 @@ impl App {
+@@ -2033,6 +2093,11 @@ impl App {
          &self,
          options: PathPromptOptions,
      ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
@@ -156,7 +164,7 @@ index 75da2eb..e2bb05e 100644
          self.platform.prompt_for_paths(options)
      }
  
-@@ -2047,16 +2111,27 @@ impl App {
+@@ -2047,16 +2112,27 @@ impl App {
          directory: &Path,
          suggested_name: Option<&str>,
      ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
@@ -184,7 +192,15 @@ index 75da2eb..e2bb05e 100644
          self.platform.open_with_system(path)
      }
  
-@@ -2219,6 +2294,7 @@ impl App {
+@@ -2136,6 +2212,7 @@ impl App {
+     /// such as notifying observers, emitting events, etc. Effects can themselves
+     /// cause effects, so we continue looping until all effects are processed.
+     fn flush_effects(&mut self) {
++        let _step = turns::step("observers", turns::Detail::None);
+         loop {
+             self.release_dropped_entities();
+             self.release_dropped_focus_handles();
+@@ -2219,6 +2296,7 @@ impl App {
                  self.event_listeners.remove(&entity_id);
                  self.window_invalidators_by_entity.remove(&entity_id);
                  self.current_window_by_entity.remove(&entity_id);
@@ -192,7 +208,7 @@ index 75da2eb..e2bb05e 100644
                  for release_callback in self.release_listeners.remove(&entity_id) {
                      release_callback(entity.as_mut(), self);
                  }
-@@ -2281,12 +2357,17 @@ impl App {
+@@ -2281,12 +2359,17 @@ impl App {
      }
  
      fn apply_refresh_effect(&mut self) {
@@ -210,7 +226,7 @@ index 75da2eb..e2bb05e 100644
      }
  
      fn apply_notify_global_observers_effect(&mut self, type_id: TypeId) {
-@@ -2338,11 +2419,21 @@ impl App {
+@@ -2338,11 +2421,21 @@ impl App {
          entity_id: EntityId,
          f: impl FnOnce(&mut Window, &mut App) -> R,
      ) -> Option<R> {
@@ -233,7 +249,7 @@ index 75da2eb..e2bb05e 100644
      fn ensure_window(&mut self, entity_id: EntityId, window: WindowId) {
          self.current_window_by_entity
              .entry(entity_id)
-@@ -3126,12 +3217,50 @@ impl App {
+@@ -3126,12 +3219,50 @@ impl App {
          self.loading_assets.remove(&asset_id);
      }
  
@@ -286,7 +302,7 @@ index 75da2eb..e2bb05e 100644
      }
  
      /// Starts loading an uncached asset and returns its result once available.
-@@ -3163,7 +3292,14 @@ impl App {
+@@ -3163,7 +3294,14 @@ impl App {
      }
  
      /// Tell GPUI that an entity has changed and observers of it should be notified.
@@ -301,7 +317,7 @@ index 75da2eb..e2bb05e 100644
          let window_invalidators = mem::take(
              self.window_invalidators_by_entity
                  .entry(entity_id)
-@@ -3210,6 +3346,28 @@ impl App {
+@@ -3210,6 +3348,28 @@ impl App {
          self.platform.can_select_mixed_files_and_dirs()
      }
  
@@ -330,7 +346,7 @@ index 75da2eb..e2bb05e 100644
      /// Removes an image from the sprite atlas on all windows.
      ///
      /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
-@@ -3226,6 +3384,27 @@ impl App {
+@@ -3226,6 +3386,27 @@ impl App {
          }
      }
  
@@ -358,7 +374,7 @@ index 75da2eb..e2bb05e 100644
      /// Sets the renderer for the inspector.
      #[cfg(any(feature = "inspector", debug_assertions))]
      pub fn set_inspector_renderer(&mut self, f: crate::InspectorRenderer) {
-@@ -3273,6 +3452,7 @@ impl App {
+@@ -3273,6 +3454,7 @@ impl App {
                      cx.end_platform_drag(window_id);
                      cx.window_handles.remove(&window_id);
                      cx.windows.remove(window_id);
@@ -366,7 +382,7 @@ index 75da2eb..e2bb05e 100644
                      if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                          for entity_id in tracked {
                              if let Some(windows) =
-@@ -3888,3 +4068,50 @@ mod test {
+@@ -3888,3 +4070,50 @@ mod test {
          MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
      }
  }
@@ -1800,7 +1816,7 @@ index 12f3f08..90e35f9 100644
      SwitchAnchor,
  }
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index 9b34aa2..3bf3556 100644
+index 9b34aa2..c6d575f 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
 @@ -23,8 +23,9 @@ use crate::{
@@ -2040,7 +2056,26 @@ index 9b34aa2..3bf3556 100644
                                              }
  
                                              self.paint_mouse_listeners(
-@@ -2686,6 +2822,9 @@ impl Interactivity {
+@@ -2666,7 +2802,18 @@ impl Interactivity {
+                                             }
+                                         }
+ 
++                                        #[cfg(any(test, feature = "test-support"))]
++                                        let recorded = crate::layout_log::open(
++                                            bounds,
++                                            &style,
++                                            self.source_location(),
++                                            window,
++                                        );
+                                         f(&style, window, cx);
++                                        #[cfg(any(test, feature = "test-support"))]
++                                        if recorded {
++                                            crate::layout_log::close();
++                                        }
+ 
+                                         if let Some(_hitbox) = hitbox {
+                                             #[cfg(any(feature = "inspector", debug_assertions))]
+@@ -2686,6 +2833,9 @@ impl Interactivity {
                          });
                      });
                  });
@@ -2050,7 +2085,7 @@ index 9b34aa2..3bf3556 100644
  
                  ((), element_state)
              },
-@@ -2908,26 +3047,53 @@ impl Interactivity {
+@@ -2908,26 +3058,53 @@ impl Interactivity {
              || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
          {
              let hitbox = hitbox.clone();
@@ -2113,7 +2148,7 @@ index 9b34aa2..3bf3556 100644
          }
  
          if let Some(group_hover) = self.group_hover_style.as_ref() {
-@@ -2936,20 +3102,43 @@ impl Interactivity {
+@@ -2936,20 +3113,43 @@ impl Interactivity {
                      .as_ref()
                      .and_then(|element| element.hover_state.as_ref())
                      .cloned();
@@ -2165,7 +2200,7 @@ index 9b34aa2..3bf3556 100644
              }
          }
  
-@@ -3395,6 +3584,16 @@ impl Interactivity {
+@@ -3395,6 +3595,16 @@ impl Interactivity {
              let allow_concurrent_scroll = style.allow_concurrent_scroll;
              let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
              let line_height = window.line_height();
@@ -2182,7 +2217,7 @@ index 9b34aa2..3bf3556 100644
              let hitbox = hitbox.clone();
              let current_view = window.current_view();
              window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-@@ -3412,22 +3611,16 @@ impl Interactivity {
+@@ -3412,22 +3622,16 @@ impl Interactivity {
                              .filter(&mut delta, event.touch_phase);
                      }
  
@@ -2210,7 +2245,7 @@ index 9b34aa2..3bf3556 100644
                      };
                      if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
 diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
-index a9878f4..9632868 100644
+index a9878f4..373fa68 100644
 --- a/crates/gpui/src/elements/img.rs
 +++ b/crates/gpui/src/elements/img.rs
 @@ -1,9 +1,9 @@
@@ -2717,7 +2752,7 @@ index a9878f4..9632868 100644
          self.interactivity.paint(
              global_id,
              inspector_id,
-@@ -473,16 +817,31 @@ impl Element for Img {
+@@ -473,16 +817,33 @@ impl Element for Img {
              window,
              cx,
              |style, window, cx| {
@@ -2728,6 +2763,8 @@ index a9878f4..9632868 100644
 -                    window,
 -                    cx,
 -                ) {
++                #[cfg(any(test, feature = "test-support"))]
++                crate::layout_log::picture();
 +                let cache = self
 +                    .image_cache
 +                    .clone()
@@ -2756,7 +2793,7 @@ index a9878f4..9632868 100644
                      let new_bounds = self
                          .style
                          .object_fit
-@@ -498,8 +857,37 @@ impl Element for Img {
+@@ -498,8 +859,37 @@ impl Element for Img {
                              self.style.grayscale,
                          )
                          .log_err();
@@ -2796,7 +2833,7 @@ index a9878f4..9632868 100644
                  }
              },
          )
-@@ -529,11 +917,91 @@ impl IntoElement for Img {
+@@ -529,11 +919,91 @@ impl IntoElement for Img {
  impl StatefulInteractiveElement for Img {}
  
  impl ImageSource {
@@ -2888,7 +2925,7 @@ index a9878f4..9632868 100644
      ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
          match self {
              ImageSource::Resource(resource) => {
-@@ -545,7 +1013,28 @@ impl ImageSource {
+@@ -545,7 +1015,28 @@ impl ImageSource {
              }
              ImageSource::Custom(loading_fn) => loading_fn(window, cx),
              ImageSource::Render(data) => Some(Ok(data.to_owned())),
@@ -2918,7 +2955,7 @@ index a9878f4..9632868 100644
          }
      }
  
-@@ -576,7 +1065,19 @@ impl ImageSource {
+@@ -576,7 +1067,19 @@ impl ImageSource {
                  cx.remove_asset::<ImgResourceLoader>(resource);
              }
              ImageSource::Custom(_) | ImageSource::Render(_) => {}
@@ -2939,7 +2976,7 @@ index a9878f4..9632868 100644
          }
      }
  
-@@ -587,11 +1088,64 @@ impl ImageSource {
+@@ -587,11 +1090,64 @@ impl ImageSource {
          match self {
              ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
              ImageSource::Custom(_) | ImageSource::Render(_) => false,
@@ -3005,7 +3042,7 @@ index a9878f4..9632868 100644
  #[derive(Clone)]
  enum ImageDecoder {}
  
-@@ -604,7 +1158,11 @@ impl Asset for ImageDecoder {
+@@ -604,7 +1160,11 @@ impl Asset for ImageDecoder {
          cx: &mut App,
      ) -> impl Future<Output = Self::Output> + Send + 'static {
          let renderer = cx.svg_renderer();
@@ -3018,7 +3055,7 @@ index a9878f4..9632868 100644
      }
  }
  
-@@ -738,7 +1296,6 @@ mod tests {
+@@ -738,7 +1298,6 @@ mod tests {
      use super::*;
      use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
      use image::{Frame, ImageBuffer, Rgba};
@@ -3026,7 +3063,7 @@ index a9878f4..9632868 100644
  
      const TEST_IMG_ID: &str = "test-img";
  
-@@ -915,4 +1472,307 @@ mod tests {
+@@ -915,4 +1474,307 @@ mod tests {
                  .into_any_element()
          });
      }
@@ -3335,7 +3372,7 @@ index a9878f4..9632868 100644
 +    }
  }
 diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
-index 4268774..4ebb5ec 100644
+index 4268774..c6e1af9 100644
 --- a/crates/gpui/src/elements/list.rs
 +++ b/crates/gpui/src/elements/list.rs
 @@ -10,8 +10,8 @@
@@ -3555,7 +3592,25 @@ index 4268774..4ebb5ec 100644
                      &scroll_top,
                      height,
                      pixel_delta,
-@@ -1762,9 +1844,9 @@ mod test {
+@@ -1643,11 +1725,17 @@ impl Element for List {
+             }
+         });
+ 
++        #[cfg(any(test, feature = "test-support"))]
++        let recorded = crate::layout_log::open_list(bounds, window);
+         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+             for item in &mut prepaint.layout.item_layouts {
+                 item.element.paint(window, cx);
+             }
+         });
++        #[cfg(any(test, feature = "test-support"))]
++        if recorded {
++            crate::layout_log::close();
++        }
+     }
+ }
+ 
+@@ -1762,9 +1850,9 @@ mod test {
  
      use crate::{
          self as gpui, AnyElement, AppContext, Bounds, Context, Element, FollowMode,
@@ -3568,7 +3623,7 @@ index 4268774..4ebb5ec 100644
      };
  
      #[gpui::test]
-@@ -1863,6 +1945,44 @@ mod test {
+@@ -1863,6 +1951,44 @@ mod test {
          assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
      }
  
@@ -3613,7 +3668,7 @@ index 4268774..4ebb5ec 100644
      #[gpui::test]
      fn test_scroll_by_positive_and_negative_distance(cx: &mut TestAppContext) {
          let cx = cx.add_empty_window();
-@@ -3889,4 +4009,52 @@ mod test {
+@@ -3889,4 +4015,52 @@ mod test {
              .h_full()
          }
      }
@@ -3667,7 +3722,7 @@ index 4268774..4ebb5ec 100644
 +    }
  }
 diff --git a/crates/gpui/src/elements/svg.rs b/crates/gpui/src/elements/svg.rs
-index 176072f..a976679 100644
+index 176072f..56b0d97 100644
 --- a/crates/gpui/src/elements/svg.rs
 +++ b/crates/gpui/src/elements/svg.rs
 @@ -14,7 +14,7 @@ use gpui_util::ResultExt;
@@ -3688,17 +3743,19 @@ index 176072f..a976679 100644
          transformation: None,
          path: None,
          external_path: None,
-@@ -138,6 +138,9 @@ impl Element for Svg {
+@@ -138,6 +138,11 @@ impl Element for Svg {
              window,
              cx,
              |style, window, cx| {
++                #[cfg(any(test, feature = "test-support"))]
++                crate::layout_log::picture();
 +                // An SVG without a colour of its own takes the text colour it sits in, as `currentColor` does, so a
 +                // parent's colour (and a transition on it) reaches the icon.
 +                let inherited = style.text.color.or_else(|| Some(window.text_style().color));
                  let transformation = self
                      .transformation
                      .as_ref()
-@@ -147,7 +150,7 @@ impl Element for Svg {
+@@ -147,7 +152,7 @@ impl Element for Svg {
                      .unwrap_or_default();
  
                  if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
@@ -3707,7 +3764,7 @@ index 176072f..a976679 100644
                          window
                              .paint_svg(
                                  bounds,
-@@ -159,9 +162,7 @@ impl Element for Svg {
+@@ -159,9 +164,7 @@ impl Element for Svg {
                              )
                              .log_err();
                      }
@@ -3718,7 +3775,7 @@ index 176072f..a976679 100644
                      let Some(bytes) = window
                          .use_asset::<SvgAsset>(path, cx)
                          .and_then(|asset| asset.log_err())
-@@ -179,7 +180,7 @@ impl Element for Svg {
+@@ -179,7 +182,7 @@ impl Element for Svg {
                              cx,
                          )
                          .log_err();
@@ -3727,20 +3784,89 @@ index 176072f..a976679 100644
                      window
                          .paint_svg(bounds, path.clone(), None, transformation, color, cx)
                          .log_err();
+diff --git a/crates/gpui/src/elements/text.rs b/crates/gpui/src/elements/text.rs
+index ed64384..7f05dae 100644
+--- a/crates/gpui/src/elements/text.rs
++++ b/crates/gpui/src/elements/text.rs
+@@ -797,9 +797,13 @@ impl TextLayout {
+     }
+ 
+     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
++        #[cfg(any(test, feature = "test-support"))]
++        let recorded = crate::layout_log::texts();
+         self.paint_lines(TextPaintPass::All, window, cx)
+             .with_context(|| format!("failed to paint {text}"))
+             .unwrap();
++        #[cfg(any(test, feature = "test-support"))]
++        crate::layout_log::whole_text(recorded, text);
+     }
+ 
+     /// Paints the backgrounds of the text runs without the glyphs, so that callers can paint
+diff --git a/crates/gpui/src/geometry.rs b/crates/gpui/src/geometry.rs
+index 2342998..0ef1580 100644
+--- a/crates/gpui/src/geometry.rs
++++ b/crates/gpui/src/geometry.rs
+@@ -1656,6 +1656,14 @@ impl Size<Pixels> {
+             DevicePixels((self.height.0 * scale_factor).round() as i32),
+         )
+     }
++
++    /// The logical size that ends exactly where the last physical pixel of [`Self::to_device_pixels`] does. A whole
++    /// logical size at a fractional scale can end in the middle of a pixel; painted edges are rounded down there while
++    /// the surface is rounded up, which leaves its last row or column unpainted.
++    pub fn covering_device_pixels(self, scale_factor: f32) -> Size<Pixels> {
++        self.to_device_pixels(scale_factor)
++            .map(|side| px(side.0 as f32 / scale_factor))
++    }
+ }
+ 
+ impl Bounds<Pixels> {
+@@ -4037,6 +4045,21 @@ where
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn content_ends_on_the_last_device_pixel() {
++        use crate::util::round_to_device_pixel;
++        assert_eq!(round_to_device_pixel(818., 1.25), 1022.);
++        // The fractions a Wayland compositor can ask for are 120ths.
++        for scale in (120..=480).map(|part| part as f32 / 120.) {
++            for side in 1..=2200 {
++                let whole = size(px(side as f32), px(side as f32));
++                let device = whole.to_device_pixels(scale).height.0 as f32;
++                let covering = whole.covering_device_pixels(scale).height.0;
++                assert_eq!(round_to_device_pixel(covering, scale), device, "{side} at {scale}");
++            }
++        }
++    }
++
+     #[test]
+     fn test_pixels_to_i32() {
+         for (value, expected) in [
 diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
-index 5b31a35..456198c 100644
+index 5b31a35..5449156 100644
 --- a/crates/gpui/src/gpui.rs
 +++ b/crates/gpui/src/gpui.rs
-@@ -43,6 +43,8 @@ mod inspector;
+@@ -43,6 +43,10 @@ mod inspector;
  mod interactive;
  mod key_dispatch;
  mod keymap;
++#[cfg(any(test, feature = "test-support"))]
++pub mod layout_log;
 +mod layout_tree;
 +mod nv12;
  mod path_builder;
  mod platform;
  mod platform_scheduler;
-@@ -117,6 +119,7 @@ pub use anyhow::Result;
+@@ -56,6 +60,7 @@ mod svg_renderer;
+ mod tab_stop;
+ mod taffy;
+ mod text_system;
++pub mod turns;
+ mod util;
+ mod view;
+ mod window;
+@@ -117,6 +122,7 @@ pub use anyhow::Result;
  pub use app::*;
  pub use asset_cache::*;
  pub use assets::*;
@@ -3811,6 +3937,308 @@ index e4bce61..9c87d6d 100644
 +        assert_eq!(tree.nodes[child.0].parent, Some(root));
 +    }
  }
+diff --git a/crates/gpui/src/layout_log.rs b/crates/gpui/src/layout_log.rs
+new file mode 100644
+index 0000000..32d92bb
+--- /dev/null
++++ b/crates/gpui/src/layout_log.rs
+@@ -0,0 +1,296 @@
++//! A record of the boxes and the texts a frame paints, for tools that look for text drawn outside its box.
++//! Off unless [`begin`] was called; test support only.
++
++use crate::{
++    Bounds, Edges, Hsla, Length, Overflow, Pixels, Point, Position, SharedString, Style, TextAlign,
++    Window, WrappedLineLayout, point, px, size,
++};
++use std::cell::RefCell;
++use std::panic::Location;
++
++/// One painted element with a style of its own.
++#[derive(Clone, Debug)]
++pub struct LoggedBox {
++    /// The element it was painted in, an index into [`LayoutLog::boxes`].
++    pub parent: Option<usize>,
++    /// Its border box.
++    pub bounds: Bounds<Pixels>,
++    /// Padding and border on each side.
++    pub inset: Edges<Pixels>,
++    /// It has a visible background, border or shadow.
++    pub painted: bool,
++    /// It clips what passes its bounds, per axis.
++    pub clip: Point<bool>,
++    /// It scrolls, per axis.
++    pub scroll: Point<bool>,
++    /// Its width or height is a fixed length, per axis.
++    pub fixed: Point<bool>,
++    /// It is placed by hand.
++    pub absolute: bool,
++    /// It draws a picture or an icon.
++    pub picture: bool,
++    /// Where the element was made.
++    pub source: Option<&'static Location<'static>>,
++}
++
++/// One painted text.
++#[derive(Clone, Debug)]
++pub struct LoggedText {
++    /// The element it was painted in, an index into [`LayoutLog::boxes`].
++    pub parent: Option<usize>,
++    /// Where the glyphs of each row are, from the top of the tallest letters to the bottom of the lowest.
++    pub rows: Vec<Bounds<Pixels>>,
++    /// The text as painted.
++    pub text: SharedString,
++    /// The whole text, when the painted one was shortened to fit.
++    pub whole: Option<SharedString>,
++}
++
++/// What a frame painted, in paint order.
++#[derive(Clone, Debug, Default)]
++pub struct LayoutLog {
++    /// The elements.
++    pub boxes: Vec<LoggedBox>,
++    /// The texts.
++    pub texts: Vec<LoggedText>,
++}
++
++#[derive(Default)]
++struct Recorder {
++    log: Option<LayoutLog>,
++    open: Vec<usize>,
++}
++
++thread_local! {
++    static RECORDER: RefCell<Recorder> = RefCell::default();
++}
++
++/// Starts an empty record of what is painted from now on.
++pub fn begin() {
++    RECORDER.with_borrow_mut(|recorder| {
++        *recorder = Recorder {
++            log: Some(LayoutLog::default()),
++            ..Recorder::default()
++        }
++    });
++}
++
++/// Stops the record and returns it.
++pub fn end() -> LayoutLog {
++    RECORDER.with_borrow_mut(|recorder| std::mem::take(recorder).log.unwrap_or_default())
++}
++
++/// An element starts painting; true when [`close`] has to follow.
++pub(crate) fn open(
++    bounds: Bounds<Pixels>,
++    style: &Style,
++    source: Option<&'static Location<'static>>,
++    window: &Window,
++) -> bool {
++    RECORDER.with_borrow_mut(|recorder| {
++        let parent = recorder.open.last().copied();
++        let Some(log) = &mut recorder.log else {
++            return false;
++        };
++        let rem = window.rem_size();
++        let seen = |color: Option<Hsla>| color.is_some_and(|color| color.a > 0.);
++        let border = style.border_widths.to_pixels(rem);
++        let padding = style.padding.to_pixels(bounds.size.into(), rem);
++        let bordered = seen(style.border_color)
++            && [border.top, border.right, border.bottom, border.left]
++                .iter()
++                .any(|width| *width > px(0.));
++        let filled = style
++            .background
++            .as_ref()
++            .and_then(|fill| fill.color())
++            .is_some_and(|fill| !fill.is_transparent());
++        let axis =
++            |overflow: Overflow| (overflow != Overflow::Visible, overflow == Overflow::Scroll);
++        let (clip_x, scroll_x) = axis(style.overflow.x);
++        let (clip_y, scroll_y) = axis(style.overflow.y);
++        let fixed =
++            |length: Length| matches!(length, Length::Definite(crate::DefiniteLength::Absolute(_)));
++        log.boxes.push(LoggedBox {
++            parent,
++            bounds,
++            inset: Edges {
++                top: border.top + padding.top,
++                right: border.right + padding.right,
++                bottom: border.bottom + padding.bottom,
++                left: border.left + padding.left,
++            },
++            painted: bordered || filled || !style.box_shadow.is_empty(),
++            clip: point(clip_x, clip_y),
++            scroll: point(scroll_x, scroll_y),
++            fixed: point(fixed(style.size.width), fixed(style.size.height)),
++            absolute: style.position == Position::Absolute,
++            picture: false,
++            source,
++        });
++        recorder.open.push(log.boxes.len() - 1);
++        true
++    })
++}
++
++/// The list elements clip and scroll without a style that says so.
++pub(crate) fn open_list(bounds: Bounds<Pixels>, window: &Window) -> bool {
++    let opened = open(bounds, &Style::default(), None, window);
++    if opened {
++        RECORDER.with_borrow_mut(|recorder| {
++            if let (Some(log), Some(at)) = (&mut recorder.log, recorder.open.last()) {
++                log.boxes[*at].clip = point(true, true);
++                log.boxes[*at].scroll = point(false, true);
++            }
++        });
++    }
++    opened
++}
++
++/// The element opened last is done.
++pub(crate) fn close() {
++    RECORDER.with_borrow_mut(|recorder| {
++        recorder.open.pop();
++    });
++}
++
++/// The element being painted draws a picture or an icon.
++pub(crate) fn picture() {
++    RECORDER.with_borrow_mut(|recorder| {
++        if let (Some(log), Some(at)) = (&mut recorder.log, recorder.open.last()) {
++            log.boxes[*at].picture = true;
++        }
++    });
++}
++
++/// How many texts are recorded so far.
++pub(crate) fn texts() -> usize {
++    RECORDER.with_borrow(|recorder| recorder.log.as_ref().map_or(0, |log| log.texts.len()))
++}
++
++/// The texts recorded since `first` are the painted form of `whole`.
++pub(crate) fn whole_text(first: usize, whole: &str) {
++    RECORDER.with_borrow_mut(|recorder| {
++        let Some(texts) = recorder
++            .log
++            .as_mut()
++            .and_then(|log| log.texts.get_mut(first..))
++        else {
++            return;
++        };
++        // The lines of one text, which were split at its line breaks.
++        let painted: usize = texts.iter().map(|text| text.text.len() + 1).sum();
++        let same = painted == whole.len() + 1
++            && texts.iter().all(|text| whole.contains(text.text.as_ref()));
++        if !same {
++            for text in texts {
++                text.whole = Some(SharedString::from(whole.to_owned()));
++            }
++        }
++    });
++}
++
++fn text(rows: impl FnOnce() -> Vec<Bounds<Pixels>>, text: &SharedString, window: &Window) {
++    RECORDER.with_borrow_mut(|recorder| {
++        let parent = recorder.open.last().copied();
++        if window.element_opacity() < 0.02 || text.trim().is_empty() {
++            return;
++        }
++        if let Some(log) = &mut recorder.log {
++            log.texts.push(LoggedText {
++                parent,
++                rows: rows(),
++                text: text.clone(),
++                whole: None,
++            });
++        }
++    });
++}
++
++fn aligned(origin: Pixels, room: Option<Pixels>, width: Pixels, align: TextAlign) -> Pixels {
++    let spare = room.unwrap_or(width) - width;
++    match align {
++        TextAlign::Left => origin,
++        TextAlign::Center => origin + spare / 2.,
++        TextAlign::Right => origin + spare,
++    }
++}
++
++/// A line that does not wrap was painted.
++pub(crate) fn line(
++    origin: Point<Pixels>,
++    line_height: Pixels,
++    align: TextAlign,
++    align_width: Option<Pixels>,
++    layout: &crate::LineLayout,
++    painted: &SharedString,
++    window: &Window,
++) {
++    text(
++        || {
++            let ink = layout.ascent + layout.descent;
++            vec![Bounds::new(
++                point(
++                    aligned(origin.x, align_width, layout.width, align),
++                    origin.y + (line_height - ink) / 2.,
++                ),
++                size(layout.width, ink),
++            )]
++        },
++        painted,
++        window,
++    );
++}
++
++/// A line that may wrap was painted.
++pub(crate) fn wrapped_line(
++    origin: Point<Pixels>,
++    line_height: Pixels,
++    align: TextAlign,
++    align_width: Option<Pixels>,
++    layout: &WrappedLineLayout,
++    painted: &SharedString,
++    window: &Window,
++) {
++    text(
++        || {
++            let line = &layout.unwrapped_layout;
++            let ink = line.ascent + line.descent;
++            let mut starts = vec![px(0.)];
++            let mut ends = Vec::new();
++            for boundary in &layout.wrap_boundaries {
++                let glyphs = &line.runs[boundary.run_ix].glyphs;
++                let start = &glyphs[boundary.glyph_ix];
++                // A row ends before the space it was broken at.
++                let mut end = start.position.x;
++                if painted
++                    .get(..start.index)
++                    .is_some_and(|before| before.ends_with(' '))
++                    && let Some(space) = boundary.glyph_ix.checked_sub(1)
++                {
++                    end = glyphs[space].position.x;
++                }
++                starts.push(start.position.x);
++                ends.push(end);
++            }
++            ends.push(line.width);
++            starts
++                .iter()
++                .zip(ends)
++                .enumerate()
++                .map(|(row, (start, end))| {
++                    let width = (end - *start).max(px(0.));
++                    Bounds::new(
++                        point(
++                            aligned(origin.x, align_width, width, align),
++                            origin.y + line_height * row + (line_height - ink) / 2.,
++                        ),
++                        size(width, ink),
++                    )
++                })
++                .collect()
++        },
++        painted,
++        window,
++    );
++}
 diff --git a/crates/gpui/src/layout_tree.rs b/crates/gpui/src/layout_tree.rs
 new file mode 100644
 index 0000000..c070b32
@@ -7121,7 +7549,7 @@ index 9e529d8..54d0729 100644
 +    }
  }
 diff --git a/crates/gpui/src/taffy.rs b/crates/gpui/src/taffy.rs
-index 7c12b5c..63ee95e 100644
+index 7c12b5c..e175aa5 100644
 --- a/crates/gpui/src/taffy.rs
 +++ b/crates/gpui/src/taffy.rs
 @@ -1,15 +1,15 @@
@@ -7143,7 +7571,7 @@ index 7c12b5c..63ee95e 100644
      geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
      prelude::{max_content, min_content},
      style::AvailableSpace as TaffyAvailableSpace,
-@@ -25,38 +25,57 @@ type MeasureFn =
+@@ -25,38 +25,62 @@ type MeasureFn =
      dyn FnMut(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>;
  type NodeMeasureFn = StackSafe<Box<MeasureFn>>;
  
@@ -7197,6 +7625,11 @@ index 7c12b5c..63ee95e 100644
          }
      }
  
++    /// How many elements were laid out since the last [`clear`](Self::clear).
++    pub fn elements(&self) -> usize {
++        self.tree.len()
++    }
++
      pub fn clear(&mut self) {
 -        self.taffy.clear();
 -        self.absolute_layout_bounds.clear();
@@ -7221,7 +7654,7 @@ index 7c12b5c..63ee95e 100644
      }
  
      pub fn request_layout(
-@@ -67,19 +86,9 @@ impl TaffyLayoutEngine {
+@@ -67,19 +91,9 @@ impl TaffyLayoutEngine {
          children: &[LayoutId],
      ) -> LayoutId {
          let taffy_style = style.to_taffy(rem_size, scale_factor);
@@ -7244,7 +7677,7 @@ index 7c12b5c..63ee95e 100644
      }
  
      pub fn request_measured_layout(
-@@ -96,14 +105,12 @@ impl TaffyLayoutEngine {
+@@ -96,14 +110,12 @@ impl TaffyLayoutEngine {
          + 'static,
      ) -> LayoutId {
          let taffy_style = style.to_taffy(rem_size, scale_factor);
@@ -7261,7 +7694,7 @@ index 7c12b5c..63ee95e 100644
      }
  
      /// Treats any `auto` dimension of the given node's style as filling `size`.
-@@ -118,69 +125,21 @@ impl TaffyLayoutEngine {
+@@ -118,69 +130,21 @@ impl TaffyLayoutEngine {
          size: Size<Pixels>,
          scale_factor: f32,
      ) {
@@ -7337,7 +7770,7 @@ index 7c12b5c..63ee95e 100644
      }
  
      #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
-@@ -191,31 +150,21 @@ impl TaffyLayoutEngine {
+@@ -191,31 +155,21 @@ impl TaffyLayoutEngine {
          window: &mut Window,
          cx: &mut App,
      ) {
@@ -7382,7 +7815,7 @@ index 7c12b5c..63ee95e 100644
          }
  
          let scale_factor = window.scale_factor();
-@@ -232,50 +181,33 @@ impl TaffyLayoutEngine {
+@@ -232,50 +186,33 @@ impl TaffyLayoutEngine {
              transform(available_space.height),
          );
  
@@ -7460,7 +7893,7 @@ index 7c12b5c..63ee95e 100644
      }
  
      // Pixel snapping
-@@ -354,40 +286,131 @@ impl TaffyLayoutEngine {
+@@ -354,40 +291,131 @@ impl TaffyLayoutEngine {
      // 1dp residual into descendants.
  
      pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
@@ -7617,7 +8050,7 @@ index 7c12b5c..63ee95e 100644
  }
  
  /// A unique identifier for a layout node, generated when requesting a layout from Taffy
-@@ -785,3 +808,23 @@ mod tests {
+@@ -785,3 +813,23 @@ mod tests {
          );
      }
  }
@@ -7642,7 +8075,7 @@ index 7c12b5c..63ee95e 100644
 +    }
 +}
 diff --git a/crates/gpui/src/text_system.rs b/crates/gpui/src/text_system.rs
-index 1eea420..4335a66 100644
+index 1eea420..9bf0572 100644
 --- a/crates/gpui/src/text_system.rs
 +++ b/crates/gpui/src/text_system.rs
 @@ -300,10 +300,25 @@ impl TextSystem {
@@ -7733,7 +8166,19 @@ index 1eea420..4335a66 100644
          let mut font_error = None;
          let font_id = {
              let mut font_ids = self.font_ids_by_font.upgradable_read();
-@@ -730,6 +778,7 @@ impl WindowTextSystem {
+@@ -580,7 +628,10 @@ impl TextSystem {
+                 let cached = if let Some(cached) = font_ids.get(candidate) {
+                     cached.clone()
+                 } else {
+-                    let cached = match self.platform_text_system.font_id(candidate) {
++                    let found = crate::turns::part("fonts looked up", || {
++                        self.platform_text_system.font_id(candidate)
++                    });
++                    let cached = match found {
+                         Ok(font_id) => CachedFont::Direct(font_id),
+                         Err(error) => CachedFont::Missing(Arc::new(error)),
+                     };
+@@ -730,6 +781,7 @@ impl WindowTextSystem {
  
          let mut process_line = |line_text: SharedString, line_start, line_end| {
              font_runs.clear();
@@ -7741,7 +8186,7 @@ index 1eea420..4335a66 100644
  
              let mut decoration_runs = <Vec<DecorationRun>>::with_capacity(32);
              let mut run_start = line_start;
-@@ -740,6 +789,9 @@ impl WindowTextSystem {
+@@ -740,6 +792,9 @@ impl WindowTextSystem {
                  };
  
                  let run_len_within_line = cmp::min(line_end - run_start, run.len);
@@ -7751,7 +8196,7 @@ index 1eea420..4335a66 100644
  
                  let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
                      && last_run.color == run.color
-@@ -784,6 +836,7 @@ impl WindowTextSystem {
+@@ -784,6 +839,7 @@ impl WindowTextSystem {
              let layout = self.line_layout_cache.layout_wrapped_line(
                  &line_text,
                  font_size,
@@ -7759,7 +8204,7 @@ index 1eea420..4335a66 100644
                  &font_runs,
                  wrap_width,
                  max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
-@@ -845,6 +898,10 @@ impl WindowTextSystem {
+@@ -845,6 +901,10 @@ impl WindowTextSystem {
          self.line_layout_cache.finish_frame()
      }
  
@@ -7770,7 +8215,7 @@ index 1eea420..4335a66 100644
      /// Layout the given line of text, at the given font_size.
      /// Subsets of the line can be styled independently with the `runs` parameter.
      /// Generally, you should prefer to use [`Self::shape_line`] instead, which
-@@ -859,8 +916,12 @@ impl WindowTextSystem {
+@@ -859,8 +919,12 @@ impl WindowTextSystem {
          let mut last_run = None::<&TextRun>;
          let mut font_runs = self.font_runs_buffer.take();
          font_runs.clear();
@@ -7783,7 +8228,7 @@ index 1eea420..4335a66 100644
              let decoration_changed = if let Some(last_run) = last_run
                  && last_run.color == run.color
                  && last_run.underline == run.underline
-@@ -891,6 +952,7 @@ impl WindowTextSystem {
+@@ -891,6 +955,7 @@ impl WindowTextSystem {
          let layout = self.line_layout_cache.layout_line(
              &SharedString::new(text),
              font_size,
@@ -7791,7 +8236,7 @@ index 1eea420..4335a66 100644
              &font_runs,
              force_width,
          );
-@@ -908,6 +970,7 @@ impl WindowTextSystem {
+@@ -908,6 +973,7 @@ impl WindowTextSystem {
              .layout_line(
                  buffer,
                  font_size,
@@ -7799,7 +8244,7 @@ index 1eea420..4335a66 100644
                  &[FontRun {
                      len: buffer.len(),
                      font_id,
-@@ -1148,6 +1211,9 @@ pub struct Font {
+@@ -1148,6 +1214,9 @@ pub struct Font {
  
      /// The font style.
      pub style: FontStyle,
@@ -7809,7 +8254,7 @@ index 1eea420..4335a66 100644
  }
  
  impl Default for Font {
-@@ -1164,6 +1230,7 @@ pub fn font(family: impl Into<SharedString>) -> Font {
+@@ -1164,6 +1233,7 @@ pub fn font(family: impl Into<SharedString>) -> Font {
          weight: FontWeight::default(),
          style: FontStyle::default(),
          fallbacks: None,
@@ -7818,18 +8263,28 @@ index 1eea420..4335a66 100644
  }
  
 diff --git a/crates/gpui/src/text_system/line.rs b/crates/gpui/src/text_system/line.rs
-index 5691782..1ba268f 100644
+index 5691782..157d6c1 100644
 --- a/crates/gpui/src/text_system/line.rs
 +++ b/crates/gpui/src/text_system/line.rs
-@@ -142,6 +142,7 @@ impl ShapedLine {
+@@ -142,6 +142,17 @@ impl ShapedLine {
              &mut Window,
          ),
      ) -> Result<()> {
 +        crate::inert_text(origin, self.layout.width, line_height, &self.text);
++        #[cfg(any(test, feature = "test-support"))]
++        crate::layout_log::line(
++            origin,
++            line_height,
++            align,
++            align_width,
++            &self.layout,
++            &self.text,
++            window,
++        );
          paint_line(
              origin,
              &self.layout,
-@@ -324,6 +325,7 @@ impl<'a> ShapedLineCursor<'a> {
+@@ -324,6 +335,7 @@ impl<'a> ShapedLineCursor<'a> {
                              is_emoji: glyph.is_emoji,
                          })
                          .collect(),
@@ -7837,7 +8292,7 @@ index 5691782..1ba268f 100644
                  });
              }
              if let Some(glyph) = run.glyphs.get(self.glyph_index) {
-@@ -470,6 +472,12 @@ impl WrappedLine {
+@@ -470,6 +482,22 @@ impl WrappedLine {
              Some(bounds) => Some(bounds.size.width),
              None => self.layout.wrap_width,
          };
@@ -7847,10 +8302,20 @@ index 5691782..1ba268f 100644
 +            line_height,
 +            &self.text,
 +        );
++        #[cfg(any(test, feature = "test-support"))]
++        crate::layout_log::wrapped_line(
++            origin,
++            line_height,
++            align,
++            align_width,
++            &self.layout,
++            &self.text,
++            window,
++        );
  
          paint_line(
              origin,
-@@ -545,8 +553,12 @@ fn paint_line(
+@@ -545,8 +573,12 @@ fn paint_line(
          wrap_boundaries,
      );
      window.paint_layer(line_bounds, |window| {
@@ -7865,7 +8330,7 @@ index 5691782..1ba268f 100644
          let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
          let mut decoration_runs = decoration_runs.iter();
          let mut wraps = wrap_boundaries.iter().peekable();
-@@ -728,8 +740,12 @@ fn paint_line(
+@@ -728,8 +760,12 @@ fn paint_line(
                      size: max_glyph_size,
                  };
  
@@ -7879,7 +8344,7 @@ index 5691782..1ba268f 100644
                      let vertical_offset = point(px(0.0), glyph.position.y);
                      if glyph.is_emoji {
                          window.paint_emoji(
-@@ -1042,6 +1058,7 @@ mod tests {
+@@ -1042,6 +1078,7 @@ mod tests {
                  runs: vec![ShapedRun {
                      font_id: FontId(0),
                      glyphs: shaped_glyphs,
@@ -7887,7 +8352,7 @@ index 5691782..1ba268f 100644
                  }],
                  len: text.len(),
              }),
-@@ -1508,6 +1525,7 @@ mod tests {
+@@ -1508,6 +1545,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],
@@ -7895,7 +8360,7 @@ index 5691782..1ba268f 100644
                      },
                      ShapedRun {
                          font_id: FontId(1),
-@@ -1531,6 +1549,7 @@ mod tests {
+@@ -1531,6 +1569,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],
@@ -7903,7 +8368,7 @@ index 5691782..1ba268f 100644
                      },
                  ],
                  len: 6,
-@@ -1754,6 +1773,7 @@ mod tests {
+@@ -1754,6 +1793,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],
@@ -7911,7 +8376,7 @@ index 5691782..1ba268f 100644
                      },
                      ShapedRun {
                          font_id: FontId(8),
-@@ -1771,6 +1791,7 @@ mod tests {
+@@ -1771,6 +1811,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],
@@ -7920,7 +8385,7 @@ index 5691782..1ba268f 100644
                  ],
                  len: 10,
 diff --git a/crates/gpui/src/text_system/line_layout.rs b/crates/gpui/src/text_system/line_layout.rs
-index bfccb8b..bff866b 100644
+index bfccb8b..1475cee 100644
 --- a/crates/gpui/src/text_system/line_layout.rs
 +++ b/crates/gpui/src/text_system/line_layout.rs
 @@ -39,6 +39,8 @@ pub struct ShapedRun {
@@ -8349,7 +8814,17 @@ index bfccb8b..bff866b 100644
              runs,
              wrap_width: None,
              force_width,
-@@ -711,11 +1012,14 @@ impl LineLayoutCache {
+@@ -705,17 +1006,21 @@ impl LineLayoutCache {
+             layout
+         } else {
+             let text = SharedString::from(text);
+-            let mut layout = self
+-                .platform_text_system
+-                .layout_line(&text, font_size, runs);
++            let mut layout = crate::turns::part("text lines", || {
++                self.platform_text_system
++                    .layout_line(&text, font_size, runs)
++            });
  
              if let Some(force_width) = force_width {
                  apply_force_width_to_layout(&mut layout, force_width);
@@ -8364,7 +8839,7 @@ index bfccb8b..bff866b 100644
                  runs: SmallVec::from(runs),
                  wrap_width: None,
                  force_width,
-@@ -745,6 +1049,41 @@ impl LineLayoutCache {
+@@ -745,6 +1050,41 @@ impl LineLayoutCache {
      }
  }
  
@@ -8406,7 +8881,7 @@ index bfccb8b..bff866b 100644
  // Combining marks (e.g. Thai vowel signs, Arabic diacritics) are shaped by
  // HarfBuzz at the same x position as their base character. The force-width
  // loop must not advance the cell counter for these zero-advance glyphs,
-@@ -791,6 +1130,7 @@ trait AsCacheKeyRef {
+@@ -791,6 +1131,7 @@ trait AsCacheKeyRef {
  struct CacheKey {
      text: SharedString,
      font_size: Pixels,
@@ -8414,7 +8889,7 @@ index bfccb8b..bff866b 100644
      runs: SmallVec<[FontRun; 1]>,
      wrap_width: Option<Pixels>,
      force_width: Option<Pixels>,
-@@ -800,6 +1140,7 @@ struct CacheKey {
+@@ -800,6 +1141,7 @@ struct CacheKey {
  struct CacheKeyRef<'a> {
      text: &'a str,
      font_size: Pixels,
@@ -8422,7 +8897,7 @@ index bfccb8b..bff866b 100644
      runs: &'a [FontRun],
      wrap_width: Option<Pixels>,
      force_width: Option<Pixels>,
-@@ -824,6 +1165,7 @@ impl AsCacheKeyRef for CacheKey {
+@@ -824,6 +1166,7 @@ impl AsCacheKeyRef for CacheKey {
          CacheKeyRef {
              text: &self.text,
              font_size: self.font_size,
@@ -8430,7 +8905,7 @@ index bfccb8b..bff866b 100644
              runs: self.runs.as_slice(),
              wrap_width: self.wrap_width,
              force_width: self.force_width,
-@@ -878,6 +1220,7 @@ mod tests {
+@@ -878,6 +1221,7 @@ mod tests {
              runs: vec![ShapedRun {
                  font_id: FontId(0),
                  glyphs,
@@ -8438,7 +8913,7 @@ index bfccb8b..bff866b 100644
              }],
              len: 0,
          }
-@@ -891,6 +1234,26 @@ mod tests {
+@@ -891,6 +1235,26 @@ mod tests {
              .collect()
      }
  
@@ -8465,7 +8940,7 @@ index bfccb8b..bff866b 100644
      #[test]
      fn test_wrap_preserves_shaped_clusters() {
          let mut layout = make_layout(vec![
-@@ -921,6 +1284,46 @@ mod tests {
+@@ -921,6 +1285,46 @@ mod tests {
          );
      }
  
@@ -8512,7 +8987,7 @@ index bfccb8b..bff866b 100644
      #[test]
      fn test_wrap_right_to_left_text() {
          for (text, indices, expected_boundaries) in [
-@@ -1054,4 +1457,108 @@ mod tests {
+@@ -1054,4 +1458,108 @@ mod tests {
          let positions = glyph_x_positions(&layout);
          assert_eq!(positions, vec![0.5, 0.5]);
      }
@@ -8769,10 +9244,567 @@ index fea2c79..b7e33f6 100644
      #[test]
      fn test_wrap_line_break_opportunities() {
          let mut wrapper = build_wrapper();
+diff --git a/crates/gpui/src/turns.rs b/crates/gpui/src/turns.rs
+new file mode 100644
+index 0000000..be05248
+--- /dev/null
++++ b/crates/gpui/src/turns.rs
+@@ -0,0 +1,542 @@
++//! What the main thread did during a long turn: the time between taking a message (or a frame, or a task) and being
++//! able to take the next one. An application installs [`set_slow_turn_hook`] and learns what the long ones spent
++//! their time on. Until then, and on every other thread, a step costs one thread-local read.
++
++use crate::EntityId;
++use std::{
++    cell::{Cell, RefCell},
++    marker::PhantomData,
++    panic::Location,
++    sync::{
++        OnceLock,
++        atomic::{AtomicU64, Ordering},
++    },
++    time::{Duration, Instant},
++};
++
++/// Steps kept of one turn; past that the shortest makes room.
++const KEPT_STEPS: usize = 24;
++/// A shorter step is not kept.
++const SHORTEST_KEPT: Duration = Duration::from_millis(2);
++
++/// What a step worked on.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Detail {
++    /// Nothing more to say than the step's name.
++    None,
++    /// The line of code that asked for it.
++    At(&'static Location<'static>),
++    /// The view it drew.
++    View(EntityId),
++    /// A number whose meaning the step's name gives.
++    Number(u64),
++    /// A short word that is not known at build time.
++    Word(Word),
++}
++
++impl From<Option<&'static Location<'static>>> for Detail {
++    fn from(at: Option<&'static Location<'static>>) -> Self {
++        at.map_or(Self::None, Self::At)
++    }
++}
++
++/// Up to 40 bytes of text, held in place.
++#[derive(Clone, Copy, PartialEq)]
++pub struct Word {
++    bytes: [u8; 40],
++    length: u8,
++}
++
++impl Word {
++    /// The start of `text`.
++    pub fn new(text: &str) -> Self {
++        let mut length = text.len().min(40);
++        while !text.is_char_boundary(length) {
++            length -= 1;
++        }
++        let mut bytes = [0; 40];
++        bytes[..length].copy_from_slice(&text.as_bytes()[..length]);
++        Self {
++            bytes,
++            length: length as u8,
++        }
++    }
++
++    /// The text.
++    pub fn as_str(&self) -> &str {
++        std::str::from_utf8(&self.bytes[..self.length as usize]).unwrap_or_default()
++    }
++}
++
++impl std::fmt::Debug for Word {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        self.as_str().fmt(f)
++    }
++}
++
++/// A part of a turn that took a while.
++#[derive(Clone, Copy, Debug)]
++pub struct Step {
++    /// What it was.
++    pub name: &'static str,
++    /// What it worked on.
++    pub detail: Detail,
++    /// How many steps it ran inside of.
++    pub depth: usize,
++    /// When it began, from the start of the turn.
++    pub at: Duration,
++    /// How long it took.
++    pub took: Duration,
++}
++
++/// Small work of one kind, added up over the turn.
++#[derive(Clone, Copy, Debug)]
++pub struct Tally {
++    /// What it was.
++    pub name: &'static str,
++    /// How many there were.
++    pub count: u64,
++    /// How long they took together; zero for what is only counted.
++    pub took: Duration,
++}
++
++/// A turn of the main thread that took at least the limit of [`set_slow_turn_hook`].
++#[derive(Clone, Debug)]
++pub struct SlowTurn {
++    /// What the turn was for: the window message, the task or the frame.
++    pub name: &'static str,
++    /// What it worked on.
++    pub detail: Detail,
++    /// How long it took.
++    pub took: Duration,
++    /// The share of that time the thread ran on a processor, from 0 to 1. The rest it waited: for the disk, a lock,
++    /// the graphics driver, or a processor. `None` where the system does not tell.
++    pub running: Option<f32>,
++    /// Its longer steps, in the order they began.
++    pub steps: Vec<Step>,
++    /// Its small work, added up by kind.
++    pub tallies: Vec<Tally>,
++}
++
++/// The time the calling thread has run so far and the time that has passed, both in the same unit.
++pub type ThreadClock = fn() -> Option<(u64, u64)>;
++
++struct Hook {
++    limit: Duration,
++    clock: ThreadClock,
++    report: fn(SlowTurn),
++    installed: Instant,
++}
++
++static HOOK: OnceLock<Hook> = OnceLock::new();
++
++/// When the current turn began, in nanoseconds since the hook was installed and one more; 0 between turns.
++static OPEN_SINCE: AtomicU64 = AtomicU64::new(0);
++
++/// How long the current turn of the main thread has lasted, for another thread to see one that is slow while it still
++/// lasts. `None` between turns and without a hook.
++pub fn open_for() -> Option<Duration> {
++    let since = Duration::from_nanos(OPEN_SINCE.load(Ordering::Relaxed).checked_sub(1)?);
++    Some(HOOK.get()?.installed.elapsed().saturating_sub(since))
++}
++
++/// Calls `report` on the main thread after each of its turns that took `limit` or longer. `clock` is read as a turn
++/// begins and once a slow one ends. Only the first call installs; whether this one did.
++pub fn set_slow_turn_hook(limit: Duration, clock: ThreadClock, report: fn(SlowTurn)) -> bool {
++    HOOK.set(Hook {
++        limit,
++        clock,
++        report,
++        installed: Instant::now(),
++    })
++    .is_ok()
++}
++
++struct OpenStep {
++    name: &'static str,
++    detail: Detail,
++    started: Instant,
++}
++
++struct Turn {
++    name: &'static str,
++    detail: Detail,
++    started: Instant,
++    clock: Option<(u64, u64)>,
++    open: Vec<OpenStep>,
++    kept: Vec<Step>,
++    tallies: Vec<Tally>,
++}
++
++thread_local! {
++    static OPEN: Cell<bool> = const { Cell::new(false) };
++    static TURN: RefCell<Turn> = RefCell::new(Turn {
++        name: "",
++        detail: Detail::None,
++        started: Instant::now(),
++        clock: None,
++        open: Vec::new(),
++        kept: Vec::with_capacity(KEPT_STEPS),
++        tallies: Vec::new(),
++    });
++}
++
++impl Turn {
++    fn begin(&mut self, name: &'static str, detail: Detail, hook: &Hook) {
++        self.name = name;
++        self.detail = detail;
++        self.open.clear();
++        self.kept.clear();
++        self.tallies.clear();
++        self.clock = (hook.clock)();
++        self.started = Instant::now();
++        let since = self.started.saturating_duration_since(hook.installed);
++        OPEN_SINCE.store(since.as_nanos() as u64 + 1, Ordering::Relaxed);
++    }
++
++    fn keep(&mut self, step: &OpenStep, depth: usize, now: Instant) {
++        let took = now.duration_since(step.started);
++        if took < SHORTEST_KEPT {
++            return;
++        }
++        if self.kept.len() == KEPT_STEPS {
++            let Some(shortest) = (0..KEPT_STEPS).min_by_key(|index| self.kept[*index].took) else {
++                return;
++            };
++            if self.kept[shortest].took >= took {
++                return;
++            }
++            self.kept.swap_remove(shortest);
++        }
++        self.kept.push(Step {
++            name: step.name,
++            detail: step.detail,
++            depth,
++            at: step.started.duration_since(self.started),
++            took,
++        });
++    }
++
++    /// The turn as it stands, when it was slow. Steps still open count up to now.
++    fn slow(&mut self, hook: &Hook) -> Option<SlowTurn> {
++        let now = Instant::now();
++        let took = now.duration_since(self.started);
++        if took < hook.limit {
++            return None;
++        }
++        let running = self.clock.zip((hook.clock)()).and_then(|(from, to)| {
++            let passed = to.1.checked_sub(from.1).filter(|passed| *passed > 0)?;
++            Some((to.0.saturating_sub(from.0) as f32 / passed as f32).min(1.))
++        });
++        let open = std::mem::take(&mut self.open);
++        for (depth, step) in open.iter().enumerate() {
++            self.keep(step, depth, now);
++        }
++        self.open = open;
++        let mut steps = self.kept.clone();
++        steps.sort_by_key(|step| (step.at, step.depth));
++        Some(SlowTurn {
++            name: self.name,
++            detail: self.detail,
++            took,
++            running,
++            steps,
++            tallies: self.tallies.clone(),
++        })
++    }
++}
++
++/// Ends the turn started by [`turn`].
++#[must_use]
++pub struct TurnGuard {
++    opened: bool,
++    _this_thread: PhantomData<*const ()>,
++}
++
++/// The main thread starts to handle something. A call inside another turn belongs to that one.
++pub fn turn(name: &'static str, detail: Detail) -> TurnGuard {
++    let hook = if OPEN.get() { None } else { HOOK.get() };
++    if let Some(hook) = hook {
++        TURN.with_borrow_mut(|turn| turn.begin(name, detail, hook));
++        OPEN.set(true);
++    }
++    TurnGuard {
++        opened: hook.is_some(),
++        _this_thread: PhantomData,
++    }
++}
++
++impl Drop for TurnGuard {
++    fn drop(&mut self) {
++        if self.opened {
++            report_so_far();
++        }
++    }
++}
++
++/// Closes the current turn and reports it when it was slow.
++fn report_so_far() {
++    OPEN.set(false);
++    OPEN_SINCE.store(0, Ordering::Relaxed);
++    let Some(hook) = HOOK.get() else {
++        return;
++    };
++    // The report runs with nothing borrowed: it may do work that has steps of its own.
++    if let Some(slow) = TURN.with_borrow_mut(|turn| turn.slow(hook)) {
++        (hook.report)(slow);
++    }
++}
++
++/// Takes the current turn up again when dropped.
++#[must_use]
++pub struct Paused {
++    turn: Option<(&'static str, Detail, Vec<OpenStep>)>,
++    _this_thread: PhantomData<*const ()>,
++}
++
++/// The code that follows takes messages itself: a menu, a system dialog, a window being dragged. What came before it
++/// is a turn of its own, the messages it takes are turns, and what comes after it starts the time over.
++pub fn pause() -> Paused {
++    let turn = OPEN.get().then(|| {
++        report_so_far();
++        TURN.with_borrow_mut(|turn| (turn.name, turn.detail, std::mem::take(&mut turn.open)))
++    });
++    Paused {
++        turn,
++        _this_thread: PhantomData,
++    }
++}
++
++impl Drop for Paused {
++    fn drop(&mut self) {
++        let (Some((name, detail, mut open)), Some(hook)) = (self.turn.take(), HOOK.get()) else {
++            return;
++        };
++        TURN.with_borrow_mut(|turn| {
++            turn.begin(name, detail, hook);
++            for step in &mut open {
++                step.started = turn.started;
++            }
++            turn.open = open;
++        });
++        OPEN.set(true);
++    }
++}
++
++/// Ends the step started by [`step`].
++#[must_use]
++pub struct StepGuard {
++    depth: Option<usize>,
++    _this_thread: PhantomData<*const ()>,
++}
++
++/// A part of the current turn begins, and lasts until the guard is dropped.
++pub fn step(name: &'static str, detail: Detail) -> StepGuard {
++    let depth = OPEN.get().then(|| {
++        TURN.with_borrow_mut(|turn| {
++            turn.open.push(OpenStep {
++                name,
++                detail,
++                started: Instant::now(),
++            });
++            turn.open.len() - 1
++        })
++    });
++    StepGuard {
++        depth,
++        _this_thread: PhantomData,
++    }
++}
++
++impl Drop for StepGuard {
++    fn drop(&mut self) {
++        let Some(depth) = self.depth.filter(|_| OPEN.get()) else {
++            return;
++        };
++        TURN.with_borrow_mut(|turn| {
++            turn.open.truncate(depth + 1);
++            if turn.open.len() == depth + 1
++                && let Some(step) = turn.open.pop()
++            {
++                turn.keep(&step, depth, Instant::now());
++            }
++        });
++    }
++}
++
++/// Adds `count` to what the current turn counts under `name`.
++pub fn count(name: &'static str, count: u64) {
++    if OPEN.get() {
++        tally(name, count, Duration::ZERO);
++    }
++}
++
++/// Runs `work` and adds it to what the current turn did under `name`: for small work done many times.
++pub fn part<R>(name: &'static str, work: impl FnOnce() -> R) -> R {
++    if !OPEN.get() {
++        return work();
++    }
++    let started = Instant::now();
++    let result = work();
++    tally(name, 1, started.elapsed());
++    result
++}
++
++fn tally(name: &'static str, count: u64, took: Duration) {
++    TURN.with_borrow_mut(
++        |turn| match turn.tallies.iter_mut().find(|tally| tally.name == name) {
++            Some(tally) => {
++                tally.count += count;
++                tally.took += took;
++            }
++            None => turn.tallies.push(Tally { name, count, took }),
++        },
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    thread_local! {
++        static REPORTED: RefCell<Vec<SlowTurn>> = const { RefCell::new(Vec::new()) };
++        static CLOCK: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
++    }
++
++    const LIMIT: Duration = Duration::from_millis(20);
++    const LONG: Duration = Duration::from_millis(25);
++
++    fn install() {
++        set_slow_turn_hook(
++            LIMIT,
++            || Some(CLOCK.get()),
++            |slow| REPORTED.with_borrow_mut(|reported| reported.push(slow)),
++        );
++    }
++
++    fn reported() -> Vec<SlowTurn> {
++        REPORTED.take()
++    }
++
++    #[test]
++    fn a_slow_turn_names_its_steps_and_says_how_much_of_it_ran() {
++        install();
++        {
++            let _turn = turn("timer", Detail::None);
++            CLOCK.set((30, 100));
++            let _inner = turn("not a turn of its own", Detail::None);
++            let _draw = step("draw", Detail::Number(3));
++            {
++                let _short = step("too short to say", Detail::None);
++            }
++            {
++                let _read = step("read", Detail::Word(Word::new("READY")));
++                std::thread::sleep(LONG);
++            }
++            part("icons", || ());
++            part("icons", || ());
++            count("elements", 40);
++        }
++        let reported = reported();
++        assert_eq!(reported.len(), 1);
++        let slow = &reported[0];
++        assert_eq!(slow.name, "timer");
++        assert!(slow.took >= LONG);
++        assert_eq!(slow.running, Some(0.3));
++        let steps: Vec<_> = slow
++            .steps
++            .iter()
++            .map(|step| (step.name, step.depth))
++            .collect();
++        assert_eq!(steps, [("draw", 0), ("read", 1)]);
++        assert_eq!(slow.steps[1].detail, Detail::Word(Word::new("READY")));
++        let tallies: Vec<_> = slow
++            .tallies
++            .iter()
++            .map(|tally| (tally.name, tally.count))
++            .collect();
++        assert_eq!(tallies, [("icons", 2), ("elements", 40)]);
++    }
++
++    #[test]
++    fn a_quick_turn_and_steps_outside_one_say_nothing() {
++        install();
++        {
++            let _turn = turn("mouse move", Detail::None);
++            let _step = step("draw", Detail::None);
++        }
++        {
++            let _step = step("on no turn", Detail::None);
++            std::thread::sleep(LONG);
++        }
++        assert!(reported().is_empty());
++    }
++
++    #[test]
++    fn a_menu_that_waits_for_the_pointer_is_no_slow_turn_and_its_messages_are() {
++        install();
++        {
++            let _turn = turn("right button", Detail::None);
++            let _open = step("menu", Detail::None);
++            {
++                let _paused = pause();
++                std::thread::sleep(LONG);
++                {
++                    let _turn = turn("paint", Detail::None);
++                    let _draw = step("draw", Detail::None);
++                    std::thread::sleep(LONG);
++                }
++                std::thread::sleep(LONG);
++            }
++        }
++        let names: Vec<_> = reported().iter().map(|slow| slow.name).collect();
++        assert_eq!(names, ["paint"]);
++        {
++            let _turn = turn("right button", Detail::None);
++            let _open = step("menu", Detail::None);
++            drop(pause());
++            std::thread::sleep(LONG);
++        }
++        let after = reported();
++        assert_eq!(after.len(), 1);
++        assert_eq!(after[0].steps[0].name, "menu");
++    }
++
++    #[test]
++    fn the_longest_steps_stay_when_there_are_too_many() {
++        let hook = Hook {
++            limit: Duration::ZERO,
++            clock: || None,
++            report: |_| {},
++            installed: Instant::now(),
++        };
++        TURN.with_borrow_mut(|turn| {
++            turn.begin("frame", Detail::None, &hook);
++            let started = turn.started;
++            for ms in 1..=60u64 {
++                let step = OpenStep {
++                    name: "view",
++                    detail: Detail::Number(ms),
++                    started,
++                };
++                turn.keep(&step, 0, started + Duration::from_millis(ms));
++            }
++            assert_eq!(turn.kept.len(), KEPT_STEPS);
++            assert!(
++                turn.kept
++                    .iter()
++                    .all(|step| step.took >= Duration::from_millis(37))
++            );
++            assert_eq!(turn.slow(&hook).unwrap().running, None);
++        });
++    }
++
++    #[test]
++    fn a_word_is_cut_between_letters() {
++        assert_eq!(Word::new("GUILD_CREATE").as_str(), "GUILD_CREATE");
++        let long = "é".repeat(30);
++        assert_eq!(Word::new(&long).as_str(), "é".repeat(20));
++        let odd = format!("a{long}");
++        assert_eq!(Word::new(&odd).as_str(), format!("a{}", "é".repeat(19)));
++    }
++}
 diff --git a/crates/gpui/src/view.rs b/crates/gpui/src/view.rs
-index 3741851..0f6d669 100644
+index 3741851..af39108 100644
 --- a/crates/gpui/src/view.rs
 +++ b/crates/gpui/src/view.rs
+@@ -4,7 +4,7 @@ use crate::{
+     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
+     StyleRefinement, TextStyle, WeakEntity,
+ };
+-use crate::{Empty, Window};
++use crate::{Empty, Window, turns};
+ use anyhow::Result;
+ use collections::FxHashSet;
+ use refineable::Refineable;
 @@ -334,6 +334,7 @@ struct ViewElementCacheKey {
      content_mask: ContentMask<Pixels>,
      text_style: TextStyle,
@@ -8781,16 +9813,25 @@ index 3741851..0f6d669 100644
  }
  
  #[cfg(not(gpui_hot_reload))]
-@@ -533,6 +534,8 @@ fn prepaint_view(
+@@ -491,6 +492,7 @@ fn request_layout_view(
+     cx: &mut App,
+     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+ ) -> (LayoutId, Option<AnyElement>) {
++    let _step = turns::step("build view", turns::Detail::View(entity_id));
+     window.with_rendered_view(entity_id, |window| {
+         let caching_disabled = window.is_inspector_picking(cx);
+         match cached_style {
+@@ -533,6 +535,9 @@ fn prepaint_view(
      cx: &mut App,
      render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
  ) -> Option<AnyElement> {
++    let _step = turns::step("prepare view", turns::Detail::View(entity_id));
 +    // The bounds of this view's own node were asked for just before it was prepared.
 +    let placed_id = window.last_layout_id;
      window.set_view_id(entity_id);
      window.with_rendered_view(entity_id, |window| {
          if let Some(mut element) = element.take() {
-@@ -554,6 +557,7 @@ fn prepaint_view(
+@@ -554,6 +559,7 @@ fn prepaint_view(
                      && element_state.cache_key.content_mask == content_mask
                      && element_state.cache_key.text_style == text_style
                      && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
@@ -8798,7 +9839,7 @@ index 3741851..0f6d669 100644
                      && !window.dirty_views.contains(&entity_id)
                      && !window.refreshing
                  {
-@@ -571,7 +575,9 @@ fn prepaint_view(
+@@ -571,7 +577,9 @@ fn prepaint_view(
                  let prepaint_start = window.prepaint_index();
                  let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                      let mut element = render(window, cx);
@@ -8809,7 +9850,7 @@ index 3741851..0f6d669 100644
                      element.prepaint_at(bounds.origin, window, cx);
                      element
                  });
-@@ -590,6 +596,7 @@ fn prepaint_view(
+@@ -590,6 +598,7 @@ fn prepaint_view(
                              content_mask,
                              text_style,
                              opacity,
@@ -8817,12 +9858,23 @@ index 3741851..0f6d669 100644
                          },
                      },
                  )
+@@ -620,6 +629,7 @@ fn paint_view(
+     window: &mut Window,
+     cx: &mut App,
+ ) {
++    let _step = turns::step("paint view", turns::Detail::View(entity_id));
+     window.with_rendered_view(entity_id, |window| {
+         let caching_disabled = window.is_inspector_picking(cx);
+         if cached && !caching_disabled {
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..c42a7ce 100644
+index 4e2e1a7..72fad52 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
+@@ -6,10 +6,11 @@ use crate::Inspector;
+ use crate::profiler;
+ use crate::subscription::SingleSubscriberSet;
  use crate::taffy::TaffyLayoutEngine;
++use crate::turns;
  use crate::{
      Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
 -    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
@@ -8832,7 +9884,7 @@ index 4e2e1a7..c42a7ce 100644
      DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
      EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
      Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-@@ -132,6 +132,67 @@ struct WindowInvalidatorInner {
+@@ -132,6 +133,67 @@ struct WindowInvalidatorInner {
      #[cfg(feature = "profiler")]
      pub frame_dirty: FrameDirtyAccumulator,
      pub platform_waker: Option<Rc<dyn Fn()>>,
@@ -8900,7 +9952,7 @@ index 4e2e1a7..c42a7ce 100644
  }
  
  /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
-@@ -164,6 +225,8 @@ impl WindowInvalidator {
+@@ -164,6 +226,8 @@ impl WindowInvalidator {
                  #[cfg(feature = "profiler")]
                  frame_dirty: FrameDirtyAccumulator::default(),
                  platform_waker: None,
@@ -8909,7 +9961,7 @@ index 4e2e1a7..c42a7ce 100644
              })),
          }
      }
-@@ -177,7 +240,13 @@ impl WindowInvalidator {
+@@ -177,7 +241,13 @@ impl WindowInvalidator {
              let dirty_at = Self::record_frame_dirty(&mut inner);
              let became_dirty = !inner.dirty;
              inner.dirty = true;
@@ -8924,7 +9976,7 @@ index 4e2e1a7..c42a7ce 100644
              #[cfg(feature = "profiler")]
              let window_id = inner.window_id;
              drop(inner);
-@@ -206,9 +275,14 @@ impl WindowInvalidator {
+@@ -206,9 +276,14 @@ impl WindowInvalidator {
          if dirty {
              inner.update_count += 1;
          }
@@ -8940,7 +9992,7 @@ index 4e2e1a7..c42a7ce 100644
          #[cfg(feature = "profiler")]
          let window_id = inner.window_id;
          drop(inner);
-@@ -249,6 +323,14 @@ impl WindowInvalidator {
+@@ -249,6 +324,14 @@ impl WindowInvalidator {
          self.inner.borrow().update_count
      }
  
@@ -8955,7 +10007,7 @@ index 4e2e1a7..c42a7ce 100644
      #[cfg(feature = "profiler")]
      fn record_frame_dirty(inner: &mut WindowInvalidatorInner) -> Instant {
          let dirty_at = *inner.frame_dirty.dirty_at.get_or_insert_with(Instant::now);
-@@ -760,6 +842,24 @@ pub enum WindowControlArea {
+@@ -760,6 +843,24 @@ pub enum WindowControlArea {
      Min,
  }
  
@@ -8980,7 +10032,7 @@ index 4e2e1a7..c42a7ce 100644
  /// An identifier for a [Hitbox] which also includes [HitboxBehavior].
  #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
  pub struct HitboxId(u64);
-@@ -805,6 +905,12 @@ impl HitboxId {
+@@ -805,6 +906,12 @@ impl HitboxId {
          self.hit_test(window)
      }
  
@@ -8993,7 +10045,7 @@ index 4e2e1a7..c42a7ce 100644
      fn hit_test(self, window: &Window) -> bool {
          let hit_test = &window.mouse_hit_test;
          for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
-@@ -1036,6 +1142,7 @@ pub(crate) struct DeferredDraw {
+@@ -1036,6 +1143,7 @@ pub(crate) struct DeferredDraw {
      /// The entities the deferred element accessed while it was last drawn, in
      /// any phase, restored when its prepaint is reused.
      accessed_entities: FxHashSet<EntityId>,
@@ -9001,7 +10053,7 @@ index 4e2e1a7..c42a7ce 100644
  }
  
  pub(crate) struct Frame {
-@@ -1048,8 +1155,12 @@ pub(crate) struct Frame {
+@@ -1048,8 +1156,12 @@ pub(crate) struct Frame {
      pub(crate) scene: Scene,
      pub(crate) hitboxes: Vec<Hitbox>,
      pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
@@ -9014,7 +10066,7 @@ index 4e2e1a7..c42a7ce 100644
      pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
      pub(crate) cursor_styles: Vec<CursorStyleRequest>,
      #[cfg(any(test, feature = "test-support"))]
-@@ -1081,6 +1192,8 @@ pub(crate) struct PaintIndex {
+@@ -1081,6 +1193,8 @@ pub(crate) struct PaintIndex {
      mouse_listeners_index: usize,
      input_handlers_index: usize,
      cursor_styles_index: usize,
@@ -9023,7 +10075,7 @@ index 4e2e1a7..c42a7ce 100644
      accessed_element_states_index: usize,
      tab_handle_index: usize,
      line_layout_index: LineLayoutIndex,
-@@ -1104,8 +1217,11 @@ impl Frame {
+@@ -1104,8 +1218,11 @@ impl Frame {
              scene: Scene::default(),
              hitboxes: Vec::new(),
              window_control_hitboxes: Vec::new(),
@@ -9035,7 +10087,7 @@ index 4e2e1a7..c42a7ce 100644
              tooltip_requests: Vec::new(),
              cursor_styles: Vec::new(),
  
-@@ -1130,11 +1246,14 @@ impl Frame {
+@@ -1130,11 +1247,14 @@ impl Frame {
          self.dispatch_tree.clear();
          self.scene.clear();
          self.input_handlers.clear();
@@ -9050,7 +10102,7 @@ index 4e2e1a7..c42a7ce 100644
          self.tab_stops.clear();
          self.focus = None;
  
-@@ -1151,6 +1270,46 @@ impl Frame {
+@@ -1151,6 +1271,46 @@ impl Frame {
          }
      }
  
@@ -9097,7 +10149,7 @@ index 4e2e1a7..c42a7ce 100644
      pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
          self.cursor_styles
              .iter()
-@@ -1216,17 +1375,127 @@ enum InputModality {
+@@ -1216,17 +1376,127 @@ enum InputModality {
      Touch,
  }
  
@@ -9225,7 +10277,7 @@ index 4e2e1a7..c42a7ce 100644
      text_system: Rc<WindowTextSystem>,
      text_rendering_mode: Rc<Cell<TextRenderingMode>>,
      rem_size: Pixels,
-@@ -1242,6 +1511,9 @@ pub struct Window {
+@@ -1242,6 +1512,9 @@ pub struct Window {
      pub(crate) text_style_stack: Vec<TextStyleRefinement>,
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -9235,7 +10287,7 @@ index 4e2e1a7..c42a7ce 100644
      pub(crate) element_opacity: f32,
      pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
      pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
-@@ -1253,6 +1525,7 @@ pub struct Window {
+@@ -1253,6 +1526,7 @@ pub struct Window {
      pub(crate) image_cache_stack: Vec<AnyImageCache>,
      pub(crate) rendered_frame: Frame,
      pub(crate) next_frame: Frame,
@@ -9243,7 +10295,7 @@ index 4e2e1a7..c42a7ce 100644
      next_hitbox_id: HitboxId,
      pub(crate) next_tooltip_id: TooltipId,
      pub(crate) tooltip_bounds: Option<TooltipBounds>,
-@@ -1267,6 +1540,9 @@ pub struct Window {
+@@ -1267,6 +1541,9 @@ pub struct Window {
      modifiers: Modifiers,
      capslock: Capslock,
      scale_factor: f32,
@@ -9253,7 +10305,7 @@ index 4e2e1a7..c42a7ce 100644
      pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
      appearance: WindowAppearance,
      pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
-@@ -1288,6 +1564,7 @@ pub struct Window {
+@@ -1288,6 +1565,7 @@ pub struct Window {
      long_press_timer: Option<Task<()>>,
      long_press_capture: Option<EntityId>,
      pub(crate) refreshing: bool,
@@ -9261,7 +10313,15 @@ index 4e2e1a7..c42a7ce 100644
      pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
      pub(crate) focus: Option<FocusId>,
      focus_enabled: bool,
-@@ -1919,6 +2196,8 @@ impl Window {
+@@ -1889,6 +2167,7 @@ impl Window {
+             let mut deferred_force_render = false;
+             let mut frame_pacer = FramePacer::default();
+             move |request_frame_options| {
++                let _turn = turns::turn("frame", turns::Detail::None);
+                 #[cfg(feature = "profiler")]
+                 let (_foreground_turn, window_id) = {
+                     let foreground_turn = profiler::journal::foreground_turn();
+@@ -1919,6 +2198,8 @@ impl Window {
                  if draw_in_progress() {
                      log::debug!("deferring re-entrant window draw request");
                      deferred_force_render |= request_frame_options.force_render;
@@ -9270,7 +10330,7 @@ index 4e2e1a7..c42a7ce 100644
                      #[cfg(feature = "profiler")]
                      profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                      return;
-@@ -1926,6 +2205,7 @@ impl Window {
+@@ -1926,6 +2207,7 @@ impl Window {
                  // Take the deferred flag first: `||` short-circuits, and leaving
                  // the flag set when this request already forces a render would
                  // force a second, redundant render on the next frame.
@@ -9278,7 +10338,7 @@ index 4e2e1a7..c42a7ce 100644
                  let force_render =
                      mem::take(&mut deferred_force_render) || request_frame_options.force_render;
  
-@@ -2007,6 +2287,7 @@ impl Window {
+@@ -2007,6 +2289,7 @@ impl Window {
  
                  let pending_next_frame_callbacks = next_frame_callbacks.take();
                  if !pending_next_frame_callbacks.is_empty() {
@@ -9286,7 +10346,7 @@ index 4e2e1a7..c42a7ce 100644
                      handle
                          .update(&mut cx, |_, window, cx| {
                              for callback in pending_next_frame_callbacks {
-@@ -2039,9 +2320,16 @@ impl Window {
+@@ -2039,9 +2322,19 @@ impl Window {
                                      // atlas tile references after a GPU device recovery.
                                      window.refresh();
                                  }
@@ -9294,7 +10354,11 @@ index 4e2e1a7..c42a7ce 100644
                                  let arena_clear_needed = window.draw(cx);
 +                                let drawn_at = std::time::Instant::now();
                                  window.present();
-                                 arena_clear_needed.clear(cx);
+-                                arena_clear_needed.clear(cx);
++                                {
++                                    let _step = turns::step("clear", turns::Detail::None);
++                                    arena_clear_needed.clear(cx);
++                                }
 +                                let presented_at = std::time::Instant::now();
 +                                record_frame(frame_start, drawn_at, presented_at);
 +                                if let Some(hook) = FRAME_PRESENTED_HOOK.get() {
@@ -9303,7 +10367,7 @@ index 4e2e1a7..c42a7ce 100644
                              })
                              .with_context(|| {
                                  format!(
-@@ -2133,7 +2421,7 @@ impl Window {
+@@ -2133,7 +2426,7 @@ impl Window {
              let mut cx = cx.to_async();
              move || {
                  handle
@@ -9312,7 +10376,7 @@ index 4e2e1a7..c42a7ce 100644
                      .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                      .log_err();
              }
-@@ -2272,6 +2560,15 @@ impl Window {
+@@ -2272,6 +2565,15 @@ impl Window {
                      .unwrap_or(None)
              })
          });
@@ -9328,7 +10392,7 @@ index 4e2e1a7..c42a7ce 100644
          platform_window.on_move_tab_to_new_window({
              let mut cx = cx.to_async();
              Box::new(move || {
-@@ -2353,11 +2650,18 @@ impl Window {
+@@ -2353,11 +2655,18 @@ impl Window {
              invalidator,
              removed: false,
              platform_window,
@@ -9347,7 +10411,7 @@ index 4e2e1a7..c42a7ce 100644
              text_system,
              text_rendering_mode: cx.text_rendering_mode.clone(),
              rem_size: px(16.),
-@@ -2369,6 +2673,8 @@ impl Window {
+@@ -2369,6 +2678,8 @@ impl Window {
              text_style_stack: Vec::new(),
              rendered_entity_stack: Vec::new(),
              element_offset_stack: Vec::new(),
@@ -9356,7 +10420,7 @@ index 4e2e1a7..c42a7ce 100644
              content_mask_stack: Vec::new(),
              element_opacity: 1.0,
              requested_autoscroll: None,
-@@ -2376,6 +2682,7 @@ impl Window {
+@@ -2376,6 +2687,7 @@ impl Window {
              focused_text_input: None,
              rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
              next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -9364,7 +10428,7 @@ index 4e2e1a7..c42a7ce 100644
              next_frame_callbacks,
              next_hitbox_id: HitboxId(0),
              next_tooltip_id: TooltipId::default(),
-@@ -2390,6 +2697,7 @@ impl Window {
+@@ -2390,6 +2702,7 @@ impl Window {
              modifiers,
              capslock,
              scale_factor,
@@ -9372,7 +10436,7 @@ index 4e2e1a7..c42a7ce 100644
              bounds_observers: SingleSubscriberSet::new(),
              appearance,
              appearance_observers: SingleSubscriberSet::new(),
-@@ -2412,6 +2720,7 @@ impl Window {
+@@ -2412,6 +2725,7 @@ impl Window {
              long_press_timer: None,
              long_press_capture: None,
              refreshing: false,
@@ -9380,7 +10444,7 @@ index 4e2e1a7..c42a7ce 100644
              activation_observers: SingleSubscriberSet::new(),
              focus: None,
              focus_enabled: true,
-@@ -2475,6 +2784,120 @@ impl ContentMask<Pixels> {
+@@ -2475,6 +2789,120 @@ impl ContentMask<Pixels> {
      }
  }
  
@@ -9501,7 +10565,7 @@ index 4e2e1a7..c42a7ce 100644
  impl Window {
      fn mark_view_dirty(&mut self, view_id: EntityId) {
          // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-@@ -2490,6 +2913,11 @@ impl Window {
+@@ -2490,6 +2918,11 @@ impl Window {
          }
      }
  
@@ -9513,7 +10577,7 @@ index 4e2e1a7..c42a7ce 100644
      pub(crate) fn refresh_visibility(&mut self, cx: &mut App) {
          let visibility = self.platform_window.visibility();
          if self.visibility != visibility {
-@@ -2588,18 +3016,165 @@ impl Window {
+@@ -2588,18 +3021,165 @@ impl Window {
      }
  
      /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
@@ -9628,7 +10692,7 @@ index 4e2e1a7..c42a7ce 100644
 +            if !covered {
 +                return true;
 +            }
-         }
++        }
 +        false
 +    }
 +
@@ -9647,7 +10711,7 @@ index 4e2e1a7..c42a7ce 100644
 +                    }
 +                }
 +            };
-+        }
+         }
 +        feed!(&scene.quads);
 +        feed!(&scene.shadows);
 +        feed!(&scene.underlines);
@@ -9679,7 +10743,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
      pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
          self.focus
-@@ -2919,8 +3494,19 @@ impl Window {
+@@ -2919,8 +3499,20 @@ impl Window {
      }
  
      /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -9689,6 +10753,7 @@ index 4e2e1a7..c42a7ce 100644
 +        let callback: FrameCallback = if dirty_stamps() {
 +            let origin = std::panic::Location::caller();
 +            Box::new(move |window: &mut Window, cx: &mut App| {
++                let _step = turns::step("next frame callback", turns::Detail::At(origin));
 +                let previous = NEXT_FRAME_ORIGIN.with(|current| current.replace(Some(origin)));
 +                callback(window, cx);
 +                NEXT_FRAME_ORIGIN.with(|current| current.set(previous));
@@ -9700,7 +10765,7 @@ index 4e2e1a7..c42a7ce 100644
          self.platform_window.schedule_frame();
          // Next-frame callbacks create frame demand without dirtying the
          // window, so the platform's frame source must be woken explicitly.
-@@ -2939,6 +3525,7 @@ impl Window {
+@@ -2939,6 +3531,7 @@ impl Window {
      /// which automatically respects [`App::reduce_motion`]. When using this
      /// method directly for decorative motion, check [`App::reduce_motion`]
      /// and skip the frame request when it is set.
@@ -9708,7 +10773,7 @@ index 4e2e1a7..c42a7ce 100644
      pub fn request_animation_frame(&self) {
          let entity = self.current_view();
          self.on_next_frame(move |_, cx| cx.notify(entity));
-@@ -2995,15 +3582,37 @@ impl Window {
+@@ -2995,15 +3588,37 @@ impl Window {
          })
      }
  
@@ -9749,7 +10814,7 @@ index 4e2e1a7..c42a7ce 100644
  
          self.refresh();
  
-@@ -3119,6 +3728,12 @@ impl Window {
+@@ -3119,6 +3734,12 @@ impl Window {
          self.rendered_frame.scene.underlines.clone()
      }
  
@@ -9762,7 +10827,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Set the content size of the window.
      pub fn resize(&mut self, size: Size<Pixels>) {
          self.platform_window.resize(size);
-@@ -3205,6 +3820,13 @@ impl Window {
+@@ -3205,6 +3826,13 @@ impl Window {
          self.active.get()
      }
  
@@ -9776,7 +10841,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Returns whether this window is considered to be the window
      /// that currently owns the mouse cursor.
      /// On mac, this is equivalent to `is_window_active`.
-@@ -3222,6 +3844,9 @@ impl Window {
+@@ -3222,6 +3850,9 @@ impl Window {
  
      /// Toggle zoom on the window.
      pub fn zoom_window(&self) {
@@ -9786,7 +10851,7 @@ index 4e2e1a7..c42a7ce 100644
          self.platform_window.zoom();
      }
  
-@@ -3321,6 +3946,76 @@ impl Window {
+@@ -3321,6 +3952,76 @@ impl Window {
          self.platform_window.show_character_palette();
      }
  
@@ -9863,7 +10928,7 @@ index 4e2e1a7..c42a7ce 100644
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
-@@ -3507,6 +4202,12 @@ impl Window {
+@@ -3507,6 +4208,12 @@ impl Window {
      }
  
      fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
@@ -9876,7 +10941,22 @@ index 4e2e1a7..c42a7ce 100644
          Underline {
              order: 0,
              pad: 0,
-@@ -3683,18 +4384,28 @@ impl Window {
+@@ -3658,6 +4365,14 @@ impl Window {
+     /// the contents of the new [`Scene`], use [`Self::present`].
+     #[profiling::function]
+     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
++        let _step = turns::step(
++            if self.refreshing {
++                "draw everything"
++            } else {
++                "draw"
++            },
++            self.invalidator.became_dirty_by().into(),
++        );
+         // Drain every draw in profiler builds so a previous frame's
+         // first-invalidation timestamp can't be attributed to this one.
+         #[cfg(feature = "profiler")]
+@@ -3683,18 +4398,28 @@ impl Window {
          // cached paint_range indices in reuse_paint find the handler at the
          // expected position.
          if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -9912,7 +10992,7 @@ index 4e2e1a7..c42a7ce 100644
          if !cx.mode.skip_drawing() {
              self.draw_roots(cx);
              #[cfg(feature = "profiler")]
-@@ -3716,19 +4427,21 @@ impl Window {
+@@ -3716,19 +4441,21 @@ impl Window {
          // paint_range indices remain valid for reuse_paint on the next frame.
          // Search backwards to find the last Some entry, since reuse_paint may
          // have copied None slots from the previous frame. (Fixes #50456)
@@ -9942,7 +11022,18 @@ index 4e2e1a7..c42a7ce 100644
          self.apply_text_input_configuration(cx);
          let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
          if previous.is_some() != focused_text_input.is_some() {
-@@ -3749,6 +4462,7 @@ impl Window {
+@@ -3740,6 +4467,10 @@ impl Window {
+                 });
+         }
+ 
++        turns::count(
++            "elements",
++            self.layout_engine.as_ref().unwrap().elements() as u64,
++        );
+         self.layout_engine.as_mut().unwrap().clear();
+         self.text_system().finish_frame();
+         self.next_frame.finish(&mut self.rendered_frame);
+@@ -3749,6 +4480,7 @@ impl Window {
          let previous_window_active = self.rendered_frame.window_active;
          mem::swap(&mut self.rendered_frame, &mut self.next_frame);
          self.next_frame.clear();
@@ -9950,7 +11041,7 @@ index 4e2e1a7..c42a7ce 100644
          let current_focus_path = self.rendered_frame.focus_path();
          let current_window_active = self.rendered_frame.window_active;
          let mut focus_before_listeners = self.focus;
-@@ -3795,10 +4509,11 @@ impl Window {
+@@ -3795,10 +4527,11 @@ impl Window {
          // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
          // schedule another frame here to render the new focus state and dispatch the
          // resulting focus events.
@@ -9963,7 +11054,7 @@ index 4e2e1a7..c42a7ce 100644
  
          #[cfg(feature = "profiler")]
          {
-@@ -3815,6 +4530,94 @@ impl Window {
+@@ -3815,6 +4548,94 @@ impl Window {
          arena_scope.exit(&cx.element_arena)
      }
  
@@ -10058,10 +11149,20 @@ index 4e2e1a7..c42a7ce 100644
      fn record_entities_accessed(&mut self, cx: &mut App) {
          let entities = cx.entities.take_accessed();
          let handle = self.handle;
-@@ -3910,6 +4713,16 @@ impl Window {
+@@ -3841,6 +4662,7 @@ impl Window {
+         let _foreground_turn = profiler::journal::foreground_turn();
+         #[cfg(feature = "profiler")]
+         let present_start = Instant::now();
++        let _step = turns::step("present", turns::Detail::None);
+         self.platform_window.draw(&self.rendered_frame.scene);
+         #[cfg(feature = "profiler")]
+         self.window_profiler.record_present(
+@@ -3910,8 +4732,18 @@ impl Window {
              self.a11y.begin_frame();
          }
  
+-        let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
+-        let root_size = {
 +        // Layout all root elements. Like the root element on the web, which
 +        // stretches to fill the viewport unless explicitly sized, window roots
 +        // fill the window when their size is `auto`.
@@ -10072,10 +11173,12 @@ index 4e2e1a7..c42a7ce 100644
 +        let root_layout_id = root_element.request_layout(self, cx);
 +        // A view can change the UI zoom while requesting layout. Size this frame
 +        // with the viewport and scale that will also be used to paint it.
-         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
-         let root_size = {
++        let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
++        let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4741,8 @@ impl Window {
+             {
+                 if self.inspector.is_some() {
+@@ -3928,14 +4760,8 @@ impl Window {
              }
          };
  
@@ -10091,15 +11194,17 @@ index 4e2e1a7..c42a7ce 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4781,7 @@ impl Window {
+@@ -3974,7 +4800,9 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
 +        let phase_prepaint = std::time::Instant::now();
          // Now actually paint the elements.
++        let _step = turns::step("paint", turns::Detail::None);
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4804,13 @@ impl Window {
+         self.invalidator.set_phase(DrawPhase::Paint);
+@@ -3996,6 +4824,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -10113,7 +11218,7 @@ index 4e2e1a7..c42a7ce 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +5017,10 @@ impl Window {
+@@ -4202,6 +5037,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -10124,7 +11229,7 @@ index 4e2e1a7..c42a7ce 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +5036,19 @@ impl Window {
+@@ -4217,6 +5056,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -10144,7 +11249,7 @@ index 4e2e1a7..c42a7ce 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +5121,7 @@ impl Window {
+@@ -4289,6 +5141,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -10152,7 +11257,7 @@ index 4e2e1a7..c42a7ce 100644
                  }),
          );
      }
-@@ -4301,6 +5134,8 @@ impl Window {
+@@ -4301,6 +5154,8 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -10161,7 +11266,7 @@ index 4e2e1a7..c42a7ce 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +5163,20 @@ impl Window {
+@@ -4328,6 +5183,20 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -10182,7 +11287,7 @@ index 4e2e1a7..c42a7ce 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +5265,9 @@ impl Window {
+@@ -4416,6 +5285,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -10192,7 +11297,7 @@ index 4e2e1a7..c42a7ce 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +5310,9 @@ impl Window {
+@@ -4458,7 +5330,9 @@ impl Window {
          result
      }
  
@@ -10203,7 +11308,7 @@ index 4e2e1a7..c42a7ce 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,6 +5626,7 @@ impl Window {
+@@ -4772,6 +5646,7 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -10211,7 +11316,7 @@ index 4e2e1a7..c42a7ce 100644
          });
      }
  
-@@ -4780,10 +5635,217 @@ impl Window {
+@@ -4780,10 +5655,217 @@ impl Window {
      /// for performance reasons.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
@@ -10429,7 +11534,7 @@ index 4e2e1a7..c42a7ce 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5878,12 @@ impl Window {
+@@ -4816,9 +5898,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -10442,7 +11547,7 @@ index 4e2e1a7..c42a7ce 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5903,55 @@ impl Window {
+@@ -4838,6 +5923,55 @@ impl Window {
          }
      }
  
@@ -10498,7 +11603,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5966,12 @@ impl Window {
+@@ -4852,9 +5986,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -10511,7 +11616,7 @@ index 4e2e1a7..c42a7ce 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +6052,12 @@ impl Window {
+@@ -4935,6 +6072,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -10524,7 +11629,7 @@ index 4e2e1a7..c42a7ce 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +6132,11 @@ impl Window {
+@@ -5009,6 +6152,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -10536,7 +11641,7 @@ index 4e2e1a7..c42a7ce 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +6170,10 @@ impl Window {
+@@ -5042,7 +6190,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -10548,7 +11653,7 @@ index 4e2e1a7..c42a7ce 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +6185,7 @@ impl Window {
+@@ -5054,7 +6205,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -10557,7 +11662,7 @@ index 4e2e1a7..c42a7ce 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +6211,9 @@ impl Window {
+@@ -5080,6 +6231,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -10567,7 +11672,7 @@ index 4e2e1a7..c42a7ce 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +6234,7 @@ impl Window {
+@@ -5100,7 +6254,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -10576,7 +11681,17 @@ index 4e2e1a7..c42a7ce 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +6317,8 @@ impl Window {
+@@ -5111,7 +6265,8 @@ impl Window {
+             let tile = self
+                 .sprite_atlas
+                 .get_or_insert_with(params.clone().into(), &mut || {
+-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
++                    let (size, bytes) =
++                        turns::part("glyphs", || self.text_system().rasterize_glyph(&params))?;
+                     Ok(Some((size, Cow::Owned(bytes))))
+                 })?
+                 .expect("Callback above only errors or returns Some");
+@@ -5183,6 +6338,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -10585,7 +11700,7 @@ index 4e2e1a7..c42a7ce 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +6326,7 @@ impl Window {
+@@ -5190,7 +6347,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -10594,7 +11709,17 @@ index 4e2e1a7..c42a7ce 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6378,7 @@ impl Window {
+@@ -5201,7 +6358,8 @@ impl Window {
+             let tile = self
+                 .sprite_atlas
+                 .get_or_insert_with(params.clone().into(), &mut || {
+-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
++                    let (size, bytes) =
++                        turns::part("glyphs", || self.text_system().rasterize_glyph(&params))?;
+                     Ok(Some((size, Cow::Owned(bytes))))
+                 })?
+                 .expect("Callback above only errors or returns Some");
+@@ -5242,7 +6400,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -10603,7 +11728,18 @@ index 4e2e1a7..c42a7ce 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6447,9 @@ impl Window {
+@@ -5254,7 +6412,9 @@ impl Window {
+         let Some(tile) =
+             self.sprite_atlas
+                 .get_or_insert_with(params.clone().into(), &mut || {
+-                    let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)?
++                    let Some((size, bytes)) = turns::part("icons", || {
++                        cx.svg_renderer.render_alpha_mask(&params, data)
++                    })?
+                     else {
+                         return Ok(None);
+                     };
+@@ -5311,6 +6471,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -10613,7 +11749,7 @@ index 4e2e1a7..c42a7ce 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6458,85 @@ impl Window {
+@@ -5319,23 +6482,87 @@ impl Window {
              return Ok(());
          }
  
@@ -10663,17 +11799,19 @@ index 4e2e1a7..c42a7ce 100644
 +                        bytes,
 +                    )
 +                {
-+                    // The bytes are premultiplied, which is the form a filter must work on; the channel order does
-+                    // not matter to it.
-+                    #[cfg(target_os = "macos")]
-+                    let scaled = resize_straight_alpha_image(&buffer, width, height);
-+                    #[cfg(not(target_os = "macos"))]
-+                    let scaled = image::imageops::resize(
-+                        &buffer,
-+                        width,
-+                        height,
-+                        image::imageops::FilterType::CatmullRom,
-+                    );
++                    let scaled = turns::part("pictures scaled", || {
++                        #[cfg(target_os = "macos")]
++                        let scaled = resize_straight_alpha_image(&buffer, width, height);
++                        // Other backends already supply premultiplied pixels.
++                        #[cfg(not(target_os = "macos"))]
++                        let scaled = image::imageops::resize(
++                            &buffer,
++                            width,
++                            height,
++                            image::imageops::FilterType::CatmullRom,
++                        );
++                        scaled
++                    });
 +                    return Ok(Some((
 +                        size(DevicePixels(width as i32), DevicePixels(height as i32)),
 +                        Cow::Owned(scaled.into_raw()),
@@ -10708,7 +11846,7 @@ index 4e2e1a7..c42a7ce 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5398,43 +6599,369 @@ impl Window {
+@@ -5398,43 +6625,369 @@ impl Window {
          Ok(())
      }
  
@@ -11098,7 +12236,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Returns whether every frame of an image is present in the sprite atlas.
      #[cfg(any(test, feature = "test-support"))]
      pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
-@@ -5444,6 +6971,7 @@ impl Window {
+@@ -5444,6 +6997,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -11106,7 +12244,15 @@ index 4e2e1a7..c42a7ce 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +7053,7 @@ impl Window {
+@@ -5513,6 +7067,7 @@ impl Window {
+     ) {
+         self.invalidator.debug_assert_prepaint();
+ 
++        let _step = turns::step("layout", turns::Detail::None);
+         let mut layout_engine = self.layout_engine.take().unwrap();
+         layout_engine.compute_layout(layout_id, available_space, self, cx);
+         self.layout_engine = Some(layout_engine);
+@@ -5525,6 +7080,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -11114,7 +12260,7 @@ index 4e2e1a7..c42a7ce 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5566,6 +7095,41 @@ impl Window {
+@@ -5566,6 +7122,41 @@ impl Window {
          self.next_frame.window_control_hitboxes.push((area, hitbox));
      }
  
@@ -11156,7 +12302,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Sets the key context for the current element. This context will be used to translate
      /// keybindings into actions.
      ///
-@@ -5665,6 +7229,11 @@ impl Window {
+@@ -5665,6 +7256,11 @@ impl Window {
          }
      }
  
@@ -11168,7 +12314,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +7433,7 @@ impl Window {
+@@ -5864,6 +7460,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -11176,7 +12322,7 @@ index 4e2e1a7..c42a7ce 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -5874,7 +7444,10 @@ impl Window {
+@@ -5874,7 +7471,10 @@ impl Window {
          self.last_input_modality = match &event {
              PlatformInput::KeyDown(_) => InputModality::Keyboard,
              PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
@@ -11188,7 +12334,7 @@ index 4e2e1a7..c42a7ce 100644
              _ => self.last_input_modality,
          };
          if self.last_input_modality != old_modality {
-@@ -6005,6 +7578,20 @@ impl Window {
+@@ -6005,6 +7605,20 @@ impl Window {
              self.dispatch_mouse_event(any_mouse_event, cx);
          } else if let Some(any_key_event) = event.keyboard_event() {
              self.dispatch_key_event(any_key_event, cx);
@@ -11209,7 +12355,7 @@ index 4e2e1a7..c42a7ce 100644
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
          }
-@@ -6918,6 +8505,13 @@ impl Window {
+@@ -6918,6 +8532,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -11223,7 +12369,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8519,40 @@ impl Window {
+@@ -6925,14 +8546,40 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -11264,7 +12410,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8777,21 @@ impl Window {
+@@ -7157,6 +8804,21 @@ impl Window {
          }
      }
  
@@ -11286,7 +12432,7 @@ index 4e2e1a7..c42a7ce 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9798,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9825,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -11324,7 +12470,7 @@ index 4e2e1a7..c42a7ce 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9850,20 @@ mod tests {
+@@ -8184,6 +9877,20 @@ mod tests {
          size,
      };
  
@@ -11345,7 +12491,7 @@ index 4e2e1a7..c42a7ce 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -8979,6 +10659,30 @@ mod tests {
+@@ -8979,6 +10686,30 @@ mod tests {
          );
      }
  
@@ -11376,7 +12522,7 @@ index 4e2e1a7..c42a7ce 100644
      /// A frame request that arrives while next-frame callbacks are pending
      /// must never strand them: either the frame runs them, or (when the
      /// inactive-window frame-rate throttle defers the frame) the waker fires
-@@ -10517,6 +12221,265 @@ mod tests {
+@@ -10517,6 +12248,265 @@ mod tests {
      }
  }
  
@@ -11642,7 +12788,7 @@ index 4e2e1a7..c42a7ce 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +12640,121 @@ mod inspector_tests {
+@@ -10677,4 +12667,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -12218,10 +13364,21 @@ index 0000000..7eae0b7
 +    }
 +}
 diff --git a/crates/gpui_linux/src/linux/platform.rs b/crates/gpui_linux/src/linux/platform.rs
-index b24300b..a8ff6de 100644
+index b24300b..8878490 100644
 --- a/crates/gpui_linux/src/linux/platform.rs
 +++ b/crates/gpui_linux/src/linux/platform.rs
-@@ -1386,6 +1386,17 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
+@@ -198,7 +198,10 @@ impl LinuxCommon {
+                             let location = runnable.metadata().location;
+                             let spawned = runnable.metadata().spawned;
+                             gpui::profiler::update_running_task(spawned, location);
++                            let turn =
++                                gpui::turns::turn("task", gpui::turns::Detail::At(location));
+                             runnable.run();
++                            drop(turn);
+                             gpui::profiler::save_task_timing();
+ 
+                             let after_runnable = common.borrow().after_runnable.clone();
+@@ -1386,6 +1389,17 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
          CursorStyle::DragLink => &["alias"],
          CursorStyle::DragCopy => &["copy"],
          CursorStyle::ContextualMenu => &["context-menu"],
@@ -12352,7 +13509,7 @@ index 86dc7da..37bf060 100644
  
          self.cached_read = Some(item.clone());
 diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
-index 6647a8e..1759f8b 100644
+index 6647a8e..d4bac89 100644
 --- a/crates/gpui_linux/src/linux/wayland/window.rs
 +++ b/crates/gpui_linux/src/linux/wayland/window.rs
 @@ -107,7 +107,12 @@ pub struct WaylandWindowState {
@@ -12675,7 +13832,17 @@ index 6647a8e..1759f8b 100644
                          self.close();
                      }
                      result
-@@ -1865,24 +2024,21 @@ impl PlatformWindow for WaylandWindow {
+@@ -1753,7 +1912,8 @@ impl PlatformWindow for WaylandWindow {
+     }
+ 
+     fn content_size(&self) -> Size<Pixels> {
+-        self.borrow().bounds.size
++        let state = self.borrow();
++        state.bounds.size.covering_device_pixels(state.scale)
+     }
+ 
+     fn resize(&mut self, size: Size<Pixels>) {
+@@ -1865,24 +2025,21 @@ impl PlatformWindow for WaylandWindow {
      }
  
      fn activate(&self) {
@@ -12715,7 +13882,7 @@ index 6647a8e..1759f8b 100644
          }
      }
  
-@@ -1901,7 +2057,9 @@ impl PlatformWindow for WaylandWindow {
+@@ -1901,7 +2058,9 @@ impl PlatformWindow for WaylandWindow {
      }
  
      fn set_title(&mut self, title: &str) {
@@ -12726,7 +13893,7 @@ index 6647a8e..1759f8b 100644
              toplevel.set_title(title.to_string());
          }
      }
-@@ -1944,6 +2102,61 @@ impl PlatformWindow for WaylandWindow {
+@@ -1944,6 +2103,61 @@ impl PlatformWindow for WaylandWindow {
          }
      }
  
@@ -12788,7 +13955,7 @@ index 6647a8e..1759f8b 100644
      fn zoom(&self) {
          let state = self.borrow();
          if let Some(toplevel) = state.surface_state.toplevel() {
-@@ -2022,6 +2235,9 @@ impl PlatformWindow for WaylandWindow {
+@@ -2022,6 +2236,9 @@ impl PlatformWindow for WaylandWindow {
      }
  
      fn draw(&self, scene: &Scene) {
@@ -12798,7 +13965,7 @@ index 6647a8e..1759f8b 100644
          let mut state = self.borrow_mut();
          let state = &mut *state;
          let Some(renderer) = &mut state.renderer else {
-@@ -2069,6 +2285,12 @@ impl PlatformWindow for WaylandWindow {
+@@ -2069,6 +2286,12 @@ impl PlatformWindow for WaylandWindow {
          }
      }
  
@@ -12811,7 +13978,7 @@ index 6647a8e..1759f8b 100644
      fn schedule_frame(&self) {
          self.0.schedule_frame();
      }
-@@ -2173,7 +2395,9 @@ impl PlatformWindow for WaylandWindow {
+@@ -2173,7 +2396,9 @@ impl PlatformWindow for WaylandWindow {
          // Commit so the new input region applies immediately. Otherwise it
          // waits for the next frame, which could be the very click we want to
          // allow passing through.
@@ -12822,7 +13989,7 @@ index 6647a8e..1759f8b 100644
      }
  
      fn window_decorations(&self) -> Decorations {
-@@ -2188,6 +2412,7 @@ impl PlatformWindow for WaylandWindow {
+@@ -2188,6 +2413,7 @@ impl PlatformWindow for WaylandWindow {
  
      fn request_decorations(&self, decorations: WindowDecorations) {
          let mut state = self.borrow_mut();
@@ -16356,7 +17523,7 @@ index 82ff963..b9580b1 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
-index 622c1cb..ec58e1d 100644
+index 622c1cb..83e96f5 100644
 --- a/crates/gpui_windows/src/directx_atlas.rs
 +++ b/crates/gpui_windows/src/directx_atlas.rs
 @@ -3,43 +3,110 @@ use parking_lot::Mutex;
@@ -16554,12 +17721,14 @@ index 622c1cb..ec58e1d 100644
  }
  
  impl AtlasBackend for DirectXAtlasTextures {
-@@ -101,10 +204,20 @@ impl AtlasBackend for DirectXAtlasTextures {
+@@ -101,10 +204,22 @@ impl AtlasBackend for DirectXAtlasTextures {
          let texture = self
              .texture(tile.texture_id)
              .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
 -        texture.upload(&self.device_context, tile.bounds, bytes);
-+        texture.upload(&self.devices.wait().device_context, tile.bounds, bytes);
++        gpui::turns::part("uploads", || {
++            texture.upload(&self.devices.wait().device_context, tile.bounds, bytes)
++        });
 +        self.count_upload(bytes.len());
          Ok(tile)
      }
@@ -16576,7 +17745,7 @@ index 622c1cb..ec58e1d 100644
      fn remove(&mut self, tile: AtlasTile) {
          let id = tile.texture_id;
  
-@@ -119,7 +232,9 @@ impl AtlasBackend for DirectXAtlasTextures {
+@@ -119,7 +234,9 @@ impl AtlasBackend for DirectXAtlasTextures {
          };
  
          if let Some(mut texture) = texture_slot.take() {
@@ -16587,7 +17756,7 @@ index 622c1cb..ec58e1d 100644
              texture.decrement_ref_count();
              if texture.is_unreferenced() {
                  textures.free_list.push(texture.id.index as usize);
-@@ -131,12 +246,25 @@ impl AtlasBackend for DirectXAtlasTextures {
+@@ -131,12 +248,27 @@ impl AtlasBackend for DirectXAtlasTextures {
  }
  
  impl DirectXAtlasTextures {
@@ -16598,7 +17767,9 @@ index 622c1cb..ec58e1d 100644
 +        self.unflushed += bytes;
 +        if self.unflushed >= FLUSH_AFTER {
 +            self.unflushed = 0;
-+            unsafe { self.devices.wait().device_context.Flush() };
++            gpui::turns::part("upload flushes", || unsafe {
++                self.devices.wait().device_context.Flush()
++            });
 +        }
 +    }
 +
@@ -16614,7 +17785,7 @@ index 622c1cb..ec58e1d 100644
              let textures = match texture_kind {
                  AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                  AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-@@ -146,13 +274,14 @@ impl DirectXAtlasTextures {
+@@ -146,13 +278,14 @@ impl DirectXAtlasTextures {
              if let Some(tile) = textures
                  .iter_mut()
                  .rev()
@@ -16630,7 +17801,7 @@ index 622c1cb..ec58e1d 100644
          texture.allocate(size)
      }
  
-@@ -160,18 +289,10 @@ impl DirectXAtlasTextures {
+@@ -160,18 +293,10 @@ impl DirectXAtlasTextures {
          &mut self,
          min_size: Size<DevicePixels>,
          kind: AtlasTextureKind,
@@ -16652,7 +17823,7 @@ index 622c1cb..ec58e1d 100644
          let pixel_format;
          let bind_flag;
          let bytes_per_pixel;
-@@ -211,7 +332,9 @@ impl DirectXAtlasTextures {
+@@ -211,7 +336,9 @@ impl DirectXAtlasTextures {
          unsafe {
              // This only returns None if the device is lost, which we will recreate later.
              // So it's ok to return None here.
@@ -16663,7 +17834,7 @@ index 622c1cb..ec58e1d 100644
                  .CreateTexture2D(&texture_desc, None, Some(&mut texture))
                  .ok()?;
          }
-@@ -225,7 +348,9 @@ impl DirectXAtlasTextures {
+@@ -225,7 +352,9 @@ impl DirectXAtlasTextures {
          let index = texture_list.free_list.pop();
          let view = unsafe {
              let mut view = None;
@@ -16674,7 +17845,7 @@ index 622c1cb..ec58e1d 100644
                  .CreateShaderResourceView(&texture, None, Some(&mut view))
                  .ok()?;
              [view]
-@@ -236,7 +361,11 @@ impl DirectXAtlasTextures {
+@@ -236,7 +365,11 @@ impl DirectXAtlasTextures {
                  kind,
              },
              bytes_per_pixel,
@@ -16687,7 +17858,7 @@ index 622c1cb..ec58e1d 100644
              texture,
              view,
              live_atlas_keys: 0,
-@@ -262,7 +391,25 @@ impl DirectXAtlasTextures {
+@@ -262,7 +395,25 @@ impl DirectXAtlasTextures {
  
  impl DirectXAtlasTexture {
      fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
@@ -16714,7 +17885,7 @@ index 622c1cb..ec58e1d 100644
          let tile = AtlasTile {
              texture_id: self.id,
              tile_id: allocation.id.into(),
-@@ -281,7 +428,7 @@ impl DirectXAtlasTexture {
+@@ -281,7 +432,7 @@ impl DirectXAtlasTexture {
          device_context: &ID3D11DeviceContext,
          bounds: Bounds<DevicePixels>,
          bytes: &[u8],
@@ -16723,7 +17894,7 @@ index 622c1cb..ec58e1d 100644
          // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
          // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
          // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
-@@ -298,7 +445,7 @@ impl DirectXAtlasTexture {
+@@ -298,7 +449,7 @@ impl DirectXAtlasTexture {
                  bounds.size.height.0,
                  expected,
              );
@@ -16732,7 +17903,7 @@ index 622c1cb..ec58e1d 100644
          }
          unsafe {
              device_context.UpdateSubresource(
-@@ -317,6 +464,7 @@ impl DirectXAtlasTexture {
+@@ -317,6 +468,7 @@ impl DirectXAtlasTexture {
                  0,
              );
          }
@@ -16740,7 +17911,7 @@ index 622c1cb..ec58e1d 100644
      }
  
      fn decrement_ref_count(&mut self) {
-@@ -342,23 +490,35 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
+@@ -342,23 +494,35 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -16778,7 +17949,7 @@ index 622c1cb..ec58e1d 100644
                  HMODULE::default(),
                  D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                  None,
-@@ -369,13 +529,25 @@ mod tests {
+@@ -369,13 +533,25 @@ mod tests {
              )
          }
          .ok()?;
@@ -16805,7 +17976,7 @@ index 622c1cb..ec58e1d 100644
          })
      }
  
-@@ -389,15 +561,61 @@ mod tests {
+@@ -389,15 +565,61 @@ mod tests {
              .expect("callback returns Some")
      }
  
@@ -16870,7 +18041,7 @@ index 622c1cb..ec58e1d 100644
          };
          let big = Size {
              width: DevicePixels(700),
-@@ -408,7 +626,7 @@ mod tests {
+@@ -408,7 +630,7 @@ mod tests {
          let big_key_a = make_image_key(2);
          let big_key_b = make_image_key(3);
  
@@ -16879,7 +18050,7 @@ index 622c1cb..ec58e1d 100644
          let tile_a = insert_tile(&atlas, big_key_a.clone(), big);
          assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
  
-@@ -417,4 +635,307 @@ mod tests {
+@@ -417,4 +639,307 @@ mod tests {
          let tile_b = insert_tile(&atlas, big_key_b, big);
          assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
      }
@@ -17402,7 +18573,7 @@ index 8e65e6e..6d4e660 100644
 +    }
 +}
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index 4cce3e0..21eae17 100644
+index 4cce3e0..724277c 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -1,4 +1,5 @@
@@ -18066,21 +19237,27 @@ index 4cce3e0..21eae17 100644
          self.direct_composition = direct_composition;
          self.skip_draws = true;
          Ok(())
-@@ -335,8 +749,13 @@ impl DirectXRenderer {
+@@ -335,9 +749,18 @@ impl DirectXRenderer {
          if self.skip_draws {
              // skip drawing this frame, we just recovered from a device lost event
              // and so likely do not have the textures anymore that are required for drawing
 +            crate::health::draw_skipped_device_lost();
              return Ok(());
          }
+-        self.render(scene, background_appearance)?;
 +        #[cfg(feature = "test-support")]
 +        if crate::health::testing::take(&crate::health::testing::FAIL_DRAWS) {
 +            anyhow::bail!("draw failed on purpose (test hook)");
 +        }
-         self.render(scene, background_appearance)?;
++        {
++            let _step = gpui::turns::step("send the scene", gpui::turns::Detail::None);
++            self.render(scene, background_appearance)?;
++        }
++        let _step = gpui::turns::step("swap", gpui::turns::Detail::None);
          self.present()
      }
-@@ -351,11 +770,20 @@ impl DirectXRenderer {
+ 
+@@ -351,11 +774,20 @@ impl DirectXRenderer {
          scene: &Scene,
          background_appearance: WindowBackgroundAppearance,
      ) -> Result<()> {
@@ -18101,7 +19278,7 @@ index 4cce3e0..21eae17 100644
  
          let annotation = self
              .devices
-@@ -368,6 +796,9 @@ impl DirectXRenderer {
+@@ -368,6 +800,9 @@ impl DirectXRenderer {
                  .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
              match batch {
                  PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
@@ -18111,7 +19288,7 @@ index 4cce3e0..21eae17 100644
                  PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
                  PrimitiveBatch::Paths(range) => {
                      let paths = &scene.paths[range];
-@@ -389,9 +820,10 @@ impl DirectXRenderer {
+@@ -389,9 +824,10 @@ impl DirectXRenderer {
              .with_context(|| {
                  format!(
                      "scene too large:\
@@ -18123,7 +19300,7 @@ index 4cce3e0..21eae17 100644
                      scene.quads.len(),
                      scene.underlines.len(),
                      scene.monochrome_sprites.len(),
-@@ -490,31 +922,66 @@ impl DirectXRenderer {
+@@ -490,31 +926,66 @@ impl DirectXRenderer {
          }
          self.width = width;
          self.height = height;
@@ -18202,7 +19379,7 @@ index 4cce3e0..21eae17 100644
          resources.recreate_resources(devices, width, height)?;
  
          unsafe {
-@@ -529,8 +996,9 @@ impl DirectXRenderer {
+@@ -529,8 +1000,9 @@ impl DirectXRenderer {
      fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
          let devices = self.devices.as_ref().context("devices missing")?;
  
@@ -18213,7 +19390,7 @@ index 4cce3e0..21eae17 100644
                  &devices.device,
                  &devices.device_context,
                  &scene.shadows,
-@@ -538,7 +1006,7 @@ impl DirectXRenderer {
+@@ -538,7 +1010,7 @@ impl DirectXRenderer {
          }
  
          if !scene.quads.is_empty() {
@@ -18222,7 +19399,7 @@ index 4cce3e0..21eae17 100644
                  &devices.device,
                  &devices.device_context,
                  &scene.quads,
-@@ -546,7 +1014,7 @@ impl DirectXRenderer {
+@@ -546,7 +1018,7 @@ impl DirectXRenderer {
          }
  
          if !scene.underlines.is_empty() {
@@ -18231,7 +19408,7 @@ index 4cce3e0..21eae17 100644
                  &devices.device,
                  &devices.device_context,
                  &scene.underlines,
-@@ -554,7 +1022,7 @@ impl DirectXRenderer {
+@@ -554,7 +1026,7 @@ impl DirectXRenderer {
          }
  
          if !scene.monochrome_sprites.is_empty() {
@@ -18240,7 +19417,7 @@ index 4cce3e0..21eae17 100644
                  &devices.device,
                  &devices.device_context,
                  &scene.monochrome_sprites,
-@@ -562,7 +1030,7 @@ impl DirectXRenderer {
+@@ -562,7 +1034,7 @@ impl DirectXRenderer {
          }
  
          if !scene.subpixel_sprites.is_empty() {
@@ -18249,7 +19426,7 @@ index 4cce3e0..21eae17 100644
                  &devices.device,
                  &devices.device_context,
                  &scene.subpixel_sprites,
-@@ -570,7 +1038,7 @@ impl DirectXRenderer {
+@@ -570,7 +1042,7 @@ impl DirectXRenderer {
          }
  
          if !scene.polychrome_sprites.is_empty() {
@@ -18258,7 +19435,7 @@ index 4cce3e0..21eae17 100644
                  &devices.device,
                  &devices.device_context,
                  &scene.polychrome_sprites,
-@@ -585,7 +1053,8 @@ impl DirectXRenderer {
+@@ -585,7 +1057,8 @@ impl DirectXRenderer {
              return Ok(());
          }
          let devices = self.devices.as_ref().context("devices missing")?;
@@ -18268,7 +19445,7 @@ index 4cce3e0..21eae17 100644
              &devices.device_context,
              self.globals
                  .batch_params_buffer
-@@ -596,12 +1065,232 @@ impl DirectXRenderer {
+@@ -596,12 +1069,232 @@ impl DirectXRenderer {
          )
      }
  
@@ -18502,7 +19679,7 @@ index 4cce3e0..21eae17 100644
              &devices.device_context,
              self.globals
                  .batch_params_buffer
-@@ -618,18 +1307,26 @@ impl DirectXRenderer {
+@@ -618,18 +1311,26 @@ impl DirectXRenderer {
          }
  
          let devices = self.devices.as_ref().context("devices missing")?;
@@ -18538,7 +19715,7 @@ index 4cce3e0..21eae17 100644
          }
  
          // Collect all vertices and sprites for a single draw call
-@@ -644,13 +1341,14 @@ impl DirectXRenderer {
+@@ -644,13 +1345,14 @@ impl DirectXRenderer {
              }));
          }
  
@@ -18555,7 +19732,7 @@ index 4cce3e0..21eae17 100644
              &devices.device_context,
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              vertices.len() as u32,
-@@ -660,9 +1358,9 @@ impl DirectXRenderer {
+@@ -660,9 +1362,9 @@ impl DirectXRenderer {
          // Resolve MSAA to non-MSAA intermediate texture
          unsafe {
              devices.device_context.ResolveSubresource(
@@ -18567,7 +19744,7 @@ index 4cce3e0..21eae17 100644
                  0,
                  RENDER_TARGET_FORMAT,
              );
-@@ -704,16 +1402,21 @@ impl DirectXRenderer {
+@@ -704,16 +1406,21 @@ impl DirectXRenderer {
  
          let devices = self.devices.as_ref().context("devices missing")?;
          let resources = self.resources.as_ref().context("resources missing")?;
@@ -18592,7 +19769,7 @@ index 4cce3e0..21eae17 100644
              slice::from_ref(&self.globals.sampler),
              sprites.len() as u32,
          )
-@@ -724,7 +1427,8 @@ impl DirectXRenderer {
+@@ -724,7 +1431,8 @@ impl DirectXRenderer {
              return Ok(());
          }
          let devices = self.devices.as_ref().context("devices missing")?;
@@ -18602,7 +19779,7 @@ index 4cce3e0..21eae17 100644
              &devices.device_context,
              self.globals
                  .batch_params_buffer
-@@ -748,7 +1452,8 @@ impl DirectXRenderer {
+@@ -748,7 +1456,8 @@ impl DirectXRenderer {
          let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
              return Ok(());
          };
@@ -18612,7 +19789,7 @@ index 4cce3e0..21eae17 100644
              &devices.device_context,
              &texture_view,
              self.globals
-@@ -774,7 +1479,8 @@ impl DirectXRenderer {
+@@ -774,7 +1483,8 @@ impl DirectXRenderer {
          let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
              return Ok(());
          };
@@ -18622,7 +19799,7 @@ index 4cce3e0..21eae17 100644
              &devices.device_context,
              &texture_view,
              self.globals
-@@ -800,7 +1506,8 @@ impl DirectXRenderer {
+@@ -800,7 +1510,8 @@ impl DirectXRenderer {
          let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
              return Ok(());
          };
@@ -18632,7 +19809,7 @@ index 4cce3e0..21eae17 100644
              &devices.device_context,
              &texture_view,
              self.globals
-@@ -813,13 +1520,455 @@ impl DirectXRenderer {
+@@ -813,13 +1524,455 @@ impl DirectXRenderer {
          )
      }
  
@@ -19088,7 +20265,7 @@ index 4cce3e0..21eae17 100644
      pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
          let devices = self.devices.as_ref().context("devices missing")?;
          let desc = unsafe { devices.adapter.GetDesc1() }?;
-@@ -857,8 +2006,14 @@ impl DirectXRenderer {
+@@ -857,8 +2010,14 @@ impl DirectXRenderer {
              let render_params: IDWriteRenderingParams1 =
                  factory.CreateRenderingParams().unwrap().cast().unwrap();
              FontInfo {
@@ -19105,7 +20282,7 @@ index 4cce3e0..21eae17 100644
                  subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),
                  is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
              }
-@@ -866,7 +2021,10 @@ impl DirectXRenderer {
+@@ -866,7 +2025,10 @@ impl DirectXRenderer {
      }
  
      pub(crate) fn mark_drawable(&mut self) {
@@ -19117,7 +20294,7 @@ index 4cce3e0..21eae17 100644
      }
  }
  
-@@ -889,29 +2047,53 @@ impl DirectXResources {
+@@ -889,29 +2051,53 @@ impl DirectXResources {
              )?
          };
  
@@ -19184,7 +20361,7 @@ index 4cce3e0..21eae17 100644
      #[inline]
      fn recreate_resources(
          &mut self,
-@@ -919,21 +2101,13 @@ impl DirectXResources {
+@@ -919,21 +2105,13 @@ impl DirectXResources {
          width: u32,
          height: u32,
      ) -> Result<()> {
@@ -19211,7 +20388,7 @@ index 4cce3e0..21eae17 100644
          self.viewport = viewport;
          Ok(())
      }
-@@ -948,6 +2122,13 @@ impl DirectXRenderPipelines {
+@@ -948,6 +2126,13 @@ impl DirectXRenderPipelines {
              4,
              create_blend_state(device)?,
          )?;
@@ -19225,7 +20402,7 @@ index 4cce3e0..21eae17 100644
          let quad_pipeline = PipelineState::new(
              device,
              "quad_pipeline",
-@@ -998,8 +2179,18 @@ impl DirectXRenderPipelines {
+@@ -998,8 +2183,18 @@ impl DirectXRenderPipelines {
              create_blend_state(device)?,
          )?;
  
@@ -19244,7 +20421,7 @@ index 4cce3e0..21eae17 100644
              quad_pipeline,
              path_rasterization_pipeline,
              path_sprite_pipeline,
-@@ -1032,6 +2223,14 @@ impl DirectComposition {
+@@ -1032,6 +2227,14 @@ impl DirectComposition {
          }
          Ok(())
      }
@@ -19259,7 +20436,7 @@ index 4cce3e0..21eae17 100644
  }
  
  impl DirectXGlobalElements {
-@@ -1057,10 +2256,29 @@ impl DirectXGlobalElements {
+@@ -1057,10 +2260,29 @@ impl DirectXGlobalElements {
              output
          };
  
@@ -19289,7 +20466,7 @@ index 4cce3e0..21eae17 100644
          })
      }
  }
-@@ -1281,6 +2499,23 @@ struct PathSprite {
+@@ -1281,6 +2503,23 @@ struct PathSprite {
      bounds: Bounds<ScaledPixels>,
  }
  
@@ -19313,7 +20490,7 @@ index 4cce3e0..21eae17 100644
  impl Drop for DirectXRenderer {
      fn drop(&mut self) {
          #[cfg(debug_assertions)]
-@@ -1359,20 +2594,12 @@ fn create_resources(
+@@ -1359,20 +2598,12 @@ fn create_resources(
      width: u32,
      height: u32,
  ) -> Result<(
@@ -19334,7 +20511,7 @@ index 4cce3e0..21eae17 100644
      let viewport = D3D11_VIEWPORT {
          TopLeftX: 0.0,
          TopLeftY: 0.0,
-@@ -1381,15 +2608,7 @@ fn create_resources(
+@@ -1381,15 +2612,7 @@ fn create_resources(
          MinDepth: 0.0,
          MaxDepth: 1.0,
      };
@@ -19351,7 +20528,7 @@ index 4cce3e0..21eae17 100644
  }
  
  #[inline]
-@@ -1403,6 +2622,16 @@ fn create_render_target_and_its_view(
+@@ -1403,6 +2626,16 @@ fn create_render_target_and_its_view(
      Ok((render_target, render_target_view))
  }
  
@@ -19368,7 +20545,7 @@ index 4cce3e0..21eae17 100644
  #[inline]
  fn create_path_intermediate_texture(
      device: &ID3D11Device,
-@@ -1436,6 +2665,20 @@ fn create_path_intermediate_texture(
+@@ -1436,6 +2669,20 @@ fn create_path_intermediate_texture(
      Ok((texture, Some(shader_resource_view.unwrap())))
  }
  
@@ -19389,7 +20566,7 @@ index 4cce3e0..21eae17 100644
  #[inline]
  fn create_path_intermediate_msaa_texture_and_view(
      device: &ID3D11Device,
-@@ -1490,6 +2733,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1490,6 +2737,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
      Ok(())
  }
  
@@ -19408,7 +20585,7 @@ index 4cce3e0..21eae17 100644
  // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
  #[inline]
  fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-@@ -1692,7 +2947,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
+@@ -1692,7 +2951,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
      Ok(())
  }
  
@@ -19417,7 +20594,7 @@ index 4cce3e0..21eae17 100644
  
  pub(crate) mod shader_resources {
      use anyhow::Result;
-@@ -1710,12 +2965,14 @@ pub(crate) mod shader_resources {
+@@ -1710,12 +2969,14 @@ pub(crate) mod shader_resources {
      pub(crate) enum ShaderModule {
          Quad,
          Shadow,
@@ -19432,7 +20609,7 @@ index 4cce3e0..21eae17 100644
      }
  
      #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-@@ -1765,6 +3022,10 @@ pub(crate) mod shader_resources {
+@@ -1765,6 +3026,10 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                      ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
                  },
@@ -19443,7 +20620,7 @@ index 4cce3e0..21eae17 100644
                  ShaderModule::Underline => match target {
                      ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
                      ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
-@@ -1789,6 +3050,10 @@ pub(crate) mod shader_resources {
+@@ -1789,6 +3054,10 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                      ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
                  },
@@ -19454,7 +20631,7 @@ index 4cce3e0..21eae17 100644
              };
              Self { inner: bytes }
          }
-@@ -1863,12 +3128,14 @@ pub(crate) mod shader_resources {
+@@ -1863,12 +3132,14 @@ pub(crate) mod shader_resources {
              match self {
                  ShaderModule::Quad => "quad",
                  ShaderModule::Shadow => "shadow",
@@ -19469,7 +20646,7 @@ index 4cce3e0..21eae17 100644
              }
          }
      }
-@@ -2056,3 +3323,375 @@ mod dxgi {
+@@ -2056,3 +3327,375 @@ mod dxgi {
          ))
      }
  }
@@ -19928,7 +21105,7 @@ index 55f18b5..d07fc75 100644
 +    }
 +}
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index 4dd0c38..886b36a 100644
+index 4dd0c38..bd0ab0b 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -10,7 +10,7 @@ use windows::{
@@ -19940,7 +21117,55 @@ index 4dd0c38..886b36a 100644
              WindowsAndMessaging::*,
          },
      },
-@@ -156,6 +156,8 @@ impl WindowsWindowInner {
+@@ -29,6 +29,47 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
+ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+ 
++/// Starts the turn of the main thread that handles `msg`, unless it is part of one.
++pub(crate) fn message_turn(msg: u32) -> gpui::turns::TurnGuard {
++    let name = match msg {
++        WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => "tasks",
++        WM_GPUI_CURSOR_STYLE_CHANGED => "cursor style",
++        WM_GPUI_CLOSE_ONE_WINDOW => "window closed",
++        WM_GPUI_DOCK_MENU_ACTION => "jump list",
++        WM_GPUI_FORCE_UPDATE_WINDOW => "forced draw",
++        WM_GPUI_KEYBOARD_LAYOUT_CHANGED => "keyboard layout",
++        WM_GPUI_GPU_DEVICE_LOST => "graphics device lost",
++        WM_GPUI_DISPLAYS_CHANGED | WM_DISPLAYCHANGE => "displays changed",
++        WM_PAINT => "paint",
++        WM_TIMER => "timer",
++        WM_MOUSEMOVE | WM_NCMOUSEMOVE => "mouse move",
++        WM_MOUSELEAVE | WM_NCMOUSELEAVE => "mouse leave",
++        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => "mouse wheel",
++        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => "mouse down",
++        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => "mouse up",
++        WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN => "mouse down on the frame",
++        WM_NCLBUTTONUP | WM_NCRBUTTONUP | WM_NCMBUTTONUP => "mouse up on the frame",
++        WM_KEYDOWN | WM_SYSKEYDOWN => "key down",
++        WM_KEYUP | WM_SYSKEYUP => "key up",
++        WM_CHAR | WM_SYSCHAR => "character",
++        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => "input method",
++        WM_ACTIVATE | WM_ACTIVATEAPP | WM_NCACTIVATE => "activation",
++        WM_SETFOCUS | WM_KILLFOCUS => "focus",
++        WM_SIZE | WM_SIZING | WM_WINDOWPOSCHANGED | WM_WINDOWPOSCHANGING | WM_MOVE => {
++            "window moved"
++        }
++        WM_DPICHANGED => "scale changed",
++        WM_SYSCOMMAND => "window command",
++        WM_SETTINGCHANGE => "system settings changed",
++        WM_POWERBROADCAST => "power",
++        WM_GETOBJECT => "accessibility",
++        WM_CLOSE | WM_DESTROY | WM_NCDESTROY => "window closing",
++        WM_NCCREATE | WM_CREATE => "window created",
++        _ => return gpui::turns::turn("message", gpui::turns::Detail::Number(msg as u64)),
++    };
++    gpui::turns::turn(name, gpui::turns::Detail::None)
++}
++
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
+ /// Coordinates window draws on the UI thread. Owned by the platform and
+@@ -156,6 +197,8 @@ impl WindowsWindowInner {
              WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
              WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
              DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
@@ -19949,7 +21174,17 @@ index 4dd0c38..886b36a 100644
              WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
              WM_GPUI_CURSOR_STYLE_CHANGED
              | WM_GPUI_FORCE_UPDATE_WINDOW
-@@ -226,9 +228,12 @@ impl WindowsWindowInner {
+@@ -165,6 +208,9 @@ impl WindowsWindowInner {
+         if let Some(n) = handled {
+             LRESULT(n)
+         } else {
++            // Moving and resizing the window and its menu run until the button is let go.
++            let _paused = matches!(msg, WM_NCLBUTTONDOWN | WM_NCRBUTTONUP | WM_SYSCOMMAND)
++                .then(gpui::turns::pause);
+             unsafe { DefWindowProcW(handle, msg, wparam, lparam) }
+         }
+     }
+@@ -226,9 +272,12 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -19965,7 +21200,7 @@ index 4dd0c38..886b36a 100644
              return Some(0);
          }
  
-@@ -237,18 +242,21 @@ impl WindowsWindowInner {
+@@ -237,18 +286,21 @@ impl WindowsWindowInner {
          let new_size = size(DevicePixels(width), DevicePixels(height));
  
          let scale_factor = self.state.scale_factor.get();
@@ -19993,7 +21228,7 @@ index 4dd0c38..886b36a 100644
      }
  
      fn handle_size_change(
-@@ -877,6 +885,7 @@ impl WindowsWindowInner {
+@@ -877,6 +929,7 @@ impl WindowsWindowInner {
          lparam: LPARAM,
      ) -> Option<isize> {
          let new_dpi = wparam.loword() as f32;
@@ -20001,7 +21236,7 @@ index 4dd0c38..886b36a 100644
  
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
-@@ -956,6 +965,10 @@ impl WindowsWindowInner {
+@@ -956,6 +1009,10 @@ impl WindowsWindowInner {
      }
  
      fn set_display(&self, display: WindowsDisplay) {
@@ -20012,7 +21247,7 @@ index 4dd0c38..886b36a 100644
          self.state.display.set(display);
          if let Some(mut callback) = self.state.callbacks.display_changed.take() {
              callback();
-@@ -1167,7 +1180,7 @@ impl WindowsWindowInner {
+@@ -1167,7 +1224,7 @@ impl WindowsWindowInner {
          None
      }
  
@@ -20021,7 +21256,7 @@ index 4dd0c38..886b36a 100644
          let had_cursor = self.state.current_cursor.get().is_some();
  
          self.state.current_cursor.set(if lparam.0 == 0 {
-@@ -1176,7 +1189,13 @@ impl WindowsWindowInner {
+@@ -1176,7 +1233,13 @@ impl WindowsWindowInner {
              Some(HCURSOR(lparam.0 as _))
          });
  
@@ -20036,7 +21271,7 @@ index 4dd0c38..886b36a 100644
              unsafe { SetCursor(self.state.current_cursor.get()) };
          }
  
-@@ -1315,7 +1334,7 @@ impl WindowsWindowInner {
+@@ -1315,7 +1378,7 @@ impl WindowsWindowInner {
              return None;
          }
          match message {
@@ -20045,7 +21280,7 @@ index 4dd0c38..886b36a 100644
              WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
              WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
              _ => unreachable!(),
-@@ -1328,14 +1347,19 @@ impl WindowsWindowInner {
+@@ -1328,14 +1391,19 @@ impl WindowsWindowInner {
          }
          let devices = lparam.0 as *const DirectXDevices;
          let devices = unsafe { &*devices };
@@ -20072,7 +21307,7 @@ index 4dd0c38..886b36a 100644
          // Make sure the first `draw_window` after recovery (whether it comes
          // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
          // between) is treated as a forced render so it both clears
-@@ -1346,11 +1370,106 @@ impl WindowsWindowInner {
+@@ -1346,11 +1414,106 @@ impl WindowsWindowInner {
  
      fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
          self.state.direct_manipulation.on_pointer_hit_test(wparam);
@@ -20179,7 +21414,7 @@ index 4dd0c38..886b36a 100644
          let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
              log::debug!("deferring re-entrant draw of window {handle:?}");
              if force_render {
-@@ -1358,16 +1477,48 @@ impl WindowsWindowInner {
+@@ -1358,16 +1521,48 @@ impl WindowsWindowInner {
              }
              // Validate the region so a nested message pump doesn't keep
              // re-dispatching WM_PAINT for the still-invalid region in a busy
@@ -20233,7 +21468,7 @@ index 4dd0c38..886b36a 100644
  
          let events = self.state.direct_manipulation.drain_events();
          if !events.is_empty() {
-@@ -1379,7 +1530,19 @@ impl WindowsWindowInner {
+@@ -1379,7 +1574,19 @@ impl WindowsWindowInner {
              }
          }
  
@@ -20254,7 +21489,7 @@ index 4dd0c38..886b36a 100644
          if force_render {
              // Re-enable drawing after a device loss recovery. The forced render
              // will rebuild the scene with fresh atlas textures.
-@@ -1389,14 +1552,17 @@ impl WindowsWindowInner {
+@@ -1389,14 +1596,17 @@ impl WindowsWindowInner {
              (None, FrameRequestSource::NativeCallback),
              |(at, source)| (Some(at), source),
          );
@@ -21071,7 +22306,7 @@ index 0000000..556a6b3
 +    }
 +}
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..56770c6 100644
+index 4cf4b6b..78beadb 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
 @@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow};
@@ -21551,7 +22786,7 @@ index 4cf4b6b..56770c6 100644
  
          Ok(Box::new(window))
      }
-@@ -1152,6 +1388,84 @@ impl Platform for WindowsPlatform {
+@@ -1152,6 +1388,91 @@ impl Platform for WindowsPlatform {
      }
  }
  
@@ -21633,10 +22868,17 @@ index 4cf4b6b..56770c6 100644
 +    }
 +}
 +
++/// Runs a task of the main thread, as a step of the turn that runs it.
++fn run_task(runnable: RunnableVariant) {
++    let spawned_at = runnable.metadata().location;
++    let _step = gpui::turns::step("task", gpui::turns::Detail::At(spawned_at));
++    WindowsDispatcher::execute_runnable(runnable);
++}
++
  impl WindowsPlatformInner {
      fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
          let state = WindowsPlatformState::new(context.directx_devices.take());
-@@ -1180,13 +1494,33 @@ impl WindowsPlatformInner {
+@@ -1180,13 +1501,34 @@ impl WindowsPlatformInner {
              .and_then(|window| window_from_hwnd(window.as_raw()))
      }
  
@@ -21644,6 +22886,7 @@ index 4cf4b6b..56770c6 100644
 -        if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
 -            return false;
 +    fn dispatch_message(&self, msg: &MSG) {
++        let _turn = message_turn(msg.message);
 +        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
 +            && let Some(window) = self.window_from_hwnd(msg.hwnd)
 +        {
@@ -21676,7 +22919,7 @@ index 4cf4b6b..56770c6 100644
      }
  
      /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.
-@@ -1217,9 +1551,27 @@ impl WindowsPlatformInner {
+@@ -1217,9 +1559,27 @@ impl WindowsPlatformInner {
              | WM_GPUI_DISPLAYS_CHANGED
              | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
              WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
@@ -21706,7 +22949,7 @@ index 4cf4b6b..56770c6 100644
              _ => None,
          };
          if let Some(result) = handled {
-@@ -1271,21 +1623,30 @@ impl WindowsPlatformInner {
+@@ -1271,21 +1631,30 @@ impl WindowsPlatformInner {
          Some(0)
      }
  
@@ -21751,7 +22994,12 @@ index 4cf4b6b..56770c6 100644
          Some(0)
      }
  
-@@ -1317,12 +1678,7 @@ impl WindowsPlatformInner {
+@@ -1313,16 +1682,12 @@ impl WindowsPlatformInner {
+             'timeout_loop: loop {
+                 if start.elapsed().as_millis() >= MAIN_TASK_TIMEOUT {
+                     log::debug!("foreground task timeout reached");
++                    let _paused = gpui::turns::pause();
+                     // we spent our budget on gpui tasks, we likely have a lot of work queued so drain system events first to stay responsive
                      // then quit out of foreground work to allow us to process other gpui events first before returning back to foreground task work
                      // if we don't we might not for example process window quit events
                      let mut msg = MSG::default();
@@ -21765,7 +23013,7 @@ index 4cf4b6b..56770c6 100644
                      let peek_msg = |msg: &mut _, msg_kind| unsafe {
                          PeekMessageW(msg, None, 0, 0, PM_REMOVE | msg_kind).as_bool()
                      };
-@@ -1331,7 +1687,7 @@ impl WindowsPlatformInner {
+@@ -1331,7 +1696,7 @@ impl WindowsPlatformInner {
                      if peek_msg(&mut msg, PM_QS_PAINT) {
                          process_message(&msg);
                      }
@@ -21774,7 +23022,25 @@ index 4cf4b6b..56770c6 100644
                          process_message(&msg);
                      }
                      // Allow the main loop to process other gpui events before going back into `run_foreground_task`
-@@ -1401,12 +1757,20 @@ impl WindowsPlatformInner {
+@@ -1349,7 +1714,7 @@ impl WindowsPlatformInner {
+                 }
+                 let mut main_receiver = self.main_receiver.clone();
+                 match main_receiver.try_pop() {
+-                    Ok(Some(runnable)) => WindowsDispatcher::execute_runnable(runnable),
++                    Ok(Some(runnable)) => run_task(runnable),
+                     _ => break 'timeout_loop,
+                 }
+             }
+@@ -1362,7 +1727,7 @@ impl WindowsPlatformInner {
+                 Ok(Some(runnable)) => {
+                     self.dispatcher.wake_posted.store(true, Ordering::Release);
+ 
+-                    WindowsDispatcher::execute_runnable(runnable);
++                    run_task(runnable);
+                 }
+                 _ => break 'tasks,
+             }
+@@ -1401,12 +1766,20 @@ impl WindowsPlatformInner {
      fn handle_power_broadcast(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
          match wparam.0 as u32 {
              PBT_APMSUSPEND => {
@@ -21795,7 +23061,7 @@ index 4cf4b6b..56770c6 100644
                  if let Some(enabled) = unsafe { power_saving_status(lparam) } {
                      if self.state.low_power_mode_enabled.replace(enabled) != enabled {
                          self.with_callback(
-@@ -1427,13 +1791,72 @@ impl WindowsPlatformInner {
+@@ -1427,13 +1800,72 @@ impl WindowsPlatformInner {
          let mut current = self.state.directx_devices.borrow_mut();
          // The platform may have switched to headless while the device was being recovered.
          if current.is_some() {
@@ -21869,7 +23135,7 @@ index 4cf4b6b..56770c6 100644
  unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
      let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
      if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
-@@ -1453,6 +1876,10 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
+@@ -1453,6 +1885,10 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
  
  impl Drop for WindowsPlatform {
      fn drop(&mut self) {
@@ -21880,7 +23146,7 @@ index 4cf4b6b..56770c6 100644
          if let Some(stop) = self.vsync_stop.borrow_mut().take() {
              stop.store(true, Ordering::Release);
          }
-@@ -1464,6 +1891,11 @@ impl Drop for WindowsPlatform {
+@@ -1464,6 +1900,11 @@ impl Drop for WindowsPlatform {
              if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
                  UnregisterPowerSettingNotification(notification).log_err();
              }
@@ -21892,7 +23158,7 @@ index 4cf4b6b..56770c6 100644
              DestroyWindow(self.handle)
                  .context("Destroying platform window")
                  .log_err();
-@@ -1482,7 +1914,7 @@ pub(crate) struct WindowCreationInfo {
+@@ -1482,7 +1923,7 @@ pub(crate) struct WindowCreationInfo {
      pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
      pub(crate) platform_window_handle: HWND,
      pub(crate) disable_direct_composition: bool,
@@ -21901,7 +23167,7 @@ index 4cf4b6b..56770c6 100644
      /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
      /// as resizing them has failed, causing us to have lost at least the render target.
      pub(crate) invalidate_devices: Arc<AtomicBool>,
-@@ -1496,10 +1928,27 @@ struct PlatformWindowCreateContext {
+@@ -1496,10 +1937,27 @@ struct PlatformWindowCreateContext {
      validation_number: usize,
      main_sender: Option<PriorityQueueSender<RunnableVariant>>,
      main_receiver: Option<PriorityQueueReceiver<RunnableVariant>>,
@@ -21930,7 +23196,7 @@ index 4cf4b6b..56770c6 100644
  fn has_package_identity() -> bool {
      let mut package_full_name_length = 0;
      let result = unsafe {
-@@ -1705,6 +2154,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
+@@ -1705,6 +2163,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
      Ok(ui_settings.AutoHideScrollBars()?)
  }
  
@@ -21976,7 +23242,7 @@ index 4cf4b6b..56770c6 100644
  fn check_device_lost(device: &ID3D11Device) -> bool {
      let device_state = unsafe { device.GetDeviceRemovedReason() };
      match device_state {
-@@ -1784,22 +2272,31 @@ fn handle_gpu_device_lost(
+@@ -1784,22 +2281,31 @@ fn handle_gpu_device_lost(
          );
      }
  
@@ -22014,7 +23280,7 @@ index 4cf4b6b..56770c6 100644
                      WM_GPUI_FORCE_UPDATE_WINDOW,
                      Some(WPARAM(validation_number)),
                      None,
-@@ -1807,6 +2304,10 @@ fn handle_gpu_device_lost(
+@@ -1807,6 +2313,10 @@ fn handle_gpu_device_lost(
              }
          }
      }
@@ -22025,7 +23291,15 @@ index 4cf4b6b..56770c6 100644
      Ok(())
  }
  
-@@ -1921,6 +2422,204 @@ mod tests {
+@@ -1827,6 +2337,7 @@ unsafe extern "system" fn window_procedure(
+     wparam: WPARAM,
+     lparam: LPARAM,
+ ) -> LRESULT {
++    let _turn = message_turn(msg);
+     if msg == WM_NCCREATE {
+         let params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+         let creation_context = params.lpCreateParams as *mut PlatformWindowCreateContext;
+@@ -1921,6 +2432,204 @@ mod tests {
  
      use crate::{read_from_clipboard, write_to_clipboard};
      use gpui::ClipboardItem;
@@ -22230,7 +23504,7 @@ index 4cf4b6b..56770c6 100644
      use windows::Win32::Security::Credentials::{
          CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
          CredWriteW,
-@@ -2023,4 +2722,244 @@ mod tests {
+@@ -2023,4 +2732,244 @@ mod tests {
              )),
          );
      }
@@ -23719,7 +24993,7 @@ index 5121c41..8eb2964 100644
      }
  }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..6738c3e 100644
+index 5d8415a..adb606a 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -55,6 +55,8 @@ pub struct WindowsWindowState {
@@ -24029,3 +25303,11 @@ index 5d8415a..6738c3e 100644
  
  fn register_window_class(icon_handle: HICON) {
      static ONCE: Once = Once::new();
+@@ -1447,6 +1609,7 @@ unsafe extern "system" fn window_procedure(
+     wparam: WPARAM,
+     lparam: LPARAM,
+ ) -> LRESULT {
++    let _turn = message_turn(msg);
+     if msg == WM_NCCREATE {
+         let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+         let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;

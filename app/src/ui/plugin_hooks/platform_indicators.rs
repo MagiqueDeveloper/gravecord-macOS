@@ -99,10 +99,40 @@ pub(in crate::ui) fn mobile_status(stores: &dc_state::Stores, user: Id, official
     })
 }
 
+/// `useEnsureOwnStatus`: each client of the account's sessions with the best status it has there, the clients in the
+/// order the sorted sessions (online last, idle before it) first name them.
+fn own_statuses(sessions: &[dc_state::Session]) -> Vec<(String, String)> {
+    let rank = |status: &str| match status {
+        "online" => 2,
+        "idle" => 1,
+        _ => 0,
+    };
+    let mut sorted: Vec<_> = sessions
+        .iter()
+        .filter(|session| !session.client.is_empty() && session.client != "unknown")
+        .collect();
+    sorted.sort_by_key(|session| rank(&session.status));
+    let mut out: Vec<(String, String)> = Vec::new();
+    for session in sorted {
+        match out.iter_mut().find(|(client, _)| *client == session.client) {
+            Some((_, status)) => status.clone_from(&session.status),
+            None => out.push((session.client.clone(), session.status.clone())),
+        }
+    }
+    out
+}
+
 impl Root {
-    /// The clients of a person and their statuses (`PresenceStore.getClientStatus`); for yourself the presence the
-    /// account set, as this desktop client when the server sent no list (`useEnsureOwnStatus` reads the sessions).
+    /// The clients of a person and their statuses (`PresenceStore.getClientStatus`); for yourself those of the
+    /// account's sessions, or the presence it set, as this desktop client, while the server listed none.
     fn client_statuses(&self, user: Id) -> Vec<(String, String)> {
+        let me = self.stores.current_user.as_ref().map(|me| me.id);
+        if me == Some(user) {
+            let own = own_statuses(&self.stores.sessions);
+            if !own.is_empty() {
+                return own;
+            }
+        }
         let presence = self.stores.presence.get(user, None);
         let mut out: Vec<(String, String)> = presence
             .map(|presence| {
@@ -114,7 +144,6 @@ impl Root {
                     .collect()
             })
             .unwrap_or_default();
-        let me = self.stores.current_user.as_ref().map(|me| me.id);
         if out.is_empty() && me == Some(user) {
             let status = presence.map_or(self.stores.status.clone(), |presence| {
                 presence.status.clone()
@@ -197,6 +226,27 @@ impl Root {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn your_own_icons_are_those_of_every_session() {
+        let session = |client: &str, status: &str| dc_state::Session {
+            client: client.to_owned(),
+            status: status.to_owned(),
+            ..Default::default()
+        };
+        let sessions = [
+            session("unknown", "online"),
+            session("desktop", "online"),
+            session("mobile", "idle"),
+            session("desktop", "dnd"),
+        ];
+        let pair = |client: &str, status: &str| (client.to_owned(), status.to_owned());
+        assert_eq!(
+            own_statuses(&sessions),
+            [pair("desktop", "online"), pair("mobile", "idle")]
+        );
+        assert!(own_statuses(&[]).is_empty());
+    }
 
     #[test]
     fn tooltips_and_icons_follow_the_original() {

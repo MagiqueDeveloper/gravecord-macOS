@@ -163,6 +163,7 @@ impl Root {
             })
             .unwrap_or((false, false));
         if let Some(kind) = detect_content_warning(content, member_count, is_post, is_thread) {
+            self.layer_views.warning = self.view();
             self.content_warning = Some(ContentWarningPopout {
                 kind,
                 pending_content: content.to_owned(),
@@ -172,11 +173,26 @@ impl Root {
         false
     }
 
+    /// Whether the popout is open in `window` (`SideKind::window`; `None` for the main one).
+    pub(super) fn content_warning_shown(
+        &self,
+        window: Option<super::thread_side::SideKind>,
+    ) -> bool {
+        self.content_warning.is_some()
+            && self
+                .layer_views
+                .warning
+                .and_then(super::thread_side::SideKind::window)
+                == window
+    }
+
     /// Cancels module `926262` ("Edit Message" / `Escape` / backdrop click), keeping the draft
     /// intact in the composer and refocusing it.
     pub(super) fn cancel_content_warning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(popout) = self.content_warning.take() {
-            let composer = self.composer.clone();
+        let view = self.layer_views.warning;
+        if let Some(popout) = self.content_warning.take()
+            && let Some(composer) = self.in_view(view, |this| this.composer.clone())
+        {
             let pending = popout.pending_content;
             composer.update(cx, |editor, _| {
                 if editor.text().is_empty() && !pending.is_empty() {
@@ -191,8 +207,10 @@ impl Root {
     /// Confirms and sends the held message from module `926262` ("Send Now" / `Enter`).
     pub(super) fn confirm_content_warning(&mut self, cx: &mut Context<Self>) {
         if let Some(popout) = self.content_warning.take() {
-            self.composer.update(cx, |editor, _| editor.clear_sent());
-            self.send_bypass_warning(popout.pending_content);
+            self.in_view(self.layer_views.warning, |this| {
+                this.composer.update(cx, |editor, _| editor.clear_sent());
+                this.send_bypass_warning(popout.pending_content);
+            });
             cx.notify();
         }
     }
@@ -285,6 +303,7 @@ impl Root {
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -308,7 +327,7 @@ impl Root {
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
                                             .child(dc_intl::t("fsBWmS"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .on_click(self.on_view(cx, |this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.cancel_content_warning(window, cx);
                                             })),
@@ -322,6 +341,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -345,7 +365,7 @@ impl Root {
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--control-primary-text-default"))
                                             .child(dc_intl::t("KJnHq3"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(self.on_view(cx, |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.confirm_content_warning(cx);
                                             })),
@@ -395,7 +415,7 @@ impl Root {
                     .items_end()
                     .justify_center()
                     .pb(px(84.))
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(self.on_view(cx, |this, _, window, cx| {
                         this.cancel_content_warning(window, cx);
                     }))
                     .child(card),

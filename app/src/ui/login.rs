@@ -1594,6 +1594,7 @@ fn field_error(message: &str) -> gpui::Div {
         .child(icon("login_error", 16., "--text-feedback-critical"))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(color("--text-feedback-critical"))
@@ -1608,6 +1609,8 @@ pub(super) fn label(text: &str, required: bool) -> gpui::Div {
         .gap(px(4.))
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))

@@ -1,8 +1,7 @@
 //! ToastNotifications (`src/equicordplugins/toastNotifications/index.tsx`, GPL-3.0-or-later):
 //! configurable in-app message toast stack rendered in the selected viewport corner.
 
-use super::super::Root;
-use super::super::{color, icon};
+use super::super::{Root, color, icon, regions};
 use super::action_chip;
 use crate::plugins::toast_notifications::{ToastPosition, parse_id_list};
 use crate::plugins::{self, State};
@@ -139,19 +138,19 @@ fn push_card(
                     .await;
                 let keep = root
                     .update(cx, |_, cx| {
-                        let empty = STATE.with(|c| {
+                        let (empty, expired) = STATE.with(|c| {
                             let mut st = c.borrow_mut();
                             let now = Instant::now();
+                            let before = st.items.len();
                             st.items
                                 .retain(|item| now.duration_since(item.created_at) < item.duration);
-                            if st.items.is_empty() {
-                                st.ticking = false;
-                                true
-                            } else {
-                                false
-                            }
+                            st.ticking = !st.items.is_empty();
+                            (st.items.is_empty(), st.items.len() != before)
                         });
-                        cx.notify();
+                        // The cards stand still until one goes, over the main view's regions.
+                        if expired {
+                            regions::wake_main(cx);
+                        }
                         !empty
                     })
                     .unwrap_or(false);
@@ -162,7 +161,7 @@ fn push_card(
         })
         .detach();
     }
-    cx.notify();
+    regions::wake_main(cx);
 }
 
 impl Root {
@@ -364,13 +363,13 @@ impl Root {
                             div()
                                 .id(SharedString::from(format!("toast-notif-close-{seq}")))
                                 .cursor_pointer()
-                                .child(icon("close_small", 14., "--interactive-icon-default"))
+                                .child(icon("modal_close", 14., "--interactive-icon-default"))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
                                     STATE.with(|c| {
                                         c.borrow_mut().items.retain(|it| it.seq != seq);
                                     });
-                                    cx.notify();
+                                    regions::wake_main(cx);
                                 })),
                         )
                 }))
@@ -429,5 +428,40 @@ mod tests {
         assert!(cfg.disable_in_streamer);
         assert!(!cfg.respect_dnd);
         assert!(cfg.direct_messages && cfg.group_messages && cfg.friend_server);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::super::super::watched::{in_a_guild, one_channel, settle};
+    use super::*;
+
+    /// A card redraws the main view, which draws it, as it comes and as it goes, and nothing while it stands there.
+    #[test]
+    fn a_card_that_stands_redraws_nothing() {
+        in_a_guild(one_channel(), |root, cx, watch| {
+            let tick = |cx: &mut gpui::VisualTestContext| {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            };
+            plugins::update_on_this_thread(|plugins| plugins.set_enabled(ID, true));
+            root.update(cx, |_, cx| cx.notify());
+            settle(cx);
+            watch.take();
+            root.update(cx, |_, cx| {
+                let cfg = plugins::with(read_in).expect("enabled");
+                push_card(&cfg, "t".into(), "b".into(), None, None, None, cx);
+            });
+            cx.run_until_parked();
+            watch.main_alone("the card comes");
+            for _ in 0..4 {
+                tick(cx);
+                watch.nothing("the card stands");
+            }
+            STATE.with(|c| c.borrow_mut().items[0].duration = Duration::ZERO);
+            tick(cx);
+            watch.main_alone("the card goes");
+            assert!(STATE.with(|c| c.borrow().items.is_empty()));
+        });
     }
 }

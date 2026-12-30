@@ -413,7 +413,14 @@ impl Root {
                 .when(chosen, |this| this.bg(color("--background-mod-normal")))
                 .hover(|style| style.bg(color("--background-mod-muted")))
                 .child(render::radio_dot(chosen))
-                .child(div().text_size(px(16.)).line_height(px(20.)).text_color(color("--text-default")).child(label))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .text_color(color("--text-default"))
+                        .child(label),
+                )
         };
         let mut list = div().flex().flex_col().gap(px(4.));
         for (index, (keyword, label)) in options.iter().enumerate() {

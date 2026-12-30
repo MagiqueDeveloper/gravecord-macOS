@@ -120,6 +120,8 @@ pub enum Action {
     Close { code: u32, message: String },
     /// Needs an answer later through [`Bridge::answer`].
     Ask(Ask),
+    /// `SET_CONFIG`: whether the page wants the pointer while it is in the floating window (`useInteractivePIP`).
+    InteractivePip(bool),
     /// The page asked for something this host does not do; logged by the caller at debug.
     Unhandled(String),
     /// The page closed the connection (the activity is left unless the code is normal, then an error shows).
@@ -677,11 +679,13 @@ impl Bridge {
             })],
             "CAPTURE_LOG" | "SEND_ANALYTICS_EVENT" => post(reply(cmd, nonce, Value::Null)),
             "SET_ORIENTATION_LOCK_STATE" => post(reply(cmd, nonce, Value::Null)),
-            "SET_CONFIG" => post(reply(
-                cmd,
-                nonce,
-                json!({"use_interactive_pip": args["use_interactive_pip"].as_bool().unwrap_or(false)}),
-            )),
+            "SET_CONFIG" => {
+                let interactive = args["use_interactive_pip"].as_bool().unwrap_or(false);
+                vec![
+                    Action::InteractivePip(interactive),
+                    Action::Post(reply(cmd, nonce, json!({"use_interactive_pip": interactive}))),
+                ]
+            }
             "GET_ACTIVITY_INSTANCE_CONNECTED_PARTICIPANTS" => {
                 post(reply(cmd, nonce, participants(ctx)))
             }
@@ -1092,6 +1096,23 @@ mod tests {
             &json!([1, {"cmd": cmd, "args": args, "nonce": "n1"}]),
             ctx,
         )
+    }
+
+    #[test]
+    fn the_page_says_whether_it_takes_the_pointer_in_the_floating_window() {
+        let (mut bridge, ctx) = shaken();
+        bridge.authenticated = true;
+        for wanted in [true, false] {
+            let args = json!({"use_interactive_pip": wanted});
+            let out = command(&mut bridge, &ctx, "SET_CONFIG", args.clone());
+            assert_eq!(
+                out,
+                [
+                    Action::InteractivePip(wanted),
+                    Action::Post(reply("SET_CONFIG", "n1", args)),
+                ]
+            );
+        }
     }
 
     #[test]

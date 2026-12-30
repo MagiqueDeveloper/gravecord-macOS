@@ -491,7 +491,7 @@ impl Root {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--control-secondary-text-default"))
-                                    .child(redeem_label)
+                                    .child(div().min_w_0().truncate().child(redeem_label))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.follow_link(&store_url, "", cx);
                                     })),
@@ -869,6 +869,7 @@ impl Root {
                             .child(icon("nitro_wheel", 20., "--text-strong"))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(18.))
                                     .line_height(px(22.))
                                     .font_weight(FontWeight(600.))

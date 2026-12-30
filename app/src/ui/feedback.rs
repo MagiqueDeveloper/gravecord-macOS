@@ -1078,6 +1078,7 @@ impl Root {
                             })
                             .child(
                                 div()
+                                    .min_w_0()
                                     .pr(px(5.))
                                     .text_size(px(16.))
                                     .line_height(px(20.))

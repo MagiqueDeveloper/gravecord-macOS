@@ -87,7 +87,9 @@ impl Root {
                         .text_color(color("--white"))
                         .children(line.into_iter().map(|part| match part {
                             BannerPart::Icon(name) => banner_icon(name),
-                            BannerPart::Text(text) => div().child(text).into_any_element(),
+                            BannerPart::Text(text) => {
+                                div().min_w_0().child(text).into_any_element()
+                            }
                             BannerPart::Newline => div().into_any_element(),
                         }))
                 }))

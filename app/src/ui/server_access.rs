@@ -740,6 +740,7 @@ impl Root {
             .child(icon("access_plus", 24., "--interactive-text-active"))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
@@ -770,7 +771,7 @@ impl Root {
             .line_height(px(18.))
             .font_weight(FontWeight(500.))
             .text_color(color("--text-subtle"))
-            .child(text)
+            .child(div().min_w_0().truncate().child(text))
     }
 
     /// Module 241499: the rules, Add a rule and the examples, on the page or in the dialog.
@@ -1571,6 +1572,8 @@ impl Root {
                     .child(icon(glyph, 20., "--text-default"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))

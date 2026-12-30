@@ -5,7 +5,7 @@
 
 use crate::net::Update;
 use dc_http::Client;
-use dc_rpc::{BoxFuture, Config, Directory, Server};
+use dc_rpc::{BoxFuture, Config, Directory, Hub, Server};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,15 +17,29 @@ static USER: Mutex<Option<Value>> = Mutex::new(None);
 static PARTY_FRIENDS: AtomicBool = AtomicBool::new(true);
 static PARTY_VOICE: AtomicBool = AtomicBool::new(true);
 
-/// The user object of module 639621 for the account.
+/// The running server's questions and subscriptions, which the UI answers.
+static HUB: Mutex<Option<Arc<Hub>>> = Mutex::new(None);
+
+pub fn hub() -> Option<Arc<Hub>> {
+    HUB.lock().expect("rpc hub").clone()
+}
+
+/// The user object of module 639621.
 pub fn user_json(user: &dc_state::User) -> Value {
+    let decoration = user.avatar_decoration.as_ref().map(|decoration| {
+        json!({
+            "asset": decoration.asset,
+            "sku_id": decoration.sku_id.to_string(),
+            "expires_at": decoration.expires_at,
+        })
+    });
     json!({
         "id": user.id.to_string(),
         "username": user.username,
         "discriminator": user.discriminator,
         "global_name": user.global_name,
         "avatar": user.avatar,
-        "avatar_decoration_data": null,
+        "avatar_decoration_data": decoration,
         "bot": user.bot,
         "flags": user.public_flags,
         "public_flags": user.public_flags,
@@ -78,6 +92,11 @@ impl Directory for Rest {
         })
     }
 
+    fn authorization(&self, token: &str) -> BoxFuture<'_, Option<Value>> {
+        let token = token.to_owned();
+        Box::pin(async move { self.0.get_as_bearer("/oauth2/@me", &token).await.ok() })
+    }
+
     fn current_user(&self) -> Option<Value> {
         USER.lock().expect("rpc user").clone()
     }
@@ -111,6 +130,7 @@ pub fn start(client: Arc<Client>, updates: mpsc::UnboundedSender<Update>) -> Opt
             return None;
         }
     };
+    *HUB.lock().expect("rpc hub") = Some(server.hub());
     tracing::info!(pipe = server.pipe_name(), "RPC server started");
     tokio::spawn(async move {
         while let Some(event) = received.recv().await {

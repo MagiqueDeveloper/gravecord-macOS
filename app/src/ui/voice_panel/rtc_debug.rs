@@ -2548,7 +2548,7 @@ fn render_transport(
                         .text_size(px(13.))
                         .line_height(px(18.))
                         .text_color(color("--text-muted"))
-                        .child(label)
+                        .child(div().min_w_0().child(label))
                         .child(val)
                 }))
                 .child(kv_divider())

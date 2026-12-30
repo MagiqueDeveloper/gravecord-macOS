@@ -83,6 +83,7 @@ impl Root {
     pub(in crate::ui) fn hub_dialog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let email = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder("name@school.edu".to_owned());
             editor.set_scrolling_single_line();
             editor
@@ -738,5 +739,35 @@ mod tests {
         for key in ["K50GHd", "emRpdS", "MJQOuJ"] {
             assert!(!dc_intl::t(key).is_empty(), "missing 814255 key {key}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use crate::ui::jump::first_page_tests::{root, with_window};
+
+    #[test]
+    fn enter_looks_up_the_typed_address() {
+        with_window(|cx| {
+            let (root, mut queue, cx) = root(cx);
+            cx.update(|window, cx| root.update(cx, |root, cx| root.hub_dialog_open(window, cx)));
+            while queue.try_recv().is_some() {}
+            let email = root.read_with(cx, |root, _| {
+                root.discover.servers.hub.as_ref().unwrap().email.clone()
+            });
+            email.update(cx, |email, cx| {
+                email.set_text("name@school.edu");
+                email.submit(cx);
+            });
+            cx.run_until_parked();
+            let sent = std::iter::from_fn(|| queue.try_recv())
+                .find_map(|request| match request {
+                    Request::Rest { route, body, .. } if route == LOOKUP_ROUTE => body,
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(sent["email"], "name@school.edu");
+        });
     }
 }

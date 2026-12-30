@@ -990,7 +990,8 @@ impl Root {
                     }])
                     .child(body),
             )
-            .with_priority(1);
+            // Above every dialog a field can be in: those over an open layer are at 4, the plugins' at 6.
+            .with_priority(7);
             // The list hangs off a zero-height box 4 under (or over) the field (`offset` of 561392).
             div()
                 .absolute()

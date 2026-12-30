@@ -3905,7 +3905,7 @@ pub(super) fn widget_header(title: String, pinned: bool) -> AnyElement {
                 .font_weight(FontWeight(600.))
                 .text_color(onyx("--text-strong"))
                 .whitespace_nowrap()
-                .child(title),
+                .child(div().min_w_0().truncate().child(title)),
         )
         .child(
             div()

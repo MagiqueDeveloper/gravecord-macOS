@@ -775,7 +775,7 @@ impl Root {
                         .bg(color("--background-surface-highest"))
                         .shadow(vec![super::shadow_medium()])
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| match reply {
+                        .on_click(self.on_view(cx, move |this, _, _, cx| match reply {
                             _ if loading => {}
                             Some(message) => {
                                 if let Some(channel) = this.channel {
@@ -791,6 +791,7 @@ impl Root {
                         }))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex_1()
                                 .pl(px(4.))
                                 .text_size(px(14.))
@@ -883,7 +884,7 @@ impl Root {
                         .text_color(color("--notice-text-critical"))
                         .shadow(vec![super::shadow_medium()])
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(self.on_view(cx, move |this, _, _, cx| {
                             this.reload_failed_window(channel, cx);
                         }))
                         .child(

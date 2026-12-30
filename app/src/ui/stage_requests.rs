@@ -340,6 +340,7 @@ impl Root {
                 .cursor_pointer()
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .text_size(px(16.))
                         .line_height(px(20.))
@@ -680,6 +681,7 @@ impl Root {
                 .child(img("icons/stage_boost_badge.svg").size(px(36.)))
                 .child(
                     div()
+                        .min_w_0()
                         .ml(px(10.))
                         .flex()
                         .flex_col()

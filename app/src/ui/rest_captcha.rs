@@ -36,6 +36,10 @@ pub(super) enum CaptchaContext {
     GuildJoin {
         key: String,
     },
+    /// A new server by its request key (`add_server/create.rs`).
+    GuildCreate {
+        key: String,
+    },
     /// A group DM create by its request key (`group_dm_create.rs`).
     GroupDm {
         key: String,
@@ -316,7 +320,7 @@ pub(super) fn parse_captcha_response(wrapper: &Value) -> Option<(CaptchaChalleng
     Some((challenge, invalid_retry))
 }
 
-fn first_nested_error_message(value: &Value) -> Option<String> {
+pub(super) fn first_nested_error_message(value: &Value) -> Option<String> {
     if let Some(errs) = value.get("_errors").and_then(Value::as_array) {
         for err in errs {
             if let Some(msg) = err["message"].as_str().filter(|s| !s.is_empty()) {
@@ -433,6 +437,14 @@ impl Root {
     ) {
         let app_key = self.rest_captcha_app_key.take();
         let refused = refused_after_app(app_key.as_deref(), &pending.key);
+        // One captcha is open at a time: another request's ends as if it was closed, so that request does not wait on.
+        if self
+            .rest_captcha
+            .as_ref()
+            .is_some_and(|open| open.pending.key != pending.key)
+        {
+            self.cancel_rest_captcha_silent();
+        }
         {
             let mut anchors = self.tip_anchors.borrow_mut();
             anchors.remove(SLOT_ANCHOR);
@@ -747,6 +759,7 @@ impl Root {
             }
             CaptchaContext::Relationship { key } => self.relationship_write_cancelled(key),
             CaptchaContext::GuildJoin { key } => self.guild_join_cancelled(key),
+            CaptchaContext::GuildCreate { key } => self.guild_create_cancelled(key),
             CaptchaContext::GroupDm { key } => self.group_dm_flow_cancelled(key),
         }
         true

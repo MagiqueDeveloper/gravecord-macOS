@@ -268,6 +268,7 @@ fn card_editor(
         style.line_height = 20.;
         style.placeholder = "--input-placeholder-text-default".into();
         let mut ed = Editor::new(style, cx);
+        ed.set_keeps_text(true);
         ed.set_single_line(true);
         ed.set_placeholder(placeholder.to_owned());
         ed

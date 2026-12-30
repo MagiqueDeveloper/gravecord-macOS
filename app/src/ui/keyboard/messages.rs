@@ -93,9 +93,23 @@ impl Root {
         if !self.keys.keyboard_modality {
             return false;
         }
-        let Some(message) = self.keys.stops.focused_message(focused) else {
+        let Some((view, message)) = self.keys.stops.focused_message(focused) else {
             return false;
         };
+        self.in_view(view, |this| {
+            this.focused_message_key(keystroke, message, window, cx)
+        })
+        .unwrap_or(false)
+    }
+
+    /// [`Self::message_key`] in the chat `message` has the focus in.
+    fn focused_message_key(
+        &mut self,
+        keystroke: &Keystroke,
+        message: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if keystroke.key == "escape" {
             // `TEXTAREA_FOCUS`; the Escape chain still runs after it.
             self.focus_composer(window, cx);
@@ -127,7 +141,7 @@ impl Root {
             let bounds = self
                 .tip_anchors
                 .borrow()
-                .get(format!("message-box-{message}").as_str())
+                .get(&self.copy_name(format!("message-box-{message}").into()))
                 .copied();
             if let Some(bounds) = bounds {
                 self.last_menu = Some(OpenMenu {
@@ -138,7 +152,8 @@ impl Root {
                     message,
                     own,
                     search: false,
-                    in_popout: false,
+                    window: None,
+                    view: self.rows_view(),
                 });
             }
         }
@@ -160,10 +175,10 @@ impl Root {
         row: usize,
         cx: &mut gpui::App,
     ) -> E {
-        let key = format!("message-{message}");
+        let key = self.copy_name(format!("message-{message}").into());
         let handle = self.stop(&key, cx);
         self.join_member(
-            "messages",
+            self.rows_key("messages"),
             super::Nav::List,
             &handle,
             Some(row),
@@ -173,7 +188,8 @@ impl Root {
         // The arrows reach the other messages; the list's one tab stop is its entry.
         let element = super::stops::tab_stop(element, &handle, false);
         // The box the reaction picker and Shift+F10's menu open beside (`message-box-{id}`, read in `message_key`).
-        let element = element.child(self.anchor_probe(format!("message-box-{message}")));
+        let box_name = self.copy_name(format!("message-box-{message}").into());
+        let element = element.child(self.anchor_probe(box_name));
         if focused {
             element.child(ring_overlay())
         } else {
@@ -184,7 +200,7 @@ impl Root {
     /// The invisible tab stop in front of the message list: the official list is one tab stop (`tabIndex 0` on the
     /// `ol`), and focusing it moves focus to the first message in view (116903).
     pub(in crate::ui) fn messages_entry(&self, cx: &mut gpui::App) -> impl IntoElement {
-        let handle = self.stop("messages-entry", cx);
+        let handle = self.stop(self.rows_key("messages-entry"), cx);
         super::stops::tab_stop(
             div().id("messages-entry").absolute().size(px(0.)),
             &handle,
@@ -200,15 +216,26 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if *focused != self.stop("messages-entry", cx) {
+        if self.view().is_none() {
+            for kind in self.side_kinds() {
+                if self.in_view(Some(kind), |this| this.enter_messages(focused, window, cx))
+                    == Some(true)
+                {
+                    return true;
+                }
+            }
+        }
+        if *focused != self.stop(self.rows_key("messages-entry"), cx) {
             return false;
         }
-        let first = self.keys.stops.first_row.get();
-        let landing = self.keys.stops.entry_message(if first >= self.rows.len() {
-            None
-        } else {
-            Some(first)
-        });
+        let first = match self.view() {
+            None => self.keys.stops.first_row.get(),
+            Some(_) => self.list.logical_scroll_top().item_ix,
+        };
+        let landing = self.keys.stops.entry_message(
+            self.rows_key("messages"),
+            (first < self.rows.len()).then_some(first),
+        );
         match landing {
             Some((handle, row)) => {
                 window.focus(&handle, cx);

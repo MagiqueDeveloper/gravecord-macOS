@@ -768,8 +768,6 @@ impl Root {
     fn burst_channel_shown(&self, channel: Id) -> bool {
         self.active_translation_channels()
             .is_some_and(|shown| shown.contains(&Some(channel)))
-            || super::plugin_hooks::sidebar_chat::active_sidebar_channel()
-                .is_some_and(|(_, shown)| shown == channel)
     }
 
     fn burst_plays(&self, target: &Target, kind: Kind) -> bool {

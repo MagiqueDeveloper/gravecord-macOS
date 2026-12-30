@@ -1228,64 +1228,54 @@ impl Root {
                 .child(self.nitro_art(name, w, h))
         };
         // Offsets are relative to the centered 809px stage inside sectionsContainer.
-        div()
-            .h(px(400.))
-            .w_full()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .relative()
-                    .w(px(809.))
-                    .h(px(400.))
-                    .child(trinket("star", 398. - 375., 117. - 33., 83., 90.))
-                    .child(trinket("hammer", 959. - 375., 103. - 33., 100., 103.))
-                    .child(trinket("car", 562. - 375., 242. - 33., 70., 59.))
-                    .child(trinket("key", 463. - 375., 349. - 33., 78., 72.))
-                    .child(trinket("rocket", 1048. - 375., 214. - 33., 195., 195.))
-                    .child(trinket("bolt", 1181. - 375., 348. - 33., 62., 87.))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(120.))
-                            .left(px(119.5))
-                            .w(px(650.))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .child(
-                                Self::nitro_heading(
-                                    dc_intl::tr("Unlock a World of Perks with Nitro"),
-                                    48.,
-                                    48.,
-                                    true,
-                                )
-                                .w_full()
-                                .text_center(),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(24.))
-                                    .flex()
-                                    .gap(px(16.))
-                                    .child(self.subscribe_button(
-                                        "nitro-hero-subscribe",
-                                        false,
-                                        None,
-                                        true,
-                                        self.subscribe_cta(self.hero_upgrade_sku()),
-                                        cx,
-                                    ))
-                                    .child(self.gift_button("nitro-hero-gift", cx)),
-                            )
-                            .child(
-                                Self::nitro_text(note, 12., 16., 500., "--text-muted")
-                                    .mt(px(24.))
-                                    .text_center(),
-                            ),
-                    ),
-            )
-            .into_any_element()
+        hero_stage(
+            [
+                trinket("star", 398. - 375., 117. - 33., 83., 90.),
+                trinket("hammer", 959. - 375., 103. - 33., 100., 103.),
+                trinket("car", 562. - 375., 242. - 33., 70., 59.),
+                trinket("key", 463. - 375., 349. - 33., 78., 72.),
+                trinket("rocket", 1048. - 375., 214. - 33., 195., 195.),
+                trinket("bolt", 1181. - 375., 348. - 33., 62., 87.),
+            ],
+            div()
+                .w(px(650.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    Self::nitro_heading(
+                        dc_intl::tr("Unlock a World of Perks with Nitro"),
+                        48.,
+                        48.,
+                        true,
+                    )
+                    .w_full()
+                    .text_center(),
+                )
+                .child(
+                    div()
+                        .mt(px(24.))
+                        .flex()
+                        .gap(px(16.))
+                        .child(self.subscribe_button(
+                            "nitro-hero-subscribe",
+                            false,
+                            None,
+                            true,
+                            self.subscribe_cta(self.hero_upgrade_sku()),
+                            cx,
+                        ))
+                        .child(self.gift_button("nitro-hero-gift", cx)),
+                )
+                .child(
+                    // `descriptionContainer_7kecEM`.
+                    Self::nitro_text(note, 12., 16., 500., "--text-muted")
+                        .mt(px(24.))
+                        .max_w(px(400.))
+                        .text_center(),
+                ),
+        )
+        .into_any_element()
     }
 
     fn bento_section(
@@ -1296,9 +1286,14 @@ impl Root {
         bento_w: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut grid = div().flex().flex_wrap().gap(px(32.)).w_full();
+        let mut grid = super::tile_rows::TileRows::new(2, 32.);
         for item in boxes {
-            grid = grid.child(self.bento_box(item, bento_w, cx));
+            let tile = self.bento_box(item, bento_w, cx);
+            if item.large {
+                grid.push_line(tile);
+            } else {
+                grid.push(tile);
+            }
         }
         div()
             .id(id)
@@ -1307,7 +1302,7 @@ impl Root {
             .items_center()
             .w(px(bento_w))
             .child(Self::nitro_heading(title, 32., 34., true))
-            .child(div().w_full().mt(px(32.)).child(grid))
+            .child(grid.finish().w_full().mt(px(32.)))
             .into_any_element()
     }
 
@@ -1420,7 +1415,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(dc_intl::tr(label))
+                    .child(div().min_w_0().truncate().child(dc_intl::tr(label)))
             }));
         let art = div()
             .rounded(px(if item.large { 8. } else { 12. }))
@@ -1871,6 +1866,8 @@ impl Root {
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .ml(px(6.))
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -1938,6 +1935,7 @@ impl Root {
         };
         let avatar_px = if brand_refresh { 24. } else { 32. };
         let avatars = div()
+            .flex_none()
             .flex()
             .items_center()
             .children(users.iter().enumerate().map(|(idx, (name, uid))| {
@@ -1989,7 +1987,7 @@ impl Root {
                 .items_center()
                 .gap(px(9.))
                 .child(avatars)
-                .child(Self::nitro_text(&copy, 14., 18., 500., "--text-strong"))
+                .child(Self::nitro_text(&copy, 14., 18., 500., "--text-strong").min_w_0())
         } else {
             div()
                 .id("nitro-affinity-banner")
@@ -2003,7 +2001,7 @@ impl Root {
                 .justify_center()
                 .gap(px(9.))
                 .child(avatars)
-                .child(Self::nitro_text(&copy, 16., 20., 500., "--text-strong"))
+                .child(Self::nitro_text(&copy, 16., 20., 500., "--text-strong").min_w_0())
         };
         Some(banner.into_any_element())
     }
@@ -2105,7 +2103,7 @@ impl Root {
                         .when(index > 0, |this| {
                             this.border_t_1().border_color(color("--border-strong"))
                         })
-                        .child(div().flex_1().child(Self::nitro_text(
+                        .child(div().min_w_0().flex_1().child(Self::nitro_text(
                             shown_name,
                             16.,
                             20.,
@@ -2202,7 +2200,7 @@ impl Root {
                                     .h(px(63.))
                                     .flex()
                                     .items_start()
-                                    .child(div().flex_1().child(Self::nitro_text(
+                                    .child(div().min_w_0().flex_1().child(Self::nitro_text(
                                         dc_intl::tr("Pricing and Features"),
                                         24.,
                                         32.,
@@ -2331,6 +2329,7 @@ impl Root {
             .justify_between()
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2427,6 +2426,7 @@ impl Root {
                 div()
                     .id(*label)
                     .relative()
+                    .min_w_0()
                     .h(px(48.))
                     .flex()
                     .items_center()
@@ -2435,7 +2435,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(dc_intl::tr(label))
+                    .child(div().min_w_0().truncate().child(dc_intl::tr(label)))
                     .when(index == active, |this| {
                         this.child(
                             div()
@@ -2469,10 +2469,11 @@ impl Root {
                 this.border_b_1().border_color(color("--border-strong"))
             })
             .child(icon("nitro_wheel", 24., "--text-strong"))
-            .child(div().ml(px(24.)).flex().gap(px(20.)).children(nav_items))
+            .child(nav_tabs(nav_items).ml(px(24.)))
             .child(div().flex_1())
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .gap(px(8.))
                     .child(self.nitro_wishlist_button("nitro-wishlist", true, cx))
@@ -3047,6 +3048,98 @@ pub(super) fn custom_lock(
 ) -> bool {
     (!own && (!tier.has(premium::Feature::EmojisEverywhere) || !channel_allows_external))
         || (animated && !tier.has(premium::Feature::AnimatedEmojis))
+}
+
+/// The tabs of the bar, 20px apart. In a narrow window the gaps go down to 8px before a tab's name ends in an ellipsis.
+fn nav_tabs(tabs: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
+    div()
+        .min_w_0()
+        .flex()
+        .children(tabs.into_iter().enumerate().flat_map(|(index, tab)| {
+            let mut gap = div().w(px(20.)).min_w(px(8.));
+            gap.style().flex_shrink = Some(1000.);
+            [(index > 0).then(|| gap.into_any_element()), Some(tab)]
+                .into_iter()
+                .flatten()
+        }))
+}
+
+/// The stage of the hero: the pictures at their places, the words from 120px down and 80px free below them, 400px for
+/// a headline of two lines. As `container_7kecEM` it has no height of its own: more lines make it higher.
+fn hero_stage(pictures: impl IntoIterator<Item = gpui::Div>, words: gpui::Div) -> gpui::Div {
+    div().w_full().flex().justify_center().child(
+        div()
+            .relative()
+            .min_w_0()
+            .w(px(809.))
+            .min_h(px(400.))
+            .pt(px(120.))
+            .pb(px(80.))
+            .pl(px(119.5))
+            .children(pictures)
+            .child(words),
+    )
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod hero_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn the_gaps_of_the_tabs_shrink_before_the_tabs(cx: &mut gpui::TestAppContext) {
+        for (room, tab, gap) in [(400., 60., 20.), (208., 60., 14.), (160., 48., 8.)] {
+            let (_, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                let tabs = (0..3).map(|index| {
+                    div()
+                        .min_w_0()
+                        .w(px(60.))
+                        .debug_selector(move || format!("tab{index}"))
+                        .child("1")
+                        .into_any_element()
+                });
+                div()
+                    .w(px(room))
+                    .flex()
+                    .child(nav_tabs(tabs))
+                    .into_any_element()
+            });
+            let first = cx.debug_bounds("tab0").expect("the first tab");
+            let next = cx.debug_bounds("tab1").expect("the second tab");
+            assert!(
+                (first.size.width - px(tab)).abs() <= px(1.),
+                "{room}: {first:?}"
+            );
+            assert!(
+                (next.left() - first.right() - px(gap)).abs() <= px(1.),
+                "{room}: {next:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_headline_makes_the_hero_higher(cx: &mut gpui::TestAppContext) {
+        for (words, stage) in [(152., 400.), (200., 400.), (296., 496.)] {
+            let (_, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .child(
+                        hero_stage(
+                            [],
+                            div()
+                                .w(px(650.))
+                                .h(px(words))
+                                .debug_selector(|| "words".into())
+                                .child("1"),
+                        )
+                        .debug_selector(|| "stage".into()),
+                    )
+                    .into_any_element()
+            });
+            let hero = cx.debug_bounds("stage").expect("the stage");
+            let text = cx.debug_bounds("words").expect("the words");
+            assert_eq!(hero.size.height, px(stage), "{words}");
+            assert_eq!(text.top() - hero.top(), px(120.), "{words}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1150,8 +1150,26 @@ impl Root {
         self.clear_tip();
         let was_open = self.opener_was_open(key);
         self.vv.menu = opens_on_click(was_open, self.vv.menu == Some(menu)).then_some(menu);
+        self.vv.quality_open = false;
+        self.vv.cameras_open = false;
         self.vv.tile_menu = None;
         cx.notify();
+    }
+
+    /// A right click on a call-bar button that has a chevron: module 693409 gives its `onContextMenu` the chevron's
+    /// `onPopoutClick`, so it opens and closes the same popup. `key` is the button's own.
+    pub(super) fn bar_button_menu<E: InteractiveElement>(
+        &self,
+        button: E,
+        key: &'static str,
+        menu: Menu,
+        cx: &mut Context<Self>,
+    ) -> E {
+        self.bar_opener(button, key, self.vv.menu == Some(menu), cx)
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, _, _, cx| this.toggle_bar_menu(key, menu, cx)),
+            )
     }
 
     /// A call-bar control's tooltip: none while its popup is open (`shouldShowTooltip: !popoutOpen`, module 105225).
@@ -1322,7 +1340,7 @@ impl Root {
             volume: fraction,
             focus: (has_video && wide).then(|| self.vv.focus.tile == Some((user, TileKind::User))),
             video_background: (me
-                && !dc_voice::camera_devices().is_empty()
+                && !super::settings::voice_camera::cameras().is_empty()
                 && (!camera_on || self.video_background_shown()))
             .then_some(camera_on),
             show_non_video: super::voice_view::call_setting(super::voice_view::SHOW_NON_VIDEO),
@@ -1388,7 +1406,33 @@ impl Root {
     fn tile_menu_items(&self, open: &Open) -> Vec<Item> {
         let mut items = self.tile_menu_items_bare(open);
         self.fill_person_submenus(&mut items);
+        if let Subject::Stream(owner) = open.subject {
+            items.extend(self.stream_preview_items(owner));
+        }
         items
+    }
+
+    /// Not in the pinned client: BiggerStreamPreview's row at the end of a stream's menu
+    /// (`plugin_hooks/bigger_stream_preview.rs`).
+    pub(super) fn stream_preview_items(&self, owner: Id) -> Vec<Item> {
+        if !self.stream_preview_offered(owner) {
+            return Vec::new();
+        }
+        let target = Target::User {
+            user: owner,
+            guild: None,
+        };
+        vec![
+            Item::Separator,
+            Item::Line(
+                Line::new(
+                    "view-stream-preview",
+                    "View Stream Preview",
+                    Run::Context(Act::PluginViewStreamPreview, target),
+                )
+                .icon("plugin_screenshare"),
+            ),
+        ]
     }
 
     /// A person-menu row with a submenu gets the person menu's own submenu rows (`context_sub_rows`), each run by it.

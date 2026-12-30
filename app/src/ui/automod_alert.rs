@@ -509,6 +509,7 @@ impl Root {
                                     ))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(16.))
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
@@ -659,7 +660,7 @@ impl Root {
             original = original
                 .cursor_pointer()
                 .hover(|s| s.bg(color("--background-mod-subtle")))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(self.on_row(cx, move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.jump_to_message_in(guild, channel, original_id, true, None);
                     cx.notify();
@@ -724,7 +725,8 @@ impl Root {
             if let Some(channel) = channel {
                 footer = footer
                     .child(dot())
-                    .child(button("automod-jump", "jtkj06").on_click(cx.listener(
+                    .child(button("automod-jump", "jtkj06").on_click(self.on_row(
+                        cx,
                         move |this, _, _, cx| {
                             cx.stop_propagation();
                             // A blocked message has no id in the original channel. Its alert's
@@ -809,7 +811,7 @@ impl Root {
                     .font_weight(FontWeight(600.))
                     .text_color(color(tone))
                     .child(icon(glyph, 12., tone))
-                    .child(dc_intl::t(title)),
+                    .child(div().min_w_0().child(dc_intl::t(title))),
             );
         let mut sub = div()
             .mt(px(2.))
@@ -849,7 +851,11 @@ impl Root {
                                 .gap(px(2.))
                                 .text_color(self.guild_author_color(user.id, "--text-brand"))
                                 .child(self.automod_user_avatar(user, 12.))
-                                .child(format!("@{}", self.guild_display_name(user))),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .child(format!("@{}", self.guild_display_name(user))),
+                                ),
                             cx,
                         ),
                     )

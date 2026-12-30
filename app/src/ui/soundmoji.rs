@@ -610,11 +610,13 @@ impl Root {
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .size(px(40.))
                                             .rounded(px(10.))
                                             .bg(color("--background-surface-higher"))
@@ -626,6 +628,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(

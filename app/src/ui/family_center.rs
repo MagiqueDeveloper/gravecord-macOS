@@ -939,7 +939,7 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--modal-background"))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -1002,6 +1002,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1567,6 +1568,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .px(px(24.))
                             .py(px(16.))
                             .border_t_1()
@@ -1839,6 +1841,7 @@ impl Root {
                             // Full-width side-by-side footer (`actionsFullWidth: true`)
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(16.))
                                     .border_t_1()
@@ -2030,6 +2033,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .p(px(24.))
@@ -2051,7 +2055,7 @@ impl Root {
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .bg(color("--background-surface-high"))
-                            .overflow_hidden()
+                            .overflow_y_scroll()
                             .shadow_xl()
                             .flex()
                             .flex_col()
@@ -2183,6 +2187,7 @@ impl Root {
                             // Full-width footer (`actionsFullWidth: true`)
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(16.))
                                     .border_t_1()
@@ -2686,6 +2691,7 @@ impl Root {
                                     .child(icon("circle_info", 16., "--background-base-lowest"))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--background-base-lowest"))
@@ -2904,6 +2910,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .p(px(24.))
@@ -2925,7 +2932,7 @@ impl Root {
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .bg(color("--background-surface-high"))
-                            .overflow_hidden()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -3322,6 +3329,7 @@ impl Root {
                             // Footer: Create (`ETE/oC`, `pvcruO`) vs Edit (`d8pizZ`, `TDc9mW`)
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(20.))
                                     .py(px(14.))
                                     .border_t_1()

@@ -782,6 +782,13 @@ impl Root {
         tips.firsts.set(firsts);
     }
 
+    /// Whether a tip of the channel list hangs on `channel`'s row: the row is built wherever it is.
+    pub(super) fn tutorial_wants_row(&self, channel: Id) -> bool {
+        let (category, voice) = self.tutorial_tips.firsts.get();
+        self.tutorial_tips.should_show_any()
+            && (category == Some(channel) || voice == Some(channel))
+    }
+
     /// The channel list's tip on `channel` (module 616740): `organize-by-topic` on the first named category,
     /// `voice-conversations` on the first voice channel. Added to the row's own (relative) box.
     pub(super) fn tutorial_channel_tip(

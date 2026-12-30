@@ -92,6 +92,8 @@ impl Lock {
     fn hold(&self) -> Held<'_> {
         // SAFETY: an initialized lock that never moves, being in a static.
         unsafe { AcquireSRWLockExclusive(self.0.get()) };
+        #[cfg(test)]
+        tests::HOLDING.set(tests::HOLDING.get() + 1);
         Held(self)
     }
 }
@@ -99,6 +101,8 @@ impl Lock {
 impl Drop for Held<'_> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(test)]
+        tests::HOLDING.set(tests::HOLDING.get() - 1);
         // SAFETY: held by this thread since `hold`.
         unsafe { ReleaseSRWLockExclusive(self.0.0.get()) };
     }
@@ -328,26 +332,47 @@ fn take_span() -> Option<usize> {
     Some(span)
 }
 
-/// Gives the empty spans' memory back to the system.
+/// Gives the empty spans' memory back to the system. Every thread that allocates can need the pool's lock, and one that
+/// waits for it does not get it between two calls in a row: the system's part is done with no lock held.
 pub(crate) fn release_empty() {
-    loop {
-        // One span at a time, so a thread that needs one waits for a single call.
+    let mut from = 0;
+    while let Some((row, spans)) = take_empty(from) {
+        // No class and no other thread has these spans, neither as committed nor as given back.
+        let mut left = spans;
+        while left != 0 {
+            let first = left.trailing_zeros();
+            let count = (left >> first).trailing_ones();
+            decommit(row * 64 + first as usize, count as usize);
+            left &= !((u64::MAX >> (64 - count)) << first);
+        }
         let _held = POOL_LOCK.hold();
         // SAFETY: under the pool's lock.
         let pool = unsafe { &mut *POOL.0.get() };
-        if pool.empty == 0 {
-            return;
-        }
-        pool.empty -= 1;
-        let Some(span) = lowest_bit(&mut pool.committed) else {
-            return;
-        };
-        let start = BASE.load(Ordering::Relaxed) + span * SPAN;
-        // SAFETY: the span is empty and in no class.
-        unsafe { VirtualFree(start as *mut _, SPAN, MEM_DECOMMIT) };
-        pool.returned[span / 64] |= 1 << (span % 64);
-        pool.given_back += 1;
+        pool.returned[row] |= spans;
+        pool.given_back += spans.count_ones() as usize;
+        from = row + 1;
     }
+}
+
+/// Takes the empty spans of the first row from `from` on that has some out of the pool: the row and a bit per span.
+fn take_empty(from: usize) -> Option<(usize, u64)> {
+    let _held = POOL_LOCK.hold();
+    // SAFETY: under the pool's lock.
+    let pool = unsafe { &mut *POOL.0.get() };
+    let rows = from..pool.used.div_ceil(64);
+    let row = rows.into_iter().find(|row| pool.committed[*row] != 0)?;
+    let spans = std::mem::take(&mut pool.committed[row]);
+    pool.empty -= spans.count_ones() as usize;
+    Some((row, spans))
+}
+
+/// Gives the memory of `count` spans from `first` on back; the caller took them out of the pool.
+fn decommit(first: usize, count: usize) {
+    #[cfg(test)]
+    tests::system_call();
+    let start = BASE.load(Ordering::Relaxed) + first * SPAN;
+    // SAFETY: the spans are empty and nobody else has them.
+    unsafe { VirtualFree(start as *mut _, count * SPAN, MEM_DECOMMIT) };
 }
 
 /// Where the spans start, 0 before the first.
@@ -376,6 +401,17 @@ pub(crate) fn usage() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The locks this thread holds, and how often it gave memory back.
+        pub(super) static HOLDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static GIVEN_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn system_call() {
+        assert_eq!(HOLDING.get(), 0, "another thread waits for the system");
+        GIVEN_BACK.set(GIVEN_BACK.get() + 1);
+    }
 
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size, align).unwrap()
@@ -431,6 +467,31 @@ mod tests {
             assert!(free(block as *mut u8));
         }
         assert!(!free(std::ptr::from_ref(&full).cast_mut().cast()));
+    }
+
+    /// `system_call` checks that no lock is held. Spans beside each other go back in one call, and hold blocks again.
+    #[test]
+    fn empty_spans_go_back_in_runs_with_no_lock_held() {
+        let _alone = ALONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        release_empty();
+        let of = layout(RARE, 8);
+        let blocks: Vec<usize> = (0..20_000).map(|_| alloc(of).unwrap() as usize).collect();
+        let full = usage();
+        for block in &blocks {
+            assert!(free(*block as *mut u8));
+        }
+        let before = GIVEN_BACK.get();
+        release_empty();
+        let calls = GIVEN_BACK.get() - before;
+        let spans = 20_000 / usize::from(capacity(class_for(of).unwrap()));
+        assert!((1..spans / 8).contains(&calls), "{calls} calls for {spans} spans");
+        assert!(usage().0 + (24 << 20) < full.0);
+        let again: Vec<usize> = (0..20_000).map(|_| alloc(of).unwrap() as usize).collect();
+        for block in again {
+            // SAFETY: a live block of `RARE` bytes.
+            unsafe { std::ptr::write_bytes(block as *mut u8, 1, RARE) };
+            assert!(free(block as *mut u8));
+        }
     }
 
     #[test]

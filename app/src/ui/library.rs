@@ -647,6 +647,7 @@ impl Root {
             let active = current == which;
             div()
                 .id(id)
+                .min_w_0()
                 .mx(px(8.))
                 .h(px(32.))
                 .px(px(12.))
@@ -670,7 +671,7 @@ impl Root {
                         this.open_library(which, cx);
                     }
                 }))
-                .child(dc_intl::tr(label))
+                .child(div().min_w_0().truncate().child(dc_intl::tr(label)))
         };
         // `libraryFilter_JpdZpJ`: a 144 by 40 search field with the magnifier in a 30px box.
         let filter = (current == Tab::Games).then(|| {
@@ -962,6 +963,7 @@ impl Root {
                             .items_center()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
@@ -1118,6 +1120,7 @@ impl Root {
                             .child(super::server_games::checkbox(editing.default))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(color("--text-default"))
@@ -1150,6 +1153,7 @@ impl Root {
                             .child(div().flex_1())
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .gap(px(8.))
                                     .child(
@@ -1351,6 +1355,7 @@ impl Root {
                                         .gap(px(12.))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(14.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--text-strong"))
@@ -1570,6 +1575,7 @@ impl Root {
             .when_some(disabled_reason, |row, reason| {
                 row.child(
                     div()
+                        .min_w_0()
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(color("--text-muted"))
@@ -1638,6 +1644,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_none()
                     .id(SharedString::from(format!("library-app-more-{app_id}")))
                     .size(px(32.))
                     .rounded(px(8.))
@@ -1799,7 +1806,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--interactive-text-default"))
-                    .child(opt_name)
+                    .child(div().min_w_0().truncate().child(opt_name))
                     .when(is_active, |r| {
                         r.child(icon(
                             "select_check",
@@ -1902,14 +1909,20 @@ impl Root {
     /// Renders the official `game-context` menu (module 873079).
     pub(in crate::ui) fn library_game_menu_layer(
         &self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.library.game_menu.clone()?;
         let dev = self.developer_mode();
         let x: f32 = menu.position.x.into();
         let y: f32 = menu.position.y.into();
-        let left = (x - 210.).max(12.);
         let top = y.max(48.);
+        // The widest row so far: 8px either side, then the label, 8px and the checkbox or the chevron.
+        let widest = std::cell::Cell::new(0_f32);
+        // The menu's own 6px of padding and its border on both sides.
+        let menu_width = |least: f32| {
+            (widest.take() + 14.).clamp(least, super::menu::FLEXIBLE_MAX_WIDTH)
+        };
 
         type MenuAction = Box<dyn Fn(&mut Root, &mut Window, &mut Context<Root>)>;
         let row = |id: SharedString,
@@ -1917,6 +1930,13 @@ impl Root {
                    checked: Option<bool>,
                    has_chevron: bool,
                    on_click: MenuAction| {
+            let beside = match (checked, has_chevron) {
+                (Some(_), _) => 8. + 18.,
+                (None, true) => 8. + 14.,
+                (None, false) => 0.,
+            };
+            let width = 16. + super::menu::menu_label_width(window, &label) + beside;
+            widest.set(widest.get().max(width));
             div()
                 .id(id)
                 .h(px(32.))
@@ -1932,7 +1952,7 @@ impl Root {
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--interactive-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .when_some(checked, |r, is_checked| {
                     r.child(
                         div()
@@ -2193,6 +2213,9 @@ impl Root {
             }
         }
 
+        // The menu's right edge stays where it was opened.
+        let width = menu_width(210.);
+        let left = (x - width).max(12.);
         let copy_submenu = (dev && menu.has_library_app && menu.copy_submenu_open).then(|| {
             let app_id = menu.app_id.clone();
             let branch_id = menu.branch_id.clone();
@@ -2237,7 +2260,7 @@ impl Root {
             div()
                 .id("lib-ctx-copy-submenu")
                 .occlude()
-                .w(px(188.))
+                .w(px(menu_width(188.)))
                 .p(px(6.))
                 .rounded(px(8.))
                 .border_1()
@@ -2276,7 +2299,7 @@ impl Root {
             ))
             .child(
                 div()
-                    .w(px(210.))
+                    .w(px(width))
                     .p(px(6.))
                     .rounded(px(8.))
                     .border_1()

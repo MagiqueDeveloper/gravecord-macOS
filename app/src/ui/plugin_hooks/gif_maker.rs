@@ -272,6 +272,7 @@ impl Root {
         let line = |text: String, placeholder: &str, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut editor = Editor::new(super::super::editor_style(), cx);
+                editor.set_keeps_text(true);
                 editor.set_single_line(true);
                 editor.set_placeholder(placeholder.to_owned());
                 editor.set_text(&text);

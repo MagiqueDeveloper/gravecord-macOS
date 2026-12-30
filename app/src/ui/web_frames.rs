@@ -665,7 +665,10 @@ impl WebFrames {
         let painted = self.painted.clone();
         canvas(
             // The deferred layers (tooltips among them) are laid out after the main tree.
-            |_, _, _| TIP_COVERS.with(|covers| covers.borrow_mut().clear()),
+            |_, window, _| {
+                let id = window.window_handle().window_id();
+                TIP_COVERS.with(|covers| covers.borrow_mut().retain(|(at, _, _)| *at != id));
+            },
             move |_, _, window, _| {
                 let mut record = painted.borrow_mut();
                 let scale = window.scale_factor();

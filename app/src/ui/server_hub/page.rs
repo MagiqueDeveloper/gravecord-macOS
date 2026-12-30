@@ -711,6 +711,7 @@ impl Root {
         let stat = |mark: AnyElement, words: String| {
             div().flex().items_center().gap(px(4.)).child(mark).child(
                 div()
+                    .min_w_0()
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .font_weight(FontWeight(600.))

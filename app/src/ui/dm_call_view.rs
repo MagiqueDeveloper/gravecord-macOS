@@ -1068,6 +1068,50 @@ mod tests {
             pulse(RingKind::Outgoing, 100. + OUTGOING_MS)
         );
     }
+    /// An icon name without a picture draws nothing: the button is there and looks empty.
+    #[test]
+    fn every_icon_the_app_names_has_a_picture() {
+        fn sources(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, files);
+                } else if path.extension().is_some_and(|kind| kind == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        sources(&app.join("src"), &mut files);
+        let mut missing = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let named = text
+                .match_indices("icon(")
+                .filter(|(at, _)| {
+                    !text[..*at].ends_with(|before: char| before.is_alphanumeric() || "_.".contains(before))
+                })
+                .filter_map(|(at, call)| text[at + call.len()..].trim_start().strip_prefix('"'))
+                .filter_map(|rest| rest.split_once('"').map(|(name, _)| name));
+            let paths = text
+                .split("\"icons/")
+                .skip(1)
+                .filter_map(|rest| rest.split_once('"'))
+                .filter_map(|(path, _)| path.strip_suffix(".svg"));
+            for name in named.chain(paths) {
+                // Numbers and names with dashes are ids that other `icon` helpers take.
+                if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && name.contains(|c: char| c.is_ascii_alphabetic())
+                    && !app.join(format!("assets/icons/{name}.svg")).exists()
+                {
+                    missing.push(format!("{name} in {}", file.display()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
     /// Every icon name used by the call views, the incoming card and the DM header buttons exists as an asset, and is
     /// a plain mask: a full-size `<rect>` in the svg (the Lottie exports) draws as a white square when tinted.
     #[test]

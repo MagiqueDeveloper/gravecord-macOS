@@ -747,7 +747,9 @@ impl Root {
             ClickAction::None => {}
             ClickAction::Delete => {
                 // `canDelete`: your own message, or a channel where you manage messages.
-                if own || self.can_here(channel, dc_state::permissions::MANAGE_MESSAGES) {
+                if self.may_delete_as_own(&found)
+                    || self.can_here(channel, dc_state::permissions::MANAGE_MESSAGES)
+                {
                     self.run_unconfirmed(Action::Delete, message, cx);
                 }
             }
@@ -1457,6 +1459,42 @@ mod root_tests {
             );
             assert!(!root.can_send_in(FORUM), "no new post without Send Messages");
             assert!(root.can_send_in(POST));
+        });
+    }
+
+    #[gpui::test]
+    fn the_answer_to_a_command_of_ones_own_app_can_be_deleted(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = root(cx);
+        root.update(cx, |root, _| {
+            root.channel = Some(POST);
+            let everyone = permissions::VIEW_CHANNEL | permissions::READ_MESSAGE_HISTORY;
+            root.stores.guilds[0].role_permissions.insert(GUILD, everyone);
+            let mut may_delete = |owners: serde_json::Value, ran: u64| {
+                let answer = Message::from_value(&json!({
+                    "id": THEIRS.to_string(),
+                    "channel_id": POST.to_string(),
+                    "type": 20,
+                    "content": "pong",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "author": {"id": OTHER.to_string(), "username": "an app", "bot": true},
+                    "interaction_metadata": {
+                        "type": 2,
+                        "user": {"id": ran.to_string(), "username": "who ran it"},
+                        "authorizing_integration_owners": owners
+                    }
+                }))
+                .unwrap();
+                root.stores.messages.insert(POST, vec![answer.clone()]);
+                let bar = root.bar_caps(&answer, false).can_delete;
+                assert_eq!(bar, root.saved_flags(THEIRS).delete_other, "the bar and the menu agree");
+                bar
+            };
+            assert!(may_delete(json!({"1": ME.to_string()}), ME));
+            assert!(!may_delete(json!({"1": OTHER.to_string()}), OTHER), "somebody else ran it");
+            assert!(
+                !may_delete(json!({"0": GUILD.to_string(), "1": ME.to_string()}), ME),
+                "the server has the app too"
+            );
         });
     }
 }

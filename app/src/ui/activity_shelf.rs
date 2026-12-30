@@ -80,8 +80,10 @@ pub(crate) struct ActivityShelf {
     search: Entity<Editor>,
     _events: Subscription,
     query: String,
-    guild: Option<u64>,
+    pub(super) guild: Option<u64>,
     scroll: gpui::ScrollHandle,
+    /// The page of an activity over the cards (`tM` of module 621377).
+    pub(super) page: Option<super::launcher_home::LauncherPage>,
 }
 
 /// One shelf entry, with what the card shows.
@@ -168,7 +170,7 @@ pub(crate) fn activity_notification_label(label_type: u64, collapsed: bool) -> O
             .text_size(px(12.))
             .line_height(px(16.))
             .font_weight(FontWeight(600.))
-            .child(text)
+            .child(div().min_w_0().truncate().child(text))
             .into_any_element(),
     )
 }
@@ -374,6 +376,7 @@ impl Root {
             query: String::new(),
             guild,
             scroll: gpui::ScrollHandle::new(),
+            page: None,
         });
         cx.notify();
     }
@@ -438,7 +441,7 @@ impl Root {
         true
     }
 
-    /// `opens_page`: the text launcher's card opens the app's page; the voice shelf's starts the activity.
+    /// `opens_page`: the card opens the activity's page (`n$`); else a click starts it (`isOneClickCTA` of `nz`).
     pub(super) fn shelf_card(
         &self,
         card: &ShelfCard,
@@ -461,6 +464,10 @@ impl Root {
             .h(px(180.))
             .rounded(px(12.))
             .overflow_hidden()
+            .debug_selector({
+                let app_id = card.app_id.clone();
+                move || format!("activity-card-{app_id}")
+            })
             .bg(color("--background-surface-high"))
             .cursor_pointer()
             .hover(|style| style.bg(color("--interactive-background-hover")))
@@ -635,7 +642,8 @@ impl Root {
                         )));
                     } else {
                         sections.push(Self::shelf_header(dc_intl::tr("Activities")));
-                        sections.push(self.shelf_grid(&found, "shelf-found", cx));
+                        // `lx`: a card of the search opens the activity's page.
+                        sections.push(self.shelf_grid(&found, "shelf-found", true, cx));
                     }
                 } else {
                     let recent: Vec<&ShelfCard> = recents
@@ -678,7 +686,9 @@ impl Root {
                         )));
                     } else {
                         sections.push(Self::shelf_header(dc_intl::tr("Activities")));
-                        sections.push(self.shelf_grid(cards, "shelf-card", cx));
+                        // `lT`: `isOneClickCTA: !developerMode`.
+                        let opens_page = self.developer_mode();
+                        sections.push(self.shelf_grid(cards, "shelf-card", opens_page, cx));
                     }
                 }
             }
@@ -717,21 +727,25 @@ impl Root {
             .overflow_hidden()
             .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .flex()
-            .flex_col()
-            .child(div().h(px(72.)).flex_none().p(px(16.)).child(field))
-            .child(
-                div()
-                    .id("shelf-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .px(px(16.))
-                    .pb(px(16.))
-                    .overflow_y_scroll()
-                    .track_scroll(&shelf.scroll)
-                    .flex()
-                    .flex_col()
-                    .children(sections),
-            );
+            .flex_col();
+        let content = match &shelf.page {
+            Some(page) => content.child(self.launcher_page(page, cx)),
+            None => content
+                .child(div().h(px(72.)).flex_none().p(px(16.)).child(field))
+                .child(
+                    div()
+                        .id("shelf-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .px(px(16.))
+                        .pb(px(16.))
+                        .overflow_y_scroll()
+                        .track_scroll(&shelf.scroll)
+                        .flex()
+                        .flex_col()
+                        .children(sections),
+                ),
+        };
         // The legacy modal root (`root__KoJTP` in the capture, `EO` in module 935462).
         let pose =
             crate::ui::motion::legacy_modal_pose("activity-shelf", "activity-shelf-layer", false);
@@ -792,6 +806,7 @@ impl Root {
         &self,
         cards: &[ShelfCard],
         prefix: &'static str,
+        opens_page: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -804,7 +819,7 @@ impl Root {
                 self.shelf_card(
                     card,
                     SharedString::from(format!("{prefix}-{index}")),
-                    false,
+                    opens_page,
                     cx,
                 )
             }))
@@ -960,6 +975,7 @@ impl Root {
                                 .group_hover(group, |ov| ov.visible())
                                 .child(
                                     div()
+                                        .max_w_full()
                                         .h(px(28.))
                                         .px(px(12.))
                                         .rounded(px(6.))
@@ -974,11 +990,11 @@ impl Root {
                                         .text_size(px(12.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(rgba(0xffffffff))
-                                        .child(if is_running {
+                                        .child(div().min_w_0().truncate().child(if is_running {
                                             dc_intl::tr("Leave")
                                         } else {
                                             dc_intl::tr("Join")
-                                        }),
+                                        })),
                                 ),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1072,6 +1088,7 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(14.))
                                             .line_height(px(18.))
                                             .font_weight(FontWeight(700.))
@@ -1090,7 +1107,7 @@ impl Root {
                                             .text_color(color("--text-link"))
                                             .hover(|s| s.underline())
                                             .child(dc_intl::t("K8+z4S"))
-                                            .child(icon("chevron_right", 14., "--text-link"))
+                                            .child(icon("overlay_chevron_small_right", 14., "--text-link"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.vv.activity_mini = false;
                                                 this.open_activity_shelf(window, cx);
@@ -1310,5 +1327,117 @@ mod tests {
 
         let failure = json!({"ok": false, "fetch_failed": true, "status": 500, "body": null});
         assert_eq!(parse_voice_banner(&failure), None);
+    }
+}
+
+/// Which clicks on an activity open its page first (module 621377).
+#[cfg(all(test, feature = "capture"))]
+mod page_tests {
+    use super::super::Root;
+    use super::super::activity_host::call_tests::{VOICE, enter, root, with_stack};
+    use super::super::launcher_home::LauncherPage;
+    use super::*;
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    fn shelf() -> Value {
+        json!({
+            "activities": [{
+                "application_id": "71",
+                "supported_platforms": ["web"],
+                "shelf_rank": 1,
+                "client_platform_config": {"web": {"label_type": 0}},
+            }],
+            "applications": [{
+                "id": "71", "name": "Chess", "description": "Two players", "flags": 0,
+                "max_participants": 2, "bot": {"id": "72"},
+            }],
+            "assets": {},
+        })
+    }
+
+    fn open(app: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (root, cx) = root(app);
+        root.update_in(cx, |root, window, cx| {
+            enter(root, 500, VOICE, cx);
+            root.open_activity_shelf(window, cx);
+            root.fetched.insert(shelf_key(Some(500)), shelf());
+        });
+        settle(cx, &root);
+        (root, cx)
+    }
+
+    fn settle(cx: &mut VisualTestContext, root: &Entity<Root>) {
+        use super::super::motion;
+        for _ in 0..3 {
+            motion::freeze(Some(motion::now() + 1000.));
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+    }
+
+    fn click(cx: &mut VisualTestContext, root: &Entity<Root>, id: &'static str) {
+        let at = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("no {id}"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        settle(cx, root);
+    }
+
+    fn page(root: &Entity<Root>, cx: &VisualTestContext) -> Option<String> {
+        root.read_with(cx, |root, _| match root.activity_shelf.as_ref()?.page.as_ref()? {
+            LauncherPage::App { id, .. } => Some(id.clone()),
+            LauncherPage::Collection(_) => None,
+        })
+    }
+
+    #[test]
+    fn a_found_activity_opens_its_page_and_play_starts_it() {
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = open(&mut app);
+            let search = root.read_with(cx, |root, _| {
+                root.activity_shelf.as_ref().unwrap().search.clone()
+            });
+            search.update(cx, |editor, cx| editor.insert("che", cx));
+            settle(cx, &root);
+            click(cx, &root, "activity-card-71");
+            assert_eq!(page(&root, cx).as_deref(), Some("71"));
+            assert!(cx.debug_bounds("launcher-app-dm").is_some());
+            root.read_with(cx, |root, _| {
+                assert!(!root.activities.is_launching() && !root.activities.dialog_open());
+            });
+
+            click(cx, &root, "launcher-app-back");
+            assert_eq!(page(&root, cx), None);
+            click(cx, &root, "activity-card-71");
+            click(cx, &root, "launcher-app-play");
+            root.read_with(cx, |root, _| {
+                assert!(root.activities.is_launching() || root.activities.dialog_open());
+            });
+        });
+    }
+
+    #[test]
+    fn a_card_of_the_shelf_starts_at_once_and_opens_its_page_in_developer_mode() {
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = open(&mut app);
+            click(cx, &root, "activity-card-71");
+            assert_eq!(page(&root, cx), None);
+            root.read_with(cx, |root, _| {
+                assert!(root.activities.is_launching() || root.activities.dialog_open());
+            });
+        });
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = open(&mut app);
+            root.update(cx, |root, _| {
+                root.stores.prefs.insert("developer_mode", 1);
+            });
+            settle(cx, &root);
+            click(cx, &root, "activity-card-71");
+            assert_eq!(page(&root, cx).as_deref(), Some("71"));
+        });
     }
 }

@@ -325,7 +325,7 @@ impl Root {
         if let Some((guild_id, list_id)) = self.open_list_id() {
             keep_lists.insert(guild_id, list_id);
         }
-        for channel in super::plugin_hooks::sidebar_chat::shown_channels() {
+        for channel in self.sidebar_chat_channels() {
             if let Some(guild) = self.stores.guild_of_channel(channel) {
                 keep_lists
                     .entry(guild.id)

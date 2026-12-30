@@ -308,6 +308,7 @@ impl Root {
         self.passcode_return_focus(window, cx);
         self.notification_focus_changed(window.is_window_active(), cx);
         self.overlay_sync(cx);
+        self.rpc_touch(cx);
         cx.refresh_windows();
         let Some(held) = self.passcode.held.take() else {
             return;

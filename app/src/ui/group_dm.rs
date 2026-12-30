@@ -320,9 +320,11 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(4.))
-            .children(avatar.map(|image| img(image).size(px(12.)).rounded_full()))
+            .children(avatar.map(|image| img(image).flex_none().size(px(12.)).rounded_full()))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-strong"))
@@ -330,6 +332,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_none()
                     .id(SharedString::from(format!("group-dm-remove-{id}")))
                     .size(px(18.))
                     .cursor_pointer()

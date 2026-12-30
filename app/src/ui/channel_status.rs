@@ -444,6 +444,7 @@ impl Root {
             .to_owned();
         let field = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_keeps_text(true);
             // `allowNewLines: false`; `.textArea_hg1IXG` caps height at 80px (minus 22px vertical padding).
             editor.set_single_line(true);
             editor.set_max_height(px(58.));
@@ -550,14 +551,17 @@ impl Root {
             .relative()
             .flex_none()
             .w(px(HEADER_WIDTH as f32))
-            .h(px(HEADER_HEIGHT as f32))
+            .min_h(px(HEADER_HEIGHT as f32))
+            .pt(px(168.))
+            .px(px(32.))
+            .pb(px(16.))
             .child(
                 img(gradient)
                     .absolute()
                     .top(px(0.))
                     .left(px(0.))
                     .w(px(HEADER_WIDTH as f32))
-                    .h(px(HEADER_HEIGHT as f32)),
+                    .h_full(),
             )
             // `headerGraphicContainer_dvN-MP`: 288 wide at 32px in and 36px down; the image is 175 by 108, centred.
             .children(art.map(|art| {
@@ -569,13 +573,8 @@ impl Root {
             }))
             .child(
                 div()
-                    .absolute()
-                    .top(px(168.))
-                    .left(px(32.))
-                    .w(px(414.))
-                    .h(px(32.))
-                    .flex()
-                    .justify_center()
+                    .relative()
+                    .text_center()
                     .text_size(px(24.))
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
@@ -584,13 +583,9 @@ impl Root {
             )
             .child(
                 div()
-                    .absolute()
-                    .top(px(208.))
-                    .left(px(32.))
-                    .w(px(414.))
-                    .h(px(20.))
-                    .flex()
-                    .justify_center()
+                    .relative()
+                    .mt(px(8.))
+                    .text_center()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-subtle"))
@@ -861,5 +856,31 @@ mod tests {
                 assert_eq!(span.style, dc_markdown::Style::default());
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::super::jump::first_page_tests::{CHAT, root, with_window};
+
+    #[test]
+    fn enter_leaves_the_typed_status_in_the_field() {
+        with_window(|cx| {
+            let (root, _queue, cx) = root(cx);
+            root.update(cx, |root, cx| root.open_channel_status_modal(CHAT, cx));
+            let field = root.read_with(cx, |root, _| {
+                root.channel_status.as_ref().unwrap().field.clone()
+            });
+            field.update(cx, |field, cx| {
+                field.set_text("tea");
+                field.submit(cx);
+            });
+            cx.run_until_parked();
+            // A capture build sends no status for this channel, so the dialog stays; an emptied field would equal the
+            // status the channel has and close it.
+            root.read_with(cx, |root, cx| {
+                assert_eq!(root.channel_status.as_ref().unwrap().field.read(cx).text(), "tea");
+            });
+        });
     }
 }

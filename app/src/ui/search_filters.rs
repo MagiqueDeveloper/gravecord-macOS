@@ -930,7 +930,7 @@ impl Root {
             .text_color(color("--text-brand"))
             .when(count == 0, |this| this.opacity(0.5))
             .when(count > 0, |this| this.cursor_pointer())
-            .child(clear_label)
+            .child(div().min_w_0().truncate().child(clear_label))
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(filters) = this.search_filters.as_mut() {
                     filters.from.clear();
@@ -1015,9 +1015,10 @@ impl Root {
                     .line_height(px(18.))
                     .text_color(color("--control-secondary-text-default"))
                     .children(self.option_mark(tag, 16., "--control-secondary-text-default"))
-                    .child(tag.label.clone())
+                    .child(div().min_w_0().truncate().child(tag.label.clone()))
                     .child(
                         div()
+                            .flex_none()
                             .id(SharedString::from(format!("{id}-tag-{index}-remove")))
                             .size(px(18.))
                             .flex()
@@ -1188,6 +1189,8 @@ impl Root {
                     .cursor_pointer()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .flex_1()
                             .pl(px(12.))
                             .text_size(px(16.))
@@ -1197,6 +1200,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .w(px(36.))
                             .pr(px(4.))
                             .flex()

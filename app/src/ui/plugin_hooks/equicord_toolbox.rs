@@ -110,6 +110,7 @@ impl Root {
             }
             let ed = cx.new(|cx| {
                 let mut e = Editor::new(editor_style(), cx);
+                e.set_keeps_text(true);
                 e.set_single_line(true);
                 e.set_placeholder("Filter plugins...".to_owned());
                 e
@@ -144,7 +145,7 @@ impl Root {
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-default"))
                 .hover(|s| s.bg(color("--interactive-background-hover")))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
 
         let panel = div()
@@ -210,20 +211,6 @@ impl Root {
                     )),
                 )
             })
-            .when(super::equi_tweaks::refresh_slash_commands(), |this| {
-                this.child(
-                    action_btn("tb-refresh-slash", "Refresh Slash Commands").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            close();
-                            if let Some(key) = this.command_index_key() {
-                                this.requested.remove(&key);
-                            }
-                            this.request_command_index();
-                            this.show_success_toast("Commands refreshed successfully!".to_owned(), cx);
-                        },
-                    )),
-                )
-            })
             .when(plugins::on("RandomVoice"), |this| {
                 this.child(
                     action_btn("tb-random-voice", "Join Random Voice Channel").on_click(
@@ -234,13 +221,37 @@ impl Root {
                     ),
                 )
             })
+            .when(super::game_activity_toggle::in_toolbox(), |this| {
+                let sharing = self.pref_on("activity_privacy_setting", true);
+                this.child(
+                    action_btn("tb-game-activity", "Enable Game Activity")
+                        .justify_between()
+                        .child(super::super::context_menu::menu_check_box(sharing))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_pref("activity_privacy_setting", true);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(plugins::on("VoiceChannelLog"), |this| {
+                this.child(
+                    action_btn("tb-voice-channel-log", "Voice Channel Logs").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            close();
+                            if let Some(channel) = this.call.as_ref().map(|call| call.channel) {
+                                this.open_voice_channel_log(channel, cx);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
             .when(plugins::on("Ghosted"), |this| {
                 this.child(
                     action_btn("tb-ghosted", "View Ghosted DMs").on_click(cx.listener(
-                        |_, _, _, cx| {
+                        |this, _, _, cx| {
                             close();
-                            super::ghosted::open_modal();
-                            cx.notify();
+                            this.ghosted_open(cx);
                         },
                     )),
                 )

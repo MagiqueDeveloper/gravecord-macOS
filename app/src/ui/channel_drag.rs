@@ -449,7 +449,7 @@ impl Render for Ghost {
             .bg(color("--background-mod-subtle"))
             .text_size(px(16.))
             .text_color(color("--text-strong"))
-            .child(self.drag.label.clone())
+            .child(div().min_w_0().truncate().child(self.drag.label.clone()))
     }
 }
 

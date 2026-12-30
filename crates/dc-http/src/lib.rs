@@ -165,6 +165,41 @@ fn single_shot(method: &Method, route: &str) -> bool {
     path.starts_with("/quests/") && (path.ends_with("/claim-reward") || path.ends_with("/enroll"))
 }
 
+/// `POST /guilds` and `POST /guilds/templates/{code}` (modules 943457 and 584265). The pinned client shows a 429 at
+/// once; waited out here, the guild would be made minutes after the dialog said nothing or was closed.
+fn makes_guild(method: &Method, route: &str) -> bool {
+    let path = route.split('?').next().unwrap_or(route);
+    *method == Method::POST
+        && (path == "/guilds"
+            || path
+                .strip_prefix("/guilds/templates/")
+                .is_some_and(|code| !code.is_empty() && !code.contains('/')))
+}
+
+/// Whether a request that may already have reached the server can be sent a second time. A `POST` makes something new
+/// each time, so only those that say the same thing twice are repeated: a read marker, the typing notice, a lookup,
+/// opening the direct messages with one person (the answer is the channel that already exists).
+/// A message of the composer (it has a nonce) is repeated too: one lost after a sleep is worse than one that shows
+/// twice.
+fn repeats_safely(method: &Method, route: &str, body: Option<&Value>) -> bool {
+    if *method != Method::POST {
+        return true;
+    }
+    let path = route.split('?').next().unwrap_or(route);
+    path.ends_with("/ack")
+        || path.ends_with("/ack-bulk")
+        || path.ends_with("/typing")
+        || path.ends_with("/post-data")
+        || path.ends_with("/refresh-urls")
+        || path.ends_with("/preview")
+        || (path == "/users/@me/channels"
+            && body
+                .and_then(|body| body["recipients"].as_array())
+                .is_some_and(|recipients| recipients.len() == 1))
+        || (path.ends_with("/messages")
+            && body.is_some_and(|body| body["nonce"].is_string()))
+}
+
 /// `POST /science`, the tracking events (module 613412). An event is worth neither a wait nor a second copy, and its
 /// answer says nothing about the login.
 fn tracks(method: &Method, route: &str) -> bool {
@@ -796,6 +831,21 @@ fn is_connect_or_timeout_transport(error: &Error) -> bool {
         error,
         Error::Transport(Transport::Chromium(inner)) if inner.is_connect() || inner.is_timeout()
     )
+}
+
+/// The request never left: no connection to the host came about.
+fn is_connect_transport(error: &Error) -> bool {
+    matches!(error, Error::Transport(Transport::Chromium(inner)) if inner.is_connect())
+}
+
+/// Whether a request that failed with `error` goes out again. One that timed out may have arrived, so it needs
+/// [`repeats_safely`]; one that found no connection does not.
+fn recovers(error: &Error, repeats: bool) -> bool {
+    if repeats {
+        is_connect_or_timeout_transport(error)
+    } else {
+        is_connect_transport(error)
+    }
 }
 
 fn is_retryable_transport(error: &Error) -> bool {
@@ -1815,7 +1865,7 @@ impl Client {
                     );
                     return Some(Ok(response));
                 }
-                Err(err) if !is_connect_or_timeout_transport(&err) => {
+                Err(err) if !recovers(&err, repeats_safely(method, route, body)) => {
                     return Some(Err(err));
                 }
                 Err(_) => {}
@@ -1846,6 +1896,7 @@ impl Client {
                 )
                 .await;
         }
+        let repeats = repeats_safely(method, route, body);
         let url = format!("{}{route}", self.api_base_for(primary_alt));
         let is_https = dc_proto::replay::rewrite(&url).starts_with("https://");
         let _leader = acquire_cold_gate(&self.api_pool, is_https).await;
@@ -1919,7 +1970,7 @@ impl Client {
                 self.mark_slot_ok(&self.api_pool, generation);
                 Ok(response)
             }
-            Err(error) if is_connect_or_timeout_transport(&error) => {
+            Err(error) if recovers(&error, repeats) => {
                 debug!(
                     "{method} {} connect failed ({}), retrying on fresh connection",
                     log_path(route),
@@ -1956,8 +2007,11 @@ impl Client {
                                 );
                                 return Ok(response);
                             }
-                            Err(_) => {
+                            Err(second) => {
                                 self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
+                                if !recovers(&second, repeats) {
+                                    return Err(second);
+                                }
                                 Err(error)
                             }
                         }
@@ -1987,7 +2041,13 @@ impl Client {
                     },
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                if is_connect_or_timeout_transport(&error) {
+                    // The connection is dead even though this request must not ride another one.
+                    self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
+                }
+                Err(error)
+            }
         }
     }
 
@@ -2201,7 +2261,8 @@ impl Client {
                         retry_after: body["retry_after"].as_f64(),
                     });
                 }
-                if slowmode_rejection(&body) {
+                // A new server is not asked for again either; the dialog shows the answer's own message.
+                if slowmode_rejection(&body) || makes_guild(&method, route) {
                     return Err(Error::Status {
                         route: diagnostic.to_owned(),
                         status,
@@ -4668,6 +4729,84 @@ mod tests {
         assert!(!single_shot(&Method::POST, "/channels/123/messages"));
     }
 
+    /// A local server whose connections take the whole request and then die as a lost line does: the client learns of
+    /// it by a timeout, not by an answer. Counts the requests that reached it.
+    async fn swallows_requests() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = reached.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+                        let had = seen.windows(4).any(|part| part == b"\r\n\r\n");
+                        seen.extend_from_slice(&buffer[..read]);
+                        if !had && seen.windows(4).any(|part| part == b"\r\n\r\n") {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{address}/api/v9"), reached)
+    }
+
+    /// A pool whose requests time out after they were written, as a connection that stops answering its pings does.
+    fn pool_that_times_out() -> wreq::Client {
+        pool_builder_with_dns(&identity(), API_POOL, false, false)
+            .unwrap()
+            .read_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap()
+    }
+
+    /// `POST /guilds` that reached the server and got no answer is not sent again, on no connection and to no other
+    /// host: the server may have made the guild. A write that is safe to repeat still is.
+    #[tokio::test]
+    async fn a_post_that_may_have_arrived_is_not_sent_again() {
+        crate::test_bound(async move {
+            let (base, reached) = swallows_requests().await;
+            let client = Client::new(Token::new("fixture"), identity())
+                .unwrap()
+                .with_api_base(base.clone());
+            // Its last answer is a while ago: one of the last seconds would keep the connection.
+            let first = |client: &Client| {
+                let mut slot = client.api_pool.lock().unwrap();
+                slot.replace_client(pool_that_times_out(), false, false, true);
+                slot.last_ok =
+                    Some(std::time::Instant::now() - LIVE_POOL_PROTECT - Duration::from_secs(1));
+            };
+            first(&client);
+            let error = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.post("/guilds", &json!({"name": "fixture"})),
+            )
+            .await
+            .expect("the request ends with its connection")
+            .unwrap_err();
+            assert!(matches!(error, Error::Transport(_)), "{error:?}");
+            assert_eq!(reached.load(Ordering::SeqCst), 1);
+            // The connection that went silent is not kept for the next request.
+            assert!(!client.api_pool.lock().unwrap().answered);
+
+            // A read marker says the same thing twice without harm, so it is still asked again.
+            first(&client);
+            let again = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.post("/channels/1/messages/2/ack", &json!({})),
+            )
+            .await;
+            assert!(again.is_err(), "the second copy waits on the silent server");
+            assert_eq!(reached.load(Ordering::SeqCst), 3);
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn caller_scheduled_reads_return_the_first_rate_limit_without_sleeping() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4707,6 +4846,77 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A refused `POST /guilds` comes back at once with the server's message, asked once.
+    #[tokio::test]
+    async fn a_rate_limited_new_server_is_not_asked_for_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::test_bound(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0_u8; 8192];
+                assert!(stream.read(&mut buffer).await.unwrap() > 0);
+                let body = r#"{"message":"You are being rate limited.","retry_after":45.5}"#;
+                let answer = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let client = Client::new(Token::new("fixture"), identity())
+                .unwrap()
+                .with_api_base(format!("http://{address}/api/v9"));
+            let answer = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.post("/guilds", &json!({"name": "fixture"})),
+            )
+            .await
+            .expect("no wait before the answer");
+            server.await.unwrap();
+            let Err(Error::Status { status, body, .. }) = answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body["message"], "You are being rate limited.");
+        })
+        .await
+    }
+
+    #[test]
+    fn only_a_post_that_says_the_same_twice_is_repeated() {
+        let message = json!({"content": "x", "nonce": "1"});
+        assert!(repeats_safely(&Method::POST, "/channels/1/messages", Some(&message)));
+        assert!(repeats_safely(&Method::POST, "/channels/1/messages/2/ack", None));
+        assert!(repeats_safely(&Method::POST, "/read-states/ack-bulk", None));
+        assert!(repeats_safely(&Method::PATCH, "/guilds/1", None));
+        let direct = json!({"recipients": ["2"]});
+        assert!(repeats_safely(&Method::POST, "/users/@me/channels", Some(&direct)));
+        let group = json!({"recipients": ["2", "3"]});
+        assert!(!repeats_safely(&Method::POST, "/users/@me/channels", Some(&group)));
+        assert!(repeats_safely(&Method::DELETE, "/channels/1", None));
+        for route in [
+            "/guilds",
+            "/guilds/templates/abc",
+            "/guilds/1/channels",
+            "/guilds/1/roles",
+            "/guilds/1/scheduled-events",
+            "/guilds/1/templates",
+            "/channels/1/webhooks",
+            "/channels/1/invites",
+            "/channels/1/threads?use_nested_fields=true",
+            "/channels/1/messages",
+            "/users/@me/channels",
+        ] {
+            assert!(!repeats_safely(&Method::POST, route, None), "{route}");
+        }
+        assert!(makes_guild(&Method::POST, "/guilds"));
+        assert!(makes_guild(&Method::POST, "/guilds/templates/abc"));
+        assert!(!makes_guild(&Method::GET, "/guilds/templates/abc"));
+        assert!(!makes_guild(&Method::POST, "/guilds/1/templates"));
+        assert!(!makes_guild(&Method::POST, "/guilds/1/channels"));
     }
 
     #[test]

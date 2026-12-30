@@ -229,7 +229,7 @@ fn part(icon: AnyElement, text: String, tint: &str) -> gpui::Stateful<gpui::Div>
         .items_center()
         .gap(px(8.))
         .child(icon)
-        .child(div().text_color(color(tint)).child(text))
+        .child(div().min_w_0().text_color(color(tint)).child(text))
 }
 
 #[cfg(test)]

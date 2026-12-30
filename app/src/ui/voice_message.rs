@@ -1231,11 +1231,11 @@ impl Root {
             .parity("voice-volume")
             .flex_none()
             .cursor_pointer()
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(self.on_view(cx, move |_, _, _, cx| {
                 click_hub.borrow_mut().toggle_mute();
                 cx.notify();
             }))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            .on_hover(self.on_view(cx, move |this, hovered: &bool, _, cx| {
                 let gen_to_hide = hover_hub
                     .borrow_mut()
                     .pill(&hover_key)
@@ -1280,7 +1280,7 @@ impl Root {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                self.on_view(cx, move |_, event: &MouseDownEvent, _, cx| {
                     let mut hub = down_hub.borrow_mut();
                     let track = hub.pill(&down_key).track;
                     if f32::from(track.size.height) <= 0.0 {
@@ -1380,7 +1380,7 @@ impl Root {
             .occlude()
             .flex()
             .justify_center()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            .on_hover(self.on_view(cx, move |this, hovered: &bool, _, cx| {
                 let gen_to_hide = this
                     .voice_hub
                     .borrow_mut()
@@ -1712,6 +1712,8 @@ pub(super) struct RecState {
     last_step: f64,
     /// A new recording was asked for in another channel while this one is unsent: the discard modal is open.
     pub(super) confirm: bool,
+    /// The view beside the chat the new recording was asked for in.
+    asked_in: Option<super::thread_side::SideKind>,
     /// `isFinalizing` in module 841817 / 316576: encoding is completing, disabling Send and the "+" menu row.
     pub(super) finalizing: bool,
     pending_stop_toast: bool,
@@ -1732,6 +1734,7 @@ impl RecState {
             shown: Vec::new(),
             last_step: 0.,
             confirm: false,
+            asked_in: None,
             finalizing: false,
             pending_stop_toast: false,
         }
@@ -1882,7 +1885,7 @@ impl Root {
                     .gap(px(12.))
                     .cursor_pointer()
                     .hover(|style| style.bg(color("--interactive-background-hover")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(self.on_view(cx, move |this, _, _, cx| {
                         this.voice_rec.borrow_mut().confirm = false;
                         if this
                             .stores
@@ -1971,7 +1974,8 @@ impl Root {
                         |this, _, cx| {
                             this.voice_rec.borrow_mut().confirm = false;
                             this.voice_record_discard(cx);
-                            this.voice_record_start(cx);
+                            let view = this.voice_rec.borrow().asked_in;
+                            this.in_view(view, |this| this.voice_record_start(cx));
                         },
                     ),
                 ],
@@ -1992,6 +1996,47 @@ impl Root {
         self.voice_record_start(cx).starts_with("voice: recording")
     }
 
+    /// Enter while the recorder bar is up in the chat of a window of its own (`popout`) or in one of the main window:
+    /// it stops the recording or sends the draft, unless the key was typed in the composer of another chat.
+    pub(super) fn voice_record_enter(
+        &mut self,
+        popout: Option<super::thread_side::SideKind>,
+        window: &gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        use super::thread_side::SideKind;
+        let main = popout.is_none()
+            && self
+                .channel
+                .is_some_and(|channel| self.voice_rec.borrow().active_in(channel));
+        let view = match (popout, main) {
+            (Some(view), _) => Some(view),
+            (None, true) => None,
+            (None, false) if self.sidebar_chat_shown() => Some(SideKind::Sidebar),
+            (None, false) => Some(SideKind::Thread),
+        };
+        let elsewhere = match self.focused_view(window, cx) {
+            Some(focused) => view != Some(focused),
+            None => {
+                view.is_some()
+                    && gpui::Focusable::focus_handle(self.composer.read(cx), cx).is_focused(window)
+            }
+        };
+        if elsewhere {
+            return false;
+        }
+        self.in_view(view, |this| {
+            let active = this
+                .channel
+                .is_some_and(|channel| this.voice_rec.borrow().active_in(channel));
+            if active {
+                this.voice_record_send(cx);
+            }
+            active
+        })
+        .unwrap_or(false)
+    }
+
     /// The "+" menu row, Alt+R and the harness start here.
     pub(super) fn voice_record_start(&mut self, cx: &mut gpui::Context<Self>) -> String {
         let Some(channel) = self.channel else {
@@ -2006,7 +2051,11 @@ impl Root {
         if !matches!(self.voice_rec.borrow().phase, RecPhase::Idle) {
             // One recording at a time: asking in another channel opens the discard modal (module 841817 `G`).
             if self.voice_rec.borrow().channel != Some(channel) {
-                self.voice_rec.borrow_mut().confirm = true;
+                let view = self.view();
+                let mut state = self.voice_rec.borrow_mut();
+                state.confirm = true;
+                state.asked_in = view;
+                drop(state);
                 cx.notify();
                 return "voice: unsent recording elsewhere, asking".to_owned();
             }
@@ -2042,7 +2091,11 @@ impl Root {
     pub(super) fn voice_record_stop_leaving(&self, next_channel: Option<dc_state::Id>) -> bool {
         let should_stop = {
             let state = self.voice_rec.borrow();
-            matches!(state.phase, RecPhase::Recording(_)) && state.channel != next_channel
+            matches!(state.phase, RecPhase::Recording(_))
+                && state.channel != next_channel
+                && !self
+                    .side_views()
+                    .any(|side| state.channel == Some(side.channel))
         };
         if !should_stop {
             return false;
@@ -2268,7 +2321,7 @@ impl Root {
             .rounded(px(8.))
             .text_color(color(tint))
             .hover(|style| style.bg(color("--interactive-background-selected")))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(self.on_view(cx, move |this, _, _, cx| {
                 this.tip = None;
                 action(this, cx);
             }))
@@ -2303,7 +2356,7 @@ impl Root {
                     .cursor_pointer()
                     .text_color(color("--text-brand"))
                     .hover(|hover| hover.text_color(color("--brand-430")))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(self.on_view(cx, |this, _, _, cx| {
                         this.tip = None;
                         this.voice_record_send(cx);
                     }))

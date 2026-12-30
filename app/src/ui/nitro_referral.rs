@@ -147,6 +147,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .mt(px(8.))
                             .w_full()
                             .flex()
@@ -316,6 +317,7 @@ impl Root {
                                                 .gap(px(10.))
                                                 .child(
                                                     div()
+                                                        .flex_none()
                                                         .size(px(32.))
                                                         .rounded_full()
                                                         .bg(color("--background-surface-higher"))
@@ -337,6 +339,7 @@ impl Root {
                                                 )
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .flex()
                                                         .flex_col()
                                                         .child(
@@ -533,7 +536,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--control-primary-text-default"))
-                                    .child(primary_label)
+                                    .child(div().min_w_0().truncate().child(primary_label))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if can_send
                                             && let Some(m) = this.nitro_referral_modal.as_mut()

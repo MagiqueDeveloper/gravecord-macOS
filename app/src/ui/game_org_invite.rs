@@ -230,7 +230,7 @@ impl Root {
                                             } else {
                                                 "--control-secondary-text-default"
                                             }))
-                                            .child(action_label)
+                                            .child(div().min_w_0().truncate().child(action_label))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.game_org_error_modal = None;
                                                 if in_linked_guild {

@@ -3,6 +3,8 @@
 //! module 652215, the fetchers of module 110676 and the query builder of module 181774, the storefront fetchers of module
 //! 350172 and 540737 and the search of module 946716. Every read here is a GET.
 
+use crate::ui::profile_frames::Frame;
+
 /// The collectibles storefront application (`FYj` in module 652215).
 pub const APPLICATION_ID: &str = "1096190356233670716";
 /// The locale every shop read sends (`intl.locale`).
@@ -39,6 +41,22 @@ pub fn products_route(skus: &[String]) -> String {
         "/storefront/products/skus?{}&locale={LOCALE}&with_bundled_skus=true&include_google_sku_ids=false&ignore_cache=false",
         ids.join("&")
     )
+}
+
+/// `aP` of module 371794: a storefront read names the country prices are for and the payment source behind it, in front
+/// of its own query; either is left out while it is not known.
+pub fn with_billing(route: &str, country: Option<&str>, payment_source: Option<&str>) -> String {
+    let mut query = String::new();
+    if let Some(country) = country {
+        query.push_str(&format!("country_code={country}&"));
+    }
+    if let Some(source) = payment_source {
+        query.push_str(&format!("payment_source_id={source}&"));
+    }
+    match route.split_once('?') {
+        Some((path, rest)) => format!("{path}?{query}{rest}"),
+        None => route.to_owned(),
+    }
 }
 
 /// `GET /users/@me/virtual-currency/balance`: `{ "balance": <orbs> }` (module 986630).
@@ -137,6 +155,8 @@ pub struct Item {
     pub thumbnail: Option<String>,
     /// Profile frames: the ids of the layers, drawn from `<item sku>/<layer>/static`.
     pub layers: Vec<String>,
+    /// Profile frames: the layers with where they go, and the frame's sizes.
+    pub(in crate::ui) frame: Option<Frame>,
 }
 
 /// One color/style variant of a Shop product (`variants[]`, module 784054).
@@ -192,6 +212,111 @@ pub struct Product {
     /// `styles.background_colors` and `styles.button_colors` as 0xRRGGBB integers.
     pub background_colors: Vec<u32>,
     pub button_colors: Vec<u32>,
+    /// `badge_override`: the text the card's badge shows whatever else holds.
+    pub badge_override: Option<String>,
+    /// `hide_badge`: the card has no badge.
+    pub hide_badge: bool,
+    /// `primary_collection_will_unpublish_at`: when the product's collection leaves the shop.
+    pub unpublished_at: Option<String>,
+    /// An effect that picks one of several pictures (a non-empty `randomizedSources` in a layer, `JQ` of module 623373).
+    pub dynamic: bool,
+}
+
+/// What a card's button does ([`Product::card_button`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CardButton {
+    UnlockWithNitro,
+    Details,
+    UseNow,
+    EditProfile,
+    AddToCollection,
+    ClaimWithOrbs(i64),
+    PaymentOptions,
+    Buy(Price),
+}
+
+impl CardButton {
+    pub fn label(&self) -> String {
+        let key = match self {
+            Self::Buy(price) => {
+                let price = price.text_exact();
+                return dc_intl::format("cNSL/j", &[("price", price.into())]);
+            }
+            Self::ClaimWithOrbs(amount) => {
+                return dc_intl::format("yi41qQ", &[("orbPrice", (*amount).into())]);
+            }
+            Self::UnlockWithNitro => "sEAnVH",
+            Self::Details => "FdGl5A",
+            Self::UseNow => "MAS7uK",
+            Self::EditProfile => "2p2aYz",
+            Self::AddToCollection => "zp6caO",
+            Self::PaymentOptions => "GpnHfH",
+        };
+        dc_intl::t(key).to_owned()
+    }
+}
+
+/// How much of a product the account has ([`Product::ownership`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    None,
+    Partly,
+    Purchased,
+}
+
+/// `prioritizedCurrency` (`Hi` of module 758836).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prioritized {
+    Orbs,
+    Fiat,
+}
+
+/// What a card can be paid with ([`Product::checkout_prices`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckoutPrices {
+    pub prices: Vec<Price>,
+    /// `shouldCheckoutWithOrbs`: the first price is in Orbs.
+    pub with_orbs: bool,
+    /// `hasSufficientOrbs`.
+    pub enough_orbs: bool,
+}
+
+/// The badge of a card (`Le` of module 758836), as module 844477 writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CardBadge {
+    Text(String),
+    Discount(i64),
+    Dynamic,
+    /// Days until the collection leaves the shop.
+    Limited(i64),
+    OrbsExclusive,
+    NitroExclusive,
+}
+
+impl CardBadge {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Discount(percent) => dc_intl::format(
+                "nH5DSU",
+                &[("percentage", dc_intl::Arg::Num(*percent as f64))],
+            ),
+            Self::Dynamic => dc_intl::t("+drfVi").to_owned(),
+            Self::Limited(days) if *days > 1 => dc_intl::t!("Io7ozn", days = *days).to_string(),
+            Self::Limited(_) => dc_intl::t("Bc13HF").to_owned(),
+            Self::OrbsExclusive => dc_intl::t("0TmQRG").to_owned(),
+            Self::NitroExclusive => dc_intl::t("X3Ekj8").to_owned(),
+        }
+    }
+
+    pub fn icon(&self) -> Option<&'static str> {
+        match self {
+            Self::Discount(_) => Some("shop_tag"),
+            Self::Dynamic => Some("profile_editor_dice"),
+            Self::OrbsExclusive => Some("shop_orb_12"),
+            _ => None,
+        }
+    }
 }
 
 /// Discount source shown beside a Shop price line (`993408.D0`, module 219103).
@@ -252,6 +377,9 @@ fn parse_items_list(value: &serde_json::Value) -> Vec<Item> {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    frame: (item["type"].as_i64() == Some(KIND_PROFILE_FRAME))
+                        .then(|| crate::ui::profile_frames::parse_frame_item(item))
+                        .flatten(),
                 })
                 .collect()
         })
@@ -346,6 +474,19 @@ pub fn parse_product(value: &serde_json::Value) -> Option<Product> {
         is_first_party: value["is_first_party"].as_bool().unwrap_or(false),
         background_colors: colors("background_colors"),
         button_colors: colors("button_colors"),
+        badge_override: value["badge_override"].as_str().map(str::to_owned),
+        hide_badge: value["hide_badge"] == true,
+        unpublished_at: string(value, "category_will_unpublish_at"),
+        dynamic: value["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|item| item["effects"].as_array().into_iter().flatten())
+            .any(|layer| {
+                layer["randomizedSources"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty())
+            }),
     })
 }
 
@@ -493,8 +634,15 @@ impl Product {
         if !self.is_bundle() {
             return None;
         }
-        // An Orbs bundle compares Orbs prices (`C` of module 993408 picks the default list for the Orbs currency).
-        let in_orbs = self.fiat_price(false).is_none();
+        self.bundle_discount_in(self.fiat_price(false).is_none(), nitro)
+    }
+
+    /// `fT` with the currency of the price that is shown: a bundle's Orbs price is compared with its parts' Orbs
+    /// prices (`C` of module 993408 picks the default list for the Orbs currency).
+    pub fn bundle_discount_in(&self, in_orbs: bool, nitro: bool) -> Option<(i64, i64)> {
+        if !self.is_bundle() {
+            return None;
+        }
         let part_price = |part: &'_ Product| -> Option<i64> {
             if in_orbs {
                 part.price(PRICE_DEFAULT, Some(ORB))
@@ -557,6 +705,176 @@ impl Product {
             });
         }
         None
+    }
+
+    /// `F` of module 57020: the prices a card can be paid with, the one it shows first in front. Both an Orbs price and
+    /// a real-money price: Orbs come first where they are asked for, or when the balance covers them and money is not
+    /// asked for.
+    pub fn checkout_prices(
+        &self,
+        nitro: bool,
+        balance: Option<i64>,
+        prioritized: Option<Prioritized>,
+    ) -> CheckoutPrices {
+        let orbs = self.orb_price(nitro).cloned();
+        let fiat = self.fiat_price(nitro).cloned();
+        let enough_orbs = orbs
+            .as_ref()
+            .is_some_and(|price| balance.unwrap_or(0) >= price.amount);
+        let orbs_first = prioritized == Some(Prioritized::Orbs)
+            || (prioritized != Some(Prioritized::Fiat) && enough_orbs);
+        let prices: Vec<Price> = match (orbs, fiat) {
+            (Some(orbs), Some(fiat)) if orbs_first => vec![orbs, fiat],
+            (Some(orbs), Some(fiat)) => vec![fiat, orbs],
+            (orbs, fiat) => orbs.into_iter().chain(fiat).collect(),
+        };
+        CheckoutPrices {
+            with_orbs: prices.first().is_some_and(|price| price.currency == ORB),
+            prices,
+            enough_orbs,
+        }
+    }
+
+    /// Whether the catalog lists the product (`p` of module 511265): a bundle that is not owned and not free has to
+    /// cost less than its parts together.
+    pub fn listed(&self, nitro: bool, owned: bool) -> bool {
+        if !self.is_bundle() || self.is_free() || owned || self.orbs_exclusive() {
+            return true;
+        }
+        let list = if nitro { PRICE_NITRO } else { PRICE_DEFAULT };
+        let Some(price) = self.price(list, None).filter(|price| price.amount != 0) else {
+            return true;
+        };
+        let parts: i64 = self
+            .bundled
+            .iter()
+            .filter_map(|part| part.price(list, None))
+            .map(|price| price.amount)
+            .sum();
+        price.amount < parts
+    }
+
+    /// What a card says in place of a price (`_` of module 140877), and whether it stands out: partly owned, owned, free
+    /// or part of Nitro.
+    pub fn price_note(&self, nitro: bool, ownership: Ownership) -> Option<(&'static str, bool)> {
+        let premium = self.premium_type.is_some();
+        match ownership {
+            Ownership::Partly => Some(("BEjTij", false)),
+            Ownership::Purchased if nitro || !premium => Some(("6cfuDj", false)),
+            _ if self.is_free() => Some(("nBtvYB", true)),
+            _ if premium => Some(("rt69oo", true)),
+            _ => None,
+        }
+    }
+
+    /// What a card's button does (`tb` of module 987421).
+    pub fn card_button(
+        &self,
+        nitro: bool,
+        ownership: Ownership,
+        can_use_now: bool,
+        checkout: &CheckoutPrices,
+    ) -> CardButton {
+        let premium = self.premium_type.is_some();
+        let purchased = ownership == Ownership::Purchased;
+        if premium && !nitro && !self.is_free() {
+            return CardButton::UnlockWithNitro;
+        }
+        if ownership == Ownership::Partly || (purchased && self.sku_id == ORB_BADGE) {
+            return CardButton::Details;
+        }
+        if purchased {
+            return if can_use_now {
+                CardButton::UseNow
+            } else {
+                CardButton::EditProfile
+            };
+        }
+        if premium {
+            return CardButton::AddToCollection;
+        }
+        match checkout.prices.first() {
+            Some(price) if checkout.with_orbs && checkout.enough_orbs => {
+                CardButton::ClaimWithOrbs(price.amount)
+            }
+            Some(_) if checkout.with_orbs && checkout.prices.len() > 1 => {
+                CardButton::PaymentOptions
+            }
+            Some(price) if !checkout.with_orbs => CardButton::Buy(price.clone()),
+            _ => CardButton::Details,
+        }
+    }
+
+    /// `tt` of module 993408: the default price is nothing.
+    pub fn is_free(&self) -> bool {
+        self.price(PRICE_DEFAULT, None)
+            .is_some_and(|price| price.amount == 0)
+    }
+
+    /// `c` of module 466459: a bundle whose every item is owned counts as bought, one with some of them as partly owned.
+    pub fn ownership(&self, owned: impl Fn(&str) -> bool) -> Ownership {
+        let had = if self.is_bundle() {
+            self.items.iter().filter(|item| owned(&item.sku_id)).count()
+        } else {
+            0
+        };
+        if owned(&self.sku_id) || (had > 0 && had == self.items.len()) {
+            Ownership::Purchased
+        } else if had > 0 {
+            Ownership::Partly
+        } else {
+            Ownership::None
+        }
+    }
+
+    /// Where a card stands in its collection (`o` of module 206077): owned products last, a bundle with an owned part
+    /// before them.
+    pub fn catalog_rank(&self, owned: impl Fn(&str) -> bool) -> u8 {
+        if self.is_bundle() && self.items.iter().any(|item| owned(&item.sku_id)) {
+            1
+        } else if self.kind == KIND_VARIANTS_GROUP && !self.variants.is_empty() {
+            2 * u8::from(self.variants.iter().all(|variant| owned(&variant.sku_id)))
+        } else {
+            2 * u8::from(owned(&self.sku_id))
+        }
+    }
+
+    /// The badge at the card's top left (module 268959). `discount` is a live sale's percentage, `with_orbs` whether
+    /// the card shows an Orbs price, `category_end` when the product's collection leaves the shop. The "New" badge
+    /// has no products of its own (`Tq` of module 758836 is empty) and is left out.
+    pub fn card_badge(
+        &self,
+        discount: Option<i64>,
+        with_orbs: bool,
+        category_end: Option<&str>,
+        now_secs: i64,
+    ) -> Option<CardBadge> {
+        if self.hide_badge {
+            return None;
+        }
+        if let Some(text) = &self.badge_override {
+            return (!text.is_empty()).then(|| CardBadge::Text(text.clone()));
+        }
+        if let Some(percent) = discount.filter(|_| !with_orbs) {
+            return Some(CardBadge::Discount(percent));
+        }
+        if self.kind == KIND_PROFILE_EFFECT && self.dynamic {
+            return Some(CardBadge::Dynamic);
+        }
+        if let Some(days) = self
+            .unpublished_at
+            .as_deref()
+            .or(category_end)
+            .and_then(|end| days_left(end, now_secs))
+        {
+            return Some(CardBadge::Limited(days));
+        }
+        if self.orbs_exclusive() {
+            return Some(CardBadge::OrbsExclusive);
+        }
+        self.premium_type
+            .is_some()
+            .then_some(CardBadge::NitroExclusive)
     }
 
     /// The `{n}pc` prefix a bundle's name carries on a card.
@@ -696,15 +1014,47 @@ fn storefront_sku(
 /// A product of the storefront (`{id, skus[], tenant_metadata.collectibles.primary_collection_id, ...}`): its first
 /// SKU stands for it, as the default option does on a card.
 fn storefront_product(product: &serde_json::Value) -> serde_json::Value {
-    let meta = &product["tenant_metadata"]["collectibles"];
     match product["skus"].as_array().and_then(|skus| skus.first()) {
-        Some(sku) => storefront_sku(
-            sku,
-            &meta["primary_collection_id"],
-            &meta["primary_collection_styles"],
-        ),
+        Some(sku) => storefront_card(product, sku),
         None => serde_json::Value::Null,
     }
+}
+
+/// One SKU of a storefront product as a card shows it (`fromStorefrontProductRecord` of module 986630 with
+/// `flattenVariantSkuId`): the SKU's own prices, items and art under the product's name and badges (module 103348).
+fn storefront_card(product: &serde_json::Value, sku: &serde_json::Value) -> serde_json::Value {
+    let meta = &product["tenant_metadata"]["collectibles"];
+    let mut card = storefront_sku(
+        sku,
+        &meta["primary_collection_id"],
+        &meta["primary_collection_styles"],
+    );
+    if product["name"].as_str().is_some_and(|name| !name.is_empty()) {
+        card["name"] = product["name"].clone();
+    }
+    card["badge_override"] = meta["badge_override"].clone();
+    card["hide_badge"] = meta["hide_badge"].clone();
+    card["category_will_unpublish_at"] = meta["primary_collection_will_unpublish_at"].clone();
+    card
+}
+
+/// The skus a batch answer's products stand for without listing them among their `skus`: a sku is looked up through
+/// its product's `sku_ids` (module 821925), and one that is not listed shows the product's first SKU.
+pub fn aliased_products(body: &serde_json::Value) -> Vec<(String, Product)> {
+    let mut out = Vec::new();
+    for product in body["products"].as_array().into_iter().flatten() {
+        let Some(skus) = product["skus"].as_array() else {
+            continue;
+        };
+        for id in ids(&product["sku_ids"]) {
+            if !skus.iter().any(|sku| sku["id"].as_str() == Some(&id))
+                && let Some(card) = parse_product(&storefront_product(product))
+            {
+                out.push((id, card));
+            }
+        }
+    }
+    out
 }
 
 /// Days from the UTC date `now_secs` falls on to the date of `unpublished_at` (`G` of module 993408), for the
@@ -934,14 +1284,8 @@ pub fn parse_products(body: &serde_json::Value) -> Vec<Product> {
         match product["skus"].as_array() {
             // The storefront read: every SKU of a product is a card of its own.
             Some(skus) => {
-                let meta = &product["tenant_metadata"]["collectibles"];
                 for sku in skus {
-                    let shaped = storefront_sku(
-                        sku,
-                        &meta["primary_collection_id"],
-                        &meta["primary_collection_styles"],
-                    );
-                    out.extend(parse_product(&shaped));
+                    out.extend(parse_product(&storefront_card(product, sku)));
                 }
             }
             None => out.extend(parse_product(product)),
@@ -1173,6 +1517,11 @@ pub fn parse_profile_effects(
     out
 }
 
+/// How many skus the whole search has (`pagination.total`, module 946716), for the count line and the pager.
+pub fn search_total(body: &serde_json::Value) -> u64 {
+    body["pagination"]["total"].as_u64().unwrap_or(0)
+}
+
 /// `{skus: [sku ids], pagination: {has_more}}` of the search read.
 pub fn parse_search(body: &serde_json::Value) -> (Vec<String>, bool) {
     (
@@ -1215,7 +1564,7 @@ impl Filters {
     /// The sort the Browse page picks until the shopper picks one (`h` of module 365491): relevance for colors, themes
     /// or a search text, popularity for item types alone, recency otherwise.
     pub fn default_sort(&self) -> Sort {
-        if !self.colors.is_empty() || !self.themes.is_empty() || !self.search.trim().is_empty() {
+        if self.has_relevance() {
             Sort::Relevance
         } else if !self.item_types.is_empty() {
             Sort::Popular
@@ -1229,7 +1578,12 @@ impl Filters {
         *self == Filters::default()
     }
 
-    /// `hasRelevanceFilters`: Relevance sorting only exists with a search text.
+    /// `hasRelevanceFilters`: what Relevance can rank by, a color, a theme or a search text.
+    pub fn has_relevance(&self) -> bool {
+        !self.colors.is_empty() || !self.themes.is_empty() || !self.search.trim().is_empty()
+    }
+
+    /// Adds `value` to a list of choices, or takes it out again.
     pub fn toggled(list: &mut Vec<String>, value: &str) {
         match list.iter().position(|entry| entry == value) {
             Some(at) => {
@@ -1911,11 +2265,37 @@ pub fn pulse_phase(now: f64, delay: f64) -> f32 {
     }
 }
 
+/// The cards of one collection of the catalog: the products it lists ([`Product::listed`]), owned ones last
+/// ([`Product::catalog_rank`]), otherwise in the collection's order.
+pub fn catalog_cards(
+    products: &[Product],
+    nitro: bool,
+    owned: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut cards: Vec<(u8, &Product)> = products
+        .iter()
+        .filter(|product| product.listed(nitro, product.ownership(&owned) == Ownership::Purchased))
+        .map(|product| (product.catalog_rank(&owned), product))
+        .collect();
+    cards.sort_by_key(|(rank, _)| *rank);
+    cards
+        .into_iter()
+        .map(|(_, product)| product.sku_id.clone())
+        .collect()
+}
+
 /// The skus a product batch asked for that its answer did not return.
-pub fn absent_skus(asked: &[String], answered: &[Product]) -> Vec<String> {
+pub fn absent_skus(
+    asked: &[String],
+    answered: &[Product],
+    aliased: &[(String, Product)],
+) -> Vec<String> {
     asked
         .iter()
-        .filter(|sku| !answered.iter().any(|product| &product.sku_id == *sku))
+        .filter(|sku| {
+            !answered.iter().any(|product| &product.sku_id == *sku)
+                && !aliased.iter().any(|(id, _)| &id == sku)
+        })
         .cloned()
         .collect()
 }
@@ -1962,6 +2342,20 @@ pub fn cover_rect(
         (height - drawn_height) * anchor.1,
         drawn_width,
         drawn_height,
+    )
+}
+
+/// `rect` in a `width` x `height` box under a `transform: scale(grown)` about the middle of the box.
+pub fn grown_rect(
+    (left, top, drawn_width, drawn_height): (f32, f32, f32, f32),
+    (width, height): (f32, f32),
+    grown: f32,
+) -> (f32, f32, f32, f32) {
+    (
+        width / 2. + (left - width / 2.) * grown,
+        height / 2. + (top - height / 2.) * grown,
+        drawn_width * grown,
+        drawn_height * grown,
     )
 }
 
@@ -2325,6 +2719,18 @@ pub(crate) fn parse_purchase_error(status: u16, body: &serde_json::Value) -> Pur
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_grown_picture_grows_about_the_middle_of_its_box() {
+        // A 3:1 picture at the left of a 2:1 box.
+        let rect = cover_rect(200., 100., 3., (0., 0.5));
+        assert_eq!(rect, (0., 0., 300., 100.));
+        assert_eq!(grown_rect(rect, (200., 100.), 1.), rect);
+        assert_eq!(
+            grown_rect(rect, (200., 100.), 1.5),
+            (-50., -25., 450., 150.)
+        );
+    }
+
+    #[test]
     fn a_bundle_previews_the_selected_slide_as_its_own_product() {
         let bundle = Product {
             sku_id: "b".to_owned(),
@@ -2377,6 +2783,201 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    /// A product with an amount in lira and one in Orbs, `None` leaving the price out.
+    fn priced(sku: &str, kind: i64, fiat: Option<i64>, orbs: Option<i64>) -> Product {
+        let price = |amount, currency: &str, exponent| {
+            json!({"amount": amount, "currency": currency, "exponent": exponent})
+        };
+        let prices: Vec<_> = fiat
+            .map(|amount| price(amount, "try", 2))
+            .into_iter()
+            .chain(orbs.map(|amount| price(amount, ORB, 0)))
+            .collect();
+        parse_product(&json!({
+            "sku_id": sku, "name": "Item", "type": kind,
+            "items": [{"type": kind, "sku_id": sku}],
+            "prices": {"0": {"country_prices": {"prices": prices}}},
+        }))
+        .unwrap()
+    }
+
+    fn pack(sku: &str, price: i64, parts: &[(&str, i64)]) -> Product {
+        Product {
+            items: parts
+                .iter()
+                .map(|(sku, _)| Item {
+                    kind: KIND_NAMEPLATE,
+                    sku_id: (*sku).to_owned(),
+                    ..Item::default()
+                })
+                .collect(),
+            bundled: parts
+                .iter()
+                .map(|(sku, amount)| priced(sku, KIND_NAMEPLATE, Some(*amount), None))
+                .collect(),
+            ..priced(sku, KIND_BUNDLE, Some(price), None)
+        }
+    }
+
+    #[test]
+    fn a_storefront_read_names_the_country_and_the_payment_source() {
+        assert_eq!(with_billing("/a?b=1", None, None), "/a?b=1");
+        assert_eq!(
+            with_billing("/a?b=1", Some("TR"), Some("9")),
+            "/a?country_code=TR&payment_source_id=9&b=1"
+        );
+        assert_eq!(
+            with_billing("/a?b=1", None, Some("9")),
+            "/a?payment_source_id=9&b=1"
+        );
+    }
+
+    #[test]
+    fn a_sku_the_answer_names_only_in_its_product_is_not_absent() {
+        let body = json!({"products": [{
+            "name": "Set", "sku_ids": ["1", "2"],
+            "tenant_metadata": {"collectibles": {
+                "primary_collection_id": "7", "badge_override": "", "hide_badge": false,
+                "primary_collection_will_unpublish_at": "2027-01-08T00:00:00Z",
+            }},
+            "skus": [{"id": "1", "name": "Set - Red", "tenant_metadata": {"collectibles": {
+                "item_type": 0, "items": [{"type": 0, "sku_id": "1"}]}}}],
+        }]});
+        let aliased = aliased_products(&body);
+        assert_eq!(aliased.len(), 1);
+        assert_eq!((aliased[0].0.as_str(), aliased[0].1.sku_id.as_str()), ("2", "1"));
+        // The card carries the product's name, and an empty badge text of its own.
+        assert_eq!(aliased[0].1.name, "Set");
+        assert_eq!(aliased[0].1.badge_override.as_deref(), Some(""));
+        assert_eq!(aliased[0].1.unpublished_at.as_deref(), Some("2027-01-08T00:00:00Z"));
+        let asked = ["1", "2", "3"].map(str::to_owned);
+        assert_eq!(absent_skus(&asked, &parse_products(&body), &aliased), ["3"]);
+    }
+
+    #[test]
+    fn a_search_answer_tells_how_many_it_found() {
+        assert_eq!(search_total(&json!({"pagination": {"total": 1326}})), 1326);
+        assert_eq!(search_total(&json!({})), 0);
+    }
+
+    #[test]
+    fn a_card_shows_one_price() {
+        let both = priced("1", KIND_NAMEPLATE, Some(9900), Some(2000));
+        let first = |balance, prioritized| {
+            let found = both.checkout_prices(false, balance, prioritized);
+            (found.prices[0].currency.clone(), found.with_orbs, found.enough_orbs)
+        };
+        // Money, unless the balance covers the Orbs price or the Orbs Shop shows the card.
+        assert_eq!(first(Some(10), None), ("try".to_owned(), false, false));
+        assert_eq!(first(Some(2000), None), (ORB.to_owned(), true, true));
+        assert_eq!(first(Some(2000), Some(Prioritized::Fiat)), ("try".to_owned(), false, true));
+        assert_eq!(first(None, Some(Prioritized::Orbs)), (ORB.to_owned(), true, false));
+        let orbs = priced("2", KIND_NAMEPLATE, None, Some(2000));
+        assert!(orbs.checkout_prices(false, None, Some(Prioritized::Fiat)).with_orbs);
+    }
+
+    #[test]
+    fn a_collection_lists_bundles_that_save_something_and_owned_things_last() {
+        let products = [
+            priced("1", KIND_NAMEPLATE, Some(100), None),
+            pack("2", 150, &[("a", 100), ("b", 100)]),
+            pack("3", 200, &[("c", 100), ("d", 100)]),
+            pack("4", 150, &[("e", 100), ("f", 100)]),
+            priced("5", KIND_NAMEPLATE, Some(100), None),
+        ];
+        // "3" costs what its parts do.
+        assert_eq!(catalog_cards(&products, false, |_| false), ["1", "2", "4", "5"]);
+        assert_eq!(
+            catalog_cards(&products, false, |sku| ["1", "a"].contains(&sku)),
+            ["4", "5", "2", "1"]
+        );
+        // Owned, it stays.
+        assert!(catalog_cards(&products, false, |sku| sku == "3").contains(&"3".to_owned()));
+    }
+
+    #[test]
+    fn a_bundle_is_owned_with_all_of_its_items() {
+        let bundle = pack("2", 150, &[("a", 100), ("b", 100)]);
+        let had = |skus: &'static [&'static str]| bundle.ownership(|sku| skus.contains(&sku));
+        assert_eq!(had(&[]), Ownership::None);
+        assert_eq!(had(&["a"]), Ownership::Partly);
+        assert_eq!(had(&["a", "b"]), Ownership::Purchased);
+        assert_eq!(had(&["2"]), Ownership::Purchased);
+        assert_eq!(bundle.price_note(false, had(&["a"])), Some(("BEjTij", false)));
+        assert_eq!(bundle.price_note(false, had(&["2"])), Some(("6cfuDj", false)));
+        assert_eq!(bundle.price_note(false, had(&[])), None);
+    }
+
+    #[test]
+    fn a_cards_button_follows_its_price_and_what_is_owned() {
+        let both = priced("1", KIND_NAMEPLATE, Some(9900), Some(2000));
+        let button = |balance, prioritized, owned| {
+            both.card_button(
+                false,
+                owned,
+                true,
+                &both.checkout_prices(false, Some(balance), prioritized),
+            )
+        };
+        let orbs = Some(Prioritized::Orbs);
+        assert!(matches!(button(0, None, Ownership::None), CardButton::Buy(price) if price.amount == 9900));
+        assert_eq!(button(2000, None, Ownership::None), CardButton::ClaimWithOrbs(2000));
+        assert_eq!(button(0, orbs, Ownership::None), CardButton::PaymentOptions);
+        assert_eq!(button(0, orbs, Ownership::Purchased), CardButton::UseNow);
+        assert_eq!(button(2000, None, Ownership::Partly), CardButton::Details);
+        let nitro = Product {
+            premium_type: Some(2),
+            ..both.clone()
+        };
+        let checkout = nitro.checkout_prices(true, None, None);
+        assert_eq!(
+            nitro.card_button(false, Ownership::None, true, &checkout),
+            CardButton::UnlockWithNitro
+        );
+        assert_eq!(
+            nitro.card_button(true, Ownership::None, true, &checkout),
+            CardButton::AddToCollection
+        );
+        for key in ["sEAnVH", "FdGl5A", "MAS7uK", "2p2aYz", "zp6caO", "GpnHfH", "cNSL/j", "yi41qQ"] {
+            assert!(dc_intl::has_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_card_wears_one_badge() {
+        // 2027-01-01.
+        let now = 1_798_761_600;
+        let plain = priced("1", KIND_NAMEPLATE, Some(9900), Some(2000));
+        let badge = |product: &Product, discount, orbs, end| product.card_badge(discount, orbs, end, now);
+        assert_eq!(badge(&plain, None, false, None), None);
+        let end = Some("2027-01-08T00:00:00Z");
+        assert_eq!(badge(&plain, None, false, end), Some(CardBadge::Limited(7)));
+        assert_eq!(badge(&plain, None, false, Some("2027-06-01T00:00:00Z")), None);
+        // A sale comes first, but not over an Orbs price.
+        assert_eq!(badge(&plain, Some(20), false, end), Some(CardBadge::Discount(20)));
+        assert_eq!(badge(&plain, Some(20), true, end), Some(CardBadge::Limited(7)));
+        // The product's own words come before all of it, empty ones take the badge away.
+        let named = |text: &str| Product {
+            badge_override: Some(text.to_owned()),
+            ..plain.clone()
+        };
+        assert_eq!(badge(&named("Soon"), Some(20), false, end), Some(CardBadge::Text("Soon".to_owned())));
+        assert_eq!(badge(&named(""), Some(20), false, end), None);
+        let hidden = Product {
+            hide_badge: true,
+            ..plain.clone()
+        };
+        assert_eq!(badge(&hidden, Some(20), false, end), None);
+        let orbs = priced("2", KIND_NAMEPLATE, None, Some(2000));
+        assert_eq!(badge(&orbs, None, true, None), Some(CardBadge::OrbsExclusive));
+        assert_eq!(badge(&orbs, None, true, end), Some(CardBadge::Limited(7)));
+        let nitro = Product {
+            premium_type: Some(2),
+            ..plain
+        };
+        assert_eq!(badge(&nitro, None, false, None), Some(CardBadge::NitroExclusive));
+    }
 
     #[test]
     fn a_wishlist_is_read_again_when_its_stamp_changes() {
@@ -3068,7 +3669,10 @@ mod tests {
     fn absent_skus_are_the_ones_left_out_of_the_answer() {
         let asked = vec!["1".to_owned(), "2".to_owned()];
         let answered = vec![sample("2", "B", KIND_AVATAR_DECORATION)];
-        assert_eq!(absent_skus(&asked, &answered), vec!["1".to_owned()]);
+        assert_eq!(absent_skus(&asked, &answered, &[]), vec!["1".to_owned()]);
+        // A sku its product names in `sku_ids` is there, though no SKU record carries it.
+        let aliased = [("1".to_owned(), Product::default())];
+        assert!(absent_skus(&asked, &answered, &aliased).is_empty());
     }
 
     #[test]

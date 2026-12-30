@@ -467,6 +467,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(500.))
@@ -533,6 +534,7 @@ impl Root {
 
                 let footer = Some(
                     div()
+                        .flex_wrap()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -657,6 +659,7 @@ impl Root {
                     .gap(px(12.))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
@@ -665,6 +668,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("boost-cancel-x")
                             .size(px(32.))
                             .rounded(px(8.))

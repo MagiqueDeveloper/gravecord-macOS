@@ -499,6 +499,8 @@ impl Root {
                         .justify_center()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .line_height(px(36.))
                                 .font_weight(FontWeight(600.))
                                 .child(text),
@@ -523,6 +525,7 @@ impl Root {
                         })
                         .children(warn_tip.map(|tip_text| {
                             let badge = div()
+                                .flex_none()
                                 .id(if in_settings {
                                     "view-as-role-settings-warn"
                                 } else {

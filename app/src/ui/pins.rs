@@ -669,6 +669,7 @@ impl Root {
                             .child(icon("pin", 24., "--interactive-text-default"))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(20.))
                                     .line_height(px(24.))
                                     .font_weight(FontWeight(600.))

@@ -6784,6 +6784,7 @@ impl Root {
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.))
@@ -7172,9 +7173,10 @@ impl Root {
                         div()
                             .h(px(24.))
                             .flex()
-                            .child(div().flex_1().child(heading_lg(title)))
+                            .child(div().min_w_0().truncate().flex_1().child(heading_lg(title)))
                             .child(
                                 div()
+                                    .flex_none()
                                     .id(SharedString::from(format!("{id}-close")))
                                     .mt(px(-16.))
                                     .mr(px(-16.))

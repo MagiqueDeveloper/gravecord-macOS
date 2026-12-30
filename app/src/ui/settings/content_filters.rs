@@ -257,9 +257,9 @@ impl Root {
                 let selected = index == kind;
                 div()
                     .id(SharedString::from(format!("content-filter-tab-{index}")))
-                    .h(px(32.))
+                    .min_h(px(32.))
                     .mb(px(18.))
-                    .w(px(168.))
+                    .w(px(204.))
                     .pl(px(10.))
                     .flex()
                     .items_center()
@@ -283,7 +283,7 @@ impl Root {
                         this.setting_choices.insert(TAB, Choice::Index(index));
                         cx.notify();
                     }))
-                    .child(*name)
+                    .child(div().min_w_0().child(*name))
             }));
         let root = cx.weak_entity();
         let adult = self.stores.account.nsfw_allowed;
@@ -352,7 +352,8 @@ impl Root {
                     .when(!flip_up, |d| d.top(px(46.)))
                     .when(flip_up, |d| d.bottom(px(46.)))
                     .right(px(0.))
-                    .w(px(180.))
+                    .min_w(px(180.))
+                    .whitespace_nowrap()
                     .p(px(8.))
                     .rounded(px(8.))
                     .bg(color("--background-surface-higher"))
@@ -383,6 +384,7 @@ impl Root {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .h(px(40.))
                                 .flex()
                                 .items_center()
@@ -394,7 +396,7 @@ impl Root {
                                 } else {
                                     "--text-strong"
                                 }))
-                                .child(titles[row]),
+                                .child(div().min_w_0().child(titles[row])),
                         )
                         .child(
                             div()
@@ -422,6 +424,8 @@ impl Root {
                                 .child(mask_icon(icon_of(value), 16., tone))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .flex_1()
                                         .text_size(px(16.))
                                         .line_height(px(20.))

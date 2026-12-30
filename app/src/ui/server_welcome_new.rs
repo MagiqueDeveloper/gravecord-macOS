@@ -443,6 +443,7 @@ impl Root {
             .child(div().flex_none().opacity(faded).child(picture))
             .child(
                 div()
+                    .min_w_0()
                     .flex_grow(1.)
                     .ml(px(12.))
                     .mr(px(16.))

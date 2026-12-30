@@ -625,13 +625,15 @@ impl Root {
 
     /// The held text of a cancelled APNG send goes back to the composer of its channel, if that is open and empty.
     fn fake_nitro_restore(&mut self, send: ApngSend, cx: &mut gpui::Context<Self>) {
-        if self.channel == Some(send.channel) && !send.content.is_empty() {
-            self.composer.update(cx, |editor, _| {
-                if editor.text().is_empty() {
-                    editor.set_text(&send.content);
-                }
-            });
-        }
+        self.in_chat_of(send.channel, |this| {
+            if this.channel == Some(send.channel) && !send.content.is_empty() {
+                this.composer.update(cx, |editor, _| {
+                    if editor.text().is_empty() {
+                        editor.set_text(&send.content);
+                    }
+                });
+            }
+        });
         cx.notify();
     }
 

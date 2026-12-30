@@ -679,6 +679,7 @@ impl Root {
                     .child(game_icon(games[0]))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -736,10 +737,11 @@ impl Root {
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .when_some(picture, |this, picture| {
-                            this.child(img(picture).size(px(16.)))
+                            this.child(img(picture).flex_none().size(px(16.)))
                         })
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--text-default"))

@@ -280,6 +280,22 @@ fn percent_off(promotion: &Promotion) -> Option<i64> {
     }
 }
 
+/// The percentage a live collection sale takes off `sku` (`L0` of module 664749 on the storefront's first promotion):
+/// an earned sale that names the sku. It is the card's "% Off" badge and puts the real-money price first.
+pub fn sale_percent(promotions: &[Promotion], sku: &str, now: i64) -> Option<i64> {
+    let first = promotions.first()?;
+    let names = first
+        .sku_ids
+        .as_ref()
+        .is_some_and(|ids| ids.iter().any(|id| id == sku));
+    (matches!(first.collectibles, Some(Collectibles::Sale { .. }))
+        && first.reward_status == Some(REWARD_EARNED)
+        && is_live(first, now)
+        && names)
+        .then(|| percent_off(first))
+        .flatten()
+}
+
 /// What the hero's countdown banner shows (`rX`/`Nc` of module 568631).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeroPromotion {
@@ -607,6 +623,29 @@ mod tests {
         assert!(!offer_eligible(&parse_promotions(
             &fixture()["storefront_promotions"]
         )));
+    }
+
+    #[test]
+    fn a_live_sale_lowers_the_skus_it_names() {
+        let sale = |status: i64| Promotion {
+            sku_ids: Some(vec!["7".to_owned()]),
+            starts_at: Some(1_000),
+            ends_at: Some(2_000),
+            reward_status: Some(status),
+            discount: Some((DISCOUNT_PERCENT, 20, true)),
+            collectibles: Some(Collectibles::Sale {
+                collection_id: "1".to_owned(),
+                style: CountdownStyle::Dark,
+                show_cta: false,
+                left: false,
+            }),
+            ..parse_promotions(&fixture()["storefront_promotions"]).remove(0)
+        };
+        let live = [sale(REWARD_EARNED)];
+        assert_eq!(sale_percent(&live, "7", 1_500), Some(20));
+        assert_eq!(sale_percent(&live, "8", 1_500), None);
+        assert_eq!(sale_percent(&live, "7", 2_500), None);
+        assert_eq!(sale_percent(&[sale(REWARD_EARNED + 1)], "7", 1_500), None);
     }
 
     #[test]

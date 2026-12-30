@@ -119,7 +119,6 @@ pub(super) fn page_list_opts(
 }
 
 /// Accessible label for a page button per module 662203 (`IGMs8S`: `"Page {pageNumber}"`).
-#[allow(dead_code)]
 pub(super) fn page_aria_label(page: u64) -> String {
     dc_intl::format("IGMs8S", &[("pageNumber", (page as f64).into())])
 }
@@ -138,6 +137,135 @@ pub(super) struct Jump {
     pub field: gpui::Entity<Editor>,
     _events: gpui::Subscription,
     _blur: gpui::Subscription,
+}
+
+/// Previous or Next.
+fn page_end(
+    id: &'static str,
+    label: &'static str,
+    back: bool,
+    disabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let chevron = || {
+        icon(
+            if back {
+                "chevron_small_left"
+            } else {
+                "overlay_chevron_small_right"
+            },
+            16.,
+            "--text-strong",
+        )
+    };
+    div()
+        .id(id)
+        .h(px(40.))
+        .m(px(4.))
+        .pl(px(if back { 8. } else { 12. }))
+        .pr(px(if back { 12. } else { 8. }))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .text_size(px(16.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(600.))
+        .text_color(color("--text-strong"))
+        .when(disabled, |this| this.opacity(0.5))
+        .when(!disabled, |this| {
+            this.cursor_pointer()
+                .hover(|style| style.bg(color("--background-mod-normal")))
+        })
+        .when(back, |this| this.child(div().mr(px(4.)).child(chevron())))
+        .child(div().min_w_0().truncate().child(dc_intl::t(label)))
+        .when(!back, |this| this.child(div().ml(px(4.)).child(chevron())))
+}
+
+/// One page's round button.
+fn page_button(id: String, page: u64, selected: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(gpui::ElementId::Name(id.into()))
+        .h(px(ROUND))
+        .min_w(px(ROUND))
+        .m(px(4.))
+        .p(px(6.))
+        .rounded(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(16.))
+        .line_height(px(16.))
+        .font_weight(FontWeight(600.))
+        .map(|this| {
+            if selected {
+                this.bg(color("--brand-500")).text_color(color("--white"))
+            } else {
+                this.text_color(color("--text-strong"))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(color("--background-mod-normal"))
+                            .text_color(color("--interactive-text-hover"))
+                    })
+            }
+        })
+        .child(page.to_string())
+}
+
+/// The `…` between the pages that are left out.
+fn page_gap() -> gpui::Div {
+    div()
+        .w(px(ROUND))
+        .h(px(ROUND))
+        .mx(px(4.))
+        .my(px(4.))
+        .rounded(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(600.))
+        .text_color(color("--text-default"))
+        .child("\u{2026}")
+}
+
+/// The paginator with a gap that opens no number field (module 662203 without `renderPageWrapper` or a jump field, as
+/// the Shop has it): `visible` pages at most, nothing for a single page.
+pub(super) fn plain_pager(
+    pages: u64,
+    selected: u64,
+    visible: u64,
+    turn: fn(&mut Root, u64, &mut Context<Root>),
+    cx: &mut Context<Root>,
+) -> Option<gpui::Div> {
+    let items = page_list(pages, selected, visible);
+    if items.is_empty() {
+        return None;
+    }
+    let mut nav = div().mx_auto().py(px(4.)).flex().items_center();
+    for item in items {
+        nav = match item {
+            Item::Back { disabled } => nav.child(
+                page_end("pager-back", "vgfxaA", true, disabled).when(!disabled, |this| {
+                    this.on_click(cx.listener(move |this, _, _, cx| turn(this, selected - 1, cx)))
+                }),
+            ),
+            Item::Next { disabled } => nav.child(
+                page_end("pager-next", "XiOHRX", false, disabled).when(!disabled, |this| {
+                    this.on_click(cx.listener(move |this, _, _, cx| turn(this, selected + 1, cx)))
+                }),
+            ),
+            Item::Page { page, selected } => nav.child(
+                page_button(format!("pager-{page}"), page, selected)
+                    .aria_label(page_aria_label(page))
+                    .when(!selected, |this| {
+                        this.on_click(cx.listener(move |this, _, _, cx| turn(this, page, cx)))
+                    }),
+            ),
+            Item::Gap { .. } => nav.child(page_gap()),
+        };
+    }
+    Some(nav)
 }
 
 impl Root {
@@ -330,88 +458,32 @@ impl Root {
         let pages = limits.total_count.div_ceil(PAGE_SIZE);
         let selected = offset / PAGE_SIZE + 1;
         let jump = self.page_jump(owner);
-        let end = |id: &'static str, label: &'static str, back: bool, disabled: bool| {
-            let chevron = || {
-                icon(
-                    if back {
-                        "chevron_small_left"
-                    } else {
-                        "overlay_chevron_small_right"
-                    },
-                    16.,
-                    "--text-strong",
-                )
-            };
-            div()
-                .id(id)
-                .h(px(40.))
-                .m(px(4.))
-                .pl(px(if back { 8. } else { 12. }))
-                .pr(px(if back { 12. } else { 8. }))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .text_size(px(16.))
-                .line_height(px(18.))
-                .font_weight(FontWeight(600.))
-                .text_color(color("--text-strong"))
-                .when(disabled, |this| this.opacity(0.5))
-                .when(!disabled, |this| {
-                    this.cursor_pointer()
-                        .hover(|style| style.bg(color("--background-mod-normal")))
-                })
-                .when(back, |this| this.child(div().mr(px(4.)).child(chevron())))
-                .child(dc_intl::t(label))
-                .when(!back, |this| this.child(div().ml(px(4.)).child(chevron())))
-        };
         let mut nav = div().mx_auto().py(px(4.)).flex().items_center();
         for item in page_list(pages, selected, MAX_VISIBLE_PAGES) {
             nav = match item {
                 Item::Back { disabled } => nav.child(
-                    end("search-page-back", "vgfxaA", true, disabled).when(!disabled, |this| {
+                    page_end("search-page-back", "vgfxaA", true, disabled).when(!disabled, |this| {
                         this.on_click(cx.listener(move |this, _, _, cx| {
                             this.turn_page(owner, selected - 1, cx);
                         }))
                     }),
                 ),
                 Item::Next { disabled } => nav.child(
-                    end("search-page-next", "XiOHRX", false, disabled).when(!disabled, |this| {
+                    page_end("search-page-next", "XiOHRX", false, disabled).when(!disabled, |this| {
                         this.on_click(cx.listener(move |this, _, _, cx| {
                             this.turn_page(owner, selected + 1, cx);
                         }))
                     }),
                 ),
                 Item::Page { page, selected } => {
-                    let button = div()
-                        .id(gpui::ElementId::Name(format!("search-page-{page}").into()))
-                        .h(px(ROUND))
-                        .min_w(px(ROUND))
-                        .m(px(4.))
-                        .p(px(6.))
-                        .rounded(px(14.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(16.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight(600.))
-                        .map(|this| {
-                            if selected {
-                                this.bg(color("--brand-500")).text_color(color("--white"))
-                            } else {
-                                this.text_color(color("--text-strong"))
-                                    .cursor_pointer()
-                                    .hover(|style| {
-                                        style
-                                            .bg(color("--background-mod-normal"))
-                                            .text_color(color("--interactive-text-hover"))
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.turn_page(owner, page, cx);
-                                    }))
-                            }
-                        })
-                        .child(page.to_string());
+                    let button = page_button(format!("search-page-{page}"), page, selected).when(
+                        !selected,
+                        |this| {
+                            this.on_click(cx.listener(move |this, _, _, cx| {
+                                this.turn_page(owner, page, cx);
+                            }))
+                        },
+                    );
                     // `renderPageWrapper`: page 400 of a limited count says why there is no later page.
                     if limits.limited && page == MAX_PAGE {
                         let text =
@@ -451,31 +523,18 @@ impl Root {
                             ),
                     ),
                     None => nav.child(
-                        div()
+                        page_gap()
                             .id(if left {
                                 "search-page-gap-left"
                             } else {
                                 "search-page-gap-right"
                             })
-                            .w(px(ROUND))
-                            .h(px(ROUND))
-                            .mx(px(4.))
-                            .my(px(4.))
-                            .rounded(px(14.))
                             .cursor_pointer()
                             .hover(|style| {
                                 style
                                     .bg(color("--background-mod-normal"))
                                     .text_color(color("--interactive-text-hover"))
                             })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color("--text-default"))
-                            .child("\u{2026}")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_page_jump(owner, left, window, cx);
                             })),
@@ -524,6 +583,27 @@ mod tests {
             pages(&page_list(5, 3, 5)),
             ["<", "1", "2", "3*", "4", "5", ">"]
         );
+    }
+
+    #[test]
+    fn nine_pages_stand_around_the_selected_one_in_the_shop() {
+        assert_eq!(
+            pages(&page_list(67, 1, 9)),
+            ["<x", "1*", "2", "3", "4", "5", "6", "7", "...", "67", ">"]
+        );
+        assert_eq!(
+            pages(&page_list(67, 30, 9)),
+            [
+                "<", "1", "...", "28", "29", "30*", "31", "32", "...", "67", ">"
+            ]
+        );
+        assert_eq!(
+            pages(&page_list(67, 67, 9)),
+            [
+                "<", "1", "...", "61", "62", "63", "64", "65", "66", "67*", ">x"
+            ]
+        );
+        assert!(page_list(1, 1, 9).is_empty());
     }
 
     #[test]

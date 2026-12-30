@@ -8,10 +8,14 @@
 //!
 //! The lens is a bitmap cut out of the picture here: an element's rounded corners do not clip its children.
 //!
-//! GAP: an animated picture's lens (it shows the still frame), and the image menu's rows (Square Lens, Nearest Neighbour
-//! and the three sliders), which the plugin's settings hold. Not part of the pinned client.
+//! The picture's menu ends with the plugin's group: the "Square Lens" and "Nearest Neighbour" boxes and the "Zoom",
+//! "Lens Size" and "Zoom Speed" sliders, each its setting.
+//!
+//! GAP: an animated picture's lens (it shows the still frame). Not part of the pinned client.
 
 use super::super::Root;
+use super::super::context_menu::{Act, Entry, Row};
+use super::super::menu_slider::{MenuSliderConfig, ThemePalette, percent_format};
 use crate::plugins::State;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -238,7 +242,114 @@ fn sized(size: f32, delta_y: f32, lens: Lens) -> f32 {
     (size + delta_y * sign * lens.speed).max(50.)
 }
 
+/// A row of the plugin's group in the picture menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum LensRow {
+    Square,
+    Nearest,
+    Zoom,
+    Size,
+    Speed,
+}
+
+impl LensRow {
+    pub(in crate::ui) fn slider(self) -> bool {
+        !matches!(self, LensRow::Square | LensRow::Nearest)
+    }
+
+    /// The slider's ends and its steps to the setting's 1: zoom and speed are kept in tenths.
+    fn range(self) -> (u32, u32, u32) {
+        match self {
+            LensRow::Zoom => (10, 500, 10),
+            LensRow::Speed => (1, 50, 10),
+            _ => (50, 1000, 1),
+        }
+    }
+}
+
+/// `imageContextMenuPatch`: the group after the others, nothing while the plugin is off.
+pub(in crate::ui) fn menu_rows() -> Vec<Entry> {
+    let Some(lens) = current() else {
+        return Vec::new();
+    };
+    let row = |row, label: &str| Row::new(Act::PluginImageZoom(row), label);
+    vec![
+        Entry::Separator,
+        Entry::Row(row(LensRow::Square, "Square Lens").check(lens.square)),
+        Entry::Row(row(LensRow::Nearest, "Nearest Neighbour").check(lens.nearest)),
+        Entry::Row(row(LensRow::Zoom, "Zoom")),
+        Entry::Row(row(LensRow::Size, "Lens Size")),
+        Entry::Row(row(LensRow::Speed, "Zoom Speed")),
+    ]
+}
+
+/// A box of the group was pressed.
+pub(in crate::ui) fn toggle(row: LensRow) {
+    let Some(lens) = current() else {
+        return;
+    };
+    let (key, on) = match row {
+        LensRow::Square => ("square", lens.square),
+        LensRow::Nearest => ("nearestNeighbour", lens.nearest),
+        _ => return,
+    };
+    crate::plugins::update(|state| {
+        state.set_value(ID, key, &json!(!on));
+    });
+}
+
+/// A slider of the group was moved to `step`.
+fn slide(row: LensRow, step: u32) {
+    let key = match row {
+        LensRow::Zoom => "zoom",
+        LensRow::Size => "size",
+        LensRow::Speed => "zoomSpeed",
+        _ => return,
+    };
+    let value = f64::from(step) / f64::from(row.range().2);
+    crate::plugins::update(|state| {
+        state.set_value(ID, key, &json!(value));
+    });
+}
+
 impl Root {
+    pub(in crate::ui) fn image_zoom_slider(
+        &self,
+        row: LensRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(lens) = current() else {
+            return div().into_any_element();
+        };
+        let (label, value) = match row {
+            LensRow::Zoom => ("Zoom", lens.zoom),
+            LensRow::Speed => ("Zoom Speed", lens.speed),
+            _ => ("Lens Size", lens.size),
+        };
+        let (min, max, scale) = row.range();
+        self.menu_slider_row(
+            MenuSliderConfig {
+                id: format!("image-zoom-{row:?}").into(),
+                label: label.to_owned(),
+                min,
+                max,
+                value: ((value * scale as f32).round() as u32).clamp(min, max),
+                palette: ThemePalette::Default,
+                // Lens Size has no `renderValue`: the control's own, a percentage.
+                format: if row == LensRow::Size {
+                    percent_format()
+                } else {
+                    std::rc::Rc::new(|step| format!("{:.3}x", f64::from(step) / 10.))
+                },
+                on_change: std::rc::Rc::new(move |_, step, cx| {
+                    slide(row, step);
+                    cx.notify();
+                }),
+            },
+            cx,
+        )
+    }
+
     /// Clears any active lens or measured picture bounds when closing or stepping the viewer.
     pub(in crate::ui) fn image_zoom_clear(&self) {
         HELD.with(|held| held.set(None));
@@ -489,6 +600,42 @@ mod tests {
         assert!((zoomed(1.2, 100., lens) - 1.).abs() < 1e-6);
         assert!((sized(100., -100., lens) - 150.).abs() < 1e-6);
         assert!((sized(60., 100., lens) - 50.).abs() < 1e-6);
+    }
+
+    /// The picture menu holds the plugin's boxes and sliders, and each writes its setting.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn the_picture_menu_changes_the_lens() {
+        crate::plugins::update_on_this_thread(|state| state.master = true);
+        assert!(menu_rows().is_empty());
+        crate::plugins::update_on_this_thread(|state| {
+            state.set_enabled(ID, true);
+        });
+        let rows: Vec<(String, Option<bool>, bool)> = menu_rows()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Entry::Row(row) => Some((row.label.clone(), row.check, row.height() == 58.)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Square Lens".to_owned(), Some(false), false),
+                ("Nearest Neighbour".to_owned(), Some(false), false),
+                ("Zoom".to_owned(), None, true),
+                ("Lens Size".to_owned(), None, true),
+                ("Zoom Speed".to_owned(), None, true),
+            ]
+        );
+        toggle(LensRow::Square);
+        toggle(LensRow::Nearest);
+        slide(LensRow::Zoom, 73);
+        slide(LensRow::Size, 300);
+        slide(LensRow::Speed, 15);
+        let lens = current().unwrap();
+        assert!(lens.square && lens.nearest);
+        assert_eq!((lens.zoom, lens.size, lens.speed), (7.3, 300., 1.5));
     }
 
     fn cut(side: u32) -> Cut {

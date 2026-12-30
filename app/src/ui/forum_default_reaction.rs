@@ -289,6 +289,7 @@ impl Root {
                                     .child(preview_card)
                                     .child(
                                         div()
+                                            .flex_wrap()
                                             .flex()
                                             .items_center()
                                             .gap(px(8.))

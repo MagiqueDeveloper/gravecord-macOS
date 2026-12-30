@@ -10,10 +10,10 @@
 //! Not drawn: the Rive glow of a deep-linked card, the featured layout (no card here is featured) and keyboard focus
 //! (`:focus-within`).
 
-use super::super::{Root, color, icon, kerning, motion, ui_font};
+use super::super::{Root, color, icon, motion};
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ObjectFit, SharedString, TextRun, Window, canvas,
-    div, font, img, linear_color_stop, linear_gradient, prelude::*, px,
+    AnyElement, Context, FontWeight, IntoElement, ObjectFit, SharedString, Window, canvas, div,
+    img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use motion::Transitions as _;
 
@@ -123,37 +123,7 @@ pub(super) struct Card {
 
 /// Lines `text` takes at `width` in the description's face (`body-sm/normal`, 14px).
 pub(super) fn description_lines(window: &mut Window, text: &str, width: f32) -> usize {
-    if text.is_empty() {
-        return 1;
-    }
-    let mut face = font(ui_font());
-    face.weight = FontWeight(400.);
-    face.features = kerning();
-    let run = TextRun {
-        len: text.len(),
-        font: face,
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_text(
-            SharedString::from(text.to_owned()),
-            px(14.),
-            &[run],
-            Some(px(width)),
-            None,
-        )
-        .map(|lines| {
-            lines
-                .iter()
-                .map(|line| line.wrap_boundaries().len() + 1)
-                .sum::<usize>()
-        })
-        .unwrap_or(1)
-        .max(1)
+    crate::ui::settings::wrapped_rows(window, text, 14., 400., width)
 }
 
 /// The description's height: its lines, held to `max-height` (1lh at rest, 5lh open, in between while it moves),
@@ -548,7 +518,7 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .child(icon(glyph, 18., "--text-default"))
-                        .child(label),
+                        .child(div().min_w_0().child(label)),
                 )
                 .child(value)
         };

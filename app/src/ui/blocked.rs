@@ -105,11 +105,14 @@ impl Root {
 
     /// Module 694318 `s`: the author carries the SPAMMER flag (`1 << 20`).
     fn is_likely_spammer(&self, user: &dc_state::User) -> bool {
-        self.stores
-            .users
-            .get(&user.id)
-            .unwrap_or(user)
-            .has_flag(dc_state::USER_FLAG_SPAMMER)
+        // Not in the pinned client: with ILoveSpam (Vencord `src/plugins/iLoveSpam`) nobody carries the flag.
+        !crate::plugin_on!("ILoveSpam")
+            && self
+                .stores
+                .users
+                .get(&user.id)
+                .unwrap_or(user)
+                .has_flag(dc_state::USER_FLAG_SPAMMER)
     }
 
     /// Module 694318 `kf`: the message is a likely spammer's, and not an AutoMod action.
@@ -142,6 +145,10 @@ impl Root {
     /// where the account may see it anyway (a private channel, or Moderate Members there), else it stops with
     /// "This person is likely a spammer".
     pub(super) fn jump_allowed(&mut self, message: &Message) -> bool {
+        // Not in the pinned client: NoUnblockToJump (Vencord `src/plugins/noUnblockToJump`) goes there at once.
+        if crate::plugin_on!("NoUnblockToJump") {
+            return true;
+        }
         let name = message.author.username.clone();
         let okay = || Some(dc_intl::t("BddRzS").to_owned());
         let alert = if self.blocked_for_message(message) {
@@ -819,6 +826,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .flex_wrap()
                                             .mt(px(10.))
                                             .flex()
                                             .items_center()
@@ -965,5 +973,56 @@ mod tests {
         assert_eq!(key, "lurker:join:42");
         assert_eq!(pending.method, reqwest::Method::PUT);
         assert_eq!(pending.route, "/guilds/42/members/@me?lurker=false");
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod jump_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn message(author: u64, flags: u64) -> Message {
+        Message::from_value(&json!({
+            "id": "900", "channel_id": "11", "content": "hi", "timestamp": "2026-01-01T00:00:00Z",
+            "author": {"id": author.to_string(), "username": "a", "public_flags": flags},
+        }))
+        .unwrap()
+    }
+
+    fn body(cx: &mut gpui::TestAppContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, _| {
+            root.stores.relationships.insert(7, RELATIONSHIP_BLOCKED);
+            let (blocked, spam) = (message(7, 0), message(8, dc_state::USER_FLAG_SPAMMER));
+            assert!(!root.jump_allowed(&blocked) && !root.jump_allowed(&spam));
+            assert!(root.chat_extra.alert.take().is_some());
+
+            crate::plugins::update_on_this_thread(|plugins| {
+                plugins.set_enabled("ILoveSpam", true);
+            });
+            assert!(!root.likely_spammer_message(&spam) && root.jump_allowed(&spam));
+            assert!(!root.jump_allowed(&blocked), "a blocked person is no spammer");
+
+            crate::plugins::update_on_this_thread(|plugins| {
+                plugins.set_enabled("ILoveSpam", false);
+                plugins.set_enabled("NoUnblockToJump", true);
+            });
+            root.chat_extra.alert = None;
+            assert!(root.jump_allowed(&blocked) && root.jump_allowed(&spam));
+            assert!(root.chat_extra.alert.is_none());
+        });
+    }
+
+    #[test]
+    fn the_jump_plugins_go_where_the_alert_stops() {
+        // The root view is deeper than the default test thread's stack in a debug build.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| body(&mut gpui::TestAppContext::single()))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

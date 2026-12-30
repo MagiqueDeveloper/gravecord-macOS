@@ -1091,7 +1091,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child(dc_intl::t(label))
+                    .child(div().min_w_0().truncate().child(dc_intl::t(label)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.nitro.favorites_tab != index {
                             this.nitro.favorites_tab = index;
@@ -1454,6 +1454,7 @@ impl Root {
             .justify_between()
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))

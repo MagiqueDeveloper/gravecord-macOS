@@ -345,7 +345,7 @@ impl Root {
                 (!glyph.is_empty())
                     .then(|| icon(glyph, 20., if filled { "--brand-500" } else { "--white" })),
             )
-            .child(div().whitespace_nowrap().child(label))
+            .child(div().min_w_0().truncate().whitespace_nowrap().child(label))
             .when(!disabled, |this| {
                 this.on_click(cx.listener(move |this, _, _, cx| {
                     if !gift && let Some(sku) = plan_sku {

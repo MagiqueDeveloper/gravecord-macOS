@@ -302,6 +302,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .px(px(20.))
                             .py(px(14.))
                             .bg(color("--background-base-lower"))
@@ -454,6 +455,7 @@ impl Root {
                                     .text_color(color("--text-default"))
                                     .children(runs.into_iter().map(|(chunk, hook)| {
                                         div()
+                                            .min_w_0()
                                             .when(hook.as_deref() == Some("$b"), |d| {
                                                 d.font_weight(FontWeight(700.))
                                                     .text_color(color("--text-strong"))
@@ -464,6 +466,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .px(px(20.))
                             .py(px(14.))
                             .bg(color("--background-base-lower"))

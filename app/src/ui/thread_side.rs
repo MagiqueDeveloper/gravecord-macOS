@@ -2,13 +2,15 @@
 //! `openThreadAsSidebar`): the channel keeps the chat column and the thread gets the side panel
 //! (`chatLayerWrapper_FrbQJp` / `container_FrbQJp`, 480px at 1280x720 in `design/dom/channel/thread-view`).
 //!
-//! The panel is a [`SideView`], an independent view of a channel: it draws the thread's own message rows with the
-//! chat's row renderer, and while a row is drawn the view's channel and rows stand in for the chat's
-//! (`with_side_rows`), so the messages look and behave as they do in the chat. Its composer is its own field with its own reply and files; Enter sends to the thread. A reply or an edit
-//! started on one of its messages goes to the thread (`Root::begin_reply`, `Root::begin_edit`, `menu_channel`).
+//! The panel is a [`SideView`], an independent view of a channel: it draws the thread's own message rows and composer
+//! with the code of the chat, whose place the view takes meanwhile (`chat_view.rs`), so both look and behave as they do
+//! in the chat. A reply or an edit started on one of its messages goes to the thread (`Root::begin_reply`,
+//! `Root::begin_edit`, `menu_channel`).
 
-use super::{ListAlignment, ListState, Root, Row, color, icon, message_box_style};
-use crate::editor::{Editor, EditorEvent};
+use super::chat_view::{RowCache, Writing};
+use super::settings::client_theme;
+use super::{ListAlignment, ListState, Root, Row, color, icon, jump, message_box_style};
+use crate::editor::Editor;
 use dc_state::Id;
 use gpui::{AnyElement, Context, Entity, FontWeight, IntoElement, list, prelude::*, px};
 
@@ -76,7 +78,7 @@ const MIN_WIDTH: f32 = 400.;
 /// The chat column keeps at least this much before the panel floats over it instead (the same capture leaves 417).
 const CHAT_MIN: f32 = 400.;
 /// `--chat-resize-handle-width`: the gap between the chat column and the panel.
-const HANDLE: f32 = 8.;
+pub(super) const HANDLE: f32 = 8.;
 
 /// What a view's rows were last built from: its channel's oldest and newest message, how many there were, and how
 /// many rows they made.
@@ -86,6 +88,10 @@ pub(super) struct Built {
     pub(super) last: Id,
     pub(super) messages: usize,
     pub(super) rows: usize,
+    /// Whether placeholders stand above the first message and below the last one.
+    pub(super) more: (bool, bool),
+    /// The messages are only what the gateway brought before the first page, so none of them has a row.
+    pub(super) gateway_only: bool,
 }
 
 /// How a view's list takes rows built again.
@@ -110,13 +116,15 @@ pub(super) fn list_change(
 ) -> ListChange {
     match before {
         Some(before)
-            if (before.first, before.last, before.messages)
-                == (now.first, now.last, now.messages) =>
+            if (before.first, before.last, before.messages, before.more, before.gateway_only)
+                == (now.first, now.last, now.messages, now.more, now.gateway_only) =>
         {
             ListChange::Keep
         }
         Some(before)
             if before.first == now.first
+                && before.more == now.more
+                && before.gateway_only == now.gateway_only
                 && old_last_now == Some(before.last)
                 && before.rows > 0
                 && now.messages > before.messages
@@ -132,50 +140,41 @@ pub(super) fn list_change(
 }
 
 /// Which independent view of a channel a [`SideView`] is. Each kind has its own place on `Root` (`side_view`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SideKind {
     /// A thread opened beside its channel (`Root::thread_side`).
     Thread,
     /// The voice channel's chat in the popped-out call window (`Root::popout_chat`).
     Popout,
-}
-
-/// A part of a view that carries an element id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    ReplyPing,
-    ReplyClose,
-    FileRemove,
-    Composer,
-    Attach,
-    Emoji,
-    Send,
+    /// SidebarChat's panel beside the chat (`Root::sidebar_chat`).
+    Sidebar,
+    /// The chat of a window SidebarChat popped out, by the window's number (`Root::chat_windows`).
+    Window(u8),
 }
 
 impl SideKind {
-    /// The element id of `part` in a view of this kind.
-    fn id(self, part: Part) -> &'static str {
-        match (self, part) {
-            (Self::Thread, Part::ReplyPing) => "thread-side-reply-ping",
-            (Self::Thread, Part::ReplyClose) => "thread-side-reply-close",
-            (Self::Thread, Part::FileRemove) => "thread-side-file-remove",
-            (Self::Thread, Part::Composer) => "thread-side-composer",
-            (Self::Thread, Part::Attach) => "thread-side-attach",
-            (Self::Thread, Part::Emoji) => "thread-side-emoji",
-            (Self::Thread, Part::Send) => "thread-side-send",
-            (Self::Popout, Part::ReplyPing) => "popout-chat-reply-ping",
-            (Self::Popout, Part::ReplyClose) => "popout-chat-reply-close",
-            (Self::Popout, Part::FileRemove) => "popout-chat-file-remove",
-            (Self::Popout, Part::Composer) => "popout-chat-composer",
-            (Self::Popout, Part::Attach) => "popout-chat-attach",
-            (Self::Popout, Part::Emoji) => "popout-chat-emoji",
-            (Self::Popout, Part::Send) => "popout-chat-send",
+    /// The window of its own the view is drawn in, named by the view; `None` for the main window.
+    pub(super) fn window(self) -> Option<Self> {
+        match self {
+            Self::Thread | Self::Sidebar => None,
+            Self::Popout | Self::Window(_) => Some(self),
+        }
+    }
+
+    /// The surface the text of the view's rows is selected on (`inline::on_surface`): the chats that can show the main
+    /// chat's channel once more beside it have their own.
+    fn surface(self) -> u8 {
+        match self {
+            Self::Thread | Self::Popout => 0,
+            Self::Sidebar => crate::inline::SIDEBAR_SURFACE,
+            Self::Window(_) => crate::inline::WINDOW_SURFACE,
         }
     }
 }
 
 /// An independent view of a channel next to the chat: its own message rows and list, drawn with the chat's row
-/// renderer (`with_side_rows`), and its own composer with its own reply and files. The thread side panel is one.
+/// renderer (`with_side_rows`), and its own composer with its own reply and files (`chat_view.rs`). The thread side
+/// panel is one.
 pub(super) struct SideView {
     pub(super) kind: SideKind,
     /// The channel the view shows and sends to.
@@ -183,7 +182,9 @@ pub(super) struct SideView {
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
     /// What the rows were last built from.
-    built_from: Option<Built>,
+    pub(super) built_from: Option<Built>,
+    /// The chat built its rows again since: what decides which rows there are may have changed for these too.
+    stale: bool,
     /// What each row draws, by id, as last built (`row_ids`): the rows hold indices into the messages they were built
     /// from, which a delete shifts, so the place of a view scrolled up is found again by id.
     row_ids: Vec<Id>,
@@ -192,45 +193,66 @@ pub(super) struct SideView {
     land_after: Option<Id>,
     /// The ack the view's NEW line follows, as the chat's `unread_from`: a thread opened with unread messages has it
     /// until a local ack (module 218461 `eZ`), and reading the thread leaves it.
-    unread_from: Option<Id>,
+    pub(super) unread_from: Option<Id>,
     /// Whether the last frame drew the view: a thread panel kept while another page has the chat's place is not on
     /// screen, and nothing reads it there.
     pub(super) drawn: bool,
     pub(super) composer: Entity<Editor>,
-    /// The composer's hint while the account may send here (`IYKTTc` stands in when it may not).
-    placeholder: String,
     pub(super) width: f32,
     /// A drag of the resize handle: where it started and the width then.
     pub(super) resizing: Option<(f32, f32)>,
     /// What the view's composer holds besides its text: the reply and the files.
     pub(super) draft: SideDraft,
+    /// The rest of what its composer holds.
+    pub(super) writing: Writing,
+    /// Whether its composer had the focus when its window was last drawn.
+    pub(super) composer_focus: bool,
+    /// Whether the composer had a reply, and how many files, on the last frame (`view_takes_focus`).
+    pub(super) seen: (bool, usize),
+    /// The measured heights of its rows.
+    pub(super) cache: RowCache,
+    /// The jump, the flash and the edge loading of its list.
+    pub(super) jump: jump::JumpUi,
 }
 
 impl SideView {
-    fn new(
-        kind: SideKind,
-        channel: Id,
-        composer: Entity<Editor>,
-        placeholder: String,
-        width: f32,
-    ) -> Self {
+    fn new(kind: SideKind, channel: Id, composer: Entity<Editor>, width: f32) -> Self {
         Self {
             kind,
             channel,
             list: ListState::new(0, ListAlignment::Bottom, px(1000.)),
             rows: Vec::new(),
             built_from: None,
+            stale: false,
             row_ids: Vec::new(),
             land_after: None,
             unread_from: None,
             drawn: false,
             composer,
-            placeholder,
             width,
             resizing: None,
             draft: SideDraft::default(),
+            writing: Writing::default(),
+            composer_focus: false,
+            seen: (false, 0),
+            cache: RowCache::default(),
+            jump: jump::JumpUi::default(),
         }
     }
+}
+
+/// What stands beside each channel (`sidebars` of ChannelSectionStore, module 799704): a thread or the form of a new
+/// one belongs to the channel it was opened in.
+#[derive(Default)]
+pub(super) struct Beside {
+    /// The channel the panel on screen was opened in.
+    channel: Option<Id>,
+    /// The thread open beside a channel.
+    threads: std::collections::HashMap<Id, Id>,
+    /// The forms of the channels that are not open, with what was typed in them.
+    forms: std::collections::HashMap<Id, super::threads::NewThread>,
+    /// The width the handle was last dragged to.
+    width: Option<f32>,
 }
 
 /// A view composer's reply (`Replying to`), whether it mentions the author, and the files waiting to go.
@@ -248,39 +270,6 @@ impl Default for SideDraft {
             pending_files: Vec::new(),
         }
     }
-}
-
-impl SideDraft {
-    /// Starts a reply to `message` in this view, `ping` saying whether it mentions the author.
-    pub(super) fn reply_to(&mut self, message: dc_state::Message, ping: bool) {
-        self.replying = Some(message);
-        self.reply_ping = ping;
-    }
-
-    /// Takes what the composer's Submit sends with `content`: the files waiting and the reply (in `guild`), leaving
-    /// the view clear for the next message. Nothing goes when there is neither text nor a file.
-    pub(super) fn take_send(&mut self, content: &str, guild: Option<Id>) -> Option<SideSend> {
-        if content.trim().is_empty() && self.pending_files.is_empty() {
-            return None;
-        }
-        let files = self
-            .pending_files
-            .drain(..)
-            .map(|pending| pending.upload())
-            .collect();
-        let ping = self.reply_ping;
-        let reply = self
-            .replying
-            .take()
-            .map(|message| (guild, message.id, ping));
-        Some(SideSend { files, reply })
-    }
-}
-
-/// What a view's composer sends: its files and the reply it was writing (`start_local_send`'s parts).
-pub(super) struct SideSend {
-    pub(super) files: Vec<crate::net::Upload>,
-    pub(super) reply: Option<(Option<Id>, Id, bool)>,
 }
 
 /// Whether the popped-out call window's chat view, open on `view`, is kept: while the window is open on a server
@@ -310,16 +299,16 @@ pub(super) fn action_channel<I: IntoIterator<Item = Id>>(
 }
 
 /// The open view (`views`: each one's kind and channel) a reply to a message of `message_channel` is written in, if
-/// any; otherwise the chat's composer takes it. A view claims the replies started where it is drawn: the popped-out
-/// window's chat those started there (`in_popout`), the others those started in the main window. The channel alone
-/// can't tell them apart, as the main window's chat can show the popped-out call's channel too.
+/// any; otherwise the chat's composer takes it. A view claims the replies started in the window it is drawn in
+/// (`window`, as [`SideKind::window`] names it). The channel alone can't tell them apart, as the main window's chat can
+/// show the channel of another window too.
 pub(super) fn reply_view(
     views: impl IntoIterator<Item = (SideKind, Id)>,
     message_channel: Id,
-    in_popout: bool,
+    window: Option<SideKind>,
 ) -> Option<SideKind> {
     views.into_iter().find_map(|(kind, channel)| {
-        (channel == message_channel && (kind == SideKind::Popout) == in_popout).then_some(kind)
+        (channel == message_channel && kind.window() == window).then_some(kind)
     })
 }
 
@@ -379,11 +368,71 @@ fn place_offset(ids: &[Id], (message, offset): (Id, f32)) -> Option<gpui::ListOf
     })
 }
 
+/// A panel beside the chat, for [`Root::side_panel`].
+pub(super) struct SidePanel {
+    pub(super) kind: SideKind,
+    pub(super) width: f32,
+    /// Over the end of the page instead of beside the chat.
+    pub(super) float: bool,
+    /// Whether its handle is being dragged; `None` for a panel without one.
+    pub(super) resizing: Option<bool>,
+    pub(super) header: gpui::Div,
+    pub(super) rows: AnyElement,
+    pub(super) composer: AnyElement,
+    pub(super) drop_area: Option<AnyElement>,
+}
+
+/// The header of a panel beside the chat (`container_ybUK7Z`): 49px with the 16px start padding; the icon, 9px, the
+/// name (`H2`, 16px / 24px medium); the toolbar's 8px padding and 8px gaps between its 32px buttons.
+pub(super) fn side_header(clearance: f32) -> gpui::Div {
+    gpui::div()
+        .h(px(super::channel_header_height()))
+        .flex_none()
+        .pl(px(15.))
+        .pr(px(clearance))
+        .when(super::theme_layout().is_none(), |header| {
+            header
+                .border_b_1()
+                .border_color(color("--background-mod-subtle"))
+        })
+        .flex()
+        .items_center()
+}
+
+/// A button of that header; `selected` as the official `HeaderBar.Icon` has it.
+pub(super) fn side_tool(
+    id: &'static str,
+    name: &'static str,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let tint = if selected {
+        "--interactive-text-active"
+    } else {
+        "--text-muted"
+    };
+    gpui::div()
+        .id(id)
+        .group(id)
+        .relative()
+        .size(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .child(icon(name, 20., tint).when(!selected, |icon| {
+            icon.group_hover(id, |style| {
+                style.text_color(color("--interactive-text-default"))
+            })
+        }))
+}
+
 impl Root {
     /// Module 596344 passes `isAtBottom(channelId)` into `receiveMessage`, and every scroller reports its own
     /// channel's dimensions: a channel shown only beside the chat takes the side view's position, so a view kept at
     /// its bottom cuts the oldest messages instead of the newest (module 755364 `truncateTop` / `truncateBottom`).
     pub(super) fn sync_side_scroll_state(&mut self, channel: Id) {
+        self.note_shown_twice(channel);
         let mut shown = false;
         let mut at_bottom = false;
         if self.channel != Some(channel) {
@@ -401,6 +450,18 @@ impl Root {
             if at_bottom {
                 window.anchor_message_id = None;
             }
+        }
+    }
+
+    /// Whether more than one chat shows `channel`, for the messages it keeps (`ChannelWindow::shown_twice`).
+    pub(super) fn note_shown_twice(&mut self, channel: Id) {
+        let beside = self
+            .side_views()
+            .filter(|side| side.channel == channel)
+            .count();
+        let chats = beside + usize::from(self.main_channel() == Some(channel));
+        if let Some(window) = self.stores.windows.get_mut(&channel) {
+            window.shown_twice = chats > 1;
         }
     }
 
@@ -424,7 +485,7 @@ impl Root {
     /// Module 891522 `componentDidUpdate`: a new last message in state SENDING scrolls the list to its bottom
     /// (`setScrollToBottom`), in every view that shows `channel`.
     pub(super) fn scroll_side_views_to_end(&mut self, channel: Id) {
-        for kind in [SideKind::Thread, SideKind::Popout] {
+        for kind in self.side_kinds() {
             if self.side_view(kind).is_some_and(|side| side.channel == channel) {
                 self.refresh_side_view(kind);
                 if let Some(side) = self.side_view(kind) {
@@ -441,6 +502,8 @@ impl Root {
         match kind {
             SideKind::Thread => self.thread_side.as_ref(),
             SideKind::Popout => self.popout_chat.as_ref(),
+            SideKind::Sidebar => self.sidebar_chat.as_ref(),
+            SideKind::Window(_) => self.chat_windows.iter().find(|side| side.kind == kind),
         }
     }
 
@@ -448,27 +511,38 @@ impl Root {
         match kind {
             SideKind::Thread => self.thread_side.as_mut(),
             SideKind::Popout => self.popout_chat.as_mut(),
+            SideKind::Sidebar => self.sidebar_chat.as_mut(),
+            SideKind::Window(_) => self.chat_windows.iter_mut().find(|side| side.kind == kind),
         }
     }
 
     /// Every open view.
     pub(super) fn side_views(&self) -> impl Iterator<Item = &SideView> {
-        self.thread_side.iter().chain(self.popout_chat.iter())
+        self.thread_side
+            .iter()
+            .chain(self.popout_chat.iter())
+            .chain(self.sidebar_chat.iter())
+            .chain(self.chat_windows.iter())
+    }
+
+    /// The kind of every open view.
+    pub(super) fn side_kinds(&self) -> Vec<SideKind> {
+        self.side_views().map(|side| side.kind).collect()
     }
 
     pub(super) fn side_views_mut(&mut self) -> impl Iterator<Item = &mut SideView> {
         self.thread_side
             .iter_mut()
             .chain(self.popout_chat.iter_mut())
+            .chain(self.sidebar_chat.iter_mut())
+            .chain(self.chat_windows.iter_mut())
     }
 
-    /// A fresh view of `kind` on `channel`: its composer, with `placeholder`, sends what is written there to the
-    /// channel with the view's own reply and files.
-    fn new_side_view(
+    /// A fresh view of `kind` on `channel`, its composer working as the chat's does (`wire_composer`).
+    pub(super) fn new_side_view(
         &mut self,
         kind: SideKind,
         channel: Id,
-        placeholder: String,
         width: f32,
         cx: &mut Context<Self>,
     ) -> SideView {
@@ -477,66 +551,102 @@ impl Root {
             editor.set_spellcheck(true);
             editor.set_markdown_preview(true);
             editor.set_ellipsis_placeholder(true);
-            editor.set_placeholder(placeholder.clone());
             editor.set_undoable_send(true);
             editor
         });
-        cx.subscribe(&composer, move |this, composer, event, cx| {
-            if let EditorEvent::Submit(content) = event {
-                // A read-only composer sends nothing (no Send Messages, or a locked thread), as the chat's.
-                if this.side_input_disabled(kind) {
-                    return;
-                }
-                let content = crate::plugins::outgoing(content);
-                // The reply names the channel's server, which is not the open one for a popped-out call's chat.
-                let guild = this.guild_of_channel(channel).or(this.guild);
-                let Some(send) = this
-                    .side_view_mut(kind)
-                    .filter(|side| side.channel == channel)
-                    .and_then(|side| side.draft.take_send(&content, guild))
-                else {
-                    return;
-                };
-                this.start_local_send(channel, content, send.files, send.reply, Vec::new());
-                composer.update(cx, |editor, cx| {
-                    editor.clear_sent();
-                    cx.notify();
-                });
-                cx.notify();
-            }
-        })
-        .detach();
-        if !self.stores.messages.contains_key(&channel) {
-            let _ = self
-                .requests
-                .send(crate::net::Request::LoadMessages { channel });
-        }
-        SideView::new(kind, channel, composer, placeholder, width)
+        Self::wire_composer(Some(kind), &composer, cx);
+        self.load_unless_ready(channel);
+        SideView::new(kind, channel, composer, width)
     }
 
     /// Opens `thread` beside the channel in view (`openThreadAsSidebar`), loading its messages.
     pub(super) fn open_thread_side(&mut self, thread: Id, cx: &mut Context<Self>) {
+        self.sync_beside(cx);
         self.thread_browser = None;
         self.new_thread = None;
-        let name = self
-            .current_guild()
-            .and_then(|guild| guild.threads.iter().find(|t| t.id == thread))
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
-        // Module 480870, as the chat's composer: `Message "{name}"` for a thread.
-        let placeholder = dc_intl::t!("8lzR/R", channel = format!("\"{name}\""));
-        let width = self.thread_side.as_ref().map_or(WIDTH, |side| side.width);
-        let mut view = self.new_side_view(SideKind::Thread, thread, placeholder, width, cx);
-        view.land_after = self.stores.is_unread(thread).then(|| {
+        if let Some(channel) = self.main_channel() {
+            self.beside.threads.insert(channel, thread);
+        }
+        self.show_thread_side(thread, cx);
+        cx.notify();
+    }
+
+    fn show_thread_side(&mut self, thread: Id, cx: &mut Context<Self>) {
+        let width = match &self.thread_side {
+            Some(side) => side.width,
+            None => self.beside.width.unwrap_or(WIDTH),
+        };
+        let mut view = self.new_side_view(SideKind::Thread, thread, width, cx);
+        self.start_at_unread(&mut view);
+        self.place_side_view(view);
+    }
+
+    /// Keeps the panel with its channel: on another page it is gone, and back in the channel it is there again
+    /// ([`Beside`]).
+    pub(super) fn sync_beside(&mut self, cx: &mut Context<Self>) {
+        let here = self.main_channel();
+        if self.beside.channel == here {
+            return;
+        }
+        self.beside.channel = here;
+        if let Some(form) = self.new_thread.take_if(|form| Some(form.parent) != here) {
+            self.beside.forms.insert(form.parent, form);
+        }
+        self.drop_side_view(SideKind::Thread);
+        let Some(here) = here else {
+            return;
+        };
+        if self.new_thread.is_some() {
+            return;
+        }
+        if let Some(form) = self.beside.forms.remove(&here) {
+            self.new_thread = Some(form);
+            return;
+        }
+        let Some(&thread) = self.beside.threads.get(&here) else {
+            return;
+        };
+        if self
+            .stores
+            .guild_of_channel(thread)
+            .is_some_and(|guild| self.can_select_guild_channel(guild, thread))
+        {
+            self.show_thread_side(thread, cx);
+        } else {
+            self.beside.threads.remove(&here);
+        }
+    }
+
+    /// `SIDEBAR_CLOSE`: the thread beside the open channel closes, and does not come back with the channel.
+    pub(super) fn forget_thread_side(&mut self) {
+        if let Some(thread) = self.thread_side.as_ref().map(|side| side.channel) {
+            self.beside.threads.retain(|_, open| *open != thread);
+        }
+        self.drop_side_view(SideKind::Thread);
+    }
+
+    /// What a panel docked beside the chat takes from the page: its width, the handle before it and the border that
+    /// ends the chat.
+    pub(super) fn beside_room(&self) -> f32 {
+        if self.new_thread.is_some() {
+            WIDTH + HANDLE + 1.
+        } else if self.thread_side_docked() {
+            self.thread_side_width() + HANDLE + 1.
+        } else {
+            0.
+        }
+    }
+
+    /// A view of a channel with unread messages opens at the first of them, with the NEW line over it.
+    pub(super) fn start_at_unread(&self, view: &mut SideView) {
+        view.land_after = self.stores.is_unread(view.channel).then(|| {
             let joined = self
                 .stores
-                .guild_of_channel(thread)
+                .guild_of_channel(view.channel)
                 .map_or(0, dc_state::Guild::joined_snowflake);
-            self.stores.read_states.acked(thread, joined)
+            self.stores.read_states.acked(view.channel, joined)
         });
         view.unread_from = view.land_after;
-        self.thread_side = Some(view);
-        cx.notify();
     }
 
     /// The panel's width, or 0 without one.
@@ -570,13 +680,34 @@ impl Root {
         })
     }
 
+    /// The view that shows `message` in the window in use; `None` for the chat.
+    pub(super) fn view_of_message(&self, message: Id, cx: &gpui::App) -> Option<SideKind> {
+        self.view_of_channel(self.message_channel(message)?, cx)
+    }
+
+    /// The view that shows `channel` where something was asked of it: the one that stands in, else one of the window
+    /// in use. `None` for the main window's chat, which comes before the views beside it.
+    fn view_of_channel(&self, channel: Id, cx: &gpui::App) -> Option<SideKind> {
+        let standing = self.rows_view().filter(|kind| {
+            self.side_view(*kind)
+                .is_some_and(|side| side.channel == channel)
+        });
+        if standing.is_some() {
+            return standing;
+        }
+        let window = self.input_window(cx);
+        if window.is_none() && self.main_channel() == Some(channel) {
+            return None;
+        }
+        let views = self.side_views().map(|side| (side.kind, side.channel));
+        reply_view(views, channel, window)
+    }
+
     /// The composer that writes to `channel` in the window in use: an open view's, or the chat's.
     pub(super) fn composer_for(&self, channel: Id, cx: &gpui::App) -> Entity<Editor> {
-        let in_popout = self.input_in_popout(cx);
-        let views = self.side_views().map(|side| (side.kind, side.channel));
-        reply_view(views, channel, in_popout)
+        self.view_of_channel(channel, cx)
             .and_then(|kind| self.side_view(kind))
-            .map_or(&self.composer, |side| &side.composer)
+            .map_or_else(|| self.main_composer(), |side| &side.composer)
             .clone()
     }
 
@@ -605,126 +736,13 @@ impl Root {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let in_popout = self.input_in_popout(cx);
-        let views = self.side_views().map(|side| (side.kind, side.channel));
-        let Some(kind) = reply_view(views, message.channel_id, in_popout) else {
+        let Some(kind) = self.view_of_channel(message.channel_id, cx) else {
             return false;
         };
-        let Some(side) = self.side_view_mut(kind) else {
-            return false;
-        };
-        side.draft.reply_to(message.clone(), ping);
-        let focus = gpui::Focusable::focus_handle(side.composer.read(cx), cx);
-        window.focus(&focus, cx);
-        cx.notify();
-        true
-    }
-
-    fn apply_picked_side_files(
-        &mut self,
-        kind: SideKind,
-        target: Id,
-        target_guild: Option<Id>,
-        target_user: Option<Id>,
-        paths: Vec<std::path::PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        let current_user = self.stores.current_user.as_ref().map(|user| user.id);
-        if target_user.is_some() && current_user != target_user {
-            return;
-        }
-        if self.side_view(kind).map(|side| side.channel) != Some(target) {
-            return;
-        }
-        if !self.can_attach_files_for(target_guild, target) {
-            return;
-        }
-        self.attach_side_files(kind, paths, cx);
-    }
-
-    pub(super) fn pick_side_files_with(
-        &mut self,
-        kind: SideKind,
-        open: impl FnOnce(
-            gpui::PathPromptOptions,
-            &'static [super::native_dialog::FileFilter],
-            &gpui::App,
-        ) -> tokio::sync::oneshot::Receiver<anyhow::Result<Option<Vec<std::path::PathBuf>>>>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(target) = self.side_view(kind).map(|side| side.channel) else {
-            return false;
-        };
-        let target_guild = self.guild_of_channel(target);
-        if !self.can_attach_files_for(target_guild, target) {
-            return false;
-        }
-        let target_user = self.stores.current_user.as_ref().map(|user| user.id);
-        let picked = open(
-            gpui::PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: true,
-                prompt: None,
-            },
-            super::native_dialog::ALL_FILTERS,
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.apply_picked_side_files(kind, target, target_guild, target_user, paths, cx);
-                });
-            }
+        self.in_view(Some(kind), |this| {
+            this.write_reply(message.clone(), ping, window, cx);
         })
-        .detach();
-        true
-    }
-
-    /// Files picked from a view's attach button join that view's composer.
-    fn pick_side_files(&mut self, kind: SideKind, cx: &mut Context<Self>) {
-        let _ = self.pick_side_files_with(kind, super::native_dialog::open_paths, cx);
-    }
-
-    /// `attach_files` with a view's files standing in for the chat composer's.
-    pub(super) fn attach_side_files(
-        &mut self,
-        kind: SideKind,
-        paths: Vec<std::path::PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        self.sync_channel_attachments();
-        if self.side_input_disabled(kind) {
-            return;
-        }
-        let Some(side) = self.side_view_mut(kind) else {
-            return;
-        };
-        let mut files = std::mem::take(&mut side.draft.pending_files);
-        std::mem::swap(&mut self.pending_files, &mut files);
-        self.attach_files_to_row(paths, cx);
-        std::mem::swap(&mut self.pending_files, &mut files);
-        if let Some(side) = self.side_view_mut(kind) {
-            side.draft.pending_files = files;
-        }
-    }
-
-    /// Escape in a view's composer takes the files waiting there away, then the reply. False when it holds neither or
-    /// has no focus.
-    pub(super) fn side_composer_escape(&mut self, window: &gpui::Window, cx: &mut Context<Self>) -> bool {
-        let Some(side) = self.side_views_mut().find(|side| {
-            (!side.draft.pending_files.is_empty() || side.draft.replying.is_some())
-                && gpui::Focusable::focus_handle(side.composer.read(cx), cx).is_focused(window)
-        }) else {
-            return false;
-        };
-        if side.draft.pending_files.is_empty() {
-            side.draft.replying = None;
-        } else {
-            side.draft.pending_files.clear();
-        }
-        cx.notify();
-        true
+        .is_some()
     }
 
     pub(super) fn thread_side_resize_move(&mut self, x: f32, cx: &mut Context<Self>) {
@@ -746,6 +764,7 @@ impl Root {
         if let Some(side) = self.thread_side.as_mut()
             && side.resizing.take().is_some()
         {
+            self.beside.width = Some(side.width);
             cx.notify();
         }
     }
@@ -760,9 +779,9 @@ impl Root {
     /// first time Show Chat opens there.
     pub(super) fn popout_chat_body(
         &mut self,
-        guild: Id,
         channel: Id,
         width: f32,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, AnyElement)> {
         if self
@@ -770,21 +789,13 @@ impl Root {
             .as_ref()
             .is_none_or(|view| view.channel != channel)
         {
-            // A voice channel's chat names it without the hash, as the docked chat's composer does.
-            let name = self
-                .stores
-                .guild(guild)
-                .and_then(|known| known.channels.iter().find(|c| c.id == channel))
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            let placeholder = dc_intl::t!("8lzR/R", channel = name);
-            let view = self.new_side_view(SideKind::Popout, channel, placeholder, width, cx);
-            self.popout_chat = Some(view);
+            let view = self.new_side_view(SideKind::Popout, channel, width, cx);
+            self.place_side_view(view);
         }
         if let Some(view) = self.popout_chat.as_mut() {
             view.width = width;
         }
-        self.side_view_body(SideKind::Popout, cx)
+        self.side_view_body(SideKind::Popout, window, cx)
     }
 
     /// Drops the popped-out window's chat view once it is not kept (`keeps_popout_chat`), freeing its rows.
@@ -796,30 +807,34 @@ impl Root {
             .as_ref()
             .is_some_and(|view| !keeps_popout_chat(view.channel, popped_out, call))
         {
-            self.popout_chat = None;
+            self.drop_side_view(SideKind::Popout);
         }
     }
 
+    /// A chat of SidebarChat closed: its view goes with the edit begun in it and what its composer opened.
+    pub(super) fn drop_chat_with_edit(&mut self, kind: SideKind) -> bool {
+        if self.editing_in == Some(kind) {
+            self.clear_editing();
+        }
+        self.drop_side_view(kind)
+    }
+
     /// The popped-out window closed (its X or `close_call_popout`): its chat view goes at once, not at the main
-    /// window's next draw, with what pointed into it: an edit of one of its messages and the emoji picker writing into
-    /// its composer.
+    /// window's next draw, with what pointed into it: an edit of one of its messages and what its composer opened.
     pub(super) fn drop_popout_chat(&mut self) {
-        let Some(view) = self.popout_chat.take() else {
+        let Some(channel) = self.popout_chat.as_ref().map(|view| view.channel) else {
             return;
         };
         let edits_here = self.editing.as_ref().is_some_and(|(id, _)| {
             self.stores
                 .messages
-                .get(&view.channel)
+                .get(&channel)
                 .is_some_and(|list| list.iter().any(|known| known.id == *id))
         });
         if edits_here {
             self.clear_editing();
         }
-        if self.picker_field.as_ref() == Some(&view.composer) {
-            self.picker_field = None;
-            self.picker = None;
-        }
+        self.drop_side_view(SideKind::Popout);
     }
 
     /// Reading a view's channel there acks it, as reading it in the main window does (`read_current_channel_live`),
@@ -867,25 +882,27 @@ impl Root {
         cx.notify();
     }
 
-    /// Module 218461 `eP` reads the thread open beside the chat as it reads the chat: the window focused and in
-    /// front with nothing over it, and the thread's list at its bottom.
-    pub(super) fn read_side_thread(&mut self, active: bool, cx: &mut Context<Self>) {
-        let Some(side) = self.thread_side.as_mut() else {
-            return;
-        };
-        // Drawn on the last frame; this frame's draw marks it again.
-        let drawn = std::mem::take(&mut side.drawn);
-        let channel = side.channel;
-        if !drawn
-            || !self.has_unread_or_mentions(channel)
-            || !self.notification_focused
-            || !active
-            || self.layer_count() != 0
-            || !self.notification_runtime.foreground(active)
-        {
-            return;
+    /// Module 218461 `eP` reads what is open beside the chat, a thread or SidebarChat's channel, as it reads the chat:
+    /// the window focused and in front with nothing over it, and the list at its bottom.
+    pub(super) fn read_side_chats(&mut self, active: bool, cx: &mut Context<Self>) {
+        for kind in [SideKind::Thread, SideKind::Sidebar] {
+            let Some(side) = self.side_view_mut(kind) else {
+                continue;
+            };
+            // Drawn on the last frame; this frame's draw marks it again.
+            let drawn = std::mem::take(&mut side.drawn);
+            let channel = side.channel;
+            if !drawn
+                || !self.has_unread_or_mentions(channel)
+                || !self.notification_focused
+                || !active
+                || self.layer_count() != 0
+                || !self.notification_runtime.foreground(active)
+            {
+                continue;
+            }
+            self.read_side_view(kind, cx);
         }
-        self.read_side_view(SideKind::Thread, cx);
     }
 
     /// Moves the NEW line of the views that show `channel` after `acked`, or takes it away.
@@ -927,7 +944,7 @@ impl Root {
     }
 
     pub(super) fn close_thread_side(&mut self, cx: &mut Context<Self>) {
-        self.thread_side = None;
+        self.forget_thread_side();
         self.clear_edit_autocomplete();
         cx.notify();
     }
@@ -946,10 +963,11 @@ impl Root {
             self.open_forum_post_full_view(id, cx);
             return;
         }
+        // First, so that what is written there is in the chat's composer when the thread opens.
+        self.forget_thread_side();
         if let Some(guild) = self.guild_of_channel(id).or(self.guild) {
             self.select(guild, Some(id));
         }
-        self.thread_side = None;
         cx.notify();
     }
 
@@ -977,18 +995,6 @@ impl Root {
         self.open_thread_side(id, cx);
     }
 
-    /// What the view's text area allows in its own channel (`chat_input`), whatever the main window has open.
-    fn side_chat_input(&mut self, kind: SideKind) -> Option<dc_state::permissions::ChatInput> {
-        self.with_side_rows(kind, |this| this.chat_input())
-            .flatten()
-    }
-
-    /// Whether the view's composer is read-only, as the chat's is without Send Messages (`composer_disabled`).
-    pub(super) fn side_input_disabled(&mut self, kind: SideKind) -> bool {
-        self.side_chat_input(kind)
-            .is_some_and(|input| input.disabled)
-    }
-
     /// Scrolls a side or popped-out forum post to its first row.
     pub(super) fn jump_side_to_top(&mut self, kind: SideKind, cx: &mut Context<Self>) {
         if let Some(side) = self.side_view(kind) {
@@ -1000,37 +1006,54 @@ impl Root {
         }
     }
 
-    /// Runs `f` with the view's channel and rows standing in for the chat's, and the message width of the view.
-    fn with_side_rows<R>(&mut self, kind: SideKind, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
-        let side = self.side_view_mut(kind)?;
-        let channel = side.channel;
-        let view_width = side.width;
-        let side_line = side.unread_from;
-        let mut rows = std::mem::take(&mut side.rows);
-        std::mem::swap(&mut self.rows, &mut rows);
-        let chat = self.channel.replace(channel);
-        let line = side_line.map(|acked| (channel, acked));
-        let chat_line = std::mem::replace(&mut self.unread_from, line);
-        // The channel's server stands in too: a popped-out call's channel need not be in the server open in the main
-        // window, and its rows look up their members, roles and emoji there.
-        let server = self.guild;
-        if let Some(guild) = self.guild_of_channel(channel) {
-            self.guild = Some(guild);
+    /// What a build of `channel`'s rows reads from its messages; `rows` is filled in by the build.
+    fn built_now(&self, channel: Id) -> Option<Built> {
+        let messages = self.stores.messages.get(&channel)?;
+        let window = self.stores.windows.get(&channel);
+        Some(Built {
+            first: messages.first().map_or(0, |m| m.id),
+            last: messages.last().map_or(0, |m| m.id),
+            messages: messages.len(),
+            rows: 0,
+            more: window
+                .filter(|window| window.has_fetched)
+                .map_or((false, false), |window| {
+                    (
+                        window.has_more_before,
+                        window.has_more_after && !window.error,
+                    )
+                }),
+            gateway_only: super::chat_skeleton::gateway_only(window),
+        })
+    }
+
+    /// The chat built its rows again: the views beside it look again at theirs (`refresh_side_view`), as what changed
+    /// may decide their rows too (a fold opened, a blocked account, a setting).
+    pub(super) fn side_rows_stale(&mut self) {
+        for side in self.side_views_mut() {
+            side.stale = true;
         }
-        let width = self.content_width;
-        self.content_width = view_width - 2. - 112.;
-        let prev_side = self.side_view_rendering.replace(true);
-        let out = f(self);
-        self.side_view_rendering.set(prev_side);
-        self.content_width = width;
-        self.guild = server;
-        self.channel = chat;
-        self.unread_from = chat_line;
-        std::mem::swap(&mut self.rows, &mut rows);
+    }
+
+    /// The view standing in built its rows itself: they are what the next `refresh_side_view` compares with.
+    pub(super) fn note_view_rows(&mut self) {
+        let (Some(kind), Some(channel)) = (self.view(), self.channel) else {
+            return;
+        };
+        let rows = self.rows.len();
+        let built = self.built_now(channel).map(|built| Built { rows, ..built });
+        let ids = row_ids(
+            &self.rows,
+            self.stores
+                .messages
+                .get(&channel)
+                .map_or(&[][..], Vec::as_slice),
+        );
         if let Some(side) = self.side_view_mut(kind) {
-            side.rows = rows;
+            side.built_from = built;
+            side.row_ids = ids;
+            side.stale = false;
         }
-        Some(out)
     }
 
     /// Rebuilds a view's rows when its channel's messages changed since they were last built.
@@ -1040,69 +1063,88 @@ impl Root {
         };
         let channel = side.channel;
         let before = side.built_from;
-        let Some((first, last, messages, old_last_now)) =
-            self.stores.messages.get(&channel).map(|messages| {
-                let old_last_now = before
-                    .and_then(|built| messages.get(built.messages.checked_sub(1)?))
-                    .map(|m| m.id);
-                (
-                    messages.first().map_or(0, |m| m.id),
-                    messages.last().map_or(0, |m| m.id),
-                    messages.len(),
-                    old_last_now,
-                )
-            })
-        else {
+        let stale = side.stale;
+        let Some(now) = self.built_now(channel) else {
             return;
         };
-        if before.is_some_and(|built| {
-            (built.first, built.last, built.messages) == (first, last, messages)
-        }) {
+        let old_last_now = before
+            .and_then(|built| {
+                self.stores
+                    .messages
+                    .get(&channel)?
+                    .get(built.messages.checked_sub(1)?)
+            })
+            .map(|m| m.id);
+        let same = before.is_some_and(|built| {
+            Built {
+                rows: now.rows,
+                ..built
+            } == now
+        });
+        if same && !stale {
             return;
         }
         // Where a view scrolled up is, found by id before the rows change under it.
-        let kept = place(&side.list, &side.row_ids);
-        self.with_side_rows(kind, |this| this.rebuild_rows_only());
-        let ids = self.side_view(kind).map_or_else(Vec::new, |side| {
-            row_ids(
-                &side.rows,
-                self.stores.messages.get(&channel).map_or(&[][..], Vec::as_slice),
-            )
-        });
-        if let Some(side) = self.side_view_mut(kind) {
+        let kept = self
+            .side_view(kind)
+            .and_then(|side| place(&side.list, &side.row_ids));
+        self.in_view(Some(kind), |this| {
+            this.keep_row_heights();
+            let keys = std::mem::take(&mut this.row_keys);
+            this.rebuild_rows_only();
+            this.refresh_row_keys();
             let now = Built {
-                first,
-                last,
-                messages,
-                rows: side.rows.len(),
+                rows: this.rows.len(),
+                ..now
             };
-            match list_change(before, now, old_last_now) {
+            let change = match list_change(before, now, old_last_now) {
+                // The same messages in other rows.
+                ListChange::Keep if this.row_keys != keys => ListChange::Reset(now.rows),
+                change => change,
+            };
+            this.note_view_rows();
+            match change {
                 ListChange::Keep => {}
-                ListChange::Append { from, count } => side.list.splice(from..from + 1, count),
-                ListChange::Reset(rows) => {
-                    side.list.reset(rows);
+                ListChange::Append { from, count } => this.list.splice(from..from + 1, count),
+                ListChange::Reset(_) => {
+                    this.lay_out_rows();
                     // A view scrolled up keeps its place (the chat's `restore_scroll_anchor`).
-                    if let Some(at) = kept.and_then(|kept| place_offset(&ids, kept)) {
-                        side.list.scroll_to(at);
+                    if let Some(side) = this.side_view(kind)
+                        && let Some(at) = kept.and_then(|kept| place_offset(&side.row_ids, kept))
+                    {
+                        this.list.scroll_to(at);
                     }
+                    this.on_rows_rebuilt();
                 }
             }
-            // The first rows that draw messages land on the first one after the ack, or stay at the bottom when
-            // none is after it.
-            if let Some(line) = side.land_after
-                && ids.iter().any(|id| *id != 0)
-            {
-                side.land_after = None;
-                if let Some(row) = ids.iter().position(|id| *id > line) {
-                    side.list.scroll_to(gpui::ListOffset {
-                        item_ix: row,
-                        offset_in_item: px(0.),
-                    });
-                }
+        });
+        // The first rows that draw messages land on the first one after the ack, or stay at the bottom when none is
+        // after it.
+        if let Some(side) = self.side_view_mut(kind)
+            && let Some(line) = side.land_after
+            && side.row_ids.iter().any(|id| *id != 0)
+        {
+            side.land_after = None;
+            if let Some(row) = side.row_ids.iter().position(|id| *id > line) {
+                side.list.scroll_to(gpui::ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                });
             }
-            side.built_from = Some(now);
-            side.row_ids = ids;
         }
+    }
+
+    /// A jump in a view takes the place of its landing on the first unread message.
+    pub(super) fn end_side_landing(&mut self, kind: SideKind) {
+        if let Some(side) = self.side_view_mut(kind) {
+            side.land_after = None;
+        }
+    }
+
+    /// Whether a view still waits to land on the first unread message.
+    pub(super) fn side_landing(&self, kind: SideKind) -> bool {
+        self.side_view(kind)
+            .is_some_and(|side| side.land_after.is_some())
     }
 
     /// One of a view's rows, drawn by the chat's row renderer.
@@ -1112,52 +1154,30 @@ impl Root {
         index: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.with_side_rows(kind, |this| this.row(index, cx))
-            .unwrap_or_else(|| gpui::div().into_any_element())
+        self.with_side_rows(kind, |this| {
+            crate::inline::on_surface(kind.surface(), || this.row(index, cx))
+        })
+        .unwrap_or_else(|| gpui::div().into_any_element())
     }
 
-    /// A view's messages and its composer (with its reply bar and files), under whatever header its place gives it.
-    fn side_view_body(
+    /// A view's messages and its composer, under whatever header its place gives it, both drawn by the chat's code with
+    /// the view in the chat's place.
+    pub(super) fn side_view_body(
         &mut self,
         kind: SideKind,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, AnyElement)> {
+        self.in_view(Some(kind), |this| {
+            this.drafts_frame(cx);
+            this.restore_slowmode_draft(cx);
+            this.composer_focus
+                .set(gpui::Focusable::focus_handle(this.composer.read(cx), cx).is_focused(window));
+        })?;
         self.refresh_side_view(kind);
-        // Module 989161 `nS`, as the chat's composer: without Send Messages the text area is read-only, shows `IYKTTc`
-        // (unless a lurker previews), and its buttons go.
-        let input = self.side_chat_input(kind);
-        let disabled = input.is_some_and(|input| input.disabled);
-        let shows_disabled = input.is_some_and(|input| input.shows_disabled());
-        let side = self.side_view(kind)?;
-        let placeholder = if shows_disabled {
-            dc_intl::t("IYKTTc").to_owned()
-        } else {
-            side.placeholder.clone()
-        };
-        side.composer.update(cx, |composer, _| {
-            composer.set_placeholder(placeholder.clone());
-            composer.set_disabled(disabled);
-        });
-        let text_cursor = if shows_disabled {
-            gpui::CursorStyle::OperationNotAllowed
-        } else if disabled {
-            gpui::CursorStyle::Arrow
-        } else {
-            gpui::CursorStyle::IBeam
-        };
-        let side = self.side_view(kind)?;
-        let channel = side.channel;
-        let can_upload = !disabled && self.can_attach_files_for(self.guild_of_channel(channel), channel);
-        let replying = side.draft.replying.clone();
-        let ping = side.draft.reply_ping;
-        let files: Vec<(usize, String)> = side
-            .draft
-            .pending_files
-            .iter()
-            .enumerate()
-            .map(|(index, pending)| (index, pending.name.clone()))
-            .collect();
-        let side_list = side.list.clone();
+        let shared = self.main_channel() == self.side_view(kind).map(|side| side.channel);
+        self.in_view(Some(kind), |this| this.pump_rows(!shared, window));
+        let side_list = self.side_view(kind)?.list.clone();
         self.cache_forum_strip_width(&side_list, false);
         let rows = list(
             side_list.clone(),
@@ -1169,282 +1189,41 @@ impl Root {
                 this.stuck_forum_post_actions_with(&side_list, Some(kind), cx)
             })
             .flatten();
-        let rows = gpui::div()
-            .relative()
-            .size_full()
-            .child(rows)
-            .children(stuck_strip);
-        let side = self.side_view(kind)?;
-        let composer = side.composer.clone();
-        // The reply bar over the text area, as the chat composer's (`8E4GxS` "Replying to {userHook}", 36px on
-        // `--background-surface-higher`), and the files waiting to go.
-        let own_id = self.stores.current_user.as_ref().map(|me| me.id);
-        let reply_bar = replying.map(|message| {
-            let own = own_id == Some(message.author.id);
-            gpui::div()
-                .h(px(36.))
+        self.in_view(Some(kind), |this| {
+            let rows = gpui::div()
+                .id(this.view_key("messages"))
                 .relative()
-                .rounded_t(px(8.))
-                .map(reply_bar_fill)
-                .flex()
-                .items_center()
-                .pl(px(16.))
-                .text_size(px(14.))
-                .line_height(px(18.))
-                .text_color(color("--text-default"))
-                // `text_rE8-46` in the `1fr` column of `replyBar_rE8-46`: `overflow: hidden; text-overflow: ellipsis;
-                // white-space: nowrap`: the whole line is one run of text, cut at its end before the mention toggle.
-                .child(
-                    gpui::div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(reply_label(
-                            message.author.display_name(),
-                            None,
-                            self.name_font(&message.author),
-                        )),
-                )
-                .children((!own).then(|| {
-                    gpui::div()
-                        .flex()
-                        .items_center()
-                        .child(
-                            gpui::div()
-                                .id(kind.id(Part::ReplyPing))
-                                .px(px(12.))
-                                .py(px(8.))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color(if ping {
-                                    "--text-link"
-                                } else {
-                                    "--text-muted"
-                                }))
-                                .child(
-                                    gpui::div()
-                                        .w(px(16.))
-                                        .text_size(px(16.))
-                                        .line_height(px(16.))
-                                        .child("@"),
-                                )
-                                .child(if ping {
-                                    dc_intl::t("p9jC2r")
-                                } else {
-                                    dc_intl::t("U7f3bK")
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(side) = this.side_view_mut(kind) {
-                                        side.draft.reply_ping = !side.draft.reply_ping;
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            gpui::div()
-                                .w(px(1.))
-                                .h(px(20.))
-                                .bg(color("--border-subtle")),
-                        )
-                }))
-                .child(
-                    gpui::div()
-                        .id(kind.id(Part::ReplyClose))
-                        .w(px(40.))
-                        .h(px(32.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(color("--interactive-text-default"))
-                        .hover(|style| style.text_color(color("--interactive-text-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(side) = this.side_view_mut(kind) {
-                                side.draft.replying = None;
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            gpui::svg()
-                                .path("icons/reply_close.svg")
-                                .size(px(16.))
-                                .flex_none(),
-                        ),
-                )
-        });
-        let tray = (!files.is_empty()).then(|| {
-            gpui::div()
-                .flex()
-                .flex_wrap()
-                .gap(px(8.))
-                .p(px(8.))
-                .children(files.into_iter().map(|(index, name)| {
-                    gpui::div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(4.))
-                        .bg(color("--background-surface-higher"))
-                        .text_size(px(14.))
-                        .text_color(color("--text-default"))
-                        .child(name)
-                        .child(
-                            gpui::div()
-                                .id((kind.id(Part::FileRemove), index))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(side) = this.side_view_mut(kind)
-                                        && index < side.draft.pending_files.len()
-                                    {
-                                        side.draft.pending_files.remove(index);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(icon("modal_close", 12., "--interactive-text-default")),
-                        )
-                }))
-        });
-        let no_content = disabled
-            || (composer.read(cx).text().is_empty() && side.draft.pending_files.is_empty());
-        let send = self.composer_send_button(
-            kind.id(Part::Send),
-            no_content,
-            move |this, cx| {
-                if let Some(side) = this.side_view(kind) {
-                    let composer = side.composer.clone();
-                    composer.update(cx, |editor, cx| editor.submit(cx));
-                }
-            },
-            cx,
-        );
-        // `form_z_gUBg` of the panel: `--space-xs` in, over the list's last 16px; the 58px text area with the attach button,
-        // the text, and Emoji and Apps (the narrow text area keeps only those two, as module 989161 condenses it).
-        let inset = self.ui_density().space_xs();
-        let composer_bar =
-            gpui::div()
+                .size_full()
+                .child(this.messages_entry(cx))
+                .child(rows)
+                .children(stuck_strip)
+                .children(this.chat_skeleton(this.viewport.1))
+                .children(this.messages_load_error(cx))
+                .children(this.messages_error_bar(cx))
+                .children(this.jump_to_present_bar(cx));
+            let form = this
+                .chat_form(cx)
+                .unwrap_or_else(|| this.composer_bar(cx).into_any_element());
+            // The names of what the form holds are the same in every chat.
+            let form = gpui::div()
+                .id(this.view_key("chat-form"))
                 .flex_none()
-                .mt(px(-16.))
-                .px(px(inset))
-                .pb(px(inset))
-                .children(reply_bar)
-                .children(tray)
-                .child(
-                    gpui::div()
-                        .id((kind.id(Part::Composer), channel as usize))
-                        .min_h(px(58.))
-                        .rounded(px(8.))
-                        .bg(color("--chat-background-default"))
-                        .border_1()
-                        .border_color(color("--background-mod-subtle"))
-                        .flex()
-                        .items_start()
-                        .pl(px(11.))
-                        .pr(px(12.))
-                        .cursor(text_cursor)
-                        .when(can_upload, |bar| {
-                            bar.child(
-                                gpui::div()
-                                    .id(kind.id(Part::Attach))
-                                    .mt(px(12.))
-                                    .size(px(32.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.pick_side_files(kind, cx)
-                                    }))
-                                    .child(icon("attach", 20., "--interactive-text-default")),
-                            )
-                        })
-                        .child(
-                            gpui::div()
-                                // `.sansAttachButton_2x8-Qn`: with no attach button the text starts 15px in.
-                                .ml(px(if !can_upload { 15. - 11. } else { 20. }))
-                                .flex_1()
-                                .min_w(px(0.))
-                                .py(px(17.))
-                                // The read-only text area draws no field (no caret, no text cursor), only its
-                                // placeholder, one line cut with an ellipsis, as the chat's.
-                                .when(!disabled, |text| text.child(composer.clone()))
-                                .when(disabled, |text| {
-                                    text.child(
-                                        gpui::div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_size(px(crate::editor::FONT_SIZE))
-                                            .line_height(px(crate::editor::LINE_HEIGHT))
-                                            .text_color(super::message_placeholder())
-                                            .child(placeholder),
-                                    )
-                                }),
-                        )
-                        .child(
-                            gpui::div()
-                                .mt(px(12.))
-                                .flex()
-                                .gap(px(8.))
-                                .when(!disabled, |bar| {
-                                    bar.child({
-                                        // The emoji picker writes into this view's field, as it does for an edit box.
-                                        let field = composer;
-                                        gpui::div()
-                                    .id(kind.id(Part::Emoji))
-                                    .size(px(32.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .rounded(px(8.))
-                                    .hover(|style| {
-                                        style.bg(color("--interactive-background-selected"))
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, event: &gpui::ClickEvent, window, cx| {
-                                            let at = event.position();
-                                            this.picker_field = Some(field.clone());
-                                            this.open_picker(
-                                                super::picker::Target::Field,
-                                                gpui::point(at.x, at.y - px(24.)),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .children(
-                                        self.images
-                                            .get("emoji_button")
-                                            .cloned()
-                                            .map(|image| gpui::img(image).size(px(20.))),
-                                    )
-                                    })
-                                    .child(
-                                        gpui::div()
-                                            .size(px(32.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon("apps", 20., "--interactive-text-default")),
-                                    )
-                                })
-                                .children(send),
-                        ),
-                );
-        Some((rows.into_any_element(), composer_bar.into_any_element()))
+                .flex()
+                .flex_col()
+                .child(form);
+            (rows.into_any_element(), form.into_any_element())
+        })
     }
 
     /// The panel: the thread's header (icon, name, Notification Settings, More, Close), its messages and its composer.
-    pub(super) fn thread_side_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (rows, composer_bar) = self.side_view_body(SideKind::Thread, cx)?;
+    pub(super) fn thread_side_panel(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (rows, composer_bar) = self.side_view_body(SideKind::Thread, window, cx)?;
         self.thread_side.as_mut()?.drawn = true;
+        let drop_area = self.side_drop_area(SideKind::Thread, window, cx);
         let side = self.thread_side.as_ref()?;
         let thread = side.channel;
         let name = self
@@ -1456,36 +1235,8 @@ impl Root {
         let width = side.width;
         let float = floating(page, width);
         let dragging = side.resizing.is_some();
-        let tool = |id: &'static str, name: &'static str| {
-            gpui::div()
-                .id(id)
-                .group(id)
-                .relative()
-                .size(px(32.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .child(icon(name, 20., "--text-muted").group_hover(id, |style| {
-                    style.text_color(color("--interactive-text-default"))
-                }))
-        };
-        // `container_ybUK7Z` of the panel: 49px with the 16px start padding; the icon, 9px, the name (`H2`, 16px / 24px
-        // medium); the toolbar's 8px padding and 8px gaps between its three 32px buttons.
-        let layout = super::theme_layout();
-        let header = gpui::div()
-            .h(px(super::channel_header_height()))
-            .flex_none()
-            .pl(px(15.))
-            .pr(px(self.title_clearance(8., 0.)))
-            .when(layout.is_none(), |header| {
-                header
-                    .border_b_1()
-                    .border_color(color("--background-mod-subtle"))
-            })
-            .flex()
-            .items_center()
+        let tool = |id: &'static str, name: &'static str| side_tool(id, name, false);
+        let header = side_header(self.title_clearance(8., 0.))
             .child(icon("threads_title", 20., "--channels-default"))
             .child(
                 gpui::div()
@@ -1569,59 +1320,102 @@ impl Root {
                             .on_click(cx.listener(|this, _, _, cx| this.close_thread_side(cx))),
                     ),
             );
+        Some(self.side_panel(
+            SidePanel {
+                kind: SideKind::Thread,
+                width,
+                float,
+                resizing: Some(dragging),
+                header,
+                rows,
+                composer: composer_bar,
+                drop_area,
+            },
+            cx,
+        ))
+    }
+
+    /// A panel beside the chat, or over its end in a narrow page, with its resize handle.
+    pub(super) fn side_panel(&self, panel: SidePanel, cx: &mut Context<Self>) -> AnyElement {
+        let SidePanel {
+            kind,
+            width,
+            float,
+            resizing,
+            header,
+            rows,
+            composer,
+            drop_area,
+        } = panel;
+        let (id, handle_id, place) = match kind {
+            SideKind::Sidebar => (
+                "sidebar-chat",
+                "sidebar-chat-resize",
+                super::upload_area::SIDEBAR_SIDE,
+            ),
+            _ => (
+                "thread-side",
+                "thread-side-resize",
+                super::upload_area::THREAD_SIDE,
+            ),
+        };
         // `resizeHandle_FrbQJp`: the 8px between the chat and the panel drags the panel's width.
-        let handle = gpui::div()
-            .id("thread-side-resize")
-            .group("thread-side-resize")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(-HANDLE))
-            .w(px(HANDLE))
-            .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .flex()
-            .justify_center()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(side) = this.thread_side.as_mut() {
-                        side.resizing = Some((f32::from(event.position.x), side.width));
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(
-                gpui::div()
-                    .w(px(2.))
-                    .h_full()
-                    .when(dragging, |bar| bar.bg(color("--background-mod-strong")))
-                    .when(!dragging, |bar| {
-                        bar.group_hover("thread-side-resize", |s| {
-                            s.bg(color("--background-mod-strong"))
-                        })
+        let handle = resizing.map(|dragging| {
+            gpui::div()
+                .id(handle_id)
+                .group(handle_id)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-HANDLE))
+                .w(px(HANDLE))
+                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                .flex()
+                .justify_center()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(side) = this.side_view_mut(kind) {
+                            side.resizing = Some((f32::from(event.position.x), side.width));
+                        }
+                        cx.notify();
                     }),
-            );
-        if let Some(layout) = layout {
+                )
+                .child(
+                    gpui::div()
+                        .w(px(2.))
+                        .h_full()
+                        .when(dragging, |bar| bar.bg(color("--background-mod-strong")))
+                        .when(!dragging, |bar| {
+                            bar.group_hover(handle_id, |s| s.bg(color("--background-mod-strong")))
+                        }),
+                )
+        });
+        let dropped = cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+            this.drop_files_on_view(kind, paths, window.modifiers().shift, cx);
+        });
+        if let Some(layout) = super::theme_layout() {
             let body = gpui::div()
                 .flex_1()
                 .min_h(px(0.))
                 .flex()
                 .flex_col()
                 .child(gpui::div().flex_1().min_h(px(0.)).child(rows))
-                .child(composer_bar);
-            return Some(
-                super::theme_side_chat(layout, width, header, body)
-                    .id("thread-side")
-                    .relative()
-                    .when(float, |this| this.occlude().absolute().top_0().right_0())
-                    .child(handle)
-                    .into_any_element(),
-            );
+                .child(composer);
+            return super::theme_side_chat(layout, width, header, body)
+                .id(id)
+                .relative()
+                .when(float, |this| this.occlude().absolute().top_0().right_0())
+                .on_drop(dropped)
+                .children(handle)
+                .child(self.anchor_probe(place))
+                .children(drop_area)
+                .into_any_element();
         }
         // The handle sits outside the panel's clip, over the gap before it.
         let panel = gpui::div()
-            .id("thread-side")
+            .id(id)
             .relative()
             .w(px(width))
             .h_full()
@@ -1650,23 +1444,25 @@ impl Root {
                     inset: false,
                 }])
             })
+            .on_drop(dropped)
             .child(header)
             .child(gpui::div().flex_1().min_h(px(0.)).child(rows))
-            .child(if self.stores.can_send_messages_to(thread) {
-                composer_bar.into_any_element()
-            } else {
-                self.read_only_composer()
-            });
-        Some(
-            gpui::div()
-                .relative()
-                .h_full()
-                .flex_none()
-                .when(float, |this| this.absolute().top_0().right_0())
-                .child(panel)
-                .child(handle)
-                .into_any_element(),
-        )
+            .child(composer)
+            .child(self.anchor_probe(place))
+            .children(drop_area);
+        gpui::div()
+            .relative()
+            .h_full()
+            .flex_none()
+            .when(float, |this| this.absolute().top_0().right_0())
+            .child(panel)
+            .children(
+                (!float)
+                    .then(|| client_theme::frame_corner(12., client_theme::Side::Left))
+                    .flatten(),
+            )
+            .children(handle)
+            .into_any_element()
     }
 
     /// The start of a thread (`container_w6h4R2` with `iconWrapper_ii8eNV`, design/dom/channel/thread-view): a 64px
@@ -1737,8 +1533,8 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        Built, ListChange, SideDraft, SideKind, action_channel, dragged_width, floating,
-        keeps_popout_chat, list_change, reply_line_from, reply_view,
+        Built, ListChange, SideKind, action_channel, dragged_width, floating, keeps_popout_chat,
+        list_change, reply_line_from, reply_view,
     };
     use dc_state::Id;
 
@@ -1779,40 +1575,9 @@ mod tests {
     fn a_reply_to_a_panel_message_is_written_in_the_panel() {
         let (parent, thread) = (10, 20);
         let panel = || Some((SideKind::Thread, thread));
-        assert_eq!(reply_view(panel(), thread, false), Some(SideKind::Thread));
-        assert_eq!(reply_view(panel(), parent, false), None);
-        assert_eq!(reply_view(None, thread, false), None);
-    }
-
-    #[test]
-    fn a_view_draft_takes_a_reply_and_sends_it_once() {
-        let (guild, thread) = (Some(5), 20);
-        let theirs = dc_state::Message::from_value(&serde_json::json!({
-            "id": "2",
-            "channel_id": thread.to_string(),
-            "author": { "id": "3", "username": "someone" },
-            "timestamp": "2026-12-11T00:00:00.000Z",
-            "content": "hi",
-            "embeds": []
-        }))
-        .unwrap();
-        // A fresh draft holds nothing.
-        let mut draft = SideDraft::default();
-        assert!(draft.replying.is_none() && draft.reply_ping && draft.pending_files.is_empty());
-        draft.reply_to(theirs.clone(), true);
-        assert!(draft.reply_ping);
-        draft.reply_to(theirs.clone(), false);
-        // Nothing goes without text or a file, and the reply stays.
-        assert!(draft.take_send("  ", guild).is_none());
-        assert!(draft.replying.is_some());
-        let send = draft
-            .take_send("hello", guild)
-            .expect("a reply with text goes");
-        assert_eq!(send.reply, Some((guild, theirs.id, false)));
-        assert!(send.files.is_empty());
-        // Sending clears the reply for the next message.
-        assert!(draft.replying.is_none());
-        assert!(draft.take_send("again", guild).unwrap().reply.is_none());
+        assert_eq!(reply_view(panel(), thread, None), Some(SideKind::Thread));
+        assert_eq!(reply_view(panel(), parent, None), None);
+        assert_eq!(reply_view(None, thread, None), None);
     }
 
     #[test]
@@ -1836,9 +1601,10 @@ mod tests {
         assert_eq!(action_channel(Some(chat), views(), 6), Some(voice));
         assert_eq!(action_channel(Some(chat), views(), 9), Some(chat));
         let kinds = || vec![(SideKind::Thread, thread), (SideKind::Popout, voice)];
-        assert_eq!(reply_view(kinds(), voice, true), Some(SideKind::Popout));
-        assert_eq!(reply_view(kinds(), thread, false), Some(SideKind::Thread));
-        assert_eq!(reply_view(kinds(), chat, false), None);
+        let popout = Some(SideKind::Popout);
+        assert_eq!(reply_view(kinds(), voice, popout), popout);
+        assert_eq!(reply_view(kinds(), thread, None), Some(SideKind::Thread));
+        assert_eq!(reply_view(kinds(), chat, None), None);
     }
 
     #[test]
@@ -1847,9 +1613,15 @@ mod tests {
         // The main window's chat and the popped-out window's chat both show the call's channel.
         let kinds = || vec![(SideKind::Popout, voice)];
         // Started in the popped-out window: its chat's composer.
-        assert_eq!(reply_view(kinds(), voice, true), Some(SideKind::Popout));
+        let popout = Some(SideKind::Popout);
+        assert_eq!(reply_view(kinds(), voice, popout), popout);
         // Started in the main window's chat: the chat's own composer, not the popped-out one.
-        assert_eq!(reply_view(kinds(), voice, false), None);
+        assert_eq!(reply_view(kinds(), voice, None), None);
+        // Each window SidebarChat popped out takes its own.
+        let kinds = || vec![(SideKind::Window(0), 40), (SideKind::Window(1), voice)];
+        let second = Some(SideKind::Window(1));
+        assert_eq!(reply_view(kinds(), voice, second), second);
+        assert_eq!(reply_view(kinds(), voice, Some(SideKind::Window(0))), None);
     }
 
     #[test]
@@ -1859,6 +1631,8 @@ mod tests {
             last,
             messages,
             rows,
+            more: (false, false),
+            gateway_only: false,
         };
         // Messages 1 to 5 in 7 rows; message 5 was the last, at index 4.
         let before = built(1, 5, 5, 7);
@@ -1884,6 +1658,24 @@ mod tests {
         assert_eq!(
             list_change(Some(before), built(1, 5, 4, 6), None),
             ListChange::Reset(6)
+        );
+        // The first page of the channel is reached: its placeholders go.
+        let more = Built {
+            more: (true, false),
+            ..before
+        };
+        assert_eq!(
+            list_change(Some(more), built(1, 5, 5, 7), Some(5)),
+            ListChange::Reset(7)
+        );
+        // The first page has the one message the gateway had brought: it gets its row.
+        let waiting = Built {
+            gateway_only: true,
+            ..built(5, 5, 1, 0)
+        };
+        assert_eq!(
+            list_change(Some(waiting), built(5, 5, 1, 2), Some(5)),
+            ListChange::Reset(2)
         );
         // A delete above the last and two new messages while the chat was hidden: more messages than before, but
         // message 5 moved up (index 4 now holds message 6), so the rows start again.
@@ -1915,7 +1707,10 @@ mod tests {
 
 #[cfg(all(test, feature = "capture"))]
 mod send_tests {
-    use crate::{net::request_channel, ui::Root};
+    use crate::{
+        net::{Request, Update, request_channel},
+        ui::Root,
+    };
     use dc_state::Id;
     use gpui::Focusable as _;
     use serde_json::json;
@@ -1943,7 +1738,7 @@ mod send_tests {
     fn undo_after_a_send_beside_the_channel_brings_the_message_back_body(
         app: &mut gpui::TestAppContext,
     ) {
-        let (requests, _queue) = request_channel();
+        let (requests, mut queue) = request_channel();
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
         root.update(cx, |root, cx| {
@@ -1990,6 +1785,32 @@ mod send_tests {
             assert!(sent, "the message went out");
             assert_eq!(composer.read(cx).text(), "");
         });
+        // A file someone sends there brings its icon, and so do the files of a page it loads.
+        let file = |id: u64, name: &str| {
+            json!({
+                "id": id.to_string(), "channel_id": THREAD.to_string(), "type": 0, "content": "",
+                "author": {"id": "2", "username": "a"}, "timestamp": "2026-12-22T12:48:00Z",
+                "attachments": [{
+                    "id": (id + 1).to_string(), "filename": name, "size": 34_763,
+                    "url": format!("https://cdn.discordapp.com/attachments/33/{id}/{name}"),
+                }],
+            })
+        };
+        let mut asked = |key: &str| {
+            std::iter::from_fn(|| queue.try_recv())
+                .any(|request| matches!(request, Request::Image { key: asked, .. } if asked == key))
+        };
+        assert!(!asked("filekind:archive"));
+        root.update(cx, |root, cx| {
+            let data = file(1_400_000_000_000_000_000, "report.zip");
+            root.update(Update::Dispatch { name: "MESSAGE_CREATE".into(), data }, cx);
+        });
+        assert!(asked("filekind:archive"), "the icon of a new file");
+        root.update(cx, |root, cx| {
+            let page = json!([file(1_300_000_000_000_000_000, "notes.pdf")]);
+            root.update(Update::Messages { channel: THREAD, page, started_ms: 0 }, cx);
+        });
+        assert!(asked("filekind:acrobat"), "the icon of a file in the page");
         cx.update(|window, cx| window.focus(&composer.read(cx).focus_handle(cx), cx));
         cx.run_until_parked();
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {

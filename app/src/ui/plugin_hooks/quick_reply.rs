@@ -4,7 +4,7 @@
 //! steps from the message being replied to or edited (a reply or edit started some other way counts too), and
 //! stepping past the newest cancels the reply or ends the edit. Messages that are deleted (MessageLogger keeps them),
 //! not replyable, ephemeral or not sent yet are passed over, and with `ignoreBlockedAndIgnored` those of blocked or
-//! ignored people too. A reply mentions by `shouldMention` (its "Follow NoReplyMention" choice mentions while that
+//! ignored people too, and with NoBlockedMessages on those it suppresses. A reply mentions by `shouldMention` (its "Follow NoReplyMention" choice mentions while that
 //! plugin is off); the composer takes focus for a reply, the edit box for an
 //! edit, and the list scrolls only when the message is out of view, without a flash. In a server channel where you
 //! cannot send messages the key does nothing. Not part of the pinned client.
@@ -88,16 +88,22 @@ impl Root {
         let Some(settings) = crate::plugins::with(settings_of) else {
             return false;
         };
-        let Some(channel) = self.channel else {
-            return false;
-        };
-        // `currChannel.guild_id && !PermissionStore.can(SEND_MESSAGES)`: nothing, the key still taken.
-        if !self.can_send_in(channel) {
-            return true;
-        }
+        // The chat the key was typed in: that of the message box with the focus, or of the message being edited.
+        let view = self.focused_view(window, cx).or_else(|| {
+            let (_, editor) = self.editing.as_ref()?;
+            let typing = gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window);
+            typing.then(|| self.editing_view(cx)).flatten()
+        });
+        self.in_view(view, |this| {
+            this.quick_reply_step(settings, up, edit, window, cx)
+        })
+        .unwrap_or(false)
+    }
+
+    /// `getNextMessage`'s filter: the messages of `channel` a step can land on, oldest first.
+    fn quick_reply_candidates(&self, settings: Settings, channel: Id, edit: bool) -> Vec<Id> {
         let me = self.stores.current_user.as_ref().map(|user| user.id);
-        let candidates: Vec<Id> = self
-            .stores
+        self.stores
             .messages
             .get(&channel)
             .into_iter()
@@ -110,9 +116,28 @@ impl Root {
                     && super::super::hover_bar::REPLYABLE.contains(&message.kind)
                     && message.flags & dc_state::components::FLAG_EPHEMERAL == 0
                     && !(settings.skip_hidden && (blocked || ignored))
+                    && !self.no_blocked_messages_suppressed(message)
             })
             .map(|message| message.id)
-            .collect();
+            .collect()
+    }
+
+    fn quick_reply_step(
+        &mut self,
+        settings: Settings,
+        up: bool,
+        edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(channel) = self.channel else {
+            return false;
+        };
+        // `currChannel.guild_id && !PermissionStore.can(SEND_MESSAGES)`: nothing, the key still taken.
+        if !self.can_send_in(channel) {
+            return true;
+        }
+        let candidates = self.quick_reply_candidates(settings, channel, edit);
         let current = if edit {
             self.editing.as_ref().map(|(id, _)| *id)
         } else {
@@ -224,5 +249,40 @@ mod tests {
         );
         state.set_value(ID, "shouldMention", &json!(1));
         assert_eq!(settings_of(&state).unwrap().mention, Some(true));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root;
+    use super::*;
+    use serde_json::json;
+
+    /// NoBlockedMessages hides a blocked person's message, so no step lands on it, whatever the plugin's own setting.
+    #[test]
+    fn what_no_blocked_messages_suppresses_is_passed_over() {
+        test_root::run(ID, |root, _| {
+            let message = |id: &str, author: &str| {
+                dc_state::Message::from_value(&json!({
+                    "id": id, "channel_id": "32", "type": 0, "content": "hi",
+                    "author": {"id": author, "username": "somebody", "discriminator": "0"},
+                    "timestamp": "2026-01-01T00:00:00.000Z", "attachments": []
+                }))
+                .unwrap()
+            };
+            root.stores
+                .messages
+                .insert(32, vec![message("100", "20"), message("101", "21")]);
+            root.stores.relationships.insert(21, 2);
+            let settings = Settings {
+                mention: None,
+                skip_hidden: false,
+            };
+            assert_eq!(root.quick_reply_candidates(settings, 32, false), [100, 101]);
+            crate::plugins::update_on_this_thread(|state| {
+                state.set_enabled("NoBlockedMessages", true);
+            });
+            assert_eq!(root.quick_reply_candidates(settings, 32, false), [100]);
+        });
     }
 }

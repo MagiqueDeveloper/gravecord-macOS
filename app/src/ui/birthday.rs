@@ -1007,6 +1007,7 @@ impl Root {
                     .child(icon("login_error", 16., "--text-feedback-critical"))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-feedback-critical"))
@@ -1062,6 +1063,7 @@ impl Root {
                     .items_center()
                     .child(
                         div()
+                            .min_w_0()
                             .flex_1()
                             .pl(px(8.))
                             .text_size(px(16.))

@@ -21,6 +21,12 @@ pub trait Directory: Send + Sync + 'static {
     fn external_assets(&self, id: &str, urls: Vec<String>) -> BoxFuture<'_, Option<Vec<Value>>>;
     /// The current user as `READY` carries it (module 639621), or `None` when logged out.
     fn current_user(&self) -> Option<Value>;
+    /// `GET /oauth2/@me` with an application's access token as the bearer: `{application, user, scopes, expires}`,
+    /// `None` when it is refused. The token is not to be logged.
+    fn authorization(&self, token: &str) -> BoxFuture<'_, Option<Value>> {
+        let _ = token;
+        Box::pin(async { None })
+    }
     /// `allowActivityPartyPrivacyFriends` and `allowActivityPartyPrivacyVoiceChannel` (module 253932).
     fn party_privacy(&self) -> (bool, bool) {
         (true, true)
@@ -54,6 +60,11 @@ impl Cache {
         if known.is_some() {
             return known;
         }
+        self.fetch_application(dir, id).await
+    }
+
+    /// The application from the server, whatever the store holds (`uM` for a client with an origin).
+    pub async fn fetch_application(&self, dir: &dyn Directory, id: &str) -> Option<Value> {
         let fetched = dir.application(id).await?;
         self.applications
             .lock()

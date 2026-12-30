@@ -538,12 +538,10 @@ impl Root {
                     .top(px(53.))
                     .size(px(92.))
                     .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                    .bg(palette.top)
+                    .bg(palette.ring(palette.top))
                     .child(
                         div()
                             .size(px(92.))
-                            .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                            .bg(palette.overlay)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -825,6 +823,12 @@ impl Root {
             .gap(px(12.))
             .children(self.profile_fetch_warning(id))
             .child(names)
+            .children(self.friend_request_notices(
+                &user,
+                super::relationship_write::location::USER_PROFILE_POPOUT,
+                &palette,
+                cx,
+            ))
             .when(!bot, |this| {
                 this.children(self.profile_mutuals("popout", id, &palette, cx))
             })
@@ -1170,13 +1174,20 @@ impl Root {
         )
     }
 
+    /// The server whose Mod View the popout of `user` offers.
+    pub(super) fn profile_mod_view_guild(&self, user: Id) -> Option<Id> {
+        // Not in the pinned client: ShowHiddenThings' showModView offers it on your own popout too
+        // (`plugin_hooks/show_hidden_things.rs`).
+        let own = self.stores.me().is_some_and(|me| me.id == user)
+            && !super::plugin_hooks::show_hidden_mod_view();
+        self.guild
+            .filter(|guild| !own && self.can_open_mod_view(*guild))
+    }
+
     /// Module 348434 `Z`: "Open in Mod View" first on the banner of a member of the server shown, for an account that
     /// may moderate it (985925 `q`), not on its own popout. It closes the popout.
     fn profile_mod_view_button(&self, user: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let own = self.stores.me().is_some_and(|me| me.id == user);
-        let guild = self
-            .guild
-            .filter(|guild| !own && self.can_open_mod_view(*guild))?;
+        let guild = self.profile_mod_view_guild(user)?;
         let palette = self.profile_palette(user, self.guild, false);
         let light = palette
             .theme

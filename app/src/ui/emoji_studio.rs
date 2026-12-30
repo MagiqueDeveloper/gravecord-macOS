@@ -679,6 +679,8 @@ impl Root {
         // For an emoji uploaded elsewhere or no longer cached only the CDN
         // image is available. It cannot reconstruct any previously cropped area.
         let generation = self.emoji_studio_generation;
+        // ExpressionManager's Edit Emoji opens it from the emoji picker as well.
+        let in_settings = self.server_settings.is_some();
         let url = format!(
             "https://cdn.discordapp.com/emojis/{original}.{ext}?size=4096&quality=lossless"
         );
@@ -690,10 +692,11 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 if this.emoji_studio_generation != generation
                     || this.emoji_studio.is_some()
-                    || this
-                        .server_settings
-                        .as_ref()
-                        .is_none_or(|open| open.guild != guild || open.emoji.is_none())
+                    || (in_settings
+                        && this
+                            .server_settings
+                            .as_ref()
+                            .is_none_or(|open| open.guild != guild || open.emoji.is_none()))
                 {
                     return;
                 }

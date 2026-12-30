@@ -1,5 +1,5 @@
 //! The thin draggable scrollbar shared by the guild channel list and the DM list.
-use super::color;
+use super::{color, regions};
 use gpui::{
     Bounds, DispatchPhase, HitboxBehavior, IntoElement, MouseButton, ScrollHandle, Styled,
     TouchRegion, canvas, fill, point, px, size,
@@ -72,6 +72,18 @@ impl Anchor {
         rows.get(at).map(|&(row, top)| Self { guild, row, top })
     }
 
+    pub(super) fn row(self) -> dc_state::Id {
+        self.row
+    }
+
+    /// The same row, which the next frame has `by` lower without having moved on screen.
+    pub(super) fn booked_lower(self, by: f32) -> Self {
+        Self {
+            top: self.top + by,
+            ..self
+        }
+    }
+
     /// How far the list has to scroll for the row to stay where it was. Nothing when the row is gone.
     pub(super) fn moved(self, guild: dc_state::Id, rows: &[(dc_state::Id, f32)]) -> f32 {
         if self.guild != guild {
@@ -120,23 +132,9 @@ impl SidebarScrollbar {
         }
     }
 
+    /// The bar of the list painted in the same view: that view alone is drawn again as the pointer comes to the list,
+    /// leaves it or drags the thumb.
     pub fn bar_with_bottom(&self, bottom_inset: f32) -> impl IntoElement {
-        self.build_bar(None, bottom_inset)
-    }
-
-    pub fn bar_notifying_with_bottom(
-        &self,
-        root: gpui::WeakEntity<super::Root>,
-        bottom_inset: f32,
-    ) -> impl IntoElement {
-        self.build_bar(Some(root), bottom_inset)
-    }
-
-    fn build_bar(
-        &self,
-        notify: Option<gpui::WeakEntity<super::Root>>,
-        bottom_inset: f32,
-    ) -> impl IntoElement {
         let handle = self.handle.clone();
         let grab = self.grab.clone();
         canvas(
@@ -175,8 +173,8 @@ impl SidebarScrollbar {
                 }
                 let scroll = |y: f32| point(px(0.), px(-y));
                 let top = bounds.top();
-                let (down_grab, down_handle, down_notify) =
-                    (grab.clone(), handle.clone(), notify.clone());
+                let view = window.current_view();
+                let (down_grab, down_handle) = (grab.clone(), handle.clone());
                 window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
@@ -191,15 +189,11 @@ impl SidebarScrollbar {
                         };
                         down_grab.set(Some(offset));
                         down_handle.set_offset(scroll(thumb.offset(y, offset)));
-                        if let Some(root) = &down_notify {
-                            let _ = root.update(cx, |_, cx| cx.notify());
-                        }
                         cx.stop_propagation();
-                        window.refresh();
+                        regions::wake_painted(cx, view);
                     }
                 });
-                let (move_grab, move_handle, move_notify) =
-                    (grab.clone(), handle.clone(), notify.clone());
+                let (move_grab, move_handle) = (grab.clone(), handle.clone());
                 window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
                         return;
@@ -209,26 +203,23 @@ impl SidebarScrollbar {
                             move_handle.set_offset(scroll(
                                 thumb.offset(f32::from(event.position.y - top), offset),
                             ));
-                            if let Some(root) = &move_notify {
-                                let _ = root.update(cx, |_, cx| cx.notify());
-                            }
                             cx.stop_propagation();
                         } else {
                             move_grab.set(None);
                         }
-                        window.refresh();
+                        regions::wake_painted(cx, view);
                     } else if inside != list.is_hovered(window) {
-                        window.refresh();
+                        regions::wake_painted(cx, view);
                     }
                 });
                 let up_grab = grab.clone();
-                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture
                         && event.button == MouseButton::Left
                         && up_grab.take().is_some()
                     {
                         cx.stop_propagation();
-                        window.refresh();
+                        regions::wake_painted(cx, view);
                     }
                 });
             },
@@ -300,5 +291,61 @@ mod tests {
         );
         assert!((t.offset(t.top + 4., 4.) - max).abs() < 0.01);
         assert_eq!(t.offset(0., 4.), 0.);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::super::regions::Kind;
+    use super::super::watched::{in_a_guild, settle};
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px};
+    use serde_json::json;
+
+    /// The pointer over the channel list, a turn of the wheel and a pull on its bar redraw the list and none of the
+    /// other regions.
+    #[test]
+    fn the_channel_list_is_redrawn_alone() {
+        let channels = (0..60)
+            .map(|n| json!({"id": (20 + n).to_string(), "type": 0, "name": format!("c{n}"), "position": n}))
+            .collect::<Vec<_>>();
+        in_a_guild(json!(channels), |root, cx, watch| {
+            let list = root.read_with(cx, |root, _| root.sidebar_scroll.handle.bounds());
+            let scrolled = |cx: &mut VisualTestContext| {
+                root.read_with(cx, |root, _| -root.sidebar_scroll.handle.offset().y)
+            };
+            let at = |y: f32| point(list.left() + px(60.), list.top() + px(y));
+            cx.simulate_mouse_move(at(200.), None, Modifiers::none());
+            settle(cx);
+            watch.take();
+            cx.simulate_mouse_move(at(280.), None, Modifiers::none());
+            cx.run_until_parked();
+            watch.region_alone(Kind::Sidebar, "another row under the pointer");
+            settle(cx);
+            watch.take();
+            cx.simulate_event(ScrollEvent {
+                position: at(280.),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-90.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let turned = scrolled(cx);
+            assert!(turned > px(0.), "the wheel turns the list");
+            watch.region_alone(Kind::Sidebar, "a turn of the wheel");
+            settle(cx);
+            // The thumb of a list scrolled this little starts near the top of the track.
+            let thumb = point(list.right() - px(8.), list.top() + px(30.));
+            cx.simulate_mouse_move(thumb, None, Modifiers::none());
+            cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            watch.take();
+            cx.simulate_mouse_move(
+                thumb + point(px(0.), px(60.)),
+                gpui::MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            assert!(scrolled(cx) > turned, "the bar pulls the list");
+            watch.region_alone(Kind::Sidebar, "a pull on the bar");
+        });
     }
 }

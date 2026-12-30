@@ -718,7 +718,7 @@ impl Root {
     }
 
     fn status_row_label(&self) -> &'static str {
-        status_label_and_detail(&self.stores.status).0
+        status_label_and_detail(self.live_status()).0
     }
 
     /// One row of the popout's menus: icon, label, and a chevron when it opens something.
@@ -823,7 +823,7 @@ impl Root {
             self.banner_color(&user)
         };
         let custom_status = self.resolve_custom_status(user.id);
-        let status = self.stores.status.clone();
+        let status = self.live_status().to_owned();
         let icon_default: Hsla = palette.token("--interactive-text-default").into();
         let icon_muted: Hsla = palette.token("--interactive-icon-default").into();
         let menu_bg = palette.token(if themed {
@@ -893,12 +893,10 @@ impl Root {
                     .top(px(53.))
                     .size(px(92.))
                     .rounded_full()
-                    .bg(palette.top)
+                    .bg(palette.ring(palette.top))
                     .child(
                         div()
                             .size(px(92.))
-                            .rounded_full()
-                            .bg(palette.overlay)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1811,7 +1809,8 @@ impl Root {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .w(px(188.))
+            .min_w(px(188.))
+            .max_w(px(super::menu::FLEXIBLE_MAX_WIDTH))
             .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
@@ -1840,7 +1839,7 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
                             .hover(|style| style.bg(color("--interactive-background-hover")))
-                            .child(choice.label)
+                            .child(div().min_w_0().truncate().child(choice.label))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.choose_status(key, duration, cx);
                                 cx.stop_propagation();
@@ -1870,7 +1869,7 @@ impl Root {
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
                                 .hover(|style| style.bg(color("--interactive-background-hover")))
-                                .child(duration_label(position))
+                                .child(div().min_w_0().truncate().child(duration_label(position)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if key == QUIET_MODE {
                                         this.choose_focus_mode(
@@ -1906,7 +1905,7 @@ impl Root {
         let user = self.stores.current_user.clone().unwrap_or_default();
         let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let banner = self.banner_color(&user);
-        let status = self.stores.status.clone();
+        let status = self.live_status().to_owned();
         let palette = self.profile_palette(user.id, None, false);
         let profile = self.fetched.get(&format!("profile:{}", user.id));
         let pronouns = profile
@@ -2190,7 +2189,7 @@ impl Root {
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
             .text_color(color("--text-strong"))
-            .child(trigger_label)
+            .child(div().min_w_0().truncate().child(trigger_label))
             .child(icon("chevron_down", 16., "--interactive-icon-default"))
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(open) = this.custom_status.as_mut() {
@@ -2256,7 +2255,12 @@ impl Root {
                                                         .bg(color("--interactive-background-hover"))
                                                         .text_color(color("--text-strong"))
                                                 })
-                                                .child(choice.label)
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(choice.label),
+                                                )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(open) = this.custom_status.as_mut()
                                                     {

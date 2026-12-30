@@ -354,6 +354,7 @@ impl Root {
                                         .justify_between()
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(20.))
                                                 .line_height(px(24.))
                                                 .font_weight(FontWeight(700.))
@@ -362,6 +363,7 @@ impl Root {
                                         )
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .id("sensitive-fp-close")
                                                 .size(px(30.))
                                                 .rounded(px(6.))
@@ -415,6 +417,7 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .flex_wrap()
                                         .px(px(24.))
                                         .py(px(14.))
                                         .border_t_1()
@@ -561,12 +564,14 @@ impl Root {
                                     .gap(px(12.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(10.))
                                             .child(icon("eye_slash", 20., "--icon-strong"))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(20.))
                                                     .line_height(px(24.))
                                                     .font_weight(FontWeight(700.))
@@ -604,6 +609,7 @@ impl Root {
                             // Footer actions
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(14.))
                                     .border_t_1()

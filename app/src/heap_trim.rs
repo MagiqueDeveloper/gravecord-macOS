@@ -8,7 +8,8 @@
 //! waiting for the next tick.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Between two calls.
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -20,6 +21,21 @@ static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
 static THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// When the latest call began, and when it ended unless it still runs.
+static LATEST: Mutex<Option<(Instant, Option<Instant>)>> = Mutex::new(None);
+
+/// How much of the time from `from` to `to` the latest call took. It holds each heap's lock for a while, and a thread
+/// that allocates waits for it.
+pub(crate) fn beside(from: Instant, to: Instant) -> Duration {
+    let latest = *LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+    latest.map_or(Duration::ZERO, |(began, ended)| {
+        ended
+            .unwrap_or(to)
+            .min(to)
+            .saturating_duration_since(began.max(from))
+    })
+}
 
 /// Starts the thread, once.
 pub(crate) fn start() {
@@ -40,10 +56,10 @@ pub(crate) fn start() {
                 loop {
                     // An early `wake` ends the wait; a spurious wake-up only trims sooner.
                     std::thread::park_timeout(INTERVAL);
-                    let started = std::time::Instant::now();
+                    let started = begin();
                     windows_impl::optimize_heaps();
                     dc_proto::scratch::release_empty();
-                    record(started.elapsed());
+                    record(started);
                 }
             });
         if let Ok(handle) = spawned {
@@ -69,13 +85,13 @@ pub(crate) fn start() {
                 loop {
                     // An early `wake` ends the wait; a spurious wake-up only trims sooner.
                     std::thread::park_timeout(INTERVAL);
-                    let started = std::time::Instant::now();
+                    let started = begin();
                     // Return free heap pages to the OS. This is the glibc analogue of Windows'
                     // HeapOptimizeResources used above; it is a no-op on allocators that do not support it.
                     unsafe {
                         libc::malloc_trim(0);
                     }
-                    record(started.elapsed());
+                    record(started);
                 }
             });
         if let Ok(handle) = spawned {
@@ -93,8 +109,17 @@ pub(crate) fn wake() {
 }
 
 #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
-fn record(elapsed: Duration) {
-    let us = elapsed.as_micros() as u64;
+fn begin() -> Instant {
+    let now = Instant::now();
+    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, None));
+    now
+}
+
+#[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
+fn record(started: Instant) {
+    let now = Instant::now();
+    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, Some(now)));
+    let us = now.duration_since(started).as_micros() as u64;
     CALLS.fetch_add(1, Ordering::Relaxed);
     TOTAL_US.fetch_add(us, Ordering::Relaxed);
     LONGEST_US.fetch_max(us, Ordering::Relaxed);
@@ -157,6 +182,19 @@ mod windows_impl {
 #[cfg(all(test, windows))]
 mod tests {
     use super::windows_impl::{OptimizeResources, VERSION, optimize_heaps};
+    use super::*;
+
+    #[test]
+    fn a_slow_moment_knows_how_much_of_it_the_trim_took() {
+        let began = begin();
+        let ms = Duration::from_millis;
+        assert_eq!(beside(began + ms(10), began + ms(40)), ms(30));
+        record(began);
+        let latest = LATEST.lock().unwrap().unwrap();
+        let ended = latest.1.unwrap();
+        assert_eq!(beside(began, ended + ms(50)), ended - began);
+        assert_eq!(beside(ended + ms(10), ended + ms(50)), Duration::ZERO);
+    }
 
     #[test]
     fn the_call_passes_version_1_in_8_bytes() {

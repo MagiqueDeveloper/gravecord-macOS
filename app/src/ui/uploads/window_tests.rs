@@ -423,35 +423,41 @@ fn pick_files_rechecks_permissions_on_completion_for_active_and_inactive_channel
             assert_eq!(root.pending_files.len(), 1);
         });
 
+        const SIDE: Option<crate::ui::thread_side::SideKind> =
+            Some(crate::ui::thread_side::SideKind::Thread);
         // 4. Side thread panel: guarded before dialog and rechecked when locked before completion.
         let tx = root.update(app, |root, cx| {
             root.pending_files.clear();
             root.select(100, Some(105));
             root.open_thread_side(202, cx);
             let mut open_calls = 0usize;
-            assert!(!root.pick_side_files_with(
-                crate::ui::thread_side::SideKind::Thread,
-                |_, _, _| {
-                    open_calls += 1;
-                    let (_tx, rx) = tokio::sync::oneshot::channel();
-                    rx
-                },
-                cx,
-            ));
+            let picked = root.in_view(SIDE, |root| {
+                root.pick_files_with(
+                    |_, _, _| {
+                        open_calls += 1;
+                        let (_tx, rx) = tokio::sync::oneshot::channel();
+                        rx
+                    },
+                    cx,
+                )
+            });
+            assert_eq!(picked, Some(false));
             assert_eq!(open_calls, 0);
 
             root.select(100, Some(104));
             root.open_thread_side(201, cx);
             let mut slot = None;
-            assert!(root.pick_side_files_with(
-                crate::ui::thread_side::SideKind::Thread,
-                |_, _, _| {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    slot = Some(tx);
-                    rx
-                },
-                cx,
-            ));
+            let picked = root.in_view(SIDE, |root| {
+                root.pick_files_with(
+                    |_, _, _| {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        slot = Some(tx);
+                        rx
+                    },
+                    cx,
+                )
+            });
+            assert_eq!(picked, Some(true));
             root.stores.dispatch(
                 "THREAD_UPDATE",
                 &serde_json::json!({

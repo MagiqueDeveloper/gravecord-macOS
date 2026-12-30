@@ -65,6 +65,8 @@ struct ProgressView {
 struct FileUploadUiState {
     next_batch_id: u64,
     active_batch: Option<u64>,
+    /// The channel whose message box gets the links of the running upload.
+    channel: Option<dc_state::Id>,
     progress: ProgressView,
     secrets_loaded: bool,
     secrets_loading: bool,
@@ -480,6 +482,7 @@ impl Root {
             st.next_batch_id += 1;
             let id = st.next_batch_id;
             st.active_batch = Some(id);
+            st.channel = self.channel;
             st.progress = ProgressView {
                 phase: "preparing".to_owned(),
                 percent: 1,
@@ -512,12 +515,15 @@ impl Root {
             }],
             cx,
         );
+        let view = self.view();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await
                 && !paths.is_empty()
             {
                 let _ = this.update(cx, |root, cx| {
-                    root.file_upload_start_paths(paths, false, cx);
+                    root.in_view(view, |root| {
+                        root.file_upload_start_paths(paths, false, cx);
+                    });
                 });
             }
         })
@@ -614,12 +620,15 @@ impl Root {
                     } else {
                         joined
                     };
-                    self.composer.update(cx, |editor, cx| {
-                        let existing = editor.text().trim_end();
-                        if !existing.is_empty() {
-                            editor.insert(" ", cx);
-                        }
-                        editor.insert(&text_to_insert, cx);
+                    let channel = STATE.with(|s| s.borrow().channel);
+                    self.in_chat_of(channel.unwrap_or_default(), |this| {
+                        this.composer.update(cx, |editor, cx| {
+                            let existing = editor.text().trim_end();
+                            if !existing.is_empty() {
+                                editor.insert(" ", cx);
+                            }
+                            editor.insert(&text_to_insert, cx);
+                        });
                     });
                 }
             } else {
@@ -712,6 +721,7 @@ impl Root {
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(11.))
                                         .text_color(color("--text-muted"))
                                         .child(format!("{right_label}{attempt_text}")),
@@ -811,6 +821,7 @@ impl Root {
             .gap(px(8.))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(12.))
                     .text_color(color("--text-default"))
                     .child(label),
@@ -1331,6 +1342,7 @@ impl Root {
                     .gap(px(8.))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(12.))
                             .text_color(color("--text-default"))
                             .child(format!("{}. {}", i + 1, svc.label())),

@@ -247,7 +247,7 @@ fn collect_wanted_in(
                 media_key(message, id, 0),
                 super::media_image::scaled_image_url(
                     media.source(),
-                    false,
+                    media.is_animated(),
                     THUMBNAIL as u32,
                     THUMBNAIL as u32,
                 ),
@@ -385,7 +385,7 @@ fn gallery_media_url(count: usize, index: usize, media: &Media, inside_container
         let (w, h) = single_gallery_size(media.width, media.height, None, max_width);
         return super::media_image::scaled_image_url(
             media.source(),
-            false,
+            media.is_animated(),
             w.round().max(1.) as u32,
             h.round().max(1.) as u32,
         );
@@ -393,7 +393,7 @@ fn gallery_media_url(count: usize, index: usize, media: &Media, inside_container
     let (w, h) = mosaic_tile_size(count, index, media, max_width);
     super::media_image::scaled_image_url(
         media.source(),
-        false,
+        media.is_animated(),
         w.round().max(1.) as u32,
         h.round().max(1.) as u32,
     )
@@ -1011,7 +1011,13 @@ impl Root {
         let url = Some(media.url.as_str());
         let key = media_key(message.id, id, index);
         let shown = self.images.get(&key).cloned();
-        let loading = !obscured && shown.is_none() && !self.image_has_failed(&key);
+        let moving = shown
+            .as_deref()
+            .is_some_and(|picture| super::gif_tiles::animated(picture.bytes()));
+        let ready = shown.is_some()
+            && (!moving || obscured || self.media_tile_ready(shown.as_deref(), &key, true));
+        let broken = moving && self.media_tile_broken(shown.as_deref(), &key);
+        let loading = !obscured && !ready && !broken && !self.image_has_failed(&key);
         let layer = self.picture_loading(&key, loading, media.placeholder.as_deref(), corners, cx);
         let [tl, tr, br, bl] = corners.map(px);
         let interactive = !obscured && !self.components.inert.get() && url.is_some();
@@ -1030,7 +1036,7 @@ impl Root {
         };
         let weak = self.weak.clone();
         let clicked = message.clone();
-        let open_key = key.clone();
+        let (open_key, tile_key) = (key.clone(), key.clone());
         div()
             .id(SharedString::from(format!("comp-media-{key}")))
             .relative()
@@ -1045,7 +1051,10 @@ impl Root {
                 );
                 this.cursor_pointer()
                     .child(probe)
-                    .on_hover(cx.listener(move |this, inside: &bool, _, _| {
+                    .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                        if moving {
+                            this.media_hover(&hover_key, *inside, cx);
+                        }
                         if *inside {
                             this.preload_lightbox_item(&hover_msg, &hover_key);
                         }
@@ -1099,11 +1108,30 @@ impl Root {
             .rounded_tr(tr)
             .rounded_br(br)
             .rounded_bl(bl)
-            .when(shown.is_none() || video, |this| {
+            .when(!ready || video, |this| {
                 this.bg(color("--background-base-low"))
             })
             .children(layer)
             .when_some(shown, |this, image| {
+                if moving {
+                    let scale = self.ui_scale.get().max(1.);
+                    let pixels = |side: f32| (side * scale).round().max(1.) as u32;
+                    let look = super::gif_tiles::TileLook {
+                        pixels: (pixels(width), pixels(height)),
+                        radius: 0.,
+                        cover,
+                        post: None,
+                        wanted: !obscured && self.media_wants_play(&tile_key),
+                    };
+                    let corners = gpui::Corners {
+                        top_left: tl,
+                        top_right: tr,
+                        bottom_right: br,
+                        bottom_left: bl,
+                    };
+                    let name = format!("media-{tile_key}");
+                    return this.child(self.media_tile_cornered(&name, image, look, corners));
+                }
                 this.child(
                     img(image)
                         .w(px(width))
@@ -1435,7 +1463,9 @@ impl Root {
             )
             .when(hidden, |this| this.invisible())
             .when(!hidden && !self.components.inert.get(), |this| {
-                this.on_click(cx.listener(move |this, _, _, cx| this.follow_link(&url, &label, cx)))
+                this.on_click(
+                    self.on_row(cx, move |this, _, _, cx| this.follow_link(&url, &label, cx)),
+                )
             })
             .into_any_element()
     }
@@ -1622,7 +1652,7 @@ impl Root {
                 .cursor_pointer()
                 .hover(move |style| style.bg(color(hover)))
                 .active(move |style| style.bg(color(active)))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(self.on_row(cx, move |this, _, _, cx| {
                     if let Some(premium) = &premium {
                         this.open_premium_button(premium.clone(), cx);
                     } else if link {
@@ -2221,8 +2251,38 @@ mod tests {
             width,
             height,
             content_type: Some("image/jpeg".to_owned()),
+            flags: 0,
             placeholder: None,
         }
+    }
+
+    /// Module 619517: a moving picture in a gallery is asked for as it moves, not as a still WebP.
+    #[test]
+    fn a_gallery_asks_for_a_gif_as_it_moves() {
+        let still = gallery_media_url(1, 0, &proxy_media(440, 205), true);
+        assert!(still.contains("format=webp"), "got {still}");
+        assert!(!still.contains("animated"), "got {still}");
+
+        let mut gif = proxy_media(440, 205);
+        gif.url = "https://cdn.example.invalid/hug.gif".to_owned();
+        gif.proxy_url = Some(
+            "https://images-ext-1.discordapp.net/external/abc/https/cdn.example.invalid/hug.gif".to_owned(),
+        );
+        for count in [1, 3] {
+            let url = gallery_media_url(count, 0, &gif, true);
+            assert!(!url.contains("format="), "got {url}");
+        }
+
+        // An address without a file type, or a WebP: only the flag tells.
+        let mut flagged = proxy_media(440, 205);
+        flagged.flags = 1;
+        let address = "https://images-ext-1.discordapp.net/external/abc/https/api.example.invalid/hug";
+        flagged.proxy_url = Some(address.to_owned());
+        let url = gallery_media_url(1, 0, &flagged, true);
+        assert!(url.contains("animated=true") && url.contains("format=webp"), "got {url}");
+        flagged.proxy_url = Some(format!("{address}.webp"));
+        let url = gallery_media_url(1, 0, &flagged, true);
+        assert!(url.contains("animated=true") && !url.contains("format="), "got {url}");
     }
 
     /// Module 713235: a button's and an option's animated emoji is the moving file, unless "Play animated emoji" is off.

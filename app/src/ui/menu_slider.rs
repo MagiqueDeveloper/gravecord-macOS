@@ -199,7 +199,7 @@ pub(super) fn row_frame(
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
                 .text_color(palette.resolve("--text-strong"))
-                .whitespace_nowrap()
+                .truncate()
                 .child(label),
         )
         .child(slider)
@@ -525,5 +525,38 @@ mod tests {
         assert_eq!(snap_step(f32::NAN, 1, 100), 1);
         assert_eq!(snap_step(0.504, 0, 100), 50);
         assert_eq!(snap_step(0.506, 0, 100), 51);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod layout_tests {
+    use super::*;
+    use crate::harness::overflow::sticking_out;
+
+    #[gpui::test]
+    fn a_long_label_ends_inside_the_slider_row(cx: &mut gpui::TestAppContext) {
+        for label in [
+            "Volume",
+            "Hoparlör Ses Seviyesi",
+            "Hoparlör Ses Seviyesi ve Uygulama Ses Seviyesi ve Yayın Ses Seviyesi",
+        ] {
+            let (out, cx) = sticking_out(cx, move || {
+                div()
+                    .w(px(204.))
+                    .child(
+                        row_frame(
+                            "slider",
+                            label.to_owned(),
+                            ThemePalette::Default,
+                            div().h(px(SLIDER_HEIGHT)).into_any_element(),
+                        )
+                        .debug_selector(|| "row".into()),
+                    )
+                    .into_any_element()
+            });
+            assert!(out.is_empty(), "{label}: {out:?}");
+            let row = cx.debug_bounds("row").expect("the row");
+            assert_eq!(row.size, size(px(204.), px(ROW_HEIGHT)), "{label}");
+        }
     }
 }

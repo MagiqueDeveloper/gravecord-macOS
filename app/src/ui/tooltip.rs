@@ -47,6 +47,13 @@ pub(super) enum Body {
     Legacy(SharedString),
     /// Plain muted text (`body-sm/normal`, `text-muted`): the voters of a poll answer (module 119591 `L`).
     Muted(SharedString),
+    /// Not in the pinned client: ShowConnections' account (`plugin_hooks/show_connections.rs`): its name, the
+    /// verified mark, and whether a click opens its page (else it copies the name).
+    Connection {
+        name: SharedString,
+        verified: bool,
+        link: bool,
+    },
     /// The rail's text, in the guild tooltip's `body-md/semibold`.
     Heading(SharedString),
     Guild(Id),
@@ -729,11 +736,13 @@ pub(super) fn badge_image_sized(guild: &Guild, side: u32) -> Option<Arc<Image>> 
 impl Root {
     /// Records the bounds of its parent (it fills it) under `key` in `tip_anchors`, for popouts that open beside it.
     pub(super) fn anchor_probe(&self, key: impl Into<SharedString>) -> impl IntoElement {
-        let anchors = self.tip_anchors.clone();
+        let anchors = self.keeps_anchor().then(|| self.tip_anchors.clone());
         let key: SharedString = key.into();
         canvas(
             move |bounds, _, _| {
-                anchors.borrow_mut().insert(key.clone(), bounds);
+                if let Some(anchors) = &anchors {
+                    anchors.borrow_mut().insert(key.clone(), bounds);
+                }
             },
             |_, _, _, _| {},
         )
@@ -741,6 +750,12 @@ impl Root {
         .top_0()
         .left_0()
         .size_full()
+    }
+
+    /// Whether the element being drawn records where it is under its plain name. A message two chats show is drawn
+    /// twice, and what is opened from it goes beside the copy the pointer is on.
+    pub(super) fn keeps_anchor(&self) -> bool {
+        !self.row_drawing.get() || self.rows_are_of(self.hovered_in)
     }
 
     /// Puts a tooltip on `target`: it opens on hover and closes on leave or any press, as module 402883 does.
@@ -751,7 +766,11 @@ impl Root {
         target: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
-        let key: SharedString = key.into();
+        let plain: SharedString = key.into();
+        let key = self.row_name(plain.clone());
+        // What a row opens beside one of its buttons looks the button up by its plain name.
+        let plain =
+            (self.row_drawing.get() && plain != key && self.keeps_anchor()).then_some(plain);
         let anchors = self.tip_anchors.clone();
         let (stored, hovered) = (key.clone(), key.clone());
         // A reachable tooltip outlives a press on its target: a reaction pill's popout stays while the reaction is
@@ -765,7 +784,11 @@ impl Root {
             .child(
                 canvas(
                     move |bounds, _, _| {
-                        anchors.borrow_mut().insert(stored.clone(), bounds);
+                        let mut anchors = anchors.borrow_mut();
+                        anchors.insert(stored.clone(), bounds);
+                        if let Some(plain) = &plain {
+                            anchors.insert(plain.clone(), bounds);
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -1332,6 +1355,35 @@ impl Root {
                     )
                     .into_any_element()
             }
+            Body::Connection {
+                name,
+                verified,
+                link,
+            } => frame()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .child(
+                    div()
+                        .max_w(px(MAX_WIDTH - 24.))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.5))
+                        .child(div().min_w(px(0.)).child(name.clone()))
+                        .when(*verified, |line| {
+                            line.child(icon(
+                                "mod_info_verified",
+                                16.,
+                                "--interactive-icon-active",
+                            ))
+                        })
+                        .child(icon(
+                            if *link { "plugin_link" } else { "clips_copy" },
+                            16.,
+                            "--text-default",
+                        )),
+                )
+                .into_any_element(),
             Body::Shortcut(text, bind) => frame()
                 .child(
                     div()
@@ -1367,7 +1419,7 @@ impl Root {
                                 .mr(px(2.))
                                 .child(icon("sticker_small", 16., "--text-default")),
                         )
-                        .child(name.clone()),
+                        .child(div().min_w_0().child(name.clone())),
                 )
                 .into_any_element(),
             Body::StreamViewers {

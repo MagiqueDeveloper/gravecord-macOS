@@ -88,6 +88,8 @@ impl Root {
                 .line_height(px(20.))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
                         .child(text),

@@ -124,6 +124,23 @@ fn categories(account: Id) -> Vec<Category> {
     })
 }
 
+/// The categories an Equicord backup brought (by account, checked by the import): each account in the file gets
+/// the file's list, the others keep theirs.
+pub(in crate::ui) fn import_categories(imported: &Value) {
+    crate::storage::set(STORAGE_KEY, with_imported(stored_all(), imported));
+    CATEGORIES.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn with_imported(mut all: Value, imported: &Value) -> Value {
+    if !all.is_object() {
+        all = json!({});
+    }
+    for (account, list) in imported.as_object().into_iter().flatten() {
+        all[account.as_str()] = list.clone();
+    }
+    all
+}
+
 /// Changes `account`'s categories and writes them through.
 fn change(account: Id, edit: impl FnOnce(&mut Vec<Category>)) {
     let mut list = categories(account);
@@ -585,6 +602,36 @@ mod tests {
             channels: channels.to_vec(),
             collapsed: false,
         }
+    }
+
+    #[test]
+    fn imported_categories_replace_the_file_s_accounts_only() {
+        let kept = category("mine", &[1]);
+        let all = json!({ "11": [kept.to_value()], "12": [kept.to_value()] });
+        let imported = json!({ "11": [
+            { "id": "a", "name": "Close", "collapsed": true, "channels": ["21", "22"] },
+        ] });
+        let all = with_imported(all, &imported);
+        let read = |account: &str| -> Vec<Category> {
+            all[account]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Category::from_value)
+                .collect()
+        };
+        assert_eq!(
+            read("11"),
+            vec![Category {
+                id: "a".to_owned(),
+                name: "Close".to_owned(),
+                color: DEFAULT_COLOR,
+                channels: vec![21, 22],
+                collapsed: true,
+            }]
+        );
+        assert_eq!(read("12"), vec![kept]);
+        assert_eq!(with_imported(Value::Null, &imported), imported);
     }
 
     #[test]

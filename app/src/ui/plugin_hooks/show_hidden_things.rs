@@ -3,7 +3,7 @@
 //! `showCommunicationDisabledStyles` (module 549587), so the clock by a timed-out member's name shows to everyone;
 //! `showInvitesPaused` drops the `MANAGE_GUILD` test of the server rail's "Invites paused for this server" line
 //! (module 347951); `showModView` makes the Mod View gate (module 985925) answer yes in every server, so the user
-//! menu offers Open in Mod View everywhere. Not part of the pinned client.
+//! menu offers Open in Mod View everywhere, and the popout's button is there on yourself too. Not part of the pinned client.
 
 use crate::plugins::State;
 
@@ -59,5 +59,23 @@ mod tests {
         assert!(timeouts_in(&state) && !invites_paused_in(&state) && mod_view_in(&state));
         state.master = false;
         assert!(!timeouts_in(&state) && !mod_view_in(&state));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root;
+    use super::*;
+
+    /// The popout's Mod View button is on your own popout only with `showModView`.
+    #[test]
+    fn your_own_popout_offers_mod_view() {
+        test_root::run(ID, |root, _| {
+            root.guild = Some(40);
+            assert_eq!(root.profile_mod_view_guild(test_root::ME), Some(40));
+            crate::plugins::update_on_this_thread(|state| state.set_enabled(ID, false));
+            assert_eq!(root.profile_mod_view_guild(test_root::ME), None);
+            assert_eq!(root.profile_mod_view_guild(20), Some(40));
+        });
     }
 }

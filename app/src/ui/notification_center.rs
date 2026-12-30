@@ -136,10 +136,12 @@ impl Root {
                                 .child(
                                     div()
                                         .flex()
+                                        .min_w_0()
                                         .items_center()
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--text-strong"))
@@ -147,6 +149,7 @@ impl Root {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(12.))
                                                 .text_color(color("--text-muted"))
                                                 .child(format!("· {}", item.guild_name)),
@@ -154,6 +157,7 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .flex_none()
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
@@ -285,6 +289,7 @@ impl Root {
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
@@ -338,6 +343,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(18.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))

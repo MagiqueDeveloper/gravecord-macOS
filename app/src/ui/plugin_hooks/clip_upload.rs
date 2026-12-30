@@ -639,6 +639,7 @@ impl Root {
                     .child(select_file)
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .text_color(color("--text-default"))
                             .child(file_name.unwrap_or_else(|| "No file selected".to_owned())),

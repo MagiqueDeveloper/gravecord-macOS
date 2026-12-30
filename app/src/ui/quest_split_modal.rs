@@ -511,6 +511,8 @@ impl Root {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(14.))
                                                 .text_color(color("--text-default"))
                                                 .child(current_label),
@@ -581,6 +583,7 @@ impl Root {
                                                 .child(icon(opt.icon_name(), 15., "--icon-subtle"))
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .text_size(px(13.))
                                                         .font_weight(FontWeight(500.))
                                                         .text_color(color("--text-default"))

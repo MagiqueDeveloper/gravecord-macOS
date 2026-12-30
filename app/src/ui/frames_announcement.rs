@@ -151,7 +151,7 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(base)
-            .overflow_hidden()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .items_center()
@@ -311,6 +311,7 @@ impl Root {
                     .inset_0()
                     .bg(pose.dim(color("--background-scrim")))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {

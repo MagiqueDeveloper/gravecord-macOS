@@ -79,13 +79,14 @@ pub(in crate::ui) fn wrap_user_drag(
     })
 }
 
-pub(in crate::ui) fn attach_drop_handlers(el: Div, cx: &mut Context<Root>) -> Div {
-    el.on_drop(cx.listener(|this, drag: &DragifyUserDrag, _, cx| {
+pub(in crate::ui) fn attach_drop_handlers(root: &Root, el: Div, cx: &mut Context<Root>) -> Div {
+    el.on_drop(root.on_view(cx, |this, drag: &DragifyUserDrag, _, cx| {
         if on() {
             this.dragify_insert_user(drag.user_id, cx);
         }
     }))
-    .on_drop(cx.listener(
+    .on_drop(root.on_view(
+        cx,
         |this, drag: &super::super::voice_drag::VoiceUserDrag, _, cx| {
             if on() {
                 this.dragify_insert_user(drag.user, cx);
@@ -93,18 +94,20 @@ pub(in crate::ui) fn attach_drop_handlers(el: Div, cx: &mut Context<Root>) -> Di
         },
     ))
     .on_drop(
-        cx.listener(|this, drag: &channel_drag::ChannelDrag, _, cx| {
+        root.on_view(cx, |this, drag: &channel_drag::ChannelDrag, _, cx| {
             if on() {
                 this.dragify_insert_channel(drag.id, cx);
             }
         }),
     )
-    .on_drop(cx.listener(|this, drag: &rail_folders::RailDrag, _, cx| {
-        if on() && !drag.folder {
-            this.dragify_drop_guild(drag.id, cx);
-        }
-    }))
-    .on_drop(cx.listener(|this, raw: &String, _, cx| {
+    .on_drop(
+        root.on_view(cx, |this, drag: &rail_folders::RailDrag, _, cx| {
+            if on() && !drag.folder {
+                this.dragify_drop_guild(drag.id, cx);
+            }
+        }),
+    )
+    .on_drop(root.on_view(cx, |this, raw: &String, _, cx| {
         if on() {
             this.dragify_drop_text(raw, cx);
         }

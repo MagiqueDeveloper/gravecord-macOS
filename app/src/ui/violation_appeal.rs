@@ -430,6 +430,7 @@ impl Root {
                                         .gap(px(8.))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(14.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--text-strong"))
@@ -625,6 +626,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .size(px(18.))
                                     .rounded(px(9.))
                                     .border_2()
@@ -647,6 +649,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .text_size(px(14.))
                                     .line_height(px(20.))
@@ -1095,6 +1098,8 @@ impl Root {
         let dialog = div()
             .id("violation-appeal-modal")
             .occlude()
+            .min_h_0()
+            .overflow_y_scroll()
             .w(px(500.))
             .rounded(px(12.))
             .border_1()
@@ -1119,6 +1124,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_mouse_down(
@@ -1130,6 +1136,9 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })

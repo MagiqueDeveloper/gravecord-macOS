@@ -1330,10 +1330,13 @@ impl Root {
                                         .justify_between()
                                         .child(
                                             text(20., 600., "--text-strong")
+                                                .min_w_0()
+                                                .truncate()
                                                 .child(dc_intl::tr("New! Custom Themes")),
                                         )
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .id("custom-theme-close")
                                                 .size(px(32.))
                                                 .flex()

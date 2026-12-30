@@ -173,6 +173,7 @@ impl Root {
         }
         let password = cx.new(|cx| {
             let mut e = Editor::new(editor_style(), cx);
+            e.set_keeps_text(true);
             e.set_single_line(true);
             e.set_text("password");
             e.set_placeholder("Password".to_owned());

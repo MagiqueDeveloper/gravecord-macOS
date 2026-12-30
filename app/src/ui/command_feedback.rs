@@ -310,6 +310,7 @@ impl Root {
                 }))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color(if failed {

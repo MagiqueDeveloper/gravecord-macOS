@@ -7,6 +7,7 @@ mod gaps;
 mod headless;
 mod layout;
 mod legacy_v0_3_0;
+mod overflow;
 mod package;
 mod package_linux;
 mod package_macos;
@@ -44,6 +45,7 @@ fn main() -> Result<()> {
         ["parity", rest @ ..] => parity::run(&repo_root(), rest),
         ["parity-map", rest @ ..] => parity_map::run(&repo_root(), rest),
         ["drift", rest @ ..] => drift::run(&repo_root(), rest),
+        ["overflow", rest @ ..] => overflow::run(&repo_root(), rest),
         ["package", "--check"] => package::check(&repo_root()),
         ["package", rest @ ..] => package::run_args(&repo_root(), rest),
         ["package-linux", rest @ ..] => package_linux::run_args(&repo_root(), rest),

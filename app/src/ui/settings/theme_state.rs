@@ -674,6 +674,15 @@ impl Root {
         wanted.theme == value
     }
 
+    /// Whether a theme radio of the settings button's menu is chosen (`I` of module 269880): the device setting's own
+    /// row while it is on, else the theme worn, under a colour theme too.
+    pub(super) fn theme_menu_chosen(&self, theme: Option<u8>) -> bool {
+        if state().use_system {
+            return theme.is_none();
+        }
+        theme == Some(self.theme_wanted().theme)
+    }
+
     /// `Z`: the Light Mode and Dark Mode selectors, side by side (`container_MCHqk6`: two columns, 24px apart, 16px
     /// above), each a heading and its tiles 8px apart, 16px under it.
     pub(super) fn dual_theme_selector(&self, cx: &mut Context<Self>) -> AnyElement {

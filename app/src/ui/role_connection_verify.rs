@@ -3,7 +3,7 @@
 //!
 //! Guides a member through connecting external accounts/applications to earn a Linked Role:
 //! - Step 0 (`Verify`): shows grouped platform requirements (`GET /guilds/{guild}/roles/{role}/connections/eligibility`),
-//!   passed/failed checks, disabled/deprecated/Steam hints, and `Finish` (`POST /guilds/{guild}/roles/{role}/connections`).
+//!   passed/failed checks, disabled/deprecated/Steam hints, and `Finish` (`POST /guilds/{guild}/roles/{role}/connections/assign`).
 //! - Step 1 (`Connected`): shows `{platformName} connected!`, Connection Preview and Privacy switches.
 //! - Step 2 (`Granted`): shows `Role granted!` and the channels unlocked by the role.
 
@@ -29,6 +29,16 @@ pub(crate) fn unassign_guild_role_connection_request(guild_id: Id, role_id: Id) 
         key: Some(format!("{ROLE_CONN_UNASSIGN_PREFIX}{guild_id}:{role_id}")),
         method: reqwest::Method::POST,
         route: format!("/guilds/{guild_id}/roles/{role_id}/connections/unassign"),
+        body: Some(json!({})),
+    }
+}
+
+/// Module 778858 (`assignGuildRoleConnection`): `POST /guilds/{guildId}/roles/{roleId}/connections/assign`.
+fn assign_guild_role_connection_request(guild_id: Id, role_id: Id) -> Request {
+    Request::Rest {
+        key: Some(format!("{ROLE_CONN_ASSIGN_PREFIX}{guild_id}:{role_id}")),
+        method: reqwest::Method::POST,
+        route: format!("/guilds/{guild_id}/roles/{role_id}/connections/assign"),
         body: Some(json!({})),
     }
 }
@@ -632,6 +642,7 @@ impl Root {
                                             .gap(px(6.))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(15.))
                                                     .line_height(px(20.))
                                                     .font_weight(FontWeight(500.))
@@ -724,6 +735,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .text_color(color("--text-default"))
                                     .child(dc_intl::t("f7yOAX")),
@@ -749,6 +761,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .text_color(color("--text-default"))
                                     .child(dc_intl::t("FYKGsL")),
@@ -775,6 +788,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .text_color(color("--text-default"))
                                     .child(dc_intl::t!(
@@ -803,6 +817,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .text_color(color("--text-default"))
                                     .child(dc_intl::t("+KCMSi")),
@@ -843,6 +858,7 @@ impl Root {
                             .gap(px(20.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -889,6 +905,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -941,6 +958,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-default"))
@@ -960,7 +978,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().size(px(16.)).rounded_full().bg(gpui::rgb(
+                            .child(div().flex_none().size(px(16.)).rounded_full().bg(gpui::rgb(
                                 if modal.role_color == 0 {
                                     0x5865f2
                                 } else {
@@ -969,6 +987,7 @@ impl Root {
                             )))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
@@ -1028,6 +1047,7 @@ impl Root {
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(20.))
                                         .line_height(px(24.))
                                         .font_weight(FontWeight(600.))
@@ -1091,7 +1111,8 @@ impl Root {
                                     .absolute()
                                     .top(px(52.))
                                     .right(px(52.))
-                                    .w(px(196.))
+                                    .min_w(px(196.))
+                                    .max_w(px(320.))
                                     .p(px(6.))
                                     .rounded(px(6.))
                                     .border_1()
@@ -1113,7 +1134,12 @@ impl Root {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-feedback-critical"))
-                                            .child(dc_intl::t("vytvJF"))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(dc_intl::t("vytvJF")),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let _ = this.requests.send(
                                                     unassign_guild_role_connection_request(
@@ -1168,16 +1194,11 @@ impl Root {
                                                             if let Some(m) = this.role_verify.as_mut() {
                                                                 m.assigning = true;
                                                             }
-                                                            let _ = this.requests.send(Request::Rest {
-                                                                key: Some(format!(
-                                                                    "{ROLE_CONN_ASSIGN_PREFIX}{guild_id}:{role_id}"
-                                                                )),
-                                                                method: reqwest::Method::POST,
-                                                                route: format!(
-                                                                    "/guilds/{guild_id}/roles/{role_id}/connections"
+                                                            let _ = this.requests.send(
+                                                                assign_guild_role_connection_request(
+                                                                    guild_id, role_id,
                                                                 ),
-                                                                body: Some(json!({})),
-                                                            });
+                                                            );
                                                             cx.notify();
                                                         }
                                                         Step::Connected => {
@@ -1276,6 +1297,13 @@ mod tests {
         assert!(dc_intl::t!("Rzz1Xs", platformName = "X").contains("X"));
         assert!(dc_intl::t!("6u6J0q", platform = "Steam").contains("Steam"));
         assert_eq!(dc_intl::t("vytvJF"), "Leave Linked Role");
+        match assign_guild_role_connection_request(10, 20) {
+            Request::Rest { method, route, .. } => {
+                assert_eq!(method, reqwest::Method::POST);
+                assert_eq!(route, "/guilds/10/roles/20/connections/assign");
+            }
+            _ => panic!("expected Rest request"),
+        }
         match unassign_guild_role_connection_request(10, 20) {
             Request::Rest { method, route, .. } => {
                 assert_eq!(method, reqwest::Method::POST);

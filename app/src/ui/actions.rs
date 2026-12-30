@@ -319,21 +319,17 @@ impl Root {
             Action::Thread => self.open_new_thread_from(message, window, cx),
             Action::ViewReactions => self.open_view_reactions(message, cx),
             Action::AddReaction => {
-                if let Some(super::menu::OpenMenu { anchor, .. }) = self.last_menu {
+                if let Some(super::menu::OpenMenu { anchor, view, .. }) = self.last_menu {
                     let at = match anchor {
                         super::menu::Anchor::Pointer(at) | super::menu::Anchor::MoreButton(at) => {
                             at
                         }
                     };
-                    self.open_picker(
-                        super::picker::Target::Reaction {
-                            channel: message.channel_id,
-                            message: message.id,
-                        },
-                        at,
-                        window,
-                        cx,
-                    );
+                    let target = super::picker::Target::Reaction {
+                        channel: message.channel_id,
+                        message: message.id,
+                    };
+                    self.in_view(view, |this| this.open_picker(target, at, window, cx));
                 }
             }
             _ => {
@@ -439,7 +435,7 @@ impl Root {
     }
 
     /// Where the picture shown under `key` is as it was uploaded, when what is shown is a copy of it.
-    fn original_source(&self, key: Option<&str>, url: Option<&str>) -> Option<String> {
+    pub(super) fn original_source(&self, key: Option<&str>, url: Option<&str>) -> Option<String> {
         super::media_image::original_url(key.and_then(|key| self.images.remembered_url(key)).or(url)?)
     }
 
@@ -495,14 +491,14 @@ impl Root {
         }
     }
 
-    fn menu_media_source(&self) -> (Option<String>, Option<String>) {
+    pub(super) fn menu_media_source(&self) -> (Option<String>, Option<String>) {
         match self.menu_extra.hit.as_ref() {
             Some(super::menu::Hit::Media { key, url }) => (Some(key.clone()), Some(url.clone())),
             _ => (None, None),
         }
     }
 
-    fn resolve_image_source(&self, key: Option<&str>, url: Option<String>) -> Option<String> {
+    pub(super) fn resolve_image_source(&self, key: Option<&str>, url: Option<String>) -> Option<String> {
         key.and_then(|k| self.images.remembered_url(k))
             .map(str::to_owned)
             .or(url)

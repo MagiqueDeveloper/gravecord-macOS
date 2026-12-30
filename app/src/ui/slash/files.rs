@@ -394,16 +394,19 @@ impl Root {
             uploads::file_type_filters(&opt.file_types),
             cx,
         );
+        let view = self.view();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |this, cx| {
-                    this.end_command_of_other_channel();
-                    let open = this.slash.pending.as_ref().map(|pending| pending.serial);
-                    if open == Some(serial) {
-                        this.set_command_file(&option, path, true, cx);
-                    }
+                    this.in_view(view, |this| {
+                        this.end_command_of_other_channel();
+                        let open = this.slash.pending.as_ref().map(|pending| pending.serial);
+                        if open == Some(serial) {
+                            this.set_command_file(&option, path, true, cx);
+                        }
+                    });
                 });
             }
         })

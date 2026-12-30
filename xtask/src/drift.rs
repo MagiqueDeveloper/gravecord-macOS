@@ -90,7 +90,7 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn default_replay() -> Option<PathBuf> {
+pub(crate) fn default_replay() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("GRAVECORD_DRIFT_REPLAY") {
         return Some(PathBuf::from(dir));
     }

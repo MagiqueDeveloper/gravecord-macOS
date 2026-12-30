@@ -600,6 +600,55 @@ pub(in crate::ui) struct BackgroundPage {
     serial: u64,
     /// Settings writes sent, for tests.
     writes_sent: u64,
+    /// A choice whose file is not on the engine yet (`isMediaFilterSettingLoading`, module 24898), by its serial.
+    loading: Option<u64>,
+    /// [`LOADING_DELAY`] went by and it is still loading: the preview shows its spinner.
+    loading_shown: bool,
+    /// The animated tile the pointer is on, playing.
+    moving: Option<Moving>,
+    /// Clips played on a tile so far.
+    plays: u64,
+    /// Frames of `moving` since the grid was last drawn; a clip nobody draws stops.
+    undrawn: Cell<u32>,
+}
+
+/// How long a background loads before the preview says so (`kE`, module 745317).
+const LOADING_DELAY: Duration = Duration::from_millis(150);
+
+/// How often a playing tile looks for its next frame.
+const TILE_TICK: Duration = Duration::from_millis(16);
+
+/// A clip stops after this many frames without the grid being drawn: its dialog or page is gone.
+const UNDRAWN_FRAMES: u32 = 30;
+
+/// The file an animated tile plays under the pointer, and the size it is drawn at.
+#[derive(Clone)]
+struct Clip {
+    key: String,
+    url: String,
+    gif: bool,
+    size: (f32, f32),
+}
+
+/// A tile playing its [`Clip`].
+struct Moving {
+    clip: Clip,
+    serial: u64,
+    frame: Option<Arc<RenderImage>>,
+}
+
+impl BackgroundPage {
+    /// The choice is on the engine, or never will be.
+    fn loaded(&mut self) {
+        self.loading = None;
+        self.loading_shown = false;
+    }
+
+    /// What an animated tile shows while it plays, once its first frame is here.
+    fn moving_frame(&self, key: &str) -> Option<Arc<RenderImage>> {
+        let moving = self.moving.as_ref()?;
+        (moving.clip.key == key).then(|| moving.frame.clone())?
+    }
 }
 
 fn error_text(refusal: Refusal) -> &'static str {
@@ -773,12 +822,13 @@ impl Root {
         self.video_background_save(choice, cx);
     }
 
-    /// Whether the grid shows: `supports(VIDEO_BACKGROUND_FILTER)` (the model is here) and a camera exists.
+    /// Whether the grid shows: `supports(VIDEO_BACKGROUND_FILTER)` (the model is here, or the cameras are made up) and
+    /// a camera exists.
     pub(in crate::ui) fn video_background_shown(&self) -> bool {
-        (ensure_model_dirs() || engine::available())
+        (ensure_model_dirs() || engine::available() || super::made_up_cameras())
             && (demo_camera()
                 || !self.voice.camera.devices.is_empty()
-                || !dc_voice::camera_devices().is_empty())
+                || !super::cameras().is_empty())
     }
 
     /// `canUseCustomBackgrounds`: the `VIDEO_FILTER_ASSETS` perk.
@@ -912,15 +962,18 @@ impl Root {
         let serial = page.serial;
         let (key, url, media) = match choice {
             Choice::None => {
+                page.loaded();
                 engine::set_background(Background::None);
                 return;
             }
             Choice::Blur => {
+                page.loaded();
                 engine::set_background(Background::Blur);
                 return;
             }
             Choice::Preset(id) => {
                 let Some(preset) = preset(id) else {
+                    page.loaded();
                     engine::set_background(Background::None);
                     return;
                 };
@@ -942,6 +995,7 @@ impl Root {
                 (asset.engine_key(), asset.url(CANVAS.0, true), media)
             }
         };
+        self.video_background_loading(serial, cx);
         self.request_image(key.clone(), url);
         cx.spawn(async move |this, cx| {
             // The file arrives through the picture requests; wait for it a while.
@@ -972,8 +1026,184 @@ impl Root {
                     }
                 }
             }
+            // It never came: the error line, and the camera keeps the background it has.
+            let _ = this.update(cx, |this, cx| {
+                let page = &mut this.voice.camera.background;
+                if page.serial == serial {
+                    page.loaded();
+                    page.error = Some(apply_failed());
+                    cx.notify();
+                }
+            });
         })
         .detach();
+    }
+
+    /// `kE` of module 745317: a load that takes longer than [`LOADING_DELAY`] shows the spinner until it ends. A new
+    /// pick while one loads does not start the delay over.
+    fn video_background_loading(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let page = &mut self.voice.camera.background;
+        if page.loading.is_some() {
+            return;
+        }
+        page.loading = Some(serial);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOADING_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                let page = &mut this.voice.camera.background;
+                if page.loading == Some(serial) {
+                    page.loading_shown = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `filterLoadingIndicator_V8Qcsn`: black at 68% and the spinner, over the whole preview.
+    pub(in crate::ui) fn video_background_loading_veil(&self) -> Option<AnyElement> {
+        self.voice.camera.background.loading_shown.then(|| {
+            div()
+                .debug_selector(|| "video-background-loading".into())
+                .absolute()
+                .inset_0()
+                .bg(color("--opacity-black-68"))
+                .child(crate::ui::voice_view::spinner())
+                .into_any_element()
+        })
+    }
+
+    /// The pointer came on an animated tile or left it. A video plays on hover and stays on the frame it was left at
+    /// (`playOnHover`, module 299619); a GIF is swapped for its still picture again (`en`, module 197777).
+    fn video_background_hover(&mut self, clip: Clip, on: bool, cx: &mut Context<Self>) {
+        let playing = self.voice.camera.background.moving.as_ref();
+        let same = playing.is_some_and(|moving| moving.clip.key == clip.key);
+        if on == same {
+            return;
+        }
+        self.video_background_rest(cx);
+        if !on {
+            return;
+        }
+        let page = &mut self.voice.camera.background;
+        page.plays += 1;
+        let serial = page.plays;
+        page.undrawn.set(0);
+        page.moving = Some(Moving {
+            clip: clip.clone(),
+            serial,
+            frame: None,
+        });
+        if !self.images.contains_key(&clip.key) {
+            self.request_image(clip.key.clone(), clip.url.clone());
+        }
+        cx.spawn(async move |this, cx| {
+            let bytes = loop {
+                let here = this.update(cx, |this, _| {
+                    this.video_background_plays(serial)
+                        .then(|| this.images.get(&clip.key).map(|image| image.bytes.clone()))
+                });
+                match here {
+                    Ok(Some(Some(bytes))) => break bytes,
+                    Ok(Some(None)) => {}
+                    _ => return,
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            };
+            let media = if clip.gif { Media::Gif } else { Media::Mp4 };
+            let opened = cx
+                .background_executor()
+                .spawn(async move { engine_background(bytes, media) })
+                .await;
+            let Some(Background::Animated(animation)) = opened else {
+                return;
+            };
+            let size = (
+                clip.size.0.round().max(1.) as usize,
+                clip.size.1.round().max(1.) as usize,
+            );
+            animation.want(size.0, size.1);
+            let mut shown = 0;
+            loop {
+                let next = animation
+                    .current()
+                    .filter(|(serial, fitted, _)| *serial != shown && *fitted == size);
+                let image = next.and_then(|(serial, _, pixels)| {
+                    shown = serial;
+                    let picture = Picture::rgba(size.0 as u32, size.1 as u32, pixels.to_vec())?;
+                    render_image(&picture)
+                });
+                let playing = this
+                    .update(cx, |this, cx| this.video_background_frame(serial, image, cx))
+                    .unwrap_or(false);
+                if !playing || animation.failed() {
+                    break;
+                }
+                cx.background_executor().timer(TILE_TICK).await;
+            }
+            // Dropping the clip waits for its thread.
+            cx.background_executor()
+                .spawn(async move { drop(animation) })
+                .await;
+        })
+        .detach();
+    }
+
+    fn video_background_plays(&self, serial: u64) -> bool {
+        let moving = self.voice.camera.background.moving.as_ref();
+        moving.is_some_and(|moving| moving.serial == serial)
+    }
+
+    /// Puts the next frame on the playing tile. False once the tile no longer plays, or after [`UNDRAWN_FRAMES`].
+    fn video_background_frame(
+        &mut self,
+        serial: u64,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.video_background_plays(serial) {
+            return false;
+        }
+        let Some(image) = image else {
+            return true;
+        };
+        let page = &mut self.voice.camera.background;
+        page.undrawn.set(page.undrawn.get() + 1);
+        if page.undrawn.get() > UNDRAWN_FRAMES {
+            cx.drop_image(image, None);
+            self.video_background_rest(cx);
+            return false;
+        }
+        if let Some(moving) = page.moving.as_mut()
+            && let Some(old) = moving.frame.replace(image)
+        {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The playing tile stops: a video's last frame becomes its picture, a GIF's goes.
+    fn video_background_rest(&mut self, cx: &mut Context<Self>) {
+        let page = &mut self.voice.camera.background;
+        let Some(moving) = page.moving.take() else {
+            return;
+        };
+        if let Some(frame) = moving.frame {
+            let old = if moving.clip.gif {
+                Some(frame)
+            } else {
+                page.first_frames
+                    .borrow_mut()
+                    .insert(moving.clip.key, frame)
+            };
+            if let Some(old) = old {
+                cx.drop_image(old, None);
+            }
+        }
+        cx.notify();
     }
 
     fn video_background_decoded(
@@ -986,6 +1216,7 @@ impl Root {
         if page.serial != serial {
             return;
         }
+        page.loaded();
         match decoded {
             Some(background) => engine::set_background(background),
             None => {
@@ -1311,6 +1542,7 @@ impl Root {
         let tile_h = tile_w * TILE_RATIO;
         let selected = self.video_background_shown_choice(in_modal);
         let page = &self.voice.camera.background;
+        page.undrawn.set(0);
         let mut tiles: Vec<AnyElement> = Vec::new();
         let size = (tile_w, tile_h);
         tiles.push(self.icon_tile(
@@ -1354,8 +1586,11 @@ impl Root {
         for asset in self.custom_list() {
             let choice = Choice::Custom(asset.clone());
             let picked = selected == choice;
-            let picture = if asset.is_video() {
-                self.first_frame(&asset.engine_key(), false, size, cx)
+            let key = asset.engine_key();
+            let picture = if let Some(frame) = page.moving_frame(&key) {
+                Some(img(frame).size_full().into_any_element())
+            } else if asset.is_video() {
+                self.first_frame(&key, false, size, cx)
                     .map(|frame| img(frame).size_full().into_any_element())
             } else {
                 self.images.get(&asset.tile_key()).cloned().map(|image| {
@@ -1375,7 +1610,12 @@ impl Root {
                 },
                 PictureTile {
                     picture,
-                    animated: asset.is_video() || asset.is_gif(),
+                    clip: (asset.is_video() || asset.is_gif()).then(|| Clip {
+                        key,
+                        url: asset.url(CANVAS.0, true),
+                        gif: asset.is_gif(),
+                        size,
+                    }),
                     new: false,
                     option: choice.clone(),
                     in_modal,
@@ -1396,7 +1636,9 @@ impl Root {
         }
         for preset in &PRESETS {
             let key = preset_key(preset.id);
-            let picture = if preset.video {
+            let picture = if let Some(frame) = page.moving_frame(&key) {
+                Some(img(frame).size_full().into_any_element())
+            } else if preset.video {
                 self.first_frame(&key, false, size, cx)
                     .map(|frame| img(frame).size_full().into_any_element())
             } else {
@@ -1417,7 +1659,12 @@ impl Root {
                 },
                 PictureTile {
                     picture,
-                    animated: preset.video,
+                    clip: preset.video.then(|| Clip {
+                        key,
+                        url: format!("{CDN}{}", preset.file),
+                        gif: false,
+                        size,
+                    }),
                     new: self.hotspot_new(preset.hotspot),
                     option: Choice::Preset(preset.id),
                     in_modal,
@@ -1568,8 +1815,9 @@ impl Root {
         .into_any_element()
     }
 
-    /// `Z`: a picture (or, for an animated file, its first frame) with the play mark and the NEW badge. A click picks
-    /// it; the pointer entering it clears its hotspot (`v`); a right click opens `video-background-context`.
+    /// `Z`: a picture (or, for an animated file, its first frame, playing under the pointer) with the play mark and
+    /// the NEW badge. A click picks it; the pointer entering it clears its hotspot (`v`); a right click opens
+    /// `video-background-context`.
     fn picture_tile(
         &self,
         spec: TileSpec,
@@ -1579,7 +1827,7 @@ impl Root {
         let in_use = spec.selected;
         let inner = div().size_full().children(tile.picture).into_any_element();
         let mut overlay = Vec::new();
-        if tile.animated {
+        if tile.clip.is_some() {
             // `playIcon_imJCJi`: 16px, 4px from the top and the end, black at 0.4 behind the play glyph.
             overlay.push(
                 div()
@@ -1600,7 +1848,7 @@ impl Root {
             overlay.push(new_badge());
         }
         let (pick, menu) = (tile.option.clone(), tile.option);
-        let (in_modal, hotspot) = (tile.in_modal, tile.hotspot);
+        let (in_modal, hotspot, clip) = (tile.in_modal, tile.hotspot, tile.clip);
         tile_frame(spec, inner, overlay)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.video_background_pick(pick.clone(), in_modal, cx)
@@ -1609,6 +1857,9 @@ impl Root {
                 if *hovered && let Some(hotspot) = hotspot {
                     this.video_background_seen(hotspot);
                     cx.notify();
+                }
+                if let Some(clip) = &clip {
+                    this.video_background_hover(clip.clone(), *hovered, cx);
                 }
             }))
             .on_mouse_down(
@@ -1796,7 +2047,7 @@ impl Root {
                 16.,
                 "--control-connected-text-default",
             ))
-            .child(dc_intl::tr(cta.text))
+            .child(div().min_w_0().truncate().child(dc_intl::tr(cta.text)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if disabled {
                     return;
@@ -1924,6 +2175,7 @@ fn error_line(message: &'static str) -> AnyElement {
         )))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(color("--text-feedback-critical"))
@@ -1944,7 +2196,8 @@ fn menu_row(option: &Choice, in_use: bool) -> (&'static str, bool) {
 /// What a `Z` tile shows and does besides its frame.
 struct PictureTile {
     picture: Option<AnyElement>,
-    animated: bool,
+    /// What it plays under the pointer, for an animated file.
+    clip: Option<Clip>,
     new: bool,
     option: Choice,
     in_modal: bool,
@@ -2386,5 +2639,193 @@ mod tests {
                 .iter()
                 .all(|p| *p == [0, 200, 0, 255])
         );
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod preview_tests {
+    use super::super::list_cameras_as;
+    use super::clip::tests::{tiny_mp4, two_frame_gif};
+    use super::*;
+    use crate::ui::activity_host::call_tests::{root, with_stack};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    /// The preview dialog on a machine with one made-up camera.
+    fn preview(app: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        crate::ui::motion::force_reduced(Some(true));
+        list_cameras_as(&["Desk Camera"]);
+        let (root, cx) = root(app);
+        root.update(cx, |root, cx| root.open_camera_preview(cx));
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    fn pass(cx: &mut VisualTestContext, time: Duration) {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn a_slow_background_shows_the_spinner_until_it_is_here_or_failed() {
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = preview(&mut app);
+            let veil = "video-background-loading";
+            root.update(cx, |root, cx| {
+                root.video_background_pick(Choice::Preset(0), true, cx)
+            });
+            pass(cx, Duration::from_millis(100));
+            assert!(cx.debug_bounds(veil).is_none(), "not before 150 ms");
+            pass(cx, Duration::from_millis(60));
+            let bounds = cx.debug_bounds(veil).expect("the spinner");
+            assert_eq!(bounds.size, gpui::size(px(430.), px(242.)));
+            // None needs no file, so nothing loads any more.
+            root.update(cx, |root, cx| {
+                root.video_background_pick(Choice::None, true, cx)
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(veil).is_none());
+
+            // A file that never comes ends in the error line.
+            root.update(cx, |root, cx| {
+                root.video_background_pick(Choice::Preset(0), true, cx)
+            });
+            for _ in 0..310 {
+                pass(cx, Duration::from_millis(100));
+            }
+            assert!(cx.debug_bounds(veil).is_none());
+            root.read_with(cx, |root, _| {
+                let page = &root.voice.camera.background;
+                assert_eq!(page.error, Some(apply_failed()));
+            });
+        });
+    }
+
+    #[test]
+    fn video_settings_lands_with_the_camera_heading_in_view() {
+        with_stack(|| {
+            crate::ui::motion::force_reduced(Some(true));
+            list_cameras_as(&["Desk Camera"]);
+            let mut app = TestAppContext::single();
+            let (root, cx) = root(&mut app);
+            root.update(cx, |root, cx| {
+                root.open_settings_category("Voice & Video", "Camera", cx)
+            });
+            for _ in 0..4 {
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            }
+            root.read_with(cx, |root, _| {
+                let open = root.settings.as_ref().expect("Settings");
+                let marker = root.tip_anchors.borrow()["settings-marker:camera_category"];
+                // The marker is 52px under the top of the heading, which is 24px under the top of the page.
+                let below = f32::from(marker.top() - open.content.bounds().top());
+                assert!((below - 76.).abs() <= 1., "{below}");
+            });
+        });
+    }
+
+    #[test]
+    fn the_dialog_grows_with_the_window_up_to_800() {
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = preview(&mut app);
+            for (window, dialog) in [(1200., 800.), (720., 608.)] {
+                cx.simulate_resize(gpui::size(px(1400.), px(window)));
+                for _ in 0..2 {
+                    crate::parity::clear();
+                    root.update(cx, |_, cx| cx.notify());
+                    cx.run_until_parked();
+                }
+                let height = crate::parity::snapshot()
+                    .into_iter()
+                    .find(|(id, _)| id == "voice-camera-preview")
+                    .map(|(_, [_, _, _, height])| height)
+                    .expect("the dialog");
+                assert!((height - dialog).abs() <= 2., "{window}: {height}");
+            }
+        });
+    }
+
+    fn frame(root: &Entity<Root>, cx: &VisualTestContext) -> Option<Arc<RenderImage>> {
+        root.read_with(cx, |root, _| {
+            let moving = root.voice.camera.background.moving.as_ref()?;
+            moving.frame.clone()
+        })
+    }
+
+    /// Lets the clip play until `done`, five seconds at most.
+    fn play(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+        for _ in 0..1000 {
+            pass(cx, Duration::from_millis(100));
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the clip did not get there");
+    }
+
+    #[test]
+    fn an_animated_tile_plays_under_the_pointer() {
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = preview(&mut app);
+            for (gif, bytes) in [(false, tiny_mp4(&[30, 120, 220])), (true, two_frame_gif())] {
+                let key = format!("video-background:test:{gif}");
+                let clip = Clip {
+                    key: key.clone(),
+                    url: String::new(),
+                    gif,
+                    size: (96., 56.),
+                };
+                let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes);
+                let hover = |on: bool, cx: &mut VisualTestContext| {
+                    root.update(cx, |root, cx| {
+                        root.video_background_hover(clip.clone(), on, cx)
+                    });
+                };
+                root.update(cx, |root, _| {
+                    root.images.insert(key.clone(), Arc::new(image));
+                });
+                hover(true, cx);
+                play(cx, |cx| frame(&root, cx).is_some());
+                let first = frame(&root, cx).unwrap();
+                play(cx, |cx| {
+                    frame(&root, cx).is_some_and(|now| !Arc::ptr_eq(&first, &now))
+                });
+                let last = frame(&root, cx).unwrap();
+                hover(false, cx);
+                assert!(frame(&root, cx).is_none());
+                let kept = root.read_with(cx, |root, _| {
+                    let page = &root.voice.camera.background;
+                    page.first_frames.borrow().get(&key).cloned()
+                });
+                if gif {
+                    assert!(kept.is_none(), "a GIF goes back to its still picture");
+                } else {
+                    let kept = kept.expect("a video stays on the frame it was left at");
+                    assert!(Arc::ptr_eq(&kept, &last));
+                }
+            }
+
+            // The dialog closes with the pointer still on a tile.
+            root.update(cx, |root, cx| {
+                let clip = Clip {
+                    key: "video-background:test:true".to_owned(),
+                    url: String::new(),
+                    gif: true,
+                    size: (96., 56.),
+                };
+                root.video_background_hover(clip, true, cx);
+            });
+            play(cx, |cx| frame(&root, cx).is_some());
+            assert!(root.update(cx, |root, cx| root.voice_dialog_close(cx)));
+            play(cx, |cx| {
+                root.read_with(cx, |root, _| {
+                    root.voice.camera.background.moving.is_none()
+                })
+            });
+        });
     }
 }

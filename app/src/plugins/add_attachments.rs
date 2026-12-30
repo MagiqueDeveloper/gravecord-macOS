@@ -22,8 +22,16 @@ pub(crate) fn can_add_attachments(
         && existing_count < MAX_ATTACHMENTS
 }
 
-pub(crate) fn remaining_slots(existing_count: usize) -> usize {
-    MAX_ATTACHMENTS.saturating_sub(existing_count)
+/// What is said instead of adding `more` files to a message with `existing` ones, when they are too many.
+pub(crate) fn refusal(existing: usize, more: usize) -> Option<String> {
+    if existing + more <= MAX_ATTACHMENTS {
+        return None;
+    }
+    Some(match MAX_ATTACHMENTS.saturating_sub(existing) {
+        0 => "You cannot add more attachments to this message.".to_owned(),
+        1 => "You can only add 1 more attachment to this message.".to_owned(),
+        left => format!("You can only add {left} more attachments to this message."),
+    })
 }
 
 /// Builds minimal `attachments` entries preserving existing files when patching a message.
@@ -56,8 +64,15 @@ mod tests {
         assert!(!can_add_attachments(10, 10, 0, VOICE_MESSAGE_FLAG, 0, true));
         assert!(!can_add_attachments(10, 10, 7, 0, 0, true));
         assert!(!can_add_attachments(10, 10, 0, 0, 0, false));
-        assert_eq!(remaining_slots(7), 3);
-        assert_eq!(remaining_slots(12), 0);
+        assert_eq!(refusal(7, 3), None);
+        assert_eq!(
+            refusal(9, 2).as_deref(),
+            Some("You can only add 1 more attachment to this message.")
+        );
+        assert_eq!(
+            refusal(12, 1).as_deref(),
+            Some("You cannot add more attachments to this message.")
+        );
     }
 
     #[test]

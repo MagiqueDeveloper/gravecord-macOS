@@ -825,6 +825,7 @@ impl Root {
             .gap(px(16.))
             .child(
                 div()
+                    .flex_none()
                     .size(px(24.))
                     .rounded(px(4.))
                     .overflow_hidden()
@@ -832,6 +833,7 @@ impl Root {
             )
             .child(
                 div()
+                    .min_w_0()
                     .flex_1()
                     .flex()
                     .gap(px(32.))
@@ -938,6 +940,7 @@ impl Root {
             )
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -1107,6 +1110,7 @@ impl Root {
                             ))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(500.))
@@ -1478,6 +1482,8 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(15.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
@@ -1848,6 +1854,7 @@ pub(super) fn render_promo_notice_banner(
                     ))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(text_color)

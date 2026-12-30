@@ -538,6 +538,7 @@ impl Root {
                     div()
                         .id(("graphic-dialog-action", index))
                         .flex_1()
+                        .min_w_0()
                         .h(px(40.))
                         .rounded(px(8.))
                         .border_1()
@@ -554,7 +555,7 @@ impl Root {
                         .font_weight(FontWeight(500.))
                         .text_color(color(text))
                         .children(leading_icon.map(|ic| icon(ic, 16., text)))
-                        .child(label)
+                        .child(div().min_w_0().truncate().child(label))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.graphic_action(primary, cx)),
                         )

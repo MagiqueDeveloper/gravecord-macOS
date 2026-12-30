@@ -396,9 +396,10 @@ impl Root {
                                                         } else {
                                                             seg.split_inclusive(' ')
                                                                 .map(|tok| {
-                                                                    div()
-                                                                        .child(tok.to_owned())
-                                                                        .into_any_element()
+                                                                    super::dm::line_word(
+                                                                        tok.to_owned(),
+                                                                    )
+                                                                    .into_any_element()
                                                                 })
                                                                 .collect()
                                                         }
@@ -409,6 +410,7 @@ impl Root {
                                 // Footer: "No thanks" (`f3Pet9`) + "Get Nitro" (`pj0XBN`)
                                 .child(
                                     div()
+                                        .flex_wrap()
                                         .px(px(24.))
                                         .py(px(16.))
                                         .border_t_1()
@@ -554,6 +556,7 @@ impl Root {
                         ))
                         .child(
                             div()
+                                .flex_wrap()
                                 .mt(px(8.))
                                 .w_full()
                                 .flex()

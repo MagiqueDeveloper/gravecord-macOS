@@ -1,11 +1,13 @@
 //! VoiceChatUtilities (`src/equicordplugins/voiceChatUtils`, GPL-3.0-or-later):
-//! adds Voice Tools to guild voice/stage channel menus to mention, mute, deafen, disconnect, or move all users.
+//! adds Voice Tools to guild voice/stage channel menus to mention, mute, deafen, disconnect, or move all users. The
+//! row stands before the last group of the menu, and its "Move all" opens the list of the other channels.
 
 use super::super::Root;
 use super::super::context_menu::{Act, Entry, Row, SubRow, Target};
 use crate::net::Request;
 use crate::plugins::State;
-use dc_state::{ChannelKind, Id};
+use dc_state::permissions::VIEW_CHANNEL;
+use dc_state::{Channel, ChannelKind, Id};
 use gpui::Context;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -91,11 +93,90 @@ impl Root {
         if self.stores.voice_members(guild_id, channel_id).is_empty() {
             return items;
         }
-        items.push(Entry::Separator);
-        items.push(Entry::Row(
-            Row::new(Act::PluginVoiceTools, "Voice Tools").caret(),
-        ));
+        let row = Entry::Row(Row::new(Act::PluginVoiceTools, "Voice Tools").caret());
+        // `children.splice(-1, 0, item)`: before the last group, a separator between them.
+        match items
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::Separator))
+        {
+            Some(at) => {
+                items.insert(at, row);
+                items.insert(at, Entry::Separator);
+            }
+            None => {
+                items.insert(0, Entry::Separator);
+                items.insert(0, row);
+            }
+        }
         items
+    }
+
+    /// `GuildChannelStore.getChannels(guild).VOCAL` without this channel: the voice and stage channels you may see, in
+    /// the order of the channel list.
+    fn voice_tools_destinations(&self, channel: Id) -> Vec<&Channel> {
+        let Some(guild) = self
+            .guild_of_channel(channel)
+            .and_then(|guild| self.stores.guild(guild))
+        else {
+            return Vec::new();
+        };
+        let mut found: Vec<&Channel> = guild
+            .channels
+            .iter()
+            .filter(|other| {
+                other.id != channel
+                    && matches!(other.kind, ChannelKind::Voice | ChannelKind::Other(13))
+                    && self.can_in_channel(other, VIEW_CHANNEL)
+            })
+            .collect();
+        found.sort_by_key(|other| {
+            let category = other
+                .parent_id
+                .and_then(|parent| guild.channels.iter().find(|channel| channel.id == parent))
+                .map(|category| (category.position, category.id));
+            (category, other.position, other.id)
+        });
+        found
+    }
+
+    /// The list "Move all" opens.
+    pub(in crate::ui) fn voice_tools_move_rows(&self, target: Target) -> Vec<SubRow> {
+        let Target::Channel(channel) = target else {
+            return Vec::new();
+        };
+        self.voice_tools_destinations(channel)
+            .into_iter()
+            .map(|other| SubRow {
+                label: other.name.clone(),
+                id: other.id,
+                ..SubRow::default()
+            })
+            .collect()
+    }
+
+    pub(in crate::ui) fn voice_tools_move(
+        &mut self,
+        target: Target,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(cfg), Target::Channel(channel)) = (pacing(), target) else {
+            return;
+        };
+        let destination = self
+            .voice_tools_destinations(channel)
+            .get(index)
+            .map(|other| other.id);
+        if let (Some(destination), Some(guild)) = (destination, self.guild_of_channel(channel)) {
+            self.dispatch_voice_patch(
+                guild,
+                channel,
+                json!({ "channel_id": destination.to_string() }),
+                true,
+                cfg,
+                cx,
+            );
+        }
     }
 
     pub(in crate::ui) fn voice_tools_sub_rows(&self, target: Target) -> Vec<SubRow> {
@@ -112,20 +193,12 @@ impl Root {
                 ..SubRow::default()
             })
             .collect();
-        if let Some(guild_id) = self.guild_of_channel(channel_id)
-            && let Some(guild) = self.stores.guild(guild_id)
-        {
-            for ch in &guild.channels {
-                if matches!(ch.kind, ChannelKind::Voice | ChannelKind::Other(13))
-                    && ch.id != channel_id
-                {
-                    rows.push(SubRow {
-                        label: format!("Move all -> {}", ch.name),
-                        ..SubRow::default()
-                    });
-                }
-            }
-        }
+        rows.push(SubRow {
+            label: "Move all".to_owned(),
+            caret: true,
+            disabled: self.voice_tools_destinations(channel_id).is_empty(),
+            ..SubRow::default()
+        });
         rows
     }
 
@@ -216,33 +289,6 @@ impl Root {
                     );
                 }
             }
-            return;
-        }
-        let move_idx = index - ops.len();
-        let destinations: Vec<Id> = self
-            .stores
-            .guild(guild_id)
-            .map(|guild| {
-                guild
-                    .channels
-                    .iter()
-                    .filter(|ch| {
-                        matches!(ch.kind, ChannelKind::Voice | ChannelKind::Other(13))
-                            && ch.id != channel_id
-                    })
-                    .map(|ch| ch.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(&dest_id) = destinations.get(move_idx) {
-            self.dispatch_voice_patch(
-                guild_id,
-                channel_id,
-                json!({ "channel_id": dest_id.to_string() }),
-                true,
-                cfg,
-                cx,
-            );
         }
     }
 
@@ -305,5 +351,51 @@ mod tests {
         let updated = read_in(&state).unwrap();
         assert_eq!(updated.wait_after, 10);
         assert_eq!(updated.wait_ms, 1500);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root;
+    use super::*;
+    use serde_json::json;
+
+    /// The row stands before the last group, and the other channels are a list of their own under "Move all".
+    #[test]
+    fn move_all_opens_a_list_of_the_other_voice_channels() {
+        test_root::run(ID, |root, _| {
+            let target = Target::Channel(42);
+            let menu = || {
+                vec![
+                    Entry::Row(Row::new(Act::MarkRead, "first")),
+                    Entry::Separator,
+                    Entry::Row(Row::new(Act::CopyId, "last")),
+                ]
+            };
+            assert_eq!(root.with_voice_chat_utilities_row(menu(), target).len(), 3);
+            root.stores.dispatch(
+                "VOICE_STATE_UPDATE",
+                &json!({"guild_id": "40", "channel_id": "42", "user_id": "20", "session_id": "v"}),
+            );
+            let labels: Vec<String> = root
+                .with_voice_chat_utilities_row(menu(), target)
+                .into_iter()
+                .map(|entry| match entry {
+                    Entry::Row(row) => row.label,
+                    _ => "-".to_owned(),
+                })
+                .collect();
+            assert_eq!(labels, ["first", "-", "Voice Tools", "-", "last"]);
+            let rows = root.voice_tools_sub_rows(target);
+            assert_eq!(rows.len(), 7);
+            assert_eq!(rows[6].label, "Move all");
+            assert!(rows[6].caret && !rows[6].disabled);
+            let channels: Vec<String> = root
+                .voice_tools_move_rows(target)
+                .into_iter()
+                .map(|row| row.label)
+                .collect();
+            assert_eq!(channels, ["music"]);
+        });
     }
 }

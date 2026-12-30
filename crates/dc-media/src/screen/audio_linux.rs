@@ -180,14 +180,107 @@ struct Input {
     monitor: Option<CString>,
 }
 
-fn property<'a>(info: &'a pulse::pa_sink_input_info, key: &CStr) -> Option<&'a str> {
+/// Who plays a stream, as the stream itself or its client says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Player {
+    pid: Option<String>,
+    binary: Option<String>,
+    name: Option<String>,
+    icon: Option<String>,
+}
+
+impl Player {
+    /// # Safety
+    /// `list` is null or a property list that stays alive during the call.
+    unsafe fn read(list: *const pulse::pa_proplist) -> Self {
+        // SAFETY: the caller's promise.
+        let get = |key| unsafe { property(list, key) };
+        Self {
+            pid: get(c"application.process.id"),
+            binary: get(c"application.process.binary"),
+            name: get(c"application.name"),
+            icon: get(c"application.icon_name"),
+        }
+    }
+
+    /// Fills what the stream leaves out from its client. An application that plays through PipeWire itself names its
+    /// process on the client alone. The process id and the executable are taken together.
+    fn or_client(self, client: Option<&Self>) -> Self {
+        let Some(client) = client.cloned() else {
+            return self;
+        };
+        let (pid, binary) = if self.pid.is_some() && self.binary.is_some() {
+            (self.pid, self.binary)
+        } else {
+            (client.pid, client.binary)
+        };
+        Self {
+            pid,
+            binary,
+            name: self.name.or(client.name),
+            icon: self.icon.or(client.icon),
+        }
+    }
+}
+
+/// The server's clients by index.
+#[derive(Default)]
+struct Clients {
+    found: Vec<(u32, Player)>,
+    done: bool,
+    failed: bool,
+}
+
+impl Clients {
+    /// Asks for the list. The box outlives the operation, which its owner cancels first.
+    fn request(self: &mut Box<Self>, native: &Native) -> *mut pulse::pa_operation {
+        // SAFETY: a live context; the boxed list stays in place until the operation is cancelled.
+        unsafe {
+            pulse::pa_context_get_client_info_list(
+                native.context,
+                Some(listed_client),
+                (&mut **self as *mut Self).cast(),
+            )
+        }
+    }
+
+    fn get(&self, index: u32) -> Option<&Player> {
+        self.found
+            .iter()
+            .find_map(|(known, player)| (*known == index).then_some(player))
+    }
+}
+
+extern "C" fn listed_client(
+    _: *mut pulse::pa_context,
+    info: *const pulse::pa_client_info,
+    eol: i32,
+    data: *mut c_void,
+) {
+    // SAFETY: registered with a boxed `Clients`, cancelled before it is freed.
+    let clients = unsafe { &mut *data.cast::<Clients>() };
+    if eol != 0 {
+        clients.failed |= eol < 0;
+        clients.done = true;
+        return;
+    }
+    if info.is_null() || clients.found.len() >= MAX_LISTED {
+        return;
+    }
+    // SAFETY: Pulse keeps info and its property list valid for this callback.
+    let (index, player) = unsafe { ((*info).index, Player::read((*info).proplist)) };
+    clients.found.push((index, player));
+}
+
+/// # Safety
+/// `list` is null or a property list that stays alive during the call.
+unsafe fn property(list: *const pulse::pa_proplist, key: &CStr) -> Option<String> {
     let mut data = null();
     let mut size = 0;
-    // SAFETY: the callback's info and proplist live until this returns; the length Pulse gives is checked before the
-    // borrowed slice is made.
+    // SAFETY: the list lives until this returns; the length Pulse gives is checked before the borrowed slice is made.
     unsafe {
-        if info.proplist.is_null()
-            || pulse::pa_proplist_get(info.proplist, key.as_ptr(), &mut data, &mut size) < 0
+        if list.is_null()
+            || pulse::pa_proplist_get(list, key.as_ptr(), &mut data, &mut size) < 0
             || data.is_null()
             || size == 0
             || size > 257
@@ -196,43 +289,63 @@ fn property<'a>(info: &'a pulse::pa_sink_input_info, key: &CStr) -> Option<&'a s
         }
         std::str::from_utf8(std::slice::from_raw_parts(data.cast::<u8>(), size).strip_suffix(&[0])?)
             .ok()
+            .map(str::to_owned)
     }
 }
 
+/// A playback stream as listed, before it is known who plays it.
+struct Playing {
+    index: u32,
+    client: u32,
+    sink: u32,
+    player: Player,
+}
+
 fn input(
-    info: &pulse::pa_sink_input_info,
+    playing: Playing,
+    clients: &Clients,
     own: &Own,
     target: Target,
     selection: &AudioSelection,
 ) -> Option<Input> {
-    if info.index == pulse::PA_INVALID_INDEX
-        || info.sink == pulse::PA_INVALID_INDEX
-        || info.client == pulse::PA_INVALID_INDEX
-    {
-        return None;
-    }
+    let player = playing.player.or_client(clients.get(playing.client));
     let pid = allowed(
         own,
         target,
         selection,
-        property(info, c"application.process.id"),
-        property(info, c"application.process.binary"),
+        player.pid.as_deref(),
+        player.binary.as_deref(),
         proc_parent,
     )?;
     Some(Input {
-        index: info.index,
-        client: info.client,
-        sink: info.sink,
+        index: playing.index,
+        client: playing.client,
+        sink: playing.sink,
         pid,
         monitor: None,
     })
 }
 
+impl Playing {
+    /// # Safety
+    /// `info`'s property list is alive, as it is during Pulse's callback.
+    unsafe fn read(info: &pulse::pa_sink_input_info) -> Option<Self> {
+        let known = |index| index != pulse::PA_INVALID_INDEX;
+        if !known(info.index) || !known(info.sink) || !known(info.client) {
+            return None;
+        }
+        Some(Self {
+            index: info.index,
+            client: info.client,
+            sink: info.sink,
+            // SAFETY: the caller's promise.
+            player: unsafe { Player::read(info.proplist) },
+        })
+    }
+}
+
 struct Listing {
-    own: Own,
-    target: Target,
-    selection: AudioSelection,
-    inputs: Vec<Input>,
+    playing: Vec<Playing>,
     monitors: Vec<(u32, CString)>,
     seen_inputs: usize,
     seen_sinks: usize,
@@ -244,17 +357,20 @@ struct Listing {
 struct Enumeration {
     inputs: *mut pulse::pa_operation,
     sinks: *mut pulse::pa_operation,
+    clients: *mut pulse::pa_operation,
     listing: Box<Listing>,
+    known: Box<Clients>,
+    own: Own,
+    target: Target,
+    selection: AudioSelection,
     started: Instant,
 }
 
 impl Enumeration {
     fn start(native: &Native, own: &Own, target: Target) -> Result<Self, &'static str> {
+        let mut known = Box::<Clients>::default();
         let mut listing = Box::new(Listing {
-            own: own.clone(),
-            target,
-            selection: super::audio::audio_selection(),
-            inputs: Vec::with_capacity(MAX_INPUTS),
+            playing: Vec::with_capacity(MAX_INPUTS),
             monitors: Vec::with_capacity(MAX_INPUTS),
             seen_inputs: 0,
             seen_sinks: 0,
@@ -262,7 +378,7 @@ impl Enumeration {
             sinks_done: false,
             failed: false,
         });
-        // SAFETY: the boxed listing lives until Drop cancels both operations; callbacks run only during this
+        // SAFETY: the boxed listing lives until Drop cancels the operations; callbacks run only during this
         // worker's mainloop dispatch.
         let inputs = unsafe {
             pulse::pa_context_get_sink_input_info_list(
@@ -282,46 +398,66 @@ impl Enumeration {
                 (&mut *listing as *mut Listing).cast(),
             )
         };
-        if sinks.is_null() {
-            // SAFETY: the operation made above, cancelled before the listing goes.
+        let clients = known.request(native);
+        if sinks.is_null() || clients.is_null() {
+            // SAFETY: the operations made above, cancelled before what they fill goes.
             unsafe {
-                pulse::pa_operation_cancel(inputs);
-                pulse::pa_operation_unref(inputs);
+                for operation in [inputs, sinks, clients] {
+                    if !operation.is_null() {
+                        pulse::pa_operation_cancel(operation);
+                        pulse::pa_operation_unref(operation);
+                    }
+                }
             }
             return Err(UNAVAILABLE);
         }
         Ok(Self {
             inputs,
             sinks,
+            clients,
             listing,
+            known,
+            own: own.clone(),
+            target,
+            selection: super::audio::audio_selection(),
             started: Instant::now(),
         })
     }
 
     fn take(&mut self) -> Result<Option<Vec<Input>>, &'static str> {
         let listing = &mut self.listing;
-        if listing.failed || self.started.elapsed() > TIMEOUT {
+        if listing.failed || self.known.failed || self.started.elapsed() > TIMEOUT {
             return Err(UNAVAILABLE);
         }
-        if !listing.inputs_done || !listing.sinks_done {
+        if !listing.inputs_done || !listing.sinks_done || !self.known.done {
             return Ok(None);
         }
-        for input in &mut listing.inputs {
+        let mut inputs: Vec<Input> = std::mem::take(&mut listing.playing)
+            .into_iter()
+            .filter_map(|playing| {
+                input(playing, &self.known, &self.own, self.target, &self.selection)
+            })
+            .take(MAX_INPUTS)
+            .collect();
+        for input in &mut inputs {
             input.monitor = listing
                 .monitors
                 .iter()
                 .find_map(|(sink, monitor)| (*sink == input.sink).then(|| monitor.clone()));
         }
         // A stream on a sink without a monitor cannot be taken; it is left out, not the share.
-        listing.inputs.retain(|input| input.monitor.is_some());
-        Ok(Some(std::mem::take(&mut listing.inputs)))
+        inputs.retain(|input| input.monitor.is_some());
+        inputs.sort_by_key(|input| input.index);
+        Ok(Some(inputs))
     }
 }
 
 impl Drop for Enumeration {
     fn drop(&mut self) {
-        // SAFETY: cancelling both operations prevents callbacks after the listing is freed.
+        // SAFETY: cancelling the operations prevents callbacks after what they fill is freed.
         unsafe {
+            pulse::pa_operation_cancel(self.clients);
+            pulse::pa_operation_unref(self.clients);
             pulse::pa_operation_cancel(self.inputs);
             pulse::pa_operation_unref(self.inputs);
             pulse::pa_operation_cancel(self.sinks);
@@ -340,7 +476,6 @@ extern "C" fn listed_input(
     let result = unsafe { &mut *data.cast::<Listing>() };
     if eol != 0 {
         result.failed |= eol < 0;
-        result.inputs.sort_by_key(|v| v.index);
         result.inputs_done = true;
         return;
     }
@@ -350,14 +485,8 @@ extern "C" fn listed_input(
         return;
     }
     // SAFETY: Pulse keeps info valid for this callback.
-    if let Some(input) = input(
-        unsafe { &*info },
-        &result.own,
-        result.target,
-        &result.selection,
-    ) && result.inputs.len() < MAX_INPUTS
-    {
-        result.inputs.push(input);
+    if let Some(playing) = unsafe { Playing::read(&*info) } {
+        result.playing.push(playing);
     }
 }
 
@@ -805,8 +934,7 @@ pub(super) struct Application {
 }
 
 struct Roster {
-    own: Own,
-    found: Vec<Application>,
+    playing: Vec<Playing>,
     seen: usize,
     done: bool,
     failed: bool,
@@ -823,44 +951,55 @@ pub(super) fn applications() -> Vec<Application> {
     };
     let started = Instant::now();
     let mut roster = Box::new(Roster {
-        own,
-        found: Vec::new(),
+        playing: Vec::new(),
         seen: 0,
         done: false,
         failed: false,
     });
-    let mut operation: *mut pulse::pa_operation = null_mut();
-    while started.elapsed() < TIMEOUT && !roster.done && !roster.failed {
+    let mut clients = Box::<Clients>::default();
+    let mut operations: [*mut pulse::pa_operation; 2] = [null_mut(); 2];
+    while started.elapsed() < TIMEOUT
+        && !(roster.done && clients.done)
+        && !roster.failed
+        && !clients.failed
+    {
         match native.poll(20) {
             Ok(pulse::PA_CONTEXT_READY) => {}
             Ok(pulse::PA_CONTEXT_FAILED | pulse::PA_CONTEXT_TERMINATED) | Err(_) => break,
             Ok(_) => continue,
         }
-        if operation.is_null() {
+        if operations[0].is_null() {
             // SAFETY: the boxed roster outlives the operation, which is cancelled below before it is freed.
-            operation = unsafe {
+            operations[0] = unsafe {
                 pulse::pa_context_get_sink_input_info_list(
                     native.context,
                     Some(listed_application),
                     (&mut *roster as *mut Roster).cast(),
                 )
             };
-            if operation.is_null() {
+            operations[1] = clients.request(&native);
+            if operations.iter().any(|operation| operation.is_null()) {
                 break;
             }
         }
     }
-    if !operation.is_null() {
-        // SAFETY: an operation made above; cancelling stops its callback before the roster is freed.
-        unsafe {
-            pulse::pa_operation_cancel(operation);
-            pulse::pa_operation_unref(operation);
+    for operation in operations {
+        if !operation.is_null() {
+            // SAFETY: an operation made above; cancelling stops its callback before what it fills is freed.
+            unsafe {
+                pulse::pa_operation_cancel(operation);
+                pulse::pa_operation_unref(operation);
+            }
         }
     }
-    if !roster.done {
+    if !roster.done || !clients.done || roster.failed || clients.failed {
         return Vec::new();
     }
-    let mut found = std::mem::take(&mut roster.found);
+    let mut found = Vec::new();
+    for playing in std::mem::take(&mut roster.playing) {
+        let player = playing.player.or_client(clients.get(playing.client));
+        add_application(&mut found, &own, player);
+    }
     found.sort_by_key(|application| application.name.to_lowercase());
     found
 }
@@ -884,43 +1023,45 @@ extern "C" fn listed_application(
         return;
     }
     // SAFETY: Pulse keeps info valid for this callback.
-    let info = unsafe { &*info };
-    let Some(binary) = property(info, c"application.process.binary").map(str::to_owned) else {
+    if let Some(playing) = unsafe { Playing::read(&*info) } {
+        roster.playing.push(playing);
+    }
+}
+
+/// Lists the application of one stream, once, unless it is this one or does not say who it is.
+fn add_application(found: &mut Vec<Application>, own: &Own, player: Player) {
+    let Some(binary) = player.binary else {
         return;
     };
     let Some(pid) = allowed(
-        &roster.own,
+        own,
         Target::AllButOwn,
         &AudioSelection::default(),
-        property(info, c"application.process.id"),
-        property(info, c"application.process.binary"),
+        player.pid.as_deref(),
+        Some(&binary),
         proc_parent,
     ) else {
         return;
     };
     let pid = top_process(pid, proc_parent, proc_binary);
-    let name = property(info, c"application.name")
-        .or_else(|| property(info, c"application.process.binary"))
-        .filter(|name| !name.trim().is_empty())
-        .map(str::to_owned);
-    let Some(name) = name else {
-        return;
-    };
-    if roster
-        .found
-        .iter()
-        .any(|known| known.pid == pid || known.binary.eq_ignore_ascii_case(&binary))
-        || roster.found.len() >= MAX_INPUTS
+    if found.len() >= MAX_INPUTS
+        || found
+            .iter()
+            .any(|known| known.pid == pid || known.binary.eq_ignore_ascii_case(&binary))
     {
         return;
     }
-    roster.found.push(Application {
+    let name = player
+        .name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| binary.clone());
+    found.push(Application {
         pid,
         binary,
         name,
-        icon: property(info, c"application.icon_name")
-            .filter(|icon| !icon.is_empty() && !icon.contains('/'))
-            .map(str::to_owned),
+        icon: player
+            .icon
+            .filter(|icon| !icon.is_empty() && !icon.contains('/')),
     });
 }
 
@@ -1053,6 +1194,76 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn player(pid: Option<&str>, binary: Option<&str>, name: Option<&str>) -> Player {
+        Player {
+            pid: pid.map(str::to_owned),
+            binary: binary.map(str::to_owned),
+            name: name.map(str::to_owned),
+            icon: None,
+        }
+    }
+
+    /// PipeWire passes on only the name with the stream of an application that uses it directly; the process stands on
+    /// the client.
+    #[test]
+    fn a_stream_without_a_process_is_the_one_of_its_client() {
+        let clients = Clients {
+            found: vec![
+                (7, player(Some("4000100"), Some("mpv"), Some("mpv Media Player"))),
+                (8, player(Some("42"), Some("gravecord"), Some("gravecord"))),
+                (9, player(Some("4000200"), Some("pipewire-pulse"), None)),
+                (10, player(None, None, Some("mystery"))),
+            ],
+            done: true,
+            failed: false,
+        };
+        let take = |client, player| {
+            let playing = Playing {
+                index: 1,
+                client,
+                sink: 2,
+                player,
+            };
+            let selection = AudioSelection::default();
+            input(playing, &clients, &own(), Target::AllButOwn, &selection).map(|input| input.pid)
+        };
+        let bare = || player(None, None, Some("some app"));
+        assert_eq!(take(7, bare()), Some(4_000_100));
+        assert_eq!(take(8, bare()), None, "never gravecord's own sound");
+        let named = player(Some("4000300"), Some("firefox"), None);
+        assert_eq!(take(9, named), Some(4_000_300), "the stream's own word first");
+        assert_eq!(take(10, bare()), None);
+        assert_eq!(take(11, bare()), None);
+
+        let mut found = Vec::new();
+        for client in [7, 8, 7, 10] {
+            let player = player(None, None, None).or_client(clients.get(client));
+            add_application(&mut found, &own(), player);
+        }
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].pid, &*found[0].name), (4_000_100, "mpv Media Player"));
+    }
+
+    /// Needs a PipeWire session in which `pw-play` plays a tone. It is listed and heard.
+    #[test]
+    #[ignore = "needs a PipeWire session with pw-play playing"]
+    fn an_application_that_plays_through_pipewire_is_heard() {
+        let listed = applications();
+        assert!(listed.iter().any(|app| app.binary.starts_with("pw-")), "{listed:?}");
+        let (send, chunks) = std::sync::mpsc::channel();
+        let running = Running::start(
+            Box::new(move |chunk: AudioChunk| {
+                let _ = send.send(chunk.samples.iter().fold(0f32, |most, v| most.max(v.abs())));
+            }),
+            Target::AllButOwn,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        drop(running);
+        let loudest = chunks.try_iter().fold(0f32, f32::max);
+        assert!(loudest > 0.05, "loudest sample {loudest}");
     }
 
     #[test]

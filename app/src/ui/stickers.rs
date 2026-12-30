@@ -819,6 +819,10 @@ impl Root {
     /// A click on a sticker (module 989161 `nm`): alt toggles it among the favourites; otherwise it is sent, or
     /// staged in the composer when the message has other content.
     pub(super) fn choose_sticker(&mut self, id: Id, alt: bool, cx: &mut Context<Self>) {
+        self.in_picker_view(|this| this.choose_sticker_here(id, alt, cx));
+    }
+
+    fn choose_sticker_here(&mut self, id: Id, alt: bool, cx: &mut Context<Self>) {
         if alt {
             self.toggle_favorite_sticker(id, cx);
             return;
@@ -1029,6 +1033,7 @@ impl Root {
                     .children(icon)
                     .child(
                         div()
+                            .min_w_0()
                             .ml(px(4.))
                             .text_size(px(14.))
                             .line_height(px(18.))
@@ -1817,7 +1822,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(self.on_view(cx, |this, _, _, cx| {
                             this.sticker_ui.staged = None;
                             cx.notify();
                         }))
@@ -1843,7 +1848,7 @@ impl Root {
             return None;
         }
         // `isInteracting` of the message row (module 679636 `rH`): the pointer is over the message.
-        let interacting = self.hovered == Some(message);
+        let interacting = self.hovered_here() == Some(message);
         Some(
             div()
                 .flex_none()

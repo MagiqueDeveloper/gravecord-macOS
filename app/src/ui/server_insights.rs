@@ -444,7 +444,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--interactive-text-default"))
-                    .child(title)
+                    .child(div().min_w_0().child(title))
                     .children(tip.map(|tip| {
                         div().ml(px(4.)).child(self.with_tip(
                             SharedString::from(format!("insights-tip-{index}")),

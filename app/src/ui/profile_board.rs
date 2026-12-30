@@ -304,7 +304,7 @@ impl Root {
                     .flex()
                     .justify_between()
                     .child(
-                        div().flex().flex_col().justify_center().child(
+                        div().min_w_0().flex().flex_col().justify_center().child(
                             div()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
@@ -640,6 +640,7 @@ impl Root {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(10.))
                                                     .line_height(px(12.))
                                                     .font_weight(FontWeight(500.))

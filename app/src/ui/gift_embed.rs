@@ -988,6 +988,7 @@ fn description_runs(
                         .child(div().flex().children(button))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .items_end()

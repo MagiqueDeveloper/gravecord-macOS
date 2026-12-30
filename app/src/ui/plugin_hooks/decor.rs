@@ -738,7 +738,7 @@ impl Root {
                         .text_color(color("--control-secondary-text-default"))
                         .hover(|style| style.bg(color("--control-secondary-background-hover")))
                 })
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         let started = on();
         div()
@@ -941,7 +941,7 @@ impl Root {
                             })),
                     )
                     .into_any_element();
-                modal::render_small(
+                modal::render_small_over_popouts(
                     modal::Spec {
                         id: "decor-guidelines",
                         title: SharedString::from("Hold on"),
@@ -982,7 +982,7 @@ impl Root {
                 }
                 self.decor_create_modal(name, file, preview, submitting, error, cx)
             }
-            Shown::LogOut => modal::render_small(
+            Shown::LogOut => modal::render_small_over_popouts(
                 modal::Spec {
                     id: "decor-log-out",
                     title: SharedString::from("Log Out"),
@@ -1021,7 +1021,7 @@ impl Root {
             ),
             Shown::Delete(decoration) => {
                 let alt = decoration.alt.clone().unwrap_or_default();
-                modal::render_small(
+                modal::render_small_over_popouts(
                     modal::Spec {
                         id: "decor-delete",
                         title: SharedString::from("Delete Decoration"),
@@ -1336,7 +1336,7 @@ impl Root {
             .into_any_element();
         let can_apply = trying.is_some() && !applying;
         let apply = trying.clone().flatten();
-        modal::render_large(
+        modal::render_large_over_layers(
             modal::Spec {
                 id: "decor-change",
                 title: SharedString::from("Change Decoration"),
@@ -1538,7 +1538,7 @@ impl Root {
                     .child("\u{a0}and allow direct messages."),
             )
             .into_any_element();
-        modal::render_large(
+        modal::render_large_over_layers(
             modal::Spec {
                 id: "decor-create",
                 title: SharedString::from("Create Decoration"),

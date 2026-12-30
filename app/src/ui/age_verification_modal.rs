@@ -332,6 +332,7 @@ impl Root {
                                             .gap(px(12.))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .flex_1()
                                                     .text_size(px(20.))
                                                     .line_height(px(26.))
@@ -341,6 +342,7 @@ impl Root {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .id("age-verification-modal-close")
                                                     .size(px(28.))
                                                     .rounded(px(6.))
@@ -441,6 +443,7 @@ impl Root {
                             // Footer action bar: Learn More link (left) + Get Started CTA (right)
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(16.))
                                     .border_t_1()
@@ -1218,6 +1221,7 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .flex_wrap()
                                         .pt(px(8.))
                                         .w_full()
                                         .flex()

@@ -396,7 +396,7 @@ fn section(title: &'static str, nitro: bool, control: impl IntoElement) -> impl 
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
-                .child(title)
+                .child(div().min_w_0().child(title))
                 .when(nitro, |this| {
                     this.child(mask_icon("nitro_wheel", 16., "--text-strong"))
                 }),

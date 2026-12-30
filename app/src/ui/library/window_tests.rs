@@ -13,10 +13,10 @@ struct Host {
 }
 
 impl Render for Host {
-    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let menu = self
             .root
-            .update(cx, |root, cx| root.library_game_menu_layer(cx));
+            .update(cx, |root, cx| root.library_game_menu_layer(window, cx));
         div()
             .size_full()
             .relative()

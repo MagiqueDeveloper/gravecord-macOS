@@ -1542,7 +1542,8 @@ impl Root {
         let pane_w = view.content;
         let close_left = match page {
             Page::Profile => view.tools_after(835.),
-            Page::Members | Page::Landing => view.tools_after(837.),
+            Page::Members => view.tools_after_custom(1200.),
+            Page::Landing => view.tools_after(837.),
             _ => view.tools_left,
         };
         // Custom pages (Invites) put ESC 32px higher: their scroller starts at the window's top.
@@ -1695,6 +1696,7 @@ impl Root {
                         .items_center()
                         .child(
                             div()
+                                .min_w_0()
                                 .flex_1()
                                 .text_size(px(16.))
                                 .line_height(px(20.))
@@ -1704,6 +1706,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .id("server-settings-reset")
                                 .w(px(60.))
                                 .h(px(32.))
@@ -1827,9 +1830,9 @@ impl Root {
         // The role editor fills the panel itself (`page_cKeB2a`): its role column and its own scroller.
         let raw = page == Page::Roles && open.role.is_some();
         let body: AnyElement = if page == Page::Members {
-            // `settingsVerticalScroller_mg3aTC` holding `settingsHorizontalScroller_mg3aTC`: the 1000px column scrolls
-            // sideways in an 844px window whose 16px `auto_tqapBM` gutter sits under the table.
-            div()
+            // `settingsVerticalScroller_mg3aTC` holding `settingsHorizontalScroller_mg3aTC`, 64px short of the region's
+            // right side: a column wider than it scrolls sideways, over a 16px `auto_tqapBM` gutter.
+            let scroller = div()
                 .id("server-members-scroller")
                 .size_full()
                 .pt(px(32.))
@@ -1838,8 +1841,7 @@ impl Root {
                 .child(
                     div()
                         .relative()
-                        .w_full()
-                        .max_w(px(844.))
+                        .mr(px(64.))
                         .pb(px(16.))
                         .child(
                             div()
@@ -1854,7 +1856,11 @@ impl Root {
                         .child(super::settings::auto_scrollbar_x(
                             open.members_hscroll.clone(),
                         )),
-                )
+                );
+            div()
+                .size_full()
+                .child(scroller)
+                .children(self.member_safety_bulk_bar(open.guild, cx))
                 .into_any_element()
         } else if raw {
             div()
@@ -2191,6 +2197,14 @@ impl SidebarView {
         }
         let room = self.content - CONTENT_GUTTER - TOOLS_WIDTH - TOOLS_END_MARGIN;
         left.min(room.max(COLUMN_MIN))
+    }
+
+    /// The tools beside a page that fills the region (`customColumn_jnk11m`) up to `widest`: they take 71px.
+    fn tools_after_custom(self, widest: f32) -> f32 {
+        if self.narrow {
+            return self.tools_left;
+        }
+        (self.content - 71.).clamp(COLUMN_MIN, widest)
     }
 }
 

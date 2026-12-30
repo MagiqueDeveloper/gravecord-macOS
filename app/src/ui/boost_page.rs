@@ -1204,11 +1204,13 @@ impl Root {
                                                         this.gap(px(4.))
                                                             .child(icon("gift", 20., "--white"))
                                                     })
-                                                    .child(if gift {
-                                                        dc_intl::tr("Gift Nitro")
-                                                    } else {
-                                                        dc_intl::tr("Get Nitro with 2 Free Boosts")
-                                                    })
+                                                    .child(div().min_w_0().truncate().child(
+                                                        if gift {
+                                                            dc_intl::tr("Gift Nitro")
+                                                        } else {
+                                                            dc_intl::tr("Get Nitro with 2 Free Boosts")
+                                                        },
+                                                    ))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.boost_page = None;
@@ -1312,6 +1314,7 @@ impl Root {
                             .child("Unlock these perks individually - no Boost Level required.")
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_color(rgba(0x5197edff))
                                     .child(dc_intl::tr("Learn More")),
                             ),
@@ -1453,7 +1456,7 @@ impl Root {
                                                 16.,
                                                 "--guild-boosting-pink-refresh",
                                             ))
-                                            .child(cost_label),
+                                            .child(div().min_w_0().truncate().child(cost_label)),
                                     )
                                     .when(perk_active, |row| {
                                         row.child(
@@ -2354,6 +2357,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_wrap()
                         .px(px(24.))
                         .py(px(16.))
                         .border_t_1()
@@ -2713,6 +2717,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .size(px(40.))
                                     .rounded_full()
                                     .bg(rgb(0x5865f2))
@@ -2726,6 +2731,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -2947,6 +2953,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .size(px(40.))
                                     .rounded_full()
                                     .bg(linear_gradient(
@@ -2964,6 +2971,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -3055,7 +3063,7 @@ impl Root {
                                 .items_start()
                                 .gap(px(6.))
                                 .child(icon("circle_info", 14., "--text-muted"))
-                                .child(text(12., 16., 500., "--text-muted").child(
+                                .child(text(12., 16., 500., "--text-muted").min_w_0().child(
                                     dc_intl::format(
                                         "GMhQcE",
                                         &[(
@@ -3102,6 +3110,7 @@ impl Root {
                     div()
                         .mt(px(20.))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.))
                         .child(
@@ -3332,6 +3341,7 @@ impl Root {
                         .child(icon(ico, 20., "--text-subtle"))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex_1()
                                 .text_size(px(13.))
                                 .line_height(px(18.))
@@ -3436,6 +3446,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_wrap()
                         .px(px(24.))
                         .py(px(16.))
                         .border_t_1()
@@ -3540,6 +3551,7 @@ impl Root {
                     .child(icon(ico, 20., "--text-subtle"))
                     .child(
                         div()
+                            .min_w_0()
                             .flex_1()
                             .text_size(px(13.))
                             .line_height(px(18.))
@@ -3672,6 +3684,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .size(px(40.))
                                     .rounded_full()
                                     .bg(if is_active {
@@ -3686,6 +3699,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -3747,6 +3761,7 @@ impl Root {
                                 .child(icon("circle_info", 16., "--text-subtle"))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex_1()
                                         .text_size(px(13.))
                                         .line_height(px(18.))
@@ -3936,12 +3951,14 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(4.))
                             .child(icon("boost_gem", 14., "--guild-boosting-pink-refresh"))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-subtle"))
@@ -3952,6 +3969,7 @@ impl Root {
                         row.child(
                             div()
                                 .id(SharedString::from(format!("multi-perk-enable-{idx}")))
+                                .flex_none()
                                 .px(px(10.))
                                 .py(px(4.))
                                 .rounded(px(6.))
@@ -4070,6 +4088,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(4.))
@@ -4091,6 +4110,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("powerup-multi-perk-close")
                             .size(px(28.))
                             .rounded(px(6.))
@@ -4622,10 +4642,12 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         text(20., 24., 700., "--text-strong")
+                                            .min_w_0()
                                             .child(dc_intl::t("0f1VCH")),
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .id("how-boosting-works-close")
                                             .size(px(30.))
                                             .rounded(px(6.))

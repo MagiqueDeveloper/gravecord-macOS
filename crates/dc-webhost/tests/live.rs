@@ -524,6 +524,113 @@ fn a_view_made_in_the_background_does_not_stay_at_idle_priority() {
     assert!(!classes.contains(&IDLE_PRIORITY_CLASS.0), "{classes:x?}");
 }
 
+/// An activity's page never gets a key the app has a shortcut for, and gets the others. With `GRAVECORD_TEST_PNG` the
+/// picture of its faded edges is kept.
+#[test]
+#[ignore = "needs WebView2; run on the hidden desktop"]
+fn an_activitys_page_leaves_the_app_its_shortcuts_and_fades_at_its_edges() {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+    use windows::core::BOOL;
+    unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the list of the call below.
+        unsafe { (*(found.0 as *mut Vec<HWND>)).push(window) };
+        true.into()
+    }
+    log_steps();
+    let dir = std::env::temp_dir().join(format!("gravecord-webhost-keys-{}", std::process::id()));
+    let owner = Owner::new();
+    let place = dc_webhost::Area::logical((0., 0., 320., 180.), 1.);
+    let host = WebHost::new_with_youtube(
+        &owner,
+        dir.clone(),
+        dc_webhost::Placement::whole(place),
+        dc_webhost::YoutubeEmbedPolicy::default(),
+        |press| press.key == "f7",
+    )
+    .expect("the surface");
+    let within = Duration::from_secs(30);
+    wait_for(&host, within, |event| *event == HostEvent::Ready).expect("ready");
+    host.open(
+        "data:text/html,<body style='margin:0;background:white'><script>\
+         onkeydown=e=>parent.postMessage({key:e.key},'*');focus()</script>",
+    );
+    wait_for(&host, within, |event| *event == HostEvent::Loaded).expect("loaded");
+    let popup = HWND(host.shown().window as *mut _);
+    let mut views: Vec<HWND> = Vec::new();
+    // SAFETY: fills the list above, and posts a click and two keys to the windows of this test's own page.
+    unsafe {
+        let _ = EnumChildWindows(Some(popup), Some(collect), LPARAM(&raw mut views as isize));
+        let middle = LPARAM(160 | 90 << 16);
+        for view in &views {
+            let _ = PostMessageW(Some(*view), WM_LBUTTONDOWN, WPARAM(1), middle);
+            let _ = PostMessageW(Some(*view), WM_LBUTTONUP, WPARAM(0), middle);
+        }
+        // The keys go where Windows sends them, to the window with the keyboard. The page's windows are another process's.
+        let has_keyboard = |view: &HWND| {
+            let mut thread = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let id = GetWindowThreadProcessId(*view, None);
+            id != GetWindowThreadProcessId(popup, None)
+                && GetGUIThreadInfo(id, &mut thread).is_ok()
+                && thread.hwndFocus == *view
+        };
+        let end = Instant::now() + Duration::from_secs(10);
+        let page = loop {
+            pump_owner();
+            if let Some(view) = views.iter().copied().find(has_keyboard) {
+                break view;
+            }
+            assert!(Instant::now() < end, "the page has no keyboard");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // F7, then F8, each with its scan code.
+        for (key, scan) in [(0x76, 0x41), (0x77, 0x42)] {
+            let down = LPARAM(1 | scan << 16);
+            let _ = PostMessageW(Some(page), WM_KEYDOWN, WPARAM(key), down);
+            let up = LPARAM(down.0 | 0b11 << 30);
+            let _ = PostMessageW(Some(page), WM_KEYUP, WPARAM(key), up);
+        }
+    }
+    let app = std::cell::RefCell::new(Vec::new());
+    let heard = wait_for(&host, within, |event| {
+        if let HostEvent::Shortcut(press) = event {
+            app.borrow_mut().push(press.key.clone());
+        }
+        matches!(event, HostEvent::Message { .. })
+    });
+    let Some(HostEvent::Message { data, .. }) = heard else {
+        panic!("the page heard no key");
+    };
+    assert_eq!(data["key"], "F8", "F7 is not the page's");
+    assert_eq!(app.into_inner(), ["f7"]);
+
+    host.round_corners(8., 8.);
+    host.fade_edges(true);
+    std::thread::sleep(Duration::from_millis(600));
+    host.capture();
+    let end = Instant::now() + Duration::from_secs(10);
+    let png = loop {
+        pump_owner();
+        if let Some(png) = host.take_still() {
+            break png;
+        }
+        assert!(Instant::now() < end, "no picture");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(path) = std::env::var_os("GRAVECORD_TEST_PNG") {
+        std::fs::write(path, png).expect("the picture");
+    }
+    drop(host);
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// YouTube's player answers the messages of `youtube_player` and does what they say. Its sound is off twice: by the
 /// address and by the view.
 #[test]

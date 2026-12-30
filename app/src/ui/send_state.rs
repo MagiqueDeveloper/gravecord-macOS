@@ -565,6 +565,11 @@ impl Root {
     }
 
     fn send_with_nonce(&mut self, channel: Id, nonce: String, parts: Parts) -> Option<Id> {
+        // What follows is about the channel, whichever composer sends: the chat and the views beside it that show it
+        // are told in turn.
+        if self.rows_view().is_some() {
+            return self.in_main(|this| this.send_with_nonce(channel, nonce, parts));
+        }
         let Parts {
             content,
             files,
@@ -842,12 +847,19 @@ impl Root {
         };
         let (channel, nonce, caption) = (send.channel, send.nonce.clone(), send.content.clone());
         if !caption.trim().is_empty() {
-            if self.channel == Some(channel) {
-                let empty = self.composer.read(cx).text().trim().is_empty();
-                if empty {
-                    self.composer.update(cx, |editor, _| editor.set_text(&caption));
-                    self.draft_edited(cx);
+            let shown = self.in_chat_of(channel, |this| {
+                if this.channel != Some(channel) {
+                    return false;
                 }
+                if this.composer.read(cx).text().trim().is_empty() {
+                    this.composer
+                        .update(cx, |editor, _| editor.set_text(&caption));
+                    this.draft_edited(cx);
+                }
+                true
+            });
+            if shown == Some(true) {
+                // The draft follows the text.
             } else if self
                 .stores
                 .drafts

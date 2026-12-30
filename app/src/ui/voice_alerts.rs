@@ -148,10 +148,12 @@ pub(super) enum VoiceAlert {
         dont_ask: bool,
     },
     /// "Reload Activity" (module 47294) before the call pops out (or back in / closes via module 140539) while an
-    /// Activity runs, with its "Don't show again" box (`usesPopoutContext` when `in_popout` is true).
+    /// Activity runs, with its "Don't show again" box (`usesPopoutContext` when `in_popout` is true). `alone`: the
+    /// activity pops out or in by itself, without a call.
     ReloadActivity {
         dont_show: bool,
         in_popout: bool,
+        alone: bool,
     },
 }
 
@@ -770,11 +772,12 @@ impl Root {
             VoiceAlert::ReloadActivity {
                 dont_show,
                 in_popout,
+                alone,
             } => {
                 if *in_popout {
                     return None;
                 }
-                return Some(self.reload_activity_modal(*dont_show, false, cx));
+                return Some(self.reload_activity_modal(*dont_show, false, *alone, cx));
             }
             _ => {}
         }
@@ -1090,16 +1093,20 @@ impl Root {
     /// the action bar (the checkbox of module 568385, `labelType: "secondary"`: `body-md/normal`, `text-subtle`, 12px
     /// after the box).
     /// Module 47294 with `usesPopoutContext: true` (opened by module 140539 `onBeforeUnload`): rendered inside the
-    /// popped-out call window itself rather than the main window.
-    pub(super) fn popout_voice_alert_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if let Some(VoiceAlert::ReloadActivity {
-            dont_show,
-            in_popout: true,
-        }) = self.voice_alert.as_ref()
-        {
-            return Some(self.reload_activity_modal(*dont_show, true, cx));
+    /// popped-out window itself (the call's, or with `own` the activity's) rather than the main window.
+    pub(super) fn popout_voice_alert_modal(
+        &self,
+        own: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match self.voice_alert.as_ref() {
+            Some(VoiceAlert::ReloadActivity {
+                dont_show,
+                in_popout: true,
+                alone,
+            }) if *alone == own => Some(self.reload_activity_modal(*dont_show, true, own, cx)),
+            _ => None,
         }
-        None
     }
 
     /// Module 47294 on the dialog of module 189213 (`size: "md"`): "Reload Activity", its subtitle, Cancel and Reload,
@@ -1108,6 +1115,7 @@ impl Root {
         &self,
         dont_show: bool,
         in_popout: bool,
+        alone: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let checkbox = div()
@@ -1152,10 +1160,11 @@ impl Root {
                     modal::Tone::Primary,
                     move |this, window, cx| {
                         this.voice_alert = None;
-                        if in_popout {
-                            this.close_call_popout(cx);
-                        } else {
-                            this.toggle_call_popout_now(window, cx);
+                        match (alone, in_popout) {
+                            (true, true) => this.pop_in_activity(cx),
+                            (true, false) => this.open_activity_window(cx),
+                            (false, true) => this.close_call_popout(cx),
+                            (false, false) => this.toggle_call_popout_now(window, cx),
                         }
                     },
                 ),
@@ -1275,7 +1284,12 @@ impl Root {
                             .gap(px(4.))
                             .text_size(px(16.))
                             .line_height(px(20.))
-                            .child(div().text_color(color("--text-default")).child(name))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_color(color("--text-default"))
+                                    .child(name),
+                            )
                             .child(
                                 div()
                                     .text_color(color("--text-subtle"))
@@ -1322,6 +1336,7 @@ impl Root {
                 self.voice_alert = Some(VoiceAlert::ReloadActivity {
                     dont_show: false,
                     in_popout: false,
+                    alone: false,
                 });
                 "voice alert: reload activity".to_owned()
             }

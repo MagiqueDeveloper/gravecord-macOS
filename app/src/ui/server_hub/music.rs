@@ -302,6 +302,8 @@ impl Root {
                 .cursor_pointer()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .font_weight(gpui::FontWeight(500.))

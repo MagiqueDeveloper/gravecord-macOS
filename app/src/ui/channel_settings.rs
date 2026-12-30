@@ -137,6 +137,8 @@ pub(crate) struct ChannelSettings {
     pub(super) perm_edits: std::collections::HashMap<Id, (u64, u64, u64)>,
     /// "Sync permissions?" is open.
     pub(super) confirm_sync: bool,
+    /// Not in the pinned client: AdvancedPermissions' simplified card was opened or folded by hand.
+    pub(super) simplified_open: Option<bool>,
     /// The "+" popout's search field while it is open (`createOverwritePopout_4T6RB7`).
     pub(super) add_target: Option<(Entity<Editor>, Subscription)>,
     _events: [Subscription; 2],
@@ -477,6 +479,7 @@ impl Root {
             perm_target: None,
             perm_edits: std::collections::HashMap::new(),
             confirm_sync: false,
+            simplified_open: None,
             add_target: None,
             _events: [name_events, topic_events],
         });
@@ -622,7 +625,7 @@ impl Root {
             .when(!selected, |this| {
                 this.hover(|style| style.bg(color("--background-mod-subtle")))
             })
-            .child(div().flex_1().child(label))
+            .child(div().min_w_0().flex_1().child(label))
             .when(danger, |this| {
                 this.child(icon(
                     "channel_settings_trash",
@@ -699,6 +702,8 @@ impl Root {
             .items_center()
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .flex_1()
                     .pl(px(12.))
                     .text_size(px(16.))
@@ -706,7 +711,7 @@ impl Root {
                     .child(label),
             )
             .child(
-                div().w(px(36.)).pr(px(4.)).flex().justify_center().child(
+                div().flex_none().w(px(36.)).pr(px(4.)).flex().justify_center().child(
                     gpui::svg()
                         .path("icons/combo_chevron.svg")
                         .size(px(20.))
@@ -1443,6 +1448,8 @@ impl Root {
                 .items_center()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .flex_1()
                         .pl(px(8.))
                         .text_size(px(16.))
@@ -1560,6 +1567,8 @@ impl Root {
             ))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))

@@ -74,7 +74,17 @@ fn about(now: chrono::DateTime<chrono::Local>) -> String {
         system(),
         std::env::consts::ARCH,
         now.format("%Y-%m-%d %H:%M:%S %:z")
-    )
+    ) + &crate::plugins::with(plugins_on)
+}
+
+/// The ids of the plugins that are on: a plugin draws and asks for things the app alone does not.
+fn plugins_on(state: &crate::plugins::State) -> String {
+    let on = state.on_ids();
+    if on.is_empty() {
+        return "no plugins on\n".to_owned();
+    }
+    let master = if state.master { "" } else { " (all held off)" };
+    format!("plugins on{master}: {}\n", on.join(", "))
 }
 
 /// The file, or its first `head` and last `tail` bytes with a line between them that says what is missing.
@@ -167,8 +177,9 @@ impl<W: Write> Zip<W> {
     }
 }
 
-/// Writes a report of the logs in `data` into `folder`. A file that cannot be read is named in it and left out.
-fn write(data: &Path, folder: &Path) -> io::Result<Saved> {
+/// Writes a report of the logs in `data` into `folder`, with the lines of `slow_turns` in `slow`. A file that cannot be
+/// read is named in it and left out.
+fn write(data: &Path, folder: &Path, slow: Option<String>) -> io::Result<Saved> {
     let now = chrono::Local::now();
     let mut about = about(now);
     let mut files = Vec::new();
@@ -180,6 +191,10 @@ fn write(data: &Path, folder: &Path) -> io::Result<Saved> {
     }
     if files.is_empty() {
         about.push_str("there was no log to put in\n");
+    }
+    // The moments the window was stuck, also when no log was written.
+    if let Some(lines) = slow {
+        files.push(("slow.txt".to_owned(), lines.into_bytes()));
     }
     std::fs::create_dir_all(folder)?;
     let path = folder.join(format!("gravecord-report-{}.zip", now.format("%Y-%m-%d-%H%M%S")));
@@ -203,7 +218,7 @@ pub fn save() -> Result<Saved, String> {
         .map(|home| home.join("Downloads"))
         .filter(|folder| folder.is_dir() && !crate::storage::is_capture_run())
         .unwrap_or_else(|| data.join("reports"));
-    write(&data, &folder).map_err(|error| error.to_string())
+    write(&data, &folder, crate::slow_turns::kept()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -266,7 +281,8 @@ mod tests {
         }
         std::fs::write(data.join("panic.log"), "it fell over").unwrap();
         std::fs::write(data.join("settings.json"), "not for a report").unwrap();
-        let saved = write(&data, &data.join("out")).unwrap();
+        let slow = Some("busy for 80 ms\n".to_owned());
+        let saved = write(&data, &data.join("out"), slow).unwrap();
         let zip = std::fs::read(&saved.path).unwrap();
         assert_eq!(zip.len() as u64, saved.bytes);
         let found = entries(&zip);
@@ -278,19 +294,37 @@ mod tests {
                 "logs/gravecord-4.log",
                 "logs/gravecord-3.log",
                 "logs/gravecord-2.log",
-                "panic.log"
+                "panic.log",
+                "slow.txt"
             ]
         );
         assert!(String::from_utf8_lossy(&found[0].1).contains(&build()));
         assert_eq!(found[1].1, b"run 4\n");
         assert_eq!(found[4].1, b"it fell over");
+        assert_eq!(found[5].1, b"busy for 80 ms\n");
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_report_names_the_plugins_that_are_on() {
+        let mut state = crate::plugins::State::default();
+        for id in state.on_ids() {
+            state.set_enabled(id, false);
+        }
+        assert_eq!(plugins_on(&state), "no plugins on\n");
+        state.set_enabled("Dragify", true);
+        state.set_enabled("GifCollections", true);
+        let line = plugins_on(&state);
+        assert!(line.starts_with("plugins on: ") && line.ends_with('\n'), "{line}");
+        assert!(line.contains("Dragify") && line.contains("GifCollections"), "{line}");
+        state.master = false;
+        assert!(plugins_on(&state).starts_with("plugins on (all held off): "));
     }
 
     #[test]
     fn a_report_without_logs_says_so() {
         let data = scratch("empty");
-        let saved = write(&data, &data.join("out")).unwrap();
+        let saved = write(&data, &data.join("out"), None).unwrap();
         let found = entries(&std::fs::read(&saved.path).unwrap());
         assert_eq!(found.len(), 1);
         assert!(String::from_utf8_lossy(&found[0].1).contains("no log"));

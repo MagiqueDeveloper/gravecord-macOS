@@ -751,7 +751,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(label)
+                    .child(div().min_w_0().child(label))
                     .when(required, |this| {
                         this.child(
                             div()
@@ -1269,7 +1269,7 @@ impl Root {
                                                     }),
                                             ),
                                     )
-                                    .child(dc_intl::t("12Kx2v")),
+                                    .child(div().min_w_0().child(dc_intl::t("12Kx2v"))),
                             )
                             .child(
                                 div()
@@ -1540,7 +1540,8 @@ impl Root {
                             cx.notify();
                         },
                     )
-                    .w(px(100.))
+                    .min_w(px(100.))
+                    .px(px(12.))
                     .into_any_element(),
                 )
             }

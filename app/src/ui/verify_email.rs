@@ -232,6 +232,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-strong"))
@@ -239,6 +240,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("verify-purchase-gate-close")
                                     .size(px(28.))
                                     .cursor_pointer()
@@ -284,6 +286,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .px(px(24.))
                             .py(px(14.))
                             .bg(color("--background-base-lower"))
@@ -410,6 +413,7 @@ impl Root {
                                 })
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(20.))
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--text-strong"))
@@ -609,12 +613,14 @@ impl Root {
                                                 .items_center()
                                                 .text_size(px(14.))
                                                 .text_color(color("--text-default"))
-                                                .child(SharedString::from(
-                                                    if modal.email.is_empty() {
-                                                        "you@example.com".into()
-                                                    } else {
-                                                        modal.email.clone()
-                                                    },
+                                                .child(div().min_w_0().truncate().child(
+                                                    SharedString::from(
+                                                        if modal.email.is_empty() {
+                                                            "you@example.com".into()
+                                                        } else {
+                                                            modal.email.clone()
+                                                        },
+                                                    ),
                                                 )),
                                         )
                                         .when_some(modal.email_error.clone(), |f, err| {
@@ -679,6 +685,7 @@ impl Root {
             // Footer
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))

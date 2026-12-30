@@ -354,6 +354,8 @@ impl Root {
                             })
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--control-primary-text-default"))
@@ -477,6 +479,8 @@ impl Root {
                             .when_some(cta_icon, |btn, ic| btn.child(icon(ic, 16., "--control-primary-text-default")))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--control-primary-text-default"))

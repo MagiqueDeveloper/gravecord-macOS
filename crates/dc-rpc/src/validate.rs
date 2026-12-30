@@ -285,6 +285,214 @@ fn activity_object(activity: &Value) -> Check {
     })
 }
 
+/// The `args` object of a request (`required().unknown(true)`).
+fn request(args: Option<&Value>) -> Result<&Map<String, Value>, String> {
+    object(args.ok_or("\"value\" is required")?, "value")
+}
+
+fn required<'a>(map: &'a Map<String, Value>, key: &str, label: &str) -> Result<&'a Value, String> {
+    map.get(key).ok_or_else(|| format!("\"{label}\" is required"))
+}
+
+/// `string()`: not empty.
+fn word(value: &Value, label: &str) -> Check {
+    text(
+        value,
+        label,
+        Text {
+            min: 1,
+            max: usize::MAX,
+            uri: false,
+        },
+    )
+}
+
+/// `string().allow(null)`.
+fn word_or_null(value: &Value, label: &str) -> Check {
+    if value.is_null() {
+        Ok(())
+    } else {
+        word(value, label)
+    }
+}
+
+/// `string().allow("")`.
+fn any_text(value: &Value, label: &str) -> Check {
+    if value.is_string() {
+        Ok(())
+    } else {
+        Err(format!("\"{label}\" must be a string"))
+    }
+}
+
+fn flag(value: &Value, label: &str) -> Check {
+    if value.is_boolean() {
+        Ok(())
+    } else {
+        Err(format!("\"{label}\" must be a boolean"))
+    }
+}
+
+/// `number().min(min).max(max)`.
+fn within(value: &Value, label: &str, min: f64, max: f64) -> Check {
+    if number(value, label, Some(min))? > max {
+        return Err(format!("\"{label}\" must be less than or equal to {max}"));
+    }
+    Ok(())
+}
+
+/// `alternatives().try(string().allow(""), array().items(string().allow("")))`.
+fn scopes(value: &Value, label: &str) -> Check {
+    match value {
+        Value::String(_) => Ok(()),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, item)| any_text(item, &format!("{label}[{index}]"))),
+        _ => Err(format!("\"{label}\" must be one of [string, array]")),
+    }
+}
+
+/// `string().valid(...)`: the list is checked before the type.
+fn one_of(value: &Value, label: &str, allowed: &[String]) -> Check {
+    if value.as_str().is_some_and(|text| allowed.iter().any(|one| one == text)) {
+        Ok(())
+    } else {
+        Err(format!("\"{label}\" must be one of [{}]", allowed.join(", ")))
+    }
+}
+
+/// `InputModes` (`TBI` of module 652215), in its order.
+const INPUT_MODES: [&str; 2] = ["PUSH_TO_TALK", "VOICE_ACTIVITY"];
+/// The longest wait a request can ask for, in seconds.
+const MAX_TIMEOUT: f64 = 60.;
+
+/// The ids `SET_VOICE_SETTINGS` accepts as devices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Devices {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+/// Validates the `args` of a command of this server, except `SET_ACTIVITY` and `SET_VOICE_SETTINGS`. A command
+/// without a schema takes anything.
+pub(crate) fn command(name: &str, args: Option<&Value>) -> Check {
+    match name {
+        "AUTHORIZE" => {
+            let map = request(args)?;
+            optional(map, "client_id", |v| any_text(v, "client_id"))?;
+            optional(map, "scope", |v| scopes(v, "scope"))?;
+            optional(map, "scopes", |v| scopes(v, "scopes"))?;
+            for key in [
+                "response_type",
+                "code_challenge",
+                "code_challenge_method",
+                "state",
+                "prompt",
+                "nonce",
+            ] {
+                optional(map, key, |v| any_text(v, key))?;
+            }
+            Ok(())
+        }
+        "AUTHENTICATE" => optional(request(args)?, "access_token", |v| {
+            word_or_null(v, "access_token")
+        }),
+        "GET_CHANNEL" => word(required(request(args)?, "channel_id", "channel_id")?, "channel_id"),
+        "GET_CHANNELS" => optional(request(args)?, "guild_id", |v| {
+            if v.is_null() { Ok(()) } else { any_text(v, "guild_id") }
+        }),
+        "SELECT_VOICE_CHANNEL" => {
+            let map = request(args)?;
+            optional(map, "channel_id", |v| word_or_null(v, "channel_id"))?;
+            optional(map, "expected_channel_id", |v| word(v, "expected_channel_id"))?;
+            optional(map, "timeout", |v| within(v, "timeout", 0., MAX_TIMEOUT))?;
+            optional(map, "force", |v| flag(v, "force"))?;
+            optional(map, "navigate", |v| flag(v, "navigate"))
+        }
+        "SELECT_TEXT_CHANNEL" => {
+            let map = request(args)?;
+            optional(map, "channel_id", |v| word_or_null(v, "channel_id"))?;
+            optional(map, "timeout", |v| within(v, "timeout", 0., MAX_TIMEOUT))
+        }
+        "GET_GUILD" => {
+            let map = request(args)?;
+            word(required(map, "guild_id", "guild_id")?, "guild_id")?;
+            optional(map, "timeout", |v| within(v, "timeout", 0., MAX_TIMEOUT))
+        }
+        "SET_USER_VOICE_SETTINGS" => {
+            let map = request(args)?;
+            word(required(map, "user_id", "user_id")?, "user_id")?;
+            optional(map, "pan", |v| {
+                let pan = object(v, "pan")?;
+                for side in ["left", "right"] {
+                    let label = join("pan", side);
+                    within(required(pan, side, &label)?, &label, 0., 1.)?;
+                }
+                Ok(())
+            })?;
+            optional(map, "volume", |v| within(v, "volume", 0., 200.))?;
+            optional(map, "mute", |v| flag(v, "mute"))
+        }
+        "PLAY_SOUNDBOARD_SOUND" => {
+            let map = request(args)?;
+            optional(map, "guild_id", |v| word(v, "guild_id"))?;
+            optional(map, "sound_id", |v| word(v, "sound_id"))
+        }
+        "TOGGLE_SCREENSHARE" => match args {
+            Some(args) => optional(object(args, "value")?, "pid", |v| {
+                number(v, "pid", Some(0.)).map(|_| ())
+            }),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Validates the `args` of `SET_VOICE_SETTINGS`.
+pub(crate) fn voice_settings(args: Option<&Value>, devices: &Devices) -> Check {
+    let map = request(args)?;
+    for (side, ids, top) in [("input", &devices.inputs, 100.), ("output", &devices.outputs, 200.)] {
+        optional(map, side, |v| {
+            let inner = object(v, side)?;
+            optional(inner, "device_id", |v| one_of(v, &join(side, "device_id"), ids))?;
+            optional(inner, "volume", |v| within(v, &join(side, "volume"), 0., top))
+        })?;
+    }
+    optional(map, "mode", |v| {
+        let mode = object(v, "mode")?;
+        optional(mode, "type", |v| {
+            one_of(v, "mode.type", &INPUT_MODES.map(str::to_owned))
+        })?;
+        optional(mode, "auto_threshold", |v| flag(v, "mode.auto_threshold"))?;
+        optional(mode, "threshold", |v| within(v, "mode.threshold", -100., 0.))?;
+        optional(mode, "shortcut", |v| {
+            for (index, key) in array(v, "mode.shortcut", 0, usize::MAX)?.iter().enumerate() {
+                let label = format!("mode.shortcut[{index}]");
+                let key = object(key, &label)?;
+                let (kind, code) = (join(&label, "type"), join(&label, "code"));
+                within(required(key, "type", &kind)?, &kind, 0., 3.)?;
+                number(required(key, "code", &code)?, &code, None)?;
+                optional(key, "name", |v| word(v, &join(&label, "name")))?;
+            }
+            Ok(())
+        })?;
+        optional(mode, "delay", |v| within(v, "mode.delay", 0., 2000.))
+    })?;
+    for key in [
+        "automatic_gain_control",
+        "echo_cancellation",
+        "noise_suppression",
+        "qos",
+        "silence_warning",
+        "deaf",
+        "mute",
+    ] {
+        optional(map, key, |v| flag(v, key))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +636,66 @@ mod tests {
             set_activity(Some(&json!({"extra": 1, "activity": {"x": 1}}))),
             Ok(())
         );
+    }
+
+    #[test]
+    fn command_arguments_are_refused_with_joi_messages() {
+        let refused = |name: &str, args: Value, message: &str| {
+            assert_eq!(command(name, Some(&args)), Err(message.to_owned()), "{name} {args}");
+        };
+        refused("GET_CHANNEL", json!({}), "\"channel_id\" is required");
+        refused("GET_CHANNEL", json!({"channel_id": 5}), "\"channel_id\" must be a string");
+        refused("GET_GUILD", json!({"guild_id": ""}), "\"guild_id\" is not allowed to be empty");
+        refused(
+            "GET_GUILD",
+            json!({"guild_id": "1", "timeout": 61}),
+            "\"timeout\" must be less than or equal to 60",
+        );
+        refused("SELECT_VOICE_CHANNEL", json!({"force": 1}), "\"force\" must be a boolean");
+        refused("AUTHORIZE", json!({"scopes": 4}), "\"scopes\" must be one of [string, array]");
+        refused("AUTHORIZE", json!({"scopes": ["rpc", 4]}), "\"scopes[1]\" must be a string");
+        refused("AUTHENTICATE", json!({"access_token": 1}), "\"access_token\" must be a string");
+        refused("SET_USER_VOICE_SETTINGS", json!({"volume": 10}), "\"user_id\" is required");
+        refused(
+            "SET_USER_VOICE_SETTINGS",
+            json!({"user_id": "1", "pan": {"left": 1}}),
+            "\"pan.right\" is required",
+        );
+        refused("TOGGLE_SCREENSHARE", json!({"pid": -1}), "\"pid\" must be greater than or equal to 0");
+        assert_eq!(command("GET_CHANNEL", None), Err("\"value\" is required".into()));
+        assert_eq!(command("TOGGLE_SCREENSHARE", None), Ok(()));
+        assert_eq!(command("GET_GUILDS", None), Ok(()));
+        assert_eq!(command("GET_CHANNELS", Some(&json!({"guild_id": null}))), Ok(()));
+        assert_eq!(command("SELECT_VOICE_CHANNEL", Some(&json!({"channel_id": null}))), Ok(()));
+    }
+
+    #[test]
+    fn voice_settings_take_known_devices_and_official_ranges() {
+        let devices = Devices {
+            inputs: vec!["default".into(), "mic".into()],
+            outputs: vec!["default".into()],
+        };
+        let check = |args: Value| voice_settings(Some(&args), &devices);
+        assert_eq!(
+            check(json!({
+                "input": {"device_id": "mic", "volume": 100}, "output": {"volume": 200},
+                "mode": {"type": "PUSH_TO_TALK", "auto_threshold": true, "threshold": -60, "delay": 20,
+                    "shortcut": [{"type": 0, "code": 65, "name": "a"}]},
+                "mute": true, "other": 1
+            })),
+            Ok(())
+        );
+        for (args, message) in [
+            (json!({"input": {"device_id": "x"}}), "\"input.device_id\" must be one of [default, mic]"),
+            (json!({"input": {"volume": 101}}), "\"input.volume\" must be less than or equal to 100"),
+            (json!({"output": {"volume": -1}}), "\"output.volume\" must be greater than or equal to 0"),
+            (json!({"mode": {"type": "x"}}), "\"mode.type\" must be one of [PUSH_TO_TALK, VOICE_ACTIVITY]"),
+            (json!({"mode": {"threshold": 1}}), "\"mode.threshold\" must be less than or equal to 0"),
+            (json!({"mode": {"shortcut": [{"type": 0}]}}), "\"mode.shortcut[0].code\" is required"),
+            (json!({"deaf": null}), "\"deaf\" must be a boolean"),
+        ] {
+            assert_eq!(check(args), Err(message.to_owned()));
+        }
+        assert_eq!(voice_settings(None, &devices), Err("\"value\" is required".into()));
     }
 }
