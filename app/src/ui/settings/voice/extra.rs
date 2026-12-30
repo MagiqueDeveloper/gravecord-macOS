@@ -944,10 +944,16 @@ impl Root {
             return;
         }
         self.voice.extra.polling = true;
-        // Starts the listing thread and records what is plugged in now.
-        let first = dc_voice::devices::watch().latest();
-        self.voice.extra.devices.update(&first, false);
+        // Starts the listing thread and records what is plugged in now. The first list takes tens of milliseconds, so
+        // another thread makes it.
+        let first = cx
+            .background_executor()
+            .spawn(async { dc_voice::devices::watch().latest() });
         cx.spawn(async move |this, cx| {
+            let first = first.await;
+            let _ = this.update(cx, |this, _| {
+                this.voice.extra.devices.update(&first, false);
+            });
             loop {
                 cx.background_executor()
                     .timer(dc_voice::devices::POLL)

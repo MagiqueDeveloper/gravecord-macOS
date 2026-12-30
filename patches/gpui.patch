@@ -8292,7 +8292,7 @@ index 1eea420..9bf0572 100644
  }
  
 diff --git a/crates/gpui/src/text_system/line.rs b/crates/gpui/src/text_system/line.rs
-index 5691782..157d6c1 100644
+index 5691782..bc9db36 100644
 --- a/crates/gpui/src/text_system/line.rs
 +++ b/crates/gpui/src/text_system/line.rs
 @@ -142,6 +142,17 @@ impl ShapedLine {
@@ -8344,7 +8344,23 @@ index 5691782..157d6c1 100644
  
          paint_line(
              origin,
-@@ -545,8 +573,12 @@ fn paint_line(
+@@ -518,6 +546,15 @@ impl WrappedLine {
+     }
+ }
+ 
++/// The colour of the decoration run that holds the byte `index`.
++fn color_at_index(decoration_runs: &[DecorationRun], index: usize) -> Option<Hsla> {
++    let mut end = 0;
++    decoration_runs.iter().find_map(|run| {
++        end += run.len as usize;
++        (index < end).then_some(run.color)
++    })
++}
++
+ fn paint_line(
+     origin: Point<Pixels>,
+     layout: &LineLayout,
+@@ -545,11 +582,17 @@ fn paint_line(
          wrap_boundaries,
      );
      window.paint_layer(line_bounds, |window| {
@@ -8357,9 +8373,22 @@ index 5691782..157d6c1 100644
 +        let padding_top = ((line_height - rounded_ascent - rounded_descent) / 2.).floor();
 +        let baseline_offset = point(px(0.), padding_top + rounded_ascent);
          let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
++        let all_decoration_runs = decoration_runs;
          let mut decoration_runs = decoration_runs.iter();
          let mut wraps = wrap_boundaries.iter().peekable();
-@@ -728,8 +760,12 @@ fn paint_line(
++        let mut run_start = 0;
+         let mut run_end = 0;
+         let mut color = black();
+         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
+@@ -686,6 +729,7 @@ fn paint_line(
+                             ));
+                         }
+ 
++                        run_start = style_run_start;
+                         run_end += style_run.len as usize;
+                         color = style_run.color;
+                     } else {
+@@ -728,9 +772,19 @@ fn paint_line(
                      size: max_glyph_size,
                  };
  
@@ -8371,9 +8400,16 @@ index 5691782..157d6c1 100644
 +                    .intersects(&content_mask.bounds)
 +                {
                      let vertical_offset = point(px(0.0), glyph.position.y);
++                    // The glyphs of a right-to-left run come from its last character to its first.
++                    let color = if glyph.index < run_start {
++                        color_at_index(all_decoration_runs, glyph.index).unwrap_or(color)
++                    } else {
++                        color
++                    };
                      if glyph.is_emoji {
                          window.paint_emoji(
-@@ -1042,6 +1078,7 @@ mod tests {
+                             glyph_origin + baseline_offset + vertical_offset,
+@@ -1042,6 +1096,7 @@ mod tests {
                  runs: vec![ShapedRun {
                      font_id: FontId(0),
                      glyphs: shaped_glyphs,
@@ -8381,7 +8417,7 @@ index 5691782..157d6c1 100644
                  }],
                  len: text.len(),
              }),
-@@ -1508,6 +1545,7 @@ mod tests {
+@@ -1508,6 +1563,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],
@@ -8389,7 +8425,7 @@ index 5691782..157d6c1 100644
                      },
                      ShapedRun {
                          font_id: FontId(1),
-@@ -1531,6 +1569,7 @@ mod tests {
+@@ -1531,6 +1587,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],
@@ -8397,7 +8433,7 @@ index 5691782..157d6c1 100644
                      },
                  ],
                  len: 6,
-@@ -1754,6 +1793,7 @@ mod tests {
+@@ -1754,6 +1811,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],
@@ -8405,7 +8441,7 @@ index 5691782..157d6c1 100644
                      },
                      ShapedRun {
                          font_id: FontId(8),
-@@ -1771,6 +1811,7 @@ mod tests {
+@@ -1771,6 +1829,7 @@ mod tests {
                                  is_emoji: false,
                              },
                          ],

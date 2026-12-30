@@ -176,8 +176,10 @@ pub(crate) use registry::{
 pub(crate) use state::State;
 pub(crate) use tags::{PluginTag, tags_for};
 
+use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// The `storage.json` key that holds [`State`].
@@ -327,6 +329,11 @@ pub(crate) fn acted() -> u64 {
 pub(crate) fn note(what: &str) {
     ACTED.set(ACTED.get().wrapping_add(1));
     if cfg!(any(test, feature = "capture")) {
+        NOTED.with_borrow_mut(|noted| {
+            if let Some(noted) = noted {
+                noted.push(what.to_owned());
+            }
+        });
         EFFECTS.with(|effects| {
             let mut effects = effects.borrow_mut();
             match effects.get_mut(what) {
@@ -358,6 +365,63 @@ pub(crate) fn snapshot() -> State {
 /// Reads the state without copying it (the settings pages copy it with [`snapshot`]).
 pub(crate) fn with<R>(read: impl FnOnce(&State) -> R) -> R {
     read(&current_cached().state)
+}
+
+/// What a hook made of the settings (see [`kept`]).
+struct Kept {
+    read: TypeId,
+    of: Arc<CachedPlugins>,
+    value: Rc<dyn Any>,
+    /// How many gates answered yes while it was read, and in builds that count effects which: the same count again
+    /// each time it is used.
+    acted: u64,
+    noted: Vec<String>,
+}
+
+thread_local! {
+    static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
+    /// The effects counted while [`kept`] reads.
+    static NOTED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// [`with`] for a hook that every row or button asks: what `read` makes of the settings is kept until they change.
+/// It is found again by the type of `read`, which is a function or a closure that holds nothing.
+pub(crate) fn kept<T: 'static, F: Fn(&State) -> T + 'static>(read: F) -> Rc<T> {
+    const { assert!(size_of::<F>() == 0, "the closure holds something") };
+    let cached = current_cached();
+    let key = TypeId::of::<F>();
+    let found = KEPT.with_borrow(|all| {
+        let kept = all.iter().find(|kept| kept.read == key)?;
+        if !Arc::ptr_eq(&kept.of, &cached) {
+            return None;
+        }
+        let value = Rc::clone(&kept.value).downcast::<T>().ok()?;
+        if kept.noted.is_empty() {
+            ACTED.set(ACTED.get().wrapping_add(kept.acted));
+        } else {
+            kept.noted.iter().for_each(|what| note(what));
+        }
+        Some(value)
+    });
+    if let Some(found) = found {
+        return found;
+    }
+    let before = acted();
+    let outer = NOTED.replace(Some(Vec::new()));
+    let value = Rc::new(read(&cached.state));
+    let noted = NOTED.replace(outer).unwrap_or_default();
+    let kept = Kept {
+        read: key,
+        of: cached,
+        value: value.clone(),
+        acted: acted().wrapping_sub(before),
+        noted,
+    };
+    KEPT.with_borrow_mut(|all| {
+        all.retain(|kept| kept.read != key);
+        all.push(kept);
+    });
+    value
 }
 
 /// Bumped on every [`update`]: a hook that builds something from the settings each frame builds it again only when
@@ -508,6 +572,39 @@ pub(crate) use registry::Lit;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn a_hook_reads_its_settings_once_until_they_change() {
+        thread_local! {
+            static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn read(state: &State) -> Option<bool> {
+            READ.set(READ.get() + 1);
+            let on = state.is_on("Declutter");
+            on.then(|| state.value("Declutter", "removeNameplate") == true)
+        }
+        let set = |nameplate: bool| {
+            update_on_this_thread(|state| {
+                state.master = true;
+                state.set_enabled("Declutter", true);
+                state.set_value("Declutter", "removeNameplate", &nameplate.into());
+            });
+        };
+        set(true);
+        reset_effects();
+        let before = acted();
+        for _ in 0..5 {
+            assert_eq!(*kept(read), Some(true));
+        }
+        assert_eq!(READ.get(), 1);
+        // Each use counts as an effect of the plugin, as a read of the settings does.
+        assert_eq!(acted() - before, 5);
+        assert_eq!(effects().get("Declutter"), Some(&5));
+        set(false);
+        assert_eq!(*kept(read), Some(false));
+        assert_eq!(READ.get(), 2);
+    }
 
     #[test]
     fn the_registry_check_finds_known_ids_only() {

@@ -241,6 +241,7 @@ mod presence;
 mod provider_player;
 mod rail_mentions;
 mod role_dot;
+mod joined_text;
 pub(crate) mod role_gradient;
 mod role_popout;
 mod command_popout;

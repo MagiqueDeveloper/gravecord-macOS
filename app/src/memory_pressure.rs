@@ -82,22 +82,23 @@ pub(crate) fn start() -> UnboundedReceiver<Level> {
             let mut sent: Option<std::time::Instant> = None;
             loop {
                 std::thread::sleep(POLL);
-                let now = current_sample();
-                set_current(now);
+                let sample = now();
+                set_current(sample);
                 let since = sent.map(|at| at.elapsed().as_millis() as u64);
-                if sends(previous, now, since) {
-                    if sender.send(now).is_err() {
+                if sends(previous, sample, since) {
+                    if sender.send(sample).is_err() {
                         break;
                     }
                     sent = Some(std::time::Instant::now());
                 }
-                previous = now;
+                previous = sample;
             }
         });
     receiver
 }
 
-fn current_sample() -> Level {
+/// The level at this moment, read on the calling thread.
+pub(crate) fn now() -> Level {
     let sampled = level(reading());
     #[cfg(target_os = "macos")]
     {

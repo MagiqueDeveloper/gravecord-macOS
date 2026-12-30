@@ -12,7 +12,7 @@
 
 use super::go_live::{self, Prefs, Tint};
 use super::motion::{PopKind, PopSide, Popout as _};
-use super::settings::voice_camera::{cameras, chosen};
+use super::settings::voice_camera::chosen;
 use super::voice_view::{MENU_MAX_WIDTH, menu_slot};
 use super::Root;
 use dc_media::camera::CameraDevice;
@@ -728,7 +728,7 @@ impl Root {
         priority: usize,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let devices = cameras();
+        let devices = self.cameras(cx);
         let Some(anchor) = self.tip_anchors.borrow().get(button).copied() else {
             return Vec::new();
         };

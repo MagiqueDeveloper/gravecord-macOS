@@ -828,7 +828,8 @@ impl Root {
         (ensure_model_dirs() || engine::available() || super::made_up_cameras())
             && (demo_camera()
                 || !self.voice.camera.devices.is_empty()
-                || !super::cameras().is_empty())
+                || ((super::made_up_cameras() || dc_voice::cameras_listed())
+                    && !super::cameras().is_empty()))
     }
 
     /// `canUseCustomBackgrounds`: the `VIDEO_FILTER_ASSETS` perk.

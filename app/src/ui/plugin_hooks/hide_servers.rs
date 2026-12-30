@@ -35,7 +35,7 @@ fn current_show_indicator() -> Option<bool> {
     if crate::plugins::bypassed() {
         return None;
     }
-    crate::plugins::with(read_show_indicator)
+    *crate::plugins::kept(read_show_indicator)
 }
 
 /// Whether `HideServers` is active cleanly.

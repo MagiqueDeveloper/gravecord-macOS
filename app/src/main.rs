@@ -52,6 +52,8 @@ mod perf;
 mod pictures;
 mod plugins;
 mod power;
+#[cfg(windows)]
+mod program_pages;
 mod provenance;
 mod relaunch;
 mod release_key;
@@ -1366,6 +1368,8 @@ fn run() -> Result<()> {
                 let _ = std::thread::Builder::new()
                     .name("post-start".to_owned())
                     .spawn(|| {
+                        #[cfg(windows)]
+                        program_pages::read_ahead(memory_pressure::now());
                         autostart::refresh_at_launch();
                         media_file::sweep();
                     });

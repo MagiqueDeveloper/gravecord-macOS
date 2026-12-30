@@ -13,10 +13,13 @@ use std::sync::OnceLock;
 
 const RULES_JSON: &str = include_str!("../../assets/plugins/clearurls-rules.json");
 
-/// A provider of the bundled file. Its pattern is compiled with the first link, its rules with the first link that
-/// they are for: together they are a thousand, and all of them at once take a tenth of a second.
+/// A provider of the bundled file. Its pattern is compiled with the first link that has the pattern's literal in it,
+/// its rules with the first link that they are for: together they are a thousand, and all of them at once take a
+/// tenth of a second.
 struct Provider {
-    url_pattern: Regex,
+    /// Lower-case text that is in every address the pattern matches ([`literal`]).
+    literal: String,
+    url_pattern: OnceLock<Option<Regex>>,
     given: serde_json::Value,
     rules: OnceLock<Rules>,
 }
@@ -28,6 +31,16 @@ struct Rules {
 }
 
 impl Provider {
+    /// Whether the provider is for this address. `lower` is the same address in lower case.
+    fn matches(&self, href: &str, lower: &str) -> bool {
+        lower.contains(&self.literal)
+            && self
+                .url_pattern
+                .get_or_init(|| compile(self.given.get("urlPattern")?.as_str()?))
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(href))
+    }
+
     fn rules(&self) -> &Rules {
         self.rules.get_or_init(|| Rules {
             exceptions: list(&self.given, "exceptions", false),
@@ -35,6 +48,64 @@ impl Provider {
             raw_rules: list(&self.given, "rawRules", false),
         })
     }
+}
+
+/// The longest text that an address must contain for `pattern` to match, in lower case: characters that stand for
+/// themselves, outside every group and class, and not made optional by what follows. Empty when there is none, as in a
+/// pattern with alternatives at the top.
+fn literal(pattern: &str) -> String {
+    let mut best = String::new();
+    let mut run = String::new();
+    let mut depth = 0;
+    let mut chars = pattern.chars().peekable();
+    let mut end = |run: &mut String| {
+        if run.len() > best.len() {
+            best = run.to_ascii_lowercase();
+        }
+        run.clear();
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                // An escaped sign is that sign; an escaped letter or digit is a class, an anchor or a reference.
+                Some(sign) if sign.is_ascii_punctuation() && depth == 0 => run.push(sign),
+                Some(sign) if sign.is_ascii_punctuation() => {}
+                _ => end(&mut run),
+            },
+            '[' => {
+                end(&mut run);
+                chars.next_if_eq(&'^');
+                chars.next_if_eq(&']');
+                while let Some(inside) = chars.next() {
+                    match inside {
+                        '\\' => {
+                            chars.next();
+                        }
+                        ']' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '(' => {
+                end(&mut run);
+                depth += 1;
+            }
+            ')' => depth -= 1,
+            _ if depth > 0 => {}
+            '|' => return String::new(),
+            '?' | '*' | '{' => {
+                run.pop();
+                end(&mut run);
+                if c == '{' {
+                    chars.by_ref().find(|&inside| inside == '}');
+                }
+            }
+            '+' | '.' | '^' | '$' => end(&mut run),
+            _ => run.push(c),
+        }
+    }
+    end(&mut run);
+    best
 }
 
 fn compile(pattern: &str) -> Option<Regex> {
@@ -89,7 +160,8 @@ fn read_providers() -> Vec<Provider> {
         .into_iter()
         .filter_map(|(_, given)| {
             Some(Provider {
-                url_pattern: compile(given.get("urlPattern")?.as_str()?)?,
+                literal: literal(given.get("urlPattern")?.as_str()?),
+                url_pattern: OnceLock::new(),
                 given,
                 rules: OnceLock::new(),
             })
@@ -113,7 +185,7 @@ fn clean_with<'a>(providers: impl FnOnce() -> &'a [Provider], link: &str) -> Str
     let mut changed = false;
     for provider in providers() {
         let href = url.as_str();
-        if !provider.url_pattern.is_match(href) {
+        if !provider.matches(href, &href.to_ascii_lowercase()) {
             continue;
         }
         let rules = provider.rules();
@@ -184,8 +256,12 @@ mod tests {
         let data: serde_json::Value = serde_json::from_str(RULES_JSON).unwrap();
         let count = data["providers"].as_object().unwrap().len();
         assert!(count > 150, "{count} providers");
+        let compiled = |provider: &&Provider| {
+            let pattern = provider.given["urlPattern"].as_str();
+            pattern.and_then(compile).is_some()
+        };
         assert_eq!(
-            providers().len(),
+            providers().iter().filter(compiled).count(),
             count,
             "a provider's pattern did not compile"
         );
@@ -211,6 +287,10 @@ mod tests {
             let compiled = providers.iter().filter_map(|provider| provider.rules.get());
             compiled.map(|rules| rules.rules.len()).sum::<usize>()
         };
+        let patterns = || {
+            let compiled = |provider: &&Provider| provider.url_pattern.get().is_some();
+            providers.iter().filter(compiled).count()
+        };
         let clean = |link: &str| clean_with(|| providers.as_slice(), link);
         assert_eq!(clean("https://example.com/a"), "https://example.com/a");
         assert_eq!(compiled(), 0);
@@ -218,6 +298,7 @@ mod tests {
             clean("https://example.com/a?utm_source=x"),
             "https://example.com/a"
         );
+        assert!((1..10).contains(&patterns()), "{} patterns", patterns());
         let general = compiled();
         assert!((1..100).contains(&general), "{general} rules");
         let video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
@@ -227,6 +308,28 @@ mod tests {
             "{} rules",
             compiled()
         );
+    }
+
+    #[test]
+    fn a_literal_is_text_that_every_match_has() {
+        for (pattern, text) in [
+            (
+                r"^https?:\/\/(?:[a-z0-9-]+\.)*?Amazon(?:\.[a-z]{2,}){1,}",
+                "amazon",
+            ),
+            (
+                r"^https?:\/\/(?:[a-z0-9-]+\.)*?(youtube\.com|youtu\.be)",
+                "http",
+            ),
+            (r"^https?:\/\/[^\/\]]+\.example\.com\/a+b", ".example.com/a"),
+            (r"ab?cd*e{0,2}fg\d+hi", "fg"),
+            (r"long|er", ""),
+            (".*", ""),
+        ] {
+            assert_eq!(literal(pattern), text, "{pattern}");
+        }
+        let long = |provider: &&Provider| provider.literal.len() > "http".len();
+        assert!(providers().iter().filter(long).count() > providers().len() - 10);
     }
 
     #[test]

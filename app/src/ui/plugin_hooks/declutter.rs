@@ -74,7 +74,7 @@ pub(in crate::ui) fn read_in(state: &State) -> Option<Settings> {
 }
 
 fn check(pred: impl FnOnce(Settings) -> bool) -> bool {
-    let active = crate::plugins::with(read_in).is_some_and(pred);
+    let active = crate::plugins::kept(read_in).is_some_and(pred);
     if active {
         crate::plugins::note(ID);
     }

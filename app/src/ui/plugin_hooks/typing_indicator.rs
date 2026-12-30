@@ -78,7 +78,7 @@ impl Root {
         if crate::plugins::bypassed() {
             return None;
         }
-        let settings = crate::plugins::with(Settings::read)?;
+        let settings = (*crate::plugins::kept(Settings::read))?;
         if !settings.muted_channels
             && let Some(guild) = guild
             && self

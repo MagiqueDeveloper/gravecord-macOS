@@ -150,10 +150,11 @@ pub(super) fn badges_for(
     if crate::plugins::bypassed() {
         return Vec::new();
     }
-    let Some((one, specs)) = crate::plugins::with(read_specs_in) else {
+    let kept = crate::plugins::kept(read_specs_in);
+    let Some((one, specs)) = &*kept else {
         return Vec::new();
     };
-    resolve_badges(channel_type, is_locked, is_nsfw, is_rules, one, &specs)
+    resolve_badges(channel_type, is_locked, is_nsfw, is_rules, *one, specs)
 }
 
 fn channel_type_number(channel: &Channel) -> u64 {

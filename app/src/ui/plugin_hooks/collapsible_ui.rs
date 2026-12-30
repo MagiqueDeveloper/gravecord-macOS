@@ -64,7 +64,7 @@ pub(in crate::ui) fn config() -> Option<Cfg> {
     if crate::plugins::bypassed() {
         return None;
     }
-    let cfg = crate::plugins::with(read_in);
+    let cfg = *crate::plugins::kept(read_in);
     if cfg.is_some() {
         crate::plugins::note(ID);
     }

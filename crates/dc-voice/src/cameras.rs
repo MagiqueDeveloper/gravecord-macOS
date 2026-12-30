@@ -90,6 +90,11 @@ pub fn camera_devices() -> Vec<CameraDevice> {
     })
 }
 
+/// Whether the cameras were listed once, so that [`camera_devices`] answers from the kept list at once.
+pub fn cameras_listed() -> bool {
+    shared().slot().listed.is_some()
+}
+
 /// Lists the cameras now (the camera select was opened) and keeps the list.
 pub fn camera_devices_now() -> Vec<CameraDevice> {
     shared().refresh(Instant::now())

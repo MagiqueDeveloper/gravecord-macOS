@@ -423,7 +423,7 @@ pub(in crate::ui) fn config() -> Option<Cfg> {
     if crate::plugins::bypassed() {
         return None;
     }
-    crate::plugins::with(read_in)
+    (*crate::plugins::kept(read_in)).clone()
 }
 
 fn save_to_storage(account_id: Id) {

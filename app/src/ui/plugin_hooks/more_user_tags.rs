@@ -31,7 +31,7 @@ fn current() -> Option<Settings> {
     if crate::plugins::bypassed() {
         return None;
     }
-    crate::plugins::with(read)
+    (*crate::plugins::kept(read)).clone()
 }
 
 /// `dontShowBotTag`: hides Discord's own `APP` / `BOT` tag when `MoreUserTags` is on and the switch is enabled.

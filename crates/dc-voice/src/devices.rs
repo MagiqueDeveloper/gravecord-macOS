@@ -371,10 +371,17 @@ impl Changes {
     }
 }
 
+static WATCH: OnceLock<DeviceWatch> = OnceLock::new();
+
+/// The watcher's latest list, or `None` before [`watch`] has made the first one. Never lists the devices itself: a
+/// listing asks the audio service for every device and takes tens of milliseconds, too long for a view.
+pub fn kept() -> Option<DeviceList> {
+    WATCH.get().map(DeviceWatch::latest)
+}
+
 /// The process-wide watcher; the first call lists the devices and starts the thread. The thread sleeps until Windows
 /// reports a change; without notifications it lists the devices every [`POLL`].
 pub fn watch() -> &'static DeviceWatch {
-    static WATCH: OnceLock<DeviceWatch> = OnceLock::new();
     WATCH.get_or_init(|| {
         let latest = Arc::new(Mutex::new(DeviceList::read()));
         let shared = latest.clone();
@@ -421,6 +428,14 @@ pub fn watch() -> &'static DeviceWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kept_list_is_the_watchers_and_lists_nothing_before_it() {
+        // No other test of this crate starts the watcher.
+        assert_eq!(kept(), None);
+        let first = watch().latest();
+        assert_eq!(kept(), Some(first));
+    }
 
     /// The listing thread sleeps until a change is raised; it then settles for [`SETTLE`], and the rest of the burst
     /// (raised while it settles) is consumed with it, leaving nothing pending for the next wait. The settle is a fake

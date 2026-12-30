@@ -499,15 +499,16 @@ impl Root {
         let mut rows: Vec<AnyElement> = Vec::new();
         let (top_offset, entries): (f32, Vec<SubRow>) = match sub {
             Sub::Devices | Sub::OutputDevices => {
+                let found = self.audio_devices(cx);
                 let (devices, default, chosen) = match side {
                     Side::Input => (
-                        dc_voice::input_devices(),
-                        dc_voice::default_input_device(),
+                        found.inputs,
+                        found.default_input,
                         dc_voice::prefs().input_device(),
                     ),
                     Side::Output => (
-                        dc_voice::output_devices(),
-                        dc_voice::default_output_device(),
+                        found.outputs,
+                        found.default_output,
                         dc_voice::prefs().output_device(),
                     ),
                 };

@@ -61,7 +61,7 @@ pub(in crate::ui) fn config() -> Option<Config> {
     if crate::plugins::bypassed() {
         return None;
     }
-    crate::plugins::with(read_in)
+    (*crate::plugins::kept(read_in)).clone()
 }
 
 fn load_unghosted() -> HashSet<u64> {

@@ -5,8 +5,10 @@
 //! background slides 100px in 1.5s, linear, forever (`gradientUsernameAnimation`).
 //!
 //! gpui paints one flat colour per text run, so each character takes the gradient's colour at its own centre (a
-//! character is under 10px of the 100px period). The layout is the plain text's.
+//! character is under 10px of the 100px period). Letters that join share a run (`joined_text`): the text system shapes
+//! each run alone. The layout is the plain text's.
 
+use super::joined_text;
 use dc_state::RoleColors;
 use gpui::{
     App, EntityId, Font, IntoElement, RenderImage, Rgba, SharedString, StyledText, TextRun,
@@ -92,7 +94,7 @@ pub(crate) fn offset_now() -> f32 {
     slide(started().elapsed().as_secs_f32())
 }
 
-/// One run per character, each in the gradient's colour at the character's centre (`offset` px of slide).
+/// One run per character or joined letters, each in the gradient's colour at its centre (`offset` px of slide).
 /// `plain` is the text shaped in one colour: colour does not change the layout, so its positions are the result's.
 pub(crate) fn runs_for(
     text: &str,
@@ -101,18 +103,23 @@ pub(crate) fn runs_for(
     colors: &RoleColors,
     offset: f32,
 ) -> Vec<TextRun> {
-    text.char_indices()
-        .map(|(at, ch)| {
-            let end = at + ch.len_utf8();
-            let middle =
-                (f32::from(plain.x_for_index(at)) + f32::from(plain.x_for_index(end))) / 2.;
-            TextRun {
-                len: ch.len_utf8(),
-                color: color_at(colors, middle - offset).into(),
-                ..base.clone()
-            }
+    centers(text, plain)
+        .map(|(len, middle)| TextRun {
+            len,
+            color: color_at(colors, middle - offset).into(),
+            ..base.clone()
         })
         .collect()
+}
+
+/// The length and the centre of each part of `text` that takes a colour of its own.
+fn centers(text: &str, plain: &gpui::ShapedLine) -> impl Iterator<Item = (usize, f32)> {
+    let mut at = 0;
+    joined_text::parts(text).into_iter().map(move |part| {
+        let from = f32::from(plain.x_for_index(at));
+        at += part.len();
+        (part.len(), (from + f32::from(plain.x_for_index(at))) / 2.)
+    })
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -122,7 +129,7 @@ struct CenterKey {
     size_bits: u32,
 }
 
-type CharCenters = Arc<[(u8, f32)]>;
+type CharCenters = Arc<[(usize, f32)]>;
 type CenterCache = HashMap<CenterKey, CharCenters>;
 
 thread_local! {
@@ -152,15 +159,7 @@ fn char_centers(
         std::slice::from_ref(&whole),
         None,
     );
-    let centers: Arc<[(u8, f32)]> = text
-        .char_indices()
-        .map(|(at, ch)| {
-            let len = ch.len_utf8();
-            let middle = (f32::from(line.x_for_index(at)) + f32::from(line.x_for_index(at + len))) / 2.;
-            (len as u8, middle)
-        })
-        .collect::<Vec<_>>()
-        .into();
+    let centers: CharCenters = centers(text, &line).collect();
     CENTERS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= CENTER_CACHE_CAP {
@@ -244,7 +243,7 @@ impl RenderOnce for GradientName {
         let runs: Vec<TextRun> = centers
             .iter()
             .map(|&(len, middle)| TextRun {
-                len: len as usize,
+                len,
                 // The background slides to the right, so the colours move that way.
                 color: color_at(&self.colors, middle - offset).into(),
                 ..whole.clone()
@@ -314,6 +313,34 @@ fn circle_pixels(colors: &RoleColors, diameter: u32, opacity: f32) -> image::Rgb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Letters that were coloured one by one came out in the form they have alone. Shaped with the system's DirectWrite.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_gradient_leaves_the_letters_of_a_name_joined() {
+        let platform = gpui_platform::current_platform(false);
+        let text_system = Arc::new(gpui::TextSystem::new(platform.text_system()));
+        let layouts = gpui::WindowTextSystem::new(text_system);
+        let base = |len: usize| TextRun {
+            len,
+            font: gpui::font("Arial"),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        for name in ["\u{627}\u{64a}\u{627}\u{62f} \u{647}\u{634}\u{627}\u{645}", "Ann"] {
+            let shape = |runs: &[TextRun]| layouts.shape_line(name.into(), gpui::px(16.), runs, None);
+            let glyphs = |line: &gpui::ShapedLine| -> Vec<(usize, u32)> {
+                let glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter());
+                glyphs.map(|glyph| (glyph.index, glyph.id.0)).collect()
+            };
+            let plain = shape(&[base(name.len())]);
+            let runs = runs_for(name, &plain, &base(0), &two(), 0.);
+            assert!(runs.len() > 2, "{name}");
+            assert_eq!(glyphs(&shape(&runs)), glyphs(&plain), "{name}");
+        }
+    }
 
     #[test]
     fn a_circle_is_clear_in_its_corners_and_runs_from_the_first_colour_to_the_second() {

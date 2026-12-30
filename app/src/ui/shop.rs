@@ -2160,15 +2160,15 @@ impl Root {
                 }
                 let opacity = search_hint::option_opacity(t, slot.resumed);
                 let shine = search_hint::shine_position(t);
-                let chars = slot.option.chars().count().max(1) as f32;
+                let parts = crate::ui::joined_text::parts(&slot.option);
+                let chars = parts.len().max(1) as f32;
                 let mut style = window.text_style();
                 style.font_size = px(14.).into();
                 style.line_height = px(18.).into();
-                let runs: Vec<gpui::TextRun> = slot
-                    .option
-                    .chars()
+                let runs: Vec<gpui::TextRun> = parts
+                    .iter()
                     .enumerate()
-                    .map(|(index, ch)| {
+                    .map(|(index, part)| {
                         let tint = match shine {
                             Some(position) => search_hint::shine_color(
                                 (index as f32 + 0.5) / chars,
@@ -2179,7 +2179,7 @@ impl Root {
                         };
                         let mut tint: gpui::Hsla = tint.into();
                         tint.a *= opacity;
-                        let mut run = style.to_run(ch.len_utf8());
+                        let mut run = style.to_run(part.len());
                         run.color = tint;
                         run
                     })

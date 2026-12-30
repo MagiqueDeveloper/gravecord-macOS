@@ -115,12 +115,12 @@ pub(in crate::ui) fn list_cameras_as(names: &[&str]) {
 
 /// Whether the cameras are made up: none of them is ever opened.
 #[cfg(feature = "capture")]
-fn made_up_cameras() -> bool {
+pub(in crate::ui) fn made_up_cameras() -> bool {
     LISTED.with(|listed| listed.borrow().is_some())
 }
 
 #[cfg(not(feature = "capture"))]
-fn made_up_cameras() -> bool {
+pub(in crate::ui) fn made_up_cameras() -> bool {
     false
 }
 
@@ -503,7 +503,7 @@ impl Root {
         bare: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let devices = cameras();
+        let devices = self.cameras(cx);
         let selected = chosen(&devices);
         let open = self.voice.camera.open;
         let name = devices

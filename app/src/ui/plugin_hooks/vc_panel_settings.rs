@@ -274,7 +274,7 @@ impl Root {
                 ));
             }
             if settings.output_device {
-                let devices = dc_voice::output_devices();
+                let devices = self.audio_devices(cx).outputs;
                 let current_id = prefs.output_device();
                 let current_label = current_id
                     .filter(|id| devices.contains(id))
@@ -295,7 +295,7 @@ impl Root {
                 );
             }
             if settings.input_device {
-                let devices = dc_voice::input_devices();
+                let devices = self.audio_devices(cx).inputs;
                 let current_id = prefs.input_device();
                 let current_label = current_id
                     .filter(|id| devices.contains(id))
@@ -312,7 +312,7 @@ impl Root {
                 ));
             }
             if settings.camera {
-                let devices = dc_voice::camera_devices();
+                let devices = self.cameras(cx);
                 let selected = chosen_camera(&devices);
                 let current_label = devices
                     .iter()
