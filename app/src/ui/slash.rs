@@ -5929,10 +5929,14 @@ mod window_tests {
         run_on_big_stack(|cx| {
             let (root, _rx, cx) = setup(cx);
             open_slash(&root, rail_index(), cx);
-            // The frames the opening asked for run first, so the one after the press is the frame it asked for.
-            let settled = (0..10).any(|_| {
+            // The frames the opening asked for run first, so the one after the press is the frame it asked for. Its
+            // entrance takes every frame of the display for as long as it lasts.
+            let settled = (0..200).any(|_| {
                 let ran = cx.update(|window, cx| window.simulate_next_frame(cx));
                 cx.run_until_parked();
+                if ran > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 ran == 0
             });
             assert!(settled, "the opening's frames come to an end");

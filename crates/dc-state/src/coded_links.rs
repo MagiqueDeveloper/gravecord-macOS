@@ -87,8 +87,25 @@ const APPLICATIONS_COMMANDS: &str = "applications.commands";
 /// The two hosts of module 729160.
 const CONJURE_HOSTS: [&str; 2] = ["conjure.town", "conjure.city"];
 
+#[cfg(test)]
+thread_local! {
+    /// How many patterns this thread compiled.
+    static COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn regex(cell: &'static OnceLock<Regex>, source: &str) -> &'static Regex {
-    cell.get_or_init(|| Regex::new(source).expect("coded link pattern"))
+    cell.get_or_init(|| {
+        #[cfg(test)]
+        COMPILED.set(COMPILED.get() + 1);
+        Regex::new(source).expect("coded link pattern")
+    })
+}
+
+/// Compiles the patterns, which takes some 10 ms: on another thread, before the first page of messages needs them.
+pub fn prepare() {
+    url_rule();
+    dev_rule();
+    bare_host_rule();
 }
 
 /// `I` of module 486889. JavaScript's `[¡-￿]` without the `u` flag also takes both halves of a surrogate
@@ -115,11 +132,14 @@ fn dev_rule() -> &'static Regex {
 /// `q`: `((https?://[^ ]*)|^|\s)(hosts)`, global, case sensitive.
 fn bare_host_rule() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let hosts: Vec<String> = BARE_HOSTS.iter().map(|host| regex::escape(host)).collect();
-        Regex::new(&format!(r"((https?://[^ ]*)|^|\s)({})", hosts.join("|")))
-            .expect("coded link pattern")
-    })
+    if let Some(rule) = CELL.get() {
+        return rule;
+    }
+    let hosts: Vec<String> = BARE_HOSTS.iter().map(|host| regex::escape(host)).collect();
+    regex(
+        &CELL,
+        &format!(r"((https?://[^ ]*)|^|\s)({})", hosts.join("|")),
+    )
 }
 
 /// `q`'s replace: a host with no link before it gets `http://`.
@@ -1199,6 +1219,14 @@ mod tests {
             .into_iter()
             .map(|link| (link.kind, link.code))
             .collect()
+    }
+
+    #[test]
+    fn prepared_patterns_are_not_compiled_again() {
+        std::thread::spawn(prepare).join().unwrap();
+        COMPILED.set(0);
+        assert!(!links("discord.gg/abc dev://x").is_empty());
+        assert_eq!(COMPILED.get(), 0);
     }
 
     #[test]

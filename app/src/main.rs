@@ -950,12 +950,14 @@ fn run() -> Result<()> {
     #[cfg(feature = "capture")]
     replay_switches();
     // The en-US strings, which every frame reads and which take about 40 ms to decompress and parse, load on their own
-    // thread while the window opens, not on the UI thread inside the first frame.
+    // thread while the window opens, not on the UI thread inside the first frame. The patterns that every page of
+    // messages is searched with follow them.
     let _ = std::thread::Builder::new()
         .name("preload".to_owned())
         .spawn(|| {
             dc_intl::preload();
             start_trace::mark("intl_loaded");
+            dc_state::coded_links::prepare();
         });
     inert::init();
     pictures::init();

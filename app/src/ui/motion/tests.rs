@@ -1158,12 +1158,54 @@ fn a_dialog_around_cached_views_redraws_them_while_it_scales() {
     reset_for_tests();
     freeze(Some(0.));
     let root = gpui::EntityId::from(44u64);
+    let pane = gpui::EntityId::from(45u64);
     set_main_view(root);
     begin_frame(false);
     begin_view(root);
-    assert!(modal_pose_around_views("settings").scale < 1.);
-    with(|motion| assert!(motion.active_views.contains(&root)));
+    assert!(modal_pose("settings").scale < 1.);
+    begin_view(pane);
+    assert!(modal_pose("settings").scale < 1.);
+    // The pane drives itself, and the main view draws its own layer without its regions.
+    with(|motion| {
+        assert!(motion.active_views.contains(&pane) && !motion.active_views.contains(&root));
+        assert!(motion.local_views.contains(&root) && !motion.active);
+    });
     leave_view();
+    freeze(None);
+}
+
+#[test]
+fn what_glides_comes_with_the_frames_of_the_display_and_a_colour_does_not() {
+    reset_for_tests();
+    freeze(Some(0.));
+    let view = gpui::EntityId::from(46u64);
+    let glides = |read: &dyn Fn()| {
+        begin_frame(false);
+        begin_view(view);
+        read();
+        leave_view();
+        with(|motion| {
+            assert!(motion.wants_frame(view), "it asks for a frame");
+            motion.gliding.contains(&view)
+        })
+    };
+    assert!(glides(&|| {
+        spring_from(1, 0., 1., MODAL_ENTER);
+    }));
+    assert!(glides(&|| {
+        value_from(2, 0., 1., LEGACY_MODAL);
+    }));
+    assert!(!glides(&keep_animating_here));
+    let shade = |r: f32| gpui::Rgba {
+        r,
+        g: 0.,
+        b: 0.,
+        a: 1.,
+    };
+    color(3, shade(0.), LEGACY_MODAL);
+    assert!(!glides(&|| {
+        color(3, shade(1.), LEGACY_MODAL);
+    }));
     freeze(None);
 }
 

@@ -5392,7 +5392,7 @@ index 0000000..788c6db
 +    }
 +}
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index b84bcc5..c9e6d0d 100644
+index b84bcc5..b7a5b71 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -42,8 +42,8 @@ use crate::{
@@ -5618,7 +5618,7 @@ index b84bcc5..c9e6d0d 100644
 +            && self.backend.upload(tile, bytes)
 +        {
 +            return true;
-         }
++        }
 +        self.remove(key);
 +        false
 +    }
@@ -5648,7 +5648,7 @@ index b84bcc5..c9e6d0d 100644
 +            && self.tiles_by_key.capacity() > self.tiles_by_key.len().saturating_mul(4)
 +        {
 +            self.tiles_by_key.shrink_to_fit();
-+        }
+         }
 +        evicted
      }
  }
@@ -5808,7 +5808,7 @@ index b84bcc5..c9e6d0d 100644
  
      let mut data = image.into_rgba8();
      for pixel in data.chunks_exact_mut(4) {
-@@ -3420,14 +3681,35 @@ pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+@@ -3420,14 +3681,64 @@ pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
      decode_animated_frames(decoder, "GIF")
  }
  
@@ -5820,6 +5820,35 @@ index b84bcc5..c9e6d0d 100644
 +/// first call installs).
 +pub fn set_still_webp_decoder(decoder: fn(&[u8]) -> Option<image::RgbaImage>) -> bool {
 +    STILL_WEBP_DECODER.set(decoder).is_ok()
++}
++
++type PictureScaler = fn(&[u8], (u32, u32), (u32, u32)) -> Option<Vec<u8>>;
++
++static PICTURE_SCALER: std::sync::OnceLock<PictureScaler> = std::sync::OnceLock::new();
++
++/// Installs, for the life of the process, what [`scale_picture`] gives a picture to first. It has to give the same
++/// pixels, or `None` for a picture it leaves to the `image` crate. Whether it was installed (only the first call
++/// installs).
++pub fn set_picture_scaler(scaler: PictureScaler) -> bool {
++    PICTURE_SCALER.set(scaler).is_ok()
++}
++
++/// The pixels of a picture, four bytes each, scaled from `from` to `to` with a Catmull-Rom filter. `None` when the
++/// bytes are too few for `from`.
++pub fn scale_picture(bytes: &[u8], from: (u32, u32), to: (u32, u32)) -> Option<Vec<u8>> {
++    let len = (from.0 as usize)
++        .checked_mul(from.1 as usize)?
++        .checked_mul(4)?;
++    let bytes = bytes.get(..len)?;
++    if let Some(scaled) = PICTURE_SCALER
++        .get()
++        .and_then(|scale| scale(bytes, from, to))
++    {
++        return Some(scaled);
++    }
++    let picture = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(from.0, from.1, bytes)?;
++    let filter = image::imageops::FilterType::CatmullRom;
++    Some(image::imageops::resize(&picture, to.0, to.1, filter).into_raw())
 +}
 +
  pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
@@ -5845,7 +5874,7 @@ index b84bcc5..c9e6d0d 100644
      }
  }
  
-@@ -3493,23 +3775,51 @@ impl Image {
+@@ -3493,23 +3804,51 @@ impl Image {
  
      /// Convert the clipboard image to an `ImageData` object.
      pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
@@ -5908,7 +5937,7 @@ index b84bcc5..c9e6d0d 100644
      }
  
      /// Get the format of the clipboard image
-@@ -3703,6 +4013,7 @@ mod atlas_tests {
+@@ -3703,6 +4042,7 @@ mod atlas_tests {
          AtlasKey::Image(RenderImageParams {
              image_id: crate::ImageId(image_id),
              frame_index: 0,
@@ -5916,7 +5945,7 @@ index b84bcc5..c9e6d0d 100644
          })
      }
  
-@@ -3772,6 +4083,102 @@ mod atlas_tests {
+@@ -3772,6 +4112,102 @@ mod atlas_tests {
          assert_eq!(state.backend.removed_tiles, vec![tile]);
          Ok(())
      }
@@ -9867,7 +9896,7 @@ index 3741851..af39108 100644
          let caching_disabled = window.is_inspector_picking(cx);
          if cached && !caching_disabled {
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..72fad52 100644
+index 4e2e1a7..0c537e1 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -6,10 +6,11 @@ use crate::Inspector;
@@ -11749,7 +11778,7 @@ index 4e2e1a7..72fad52 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6482,87 @@ impl Window {
+@@ -5319,23 +6482,81 @@ impl Window {
              return Ok(());
          }
  
@@ -11793,28 +11822,22 @@ index 4e2e1a7..72fad52 100644
 +                made = true;
 +                let source = data.size(frame_index);
 +                if let Some((width, height)) = fit
-+                    && let Some(buffer) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
-+                        source.width.0 as u32,
-+                        source.height.0 as u32,
-+                        bytes,
-+                    )
-+                {
-+                    let scaled = turns::part("pictures scaled", || {
++                    && let Some(scaled) = turns::part("pictures scaled", || {
++                        let from = (source.width.0 as u32, source.height.0 as u32);
++                        // Metal stores straight alpha. Premultiply translucent pixels before filtering.
 +                        #[cfg(target_os = "macos")]
-+                        let scaled = resize_straight_alpha_image(&buffer, width, height);
-+                        // Other backends already supply premultiplied pixels.
-+                        #[cfg(not(target_os = "macos"))]
-+                        let scaled = image::imageops::resize(
-+                            &buffer,
-+                            width,
-+                            height,
-+                            image::imageops::FilterType::CatmullRom,
-+                        );
-+                        scaled
-+                    });
++                        if bytes.chunks_exact(4).any(|pixel| pixel[3] != 255) {
++                            let image = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
++                                from.0, from.1, bytes,
++                            )?;
++                            return Some(resize_straight_alpha_image(&image, width, height).into_raw());
++                        }
++                        crate::scale_picture(bytes, from, (width, height))
++                    })
++                {
 +                    return Ok(Some((
 +                        size(DevicePixels(width as i32), DevicePixels(height as i32)),
-+                        Cow::Owned(scaled.into_raw()),
++                        Cow::Owned(scaled),
 +                    )));
 +                }
 +                Ok(Some((source, Cow::Borrowed(bytes))))
@@ -11846,7 +11869,7 @@ index 4e2e1a7..72fad52 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5398,43 +6625,369 @@ impl Window {
+@@ -5398,43 +6619,369 @@ impl Window {
          Ok(())
      }
  
@@ -12236,7 +12259,7 @@ index 4e2e1a7..72fad52 100644
      /// Returns whether every frame of an image is present in the sprite atlas.
      #[cfg(any(test, feature = "test-support"))]
      pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
-@@ -5444,6 +6997,7 @@ impl Window {
+@@ -5444,6 +6991,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -12244,7 +12267,7 @@ index 4e2e1a7..72fad52 100644
                      }
                      .into(),
                  )
-@@ -5513,6 +7067,7 @@ impl Window {
+@@ -5513,6 +7061,7 @@ impl Window {
      ) {
          self.invalidator.debug_assert_prepaint();
  
@@ -12252,7 +12275,7 @@ index 4e2e1a7..72fad52 100644
          let mut layout_engine = self.layout_engine.take().unwrap();
          layout_engine.compute_layout(layout_id, available_space, self, cx);
          self.layout_engine = Some(layout_engine);
-@@ -5525,6 +7080,7 @@ impl Window {
+@@ -5525,6 +7074,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -12260,7 +12283,7 @@ index 4e2e1a7..72fad52 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5566,6 +7122,41 @@ impl Window {
+@@ -5566,6 +7116,41 @@ impl Window {
          self.next_frame.window_control_hitboxes.push((area, hitbox));
      }
  
@@ -12302,7 +12325,7 @@ index 4e2e1a7..72fad52 100644
      /// Sets the key context for the current element. This context will be used to translate
      /// keybindings into actions.
      ///
-@@ -5665,6 +7256,11 @@ impl Window {
+@@ -5665,6 +7250,11 @@ impl Window {
          }
      }
  
@@ -12314,7 +12337,7 @@ index 4e2e1a7..72fad52 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +7460,7 @@ impl Window {
+@@ -5864,6 +7454,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -12322,7 +12345,7 @@ index 4e2e1a7..72fad52 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -5874,7 +7471,10 @@ impl Window {
+@@ -5874,7 +7465,10 @@ impl Window {
          self.last_input_modality = match &event {
              PlatformInput::KeyDown(_) => InputModality::Keyboard,
              PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
@@ -12334,7 +12357,7 @@ index 4e2e1a7..72fad52 100644
              _ => self.last_input_modality,
          };
          if self.last_input_modality != old_modality {
-@@ -6005,6 +7605,20 @@ impl Window {
+@@ -6005,6 +7599,20 @@ impl Window {
              self.dispatch_mouse_event(any_mouse_event, cx);
          } else if let Some(any_key_event) = event.keyboard_event() {
              self.dispatch_key_event(any_key_event, cx);
@@ -12355,7 +12378,7 @@ index 4e2e1a7..72fad52 100644
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
          }
-@@ -6918,6 +8532,13 @@ impl Window {
+@@ -6918,6 +8526,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -12369,7 +12392,7 @@ index 4e2e1a7..72fad52 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8546,40 @@ impl Window {
+@@ -6925,14 +8540,40 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -12410,7 +12433,7 @@ index 4e2e1a7..72fad52 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8804,21 @@ impl Window {
+@@ -7157,6 +8798,21 @@ impl Window {
          }
      }
  
@@ -12432,7 +12455,7 @@ index 4e2e1a7..72fad52 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9825,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9819,34 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -12445,9 +12468,6 @@ index 4e2e1a7..72fad52 100644
 +    use image::{ImageBuffer, Rgba, imageops};
 +
 +    let filter = imageops::FilterType::Triangle;
-+    if image.pixels().all(|pixel| pixel.0[3] == 255) {
-+        return imageops::resize(image, width, height, filter);
-+    }
 +
 +    // Metal blends these BGRA bytes as straight alpha. Filter premultiplied channels in
 +    // 16 bits to keep low-alpha edge colors, then convert back to the atlas byte format.
@@ -12470,7 +12490,7 @@ index 4e2e1a7..72fad52 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9877,20 @@ mod tests {
+@@ -8184,6 +9868,20 @@ mod tests {
          size,
      };
  
@@ -12491,7 +12511,7 @@ index 4e2e1a7..72fad52 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -8979,6 +10686,30 @@ mod tests {
+@@ -8979,6 +10677,30 @@ mod tests {
          );
      }
  
@@ -12522,7 +12542,7 @@ index 4e2e1a7..72fad52 100644
      /// A frame request that arrives while next-frame callbacks are pending
      /// must never strand them: either the frame runs them, or (when the
      /// inactive-window frame-rate throttle defers the frame) the waker fires
-@@ -10517,6 +12248,265 @@ mod tests {
+@@ -10517,6 +12239,265 @@ mod tests {
      }
  }
  
@@ -12788,7 +12808,7 @@ index 4e2e1a7..72fad52 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +12667,121 @@ mod inspector_tests {
+@@ -10677,4 +12658,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }

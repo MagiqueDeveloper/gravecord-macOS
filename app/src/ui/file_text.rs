@@ -11,14 +11,19 @@
 //! lines come out as they are. Ctrl+A in the dialog selects all of its text (`selectNodeContents` on the text, unless
 //! a text field has focus).
 
-use super::{MONO, Root, hsla, hsla_from, kerning, plain_code_piece, plugin_hooks, token_piece};
+use super::{
+    MONO, Root, code_colors, hsla, hsla_from, kerning, plain_code_piece, plugin_hooks, token_piece,
+};
 use crate::inline::{
     FILE_PREVIEW_SCOPE, FILE_VIEWER_BLOCK_OFFSET, FILE_VIEWER_SCOPE, Piece, Position,
     SharedSelection, block_scope, inline,
 };
-use dc_markdown::highlight::{Token, highlight};
+use dc_markdown::highlight::{Token, highlight, is_quick};
 use dc_state::Id;
-use gpui::{AnyElement, Font, ListAlignment, ListItemInit, ListState, div, font, prelude::*, px};
+use gpui::{
+    AnyElement, App, Font, ListAlignment, ListItemInit, ListState, Window, div, font, prelude::*,
+    px,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -260,9 +265,21 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// The highlighted runs of each line of `text`, kept for the next frames.
-pub(super) fn spans(id: Id, language: Option<&str>, text: &str) -> Spans {
-    let key = (id, language.unwrap_or_default().to_owned(), text_hash(text));
+fn highlight_key(id: Id, language: Option<&str>, text: &str) -> HighlightKey {
+    (id, language.unwrap_or_default().to_owned(), text_hash(text))
+}
+
+fn reading_key(key: &HighlightKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ("file", key).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The highlighted runs of each line of `text`, kept for the next frames. None while they are being read
+/// ([`wait_for_spans`]).
+pub(super) fn spans(id: Id, language: Option<&str>, text: &str) -> Option<Spans> {
+    let key = highlight_key(id, language, text);
     let known = HIGHLIGHTED.with_borrow_mut(|cache| {
         let at = cache.iter().position(|(known, _)| *known == key)?;
         let found = cache.remove(at);
@@ -270,10 +287,18 @@ pub(super) fn spans(id: Id, language: Option<&str>, text: &str) -> Spans {
         cache.push(found);
         Some(spans)
     });
-    if let Some(known) = known {
-        return known;
-    }
-    let made: Spans = Rc::new(highlight(language, text));
+    known.or_else(|| {
+        let lines = if is_quick(language, text) {
+            highlight(language, text)
+        } else {
+            code_colors::read(reading_key(&key), language, text)?
+        };
+        Some(keep_spans(key, lines))
+    })
+}
+
+fn keep_spans(key: HighlightKey, lines: code_colors::Lines) -> Spans {
+    let made: Spans = Rc::new(lines);
     HIGHLIGHTED.with_borrow_mut(|cache| {
         cache.push((key, made.clone()));
         let mut kept: usize = cache.iter().map(|(_, spans)| spans_bytes(spans)).sum();
@@ -282,6 +307,38 @@ pub(super) fn spans(id: Id, language: Option<&str>, text: &str) -> Spans {
         }
     });
     made
+}
+
+/// Redraws the view being laid out now once [`spans`] has the runs of `text`.
+pub(super) fn wait_for_spans(
+    id: Id,
+    language: Option<&str>,
+    text: &str,
+    window: &Window,
+    cx: &mut App,
+) {
+    let key = highlight_key(id, language, text);
+    let keep = {
+        let key = key.clone();
+        move |lines| {
+            keep_spans(key, lines);
+        }
+    };
+    code_colors::wait(reading_key(&key), keep, window, cx);
+}
+
+/// An element that does [`wait_for_spans`], for a text that is being read.
+pub(super) fn spans_waiter(id: Id, language: Option<&str>, text: &str) -> Option<AnyElement> {
+    let key = highlight_key(id, language, text);
+    code_colors::waiter(reading_key(&key), move |lines| {
+        keep_spans(key, lines);
+    })
+}
+
+/// Has the runs of `text` there at once.
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn read_spans(id: Id, language: Option<&str>, text: &str) {
+    keep_spans(highlight_key(id, language, text), highlight(language, text));
 }
 
 /// Layout inputs for the expanded dialog's virtualized line list.

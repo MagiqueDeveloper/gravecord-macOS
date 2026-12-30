@@ -1081,6 +1081,11 @@ fn run(
     // full-resolution staging allocation when zero-copy NV12 mode activates.
     let ready = Arc::new(AtomicBool::new(!cfg!(windows)));
     let gpu_active = Arc::new(AtomicBool::new(false));
+    // A source looked at on a clock is asked about whether it changed or not; what it delivered is what arrives.
+    #[cfg(windows)]
+    let polled = false;
+    #[cfg(target_os = "linux")]
+    let polled = super::capture::read_directly(settings.source);
     #[cfg(any(windows, target_os = "linux"))]
     let make_want = || {
         let gate = state.clone();
@@ -1091,13 +1096,15 @@ fn run(
             let ready = ready_gate.load(Ordering::Acquire);
             let stop = gate.stop.load(Ordering::Acquire);
             let now = micros(gate.origin).max(1);
-            record_source_delivery(
-                ready,
-                stop,
-                &gate.delivered_cadence,
-                &gate.delivered,
-                now,
-            );
+            if !polled {
+                record_source_delivery(
+                    ready,
+                    stop,
+                    &gate.delivered_cadence,
+                    &gate.delivered,
+                    now,
+                );
+            }
             should_admit_frame(
                 ready,
                 stop,
@@ -1116,6 +1123,9 @@ fn run(
         let send = frames_send.clone();
         move |frame: Frame| {
             delivered.captured.fetch_add(1, Ordering::AcqRel);
+            if polled {
+                delivered.delivered.fetch_add(1, Ordering::AcqRel);
+            }
             if frame.hdr {
                 delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
             }

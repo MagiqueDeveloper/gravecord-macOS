@@ -87,6 +87,8 @@ libpulse-sys = "1.23"
 libc = "0.2"
 # Application icons on the Go Live picker's cards (`screen/enumerate_linux.rs`).
 png = "0.17"
+# Screen sharing on X11 desktops without the ScreenCast portal (`screen/x11`); already in the tree through gpui_linux.
+x11rb = { version = "0.13", features = ["composite", "randr", "res", "shm", "xfixes"] }
 
 [dev-dependencies]
 # PNG crops of the quality measurement (`src/quality.rs`), and the WebP decoder that `src/webp` has to agree with.

@@ -22,9 +22,10 @@ fn still_webp(bytes: &[u8]) -> Option<RgbaImage> {
     RgbaImage::from_raw(picture.width, picture.height, picture.rgba)
 }
 
-/// Lets the pictures that gpui decodes itself go the same way.
+/// Lets the pictures that gpui decodes itself, and those it scales while the window is painted, go the same way.
 pub(crate) fn init() {
     gpui::set_still_webp_decoder(still_webp);
+    gpui::set_picture_scaler(|bytes, from, to| scale::resize(bytes, from, to, Filter::CatmullRom));
 }
 
 /// The picture in a file of any format the app reads, not turned by what its EXIF data says.
@@ -179,6 +180,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gpui_paints_with_the_same_scaler() {
+        init();
+        assert!(!gpui::set_picture_scaler(|_, _, _| None), "it is installed");
+        let picture = image::load_from_memory(STILL).unwrap().into_rgba8();
+        let from = picture.dimensions();
+        for (width, height) in [(7, 9), (40, 31)] {
+            let ours = gpui::scale_picture(&picture, from, (width, height));
+            let theirs = imageops::resize(&picture, width, height, FilterType::CatmullRom);
+            assert!(ours.unwrap() == theirs.into_raw());
+        }
+        assert_eq!(gpui::scale_picture(&picture, (from.0 + 1, from.1), (4, 4)), None);
     }
 
     #[test]

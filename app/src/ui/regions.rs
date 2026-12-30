@@ -304,6 +304,13 @@ pub(crate) fn wake_painted(cx: &mut App, view: EntityId) {
     wake_views(cx, &[view]);
 }
 
+/// [`wake_painted`] for `views` that read something that changed.
+#[track_caller]
+pub(crate) fn wake_changed(cx: &mut App, views: &[EntityId]) {
+    CHANGED.set(u32::MAX);
+    wake_views(cx, views);
+}
+
 /// The view of the region named in `NAMES`, or the main view for `root`.
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
 pub(crate) fn view_named(name: &str) -> Option<EntityId> {

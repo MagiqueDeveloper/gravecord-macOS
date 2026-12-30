@@ -109,7 +109,7 @@ pub(in crate::ui) fn pill_pose(row: &str, mark: Mark) -> (f32, f32, f32) {
                 state.spring.step_to(now);
             }
             if !state.spring.is_done() {
-                super::keep_animating();
+                super::keep_gliding();
             }
             (Some((state.spring.position() as f32).max(0.)), true)
         } else {

@@ -4,8 +4,8 @@
 //! Capture is Windows Graphics Capture over the `windows` crate, the encoder is Media Foundation hardware H.264 with
 //! openh264 as the fallback, and the audio is WASAPI process loopback: the shared window's process tree only, or for a
 //! display everything but this process tree. macOS captures video and system audio with ScreenCaptureKit. On Linux
-//! the ScreenCast portal picks the source and GStreamer reads its PipeWire stream, encoded with openh264. Other
-//! platforms compile to stubs that return [`crate::Error::Unsupported`].
+//! the ScreenCast portal picks the source and GStreamer reads its PipeWire stream, encoded with openh264. On X11
+//! without that portal the X server is read directly. Other platforms return [`crate::Error::Unsupported`].
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod app_audio;
@@ -53,6 +53,8 @@ mod enumerate;
 mod portal;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod worker;
+#[cfg(any(target_os = "linux", test))]
+mod x11;
 
 use crate::convert::{PixelOrder, Raw, downscale_rgba};
 use crate::{Error, Picture, Result};
@@ -100,9 +102,13 @@ pub fn sources() -> Result<Vec<Source>> {
     capture::sources()
 }
 
-/// The desktop's picker chooses on Linux: one card for a window and one for a screen.
+/// Linux offers a window and a screen card for the desktop picker. On X11 without a portal it lists monitors
+/// and windows directly. The first call queries the desktop and must run off the UI thread.
 #[cfg(target_os = "linux")]
 pub fn sources() -> Result<Vec<Source>> {
+    if x11::in_use() {
+        return x11::sources();
+    }
     Ok(enumerate::sources())
 }
 
@@ -166,11 +172,15 @@ pub fn thumbnail(source: &SourceId, max_width: u32, max_height: u32) -> Result<P
     capture::thumbnail(*source, max_width, max_height)
 }
 
-/// On Linux only a source the desktop's picker already chose ([`pick`]) has a picture; the cards have none.
+/// A source the desktop's picker already chose ([`pick`]) has a picture, and so has a monitor or window of the X
+/// server; the desktop picker's cards have none.
 #[cfg(target_os = "linux")]
 pub fn thumbnail(source: &SourceId, max_width: u32, max_height: u32) -> Result<Picture> {
     if max_width == 0 || max_height == 0 {
         return Err(Error::invalid("thumbnail size must be nonzero"));
+    }
+    if capture::read_directly(*source) {
+        return x11::thumbnail(*source, max_width, max_height);
     }
     if !capture::is_picked(*source) {
         return Err(Error::Unsupported("screen thumbnails before a pick"));
@@ -183,8 +193,26 @@ pub fn thumbnail(_source: &SourceId, _max_width: u32, _max_height: u32) -> Resul
     Err(Error::Unsupported("screen thumbnails"))
 }
 
-/// Whether the desktop's own picker chooses what is shared ([`pick`]), rather than a list this app makes.
-pub const DESKTOP_PICKS: bool = cfg!(target_os = "linux");
+/// Whether the desktop's own picker chooses what is shared ([`pick`]), rather than a list this app makes. On Linux it
+/// does until the first [`sources`] has found that it cannot. Never waits.
+pub fn desktop_picks() -> bool {
+    #[cfg(target_os = "linux")]
+    return !x11::known_in_use();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Whether a running share of `source` sends only the sound of the window it shows, so the choice of applications
+/// ([`set_audio_selection`]) has no part in it.
+pub fn hears_own_window(source: SourceId) -> bool {
+    #[cfg(target_os = "linux")]
+    return x11::hears_window(source);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = source;
+        false
+    }
+}
 
 /// Opens the desktop's picker for a window (or a screen) and keeps what the user chose, for [`thumbnail`] and a
 /// share's [`Settings`]; returns the source that names it. Blocks until the user answers; `cancel` closes it.

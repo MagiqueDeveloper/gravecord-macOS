@@ -328,6 +328,8 @@ impl Pane {
 impl gpui::Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         motion::begin_view(cx.entity_id());
+        // While the dialog scales, this pane is painted again at each scale (`motion::modal_pose`).
+        motion::modal_pose("settings");
         let kind = self.kind;
         let content = match self.root.upgrade() {
             Some(root) => root.update(cx, |root, cx| {
@@ -3322,7 +3324,7 @@ impl Root {
         let (sidebar_view, content_view) = self.settings_views.ensure(&root, window, cx);
         // User Settings is a modal (`layer-modal`, module 521489), not a layer of the layer stack: the scrim and the
         // dialog enter on the modal spring (module 150591, `scale(.9)` to 1).
-        let pose = motion::modal_pose_around_views("settings");
+        let pose = motion::modal_pose("settings");
         let mut scrim = color("--background-scrim");
         scrim.a *= pose.scrim;
         // At 1080 CSS pixels and under the modal fills the window (`modal__F9ieB`): no margin, border, radius or
@@ -4169,6 +4171,43 @@ mod gravecord_gpui_tests {
             assert_eq!(root.settings_extra.memory.is_running(), supported);
             root.close_settings(cx);
             assert!(!root.settings_extra.memory.is_running());
+        });
+    }
+
+    /// The dialog scales over the app: the frames of its entrance are the main view's and the two panes', and the
+    /// server behind it keeps the frame it has.
+    #[test]
+    fn the_app_behind_the_settings_is_not_drawn_again_while_they_open() {
+        use crate::ui::watched::{frame, in_a_guild, one_channel};
+        in_a_guild(one_channel(), |root, cx, watch| {
+            root.update(cx, |root, cx| root.open_settings_page("appearance", cx));
+            cx.run_until_parked();
+            let panes = Rc::new(Cell::new(0));
+            let _watching: Vec<_> = root.update(cx, |root, cx| {
+                let views = &root.settings_views;
+                [views.sidebar.clone(), views.content.clone()]
+                    .into_iter()
+                    .flatten()
+                    .map(|pane| {
+                        let panes = panes.clone();
+                        cx.observe(&pane, move |_, _, _| panes.set(panes.get() + 1))
+                    })
+                    .collect()
+            });
+            // The display's next frame is enough: no timer has to run out first. The page that has just opened may
+            // have all drawn once more in it.
+            assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+            cx.run_until_parked();
+            watch.take();
+            for _ in 0..3 {
+                frame(cx, 16);
+            }
+            watch.main_alone("the entrance");
+            assert!(
+                panes.get() >= 2,
+                "both panes follow the scale: {}",
+                panes.get()
+            );
         });
     }
 

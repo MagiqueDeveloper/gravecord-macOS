@@ -14,7 +14,7 @@ fn main() {
         .find(|source| matches!(source.id, SourceId::Window(_)) == window)
         .expect("a card of that kind")
         .clone();
-    if screen::DESKTOP_PICKS {
+    if screen::desktop_picks() {
         // As the picker does: the desktop chooses first, then a preview, then the share reads the same choice.
         source.id =
             screen::pick(window, &std::sync::atomic::AtomicBool::new(false)).expect("picked");

@@ -1,7 +1,8 @@
-//! What the Go Live picker lists on Linux. No desktop lets an app list or picture other apps' windows (Wayland forbids
-//! it; the ScreenCast portal does the choosing), so the picker offers what the official Linux client does: share the
-//! entire screen, or share a window, and the desktop's own picker opens when the share starts. Sound is chosen per
-//! application instead ([`audio_applications`], [`super::AudioSelection`]).
+//! What the Go Live picker lists on Linux where the desktop picks; [`super::x11`] lists the rest. No desktop lets an
+//! app list or picture other apps' windows (Wayland forbids it; the ScreenCast portal does the choosing), so the
+//! picker offers what the official Linux client does: share the entire screen, or share a window, and the desktop's
+//! own picker opens when the share starts. Sound is chosen per application instead ([`audio_applications`],
+//! [`super::AudioSelection`]).
 
 use super::audio::AudioApplication;
 use super::audio_linux;
@@ -189,11 +190,12 @@ fn parse_mode(line: &str) -> Option<(u32, u32)> {
     (size.0 >= 2 && size.1 >= 2).then_some(size)
 }
 
-/// The process behind a window card, for its sound; the portal never says which app it shared.
-/// The process behind a window card, for its sound: the portal never says which app it shared, so none.
+/// The process behind a shared window, for its sound: the portal never says which app it shared, so none; the X server
+/// does. Not for the UI thread.
 pub(crate) fn window_pid(handle: u64) -> Option<u32> {
-    let _ = handle;
-    None
+    super::capture::read_directly(SourceId::Window(handle))
+        .then(|| super::x11::window_pid(handle))
+        .flatten()
 }
 
 /// The largest icon a card shows.
@@ -254,7 +256,7 @@ fn decode_png(path: &Path) -> Option<Picture> {
 }
 
 /// A box filter down to fit [`ICON_SIZE`], averaging premultiplied colour so transparent edges stay clean.
-fn shrink_icon(rgba: &[u8], width: u32, height: u32) -> Option<Picture> {
+pub(super) fn shrink_icon(rgba: &[u8], width: u32, height: u32) -> Option<Picture> {
     let (out_w, out_h) =
         crate::fit_size(width, height, ICON_SIZE.min(width), ICON_SIZE.min(height));
     let (out_w, out_h) = (out_w.max(1), out_h.max(1));

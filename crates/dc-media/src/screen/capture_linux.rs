@@ -1,4 +1,5 @@
-//! Linux capture: the ScreenCast portal's picker chooses the screen or window, and GStreamer's `pipewiresrc` reads the
+//! Linux capture. Where the desktop has no ScreenCast portal on X11, [`super::x11`] reads the screen instead; everywhere
+//! else the portal's picker chooses the screen or window, and GStreamer's `pipewiresrc` reads the
 //! approved PipeWire stream and converts it to tightly packed BGRA for the share's encoder. The capture side of
 //! Serein's `screen/linux.rs` and `screen/gstreamer.rs` (`crates/discord-voice`, MIT OR Apache-2.0) in its copy-based
 //! (software) mode, without its encoders: this crate encodes the frames itself.
@@ -6,6 +7,7 @@
 use super::SourceId;
 use super::gst_diag::{self, GstInitTracker};
 use super::portal::{self, Portal};
+use super::x11;
 use super::worker::{ClosePolicy, SourceState, classify_source_state};
 use crate::{Error, Result};
 use gstreamer as gst;
@@ -194,12 +196,22 @@ fn picked(source: SourceId) -> Option<Arc<Selection>> {
 }
 
 pub(super) fn dimensions(source: SourceId) -> Option<(u32, u32)> {
+    if read_directly(source) {
+        return x11::dimensions(source);
+    }
     let selected = picked(source)?;
     // Never wait on portal startup on the UI thread.
     let stream = selected.stream.try_lock().ok()?;
     let caps = stream.as_ref()?.sink_pad.current_caps()?;
     let info = video::VideoInfo::from_caps(&caps).ok()?;
     Some((info.width(), info.height()))
+}
+
+/// Whether `source` is a monitor or window of the X server that this app reads itself: it is looked at on a clock,
+/// where the portal's stream hands over each new picture.
+pub(super) fn read_directly(source: SourceId) -> bool {
+    let (SourceId::Window(number) | SourceId::Display(number)) = source;
+    number < PICKED && x11::known_in_use()
 }
 
 fn portal_error(error: &'static str) -> Error {
@@ -540,7 +552,66 @@ struct Stream {
     _remote: zbus::zvariant::OwnedFd,
 }
 
-pub(crate) struct Capture {
+pub(crate) enum Capture {
+    Portal(PortalCapture),
+    X11(x11::Capture),
+}
+
+impl Capture {
+    /// Starts reading `source`: a monitor or window of the X server where this app reads it itself, else through the
+    /// portal ([`PortalCapture::start`]). `want` is asked before each picture is copied, so a picture the consumer
+    /// would drop costs no copy.
+    pub(crate) fn start(
+        source: SourceId,
+        cursor: bool,
+        fps: u32,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let (SourceId::Window(number) | SourceId::Display(number)) = source;
+        if number < PICKED && x11::in_use() {
+            return x11::Capture::start(source, cursor, fps, want, deliver, on_closed)
+                .map(Self::X11);
+        }
+        PortalCapture::start(source, cursor, cancel, want, deliver, on_closed).map(Self::Portal)
+    }
+
+    pub(crate) fn hdr_capable(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn pump_events(&self) {}
+
+    pub(crate) fn source_state(&mut self, stop_requested: bool) -> SourceState {
+        let ended = match self {
+            Self::Portal(capture) => capture.note_end(stop_requested),
+            Self::X11(capture) => capture.ended(stop_requested),
+        };
+        classify_source_state(
+            stop_requested,
+            ended,
+            false,
+            ClosePolicy {
+                close_confirms_gone: true,
+                poll_source_while_open: false,
+            },
+            None,
+        )
+    }
+
+    /// A stream that stopped delivering has nothing to repaint: it is alive as long as its source is.
+    pub(crate) fn refresh(&self, step: Stale) -> bool {
+        let _ = step;
+        match self {
+            Self::Portal(capture) => capture.is_source_alive(),
+            Self::X11(capture) => capture.is_source_alive(),
+        }
+    }
+}
+
+pub(crate) struct PortalCapture {
     id: u64,
     readers: Arc<Mutex<Readers>>,
     selection: Arc<Selection>,
@@ -559,7 +630,7 @@ fn end_reason(pipeline_closed: bool, session_closed: bool) -> Option<&'static st
     }
 }
 
-impl Drop for Capture {
+impl Drop for PortalCapture {
     fn drop(&mut self) {
         // Retire the callback before a replacement worker can start. An idle
         // selection drops buffers before conversion and retains no client.
@@ -570,18 +641,14 @@ impl Drop for Capture {
     }
 }
 
-impl Capture {
-    pub(crate) fn hdr_capable(&self) -> bool {
-        false
-    }
+impl PortalCapture {
     /// Shows the desktop's picker for `source` (a window for [`SourceId::Window`], a screen for
     /// [`SourceId::Display`]) and starts reading what was chosen. `want` is asked before each picture is copied, so a
     /// picture the consumer would drop costs no copy; `deliver` runs on GStreamer's streaming thread. `cancel` closes
     /// a picker that is still open.
-    pub(crate) fn start(
+    fn start(
         source: SourceId,
         cursor: bool,
-        _fps: u32,
         cancel: &AtomicBool,
         want: impl Fn() -> bool + Send + Sync + 'static,
         deliver: impl FnMut(Frame) + Send + 'static,
@@ -671,10 +738,8 @@ impl Capture {
         })
     }
 
-    pub(crate) fn pump_events(&self) {}
-
     /// Whether the stream still runs: the desktop did not end the session and the pipeline did not fail.
-    pub(crate) fn is_source_alive(&self) -> bool {
+    fn is_source_alive(&self) -> bool {
         self.ended().is_none()
     }
 
@@ -693,7 +758,8 @@ impl Capture {
         end_reason(pipeline_closed, session_closed)
     }
 
-    pub(crate) fn source_state(&mut self, stop_requested: bool) -> SourceState {
+    /// Whether the stream ended, written to the log once when it did so by itself.
+    fn note_end(&mut self, stop_requested: bool) -> bool {
         let ended = self.ended();
         if let Some(reason) = ended
             && !stop_requested
@@ -702,22 +768,7 @@ impl Capture {
             self.end_logged = true;
             tracing::warn!(reason, "linux screen capture ended by itself");
         }
-        classify_source_state(
-            stop_requested,
-            ended.is_some(),
-            false,
-            ClosePolicy {
-                close_confirms_gone: true,
-                poll_source_while_open: false,
-            },
-            None,
-        )
-    }
-
-    /// A stream that stopped delivering has nothing to repaint: it is alive as long as its session is.
-    pub(crate) fn refresh(&self, step: Stale) -> bool {
-        let _ = step;
-        self.is_source_alive()
+        ended.is_some()
     }
 }
 

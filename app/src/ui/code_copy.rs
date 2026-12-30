@@ -154,6 +154,7 @@ impl Root {
                     .text_color(fg_color)
                     .children(header)
                     .child(self.selectable_code(language, text, key))
+                    .children(super::code_colors::block_waiter(language, text))
                     .child(button)
             })
             .into_any_element()

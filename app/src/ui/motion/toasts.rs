@@ -99,7 +99,7 @@ pub fn frames(current: Option<(&str, bool, Instant)>) -> Vec<Drawn> {
                 .as_ref()
                 .is_some_and(|(_, since, delay)| now - since - delay < DURATION_MS);
         if moving {
-            super::keep_animating();
+            super::keep_gliding();
         }
         out
     })

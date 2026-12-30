@@ -221,7 +221,7 @@ pub fn frame_with_tone(badge_key: u64, count: u64, low_importance: bool) -> Opti
                 return None;
             }
             if moving {
-                super::keep_animating();
+                super::keep_gliding();
             }
             return Some(BadgeFrame {
                 count: state.shown_count,
@@ -244,7 +244,7 @@ pub fn frame_with_tone(badge_key: u64, count: u64, low_importance: bool) -> Opti
         }
 
         if moving {
-            super::keep_animating();
+            super::keep_gliding();
         }
 
         Some(BadgeFrame {

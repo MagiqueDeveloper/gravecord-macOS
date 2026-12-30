@@ -456,6 +456,11 @@ impl Root {
         }
         let language = (!language.is_empty()).then_some(language);
         let spans = super::file_text::spans(attachment.id, language, &text);
+        let waiter = match spans {
+            Some(_) => None,
+            None => super::file_text::spans_waiter(attachment.id, language, &text),
+        };
+        let spans = spans.unwrap_or_default();
         let ranges: Rc<Vec<(usize, usize)>> = Rc::new(
             super::file_text::lines(&text)
                 .iter()
@@ -491,7 +496,7 @@ impl Root {
         // Keep default `ListSizingBehavior::Auto` with an explicit height: `ListSizingBehavior::Infer`
         // lays out items with `AvailableSpace::MaxContent` on every frame, measuring wrapped lines as
         // single unwrapped rows and pulling `scroll_anchor` back away from the bottom.
-        gpui::list(state, move |index, _, _| {
+        let lines = gpui::list(state, move |index, _, _| {
             let (start, end) = ranges[index];
             let tail = if index + 1 == count {
                 notice.as_deref()
@@ -508,8 +513,11 @@ impl Root {
         })
         .w_full()
         .h(px(list_height))
-        .p(px(super::file_text::VIEWER_PADDING))
-        .into_any_element()
+        .p(px(super::file_text::VIEWER_PADDING));
+        match waiter {
+            Some(waiter) => div().w_full().child(lines).child(waiter).into_any_element(),
+            None => lines.into_any_element(),
+        }
     }
 
     /// Expand: the file in a 1024px dialog over a dark scrim, its name and size under it.

@@ -5,7 +5,7 @@
 //! paints only the rows inside the view. Every row is [`LINE_HEIGHT`] high, so which ones those are follows from the
 //! place alone. A line stays one selectable block of its whole text, whichever of its rows are drawn.
 
-use super::file_text::{LINE_HEIGHT, LineStyle, Spans, spans};
+use super::file_text::{LINE_HEIGHT, LineStyle, Spans, spans, wait_for_spans};
 use super::hsla_from;
 use crate::inline::{self, FILE_PREVIEW_BLOCK_OFFSET, Inline, Piece, Rows, SharedSelection};
 use dc_markdown::highlight::Token;
@@ -90,6 +90,8 @@ struct Card {
     tokens: Vec<Token>,
     look: Vec<Piece>,
     spans: Spans,
+    /// The colours are still being read: `spans` has none.
+    waiting: bool,
     lines: Vec<Range<usize>>,
     measure: Option<Measure>,
     /// The width of the longest line, on one row.
@@ -127,6 +129,8 @@ fn floor_boundary(text: &str, at: usize) -> usize {
 impl Card {
     fn new(card: &CardText, style: LineStyle) -> Self {
         let spans = spans(card.id, card.language, card.text);
+        let waiting = spans.is_none();
+        let spans = spans.unwrap_or_default();
         let mut text = card.text.to_owned();
         let tail_at = text.len();
         text.push_str(card.tail.unwrap_or_default());
@@ -157,6 +161,7 @@ impl Card {
             style,
             tokens,
             spans,
+            waiting,
             lines,
             measure: None,
             natural: None,
@@ -184,6 +189,18 @@ impl Card {
                 .iter()
                 .zip(&look(style, &self.tokens))
                 .all(|(had, now)| same_look(had, now))
+    }
+
+    /// The text of the file.
+    fn file(&self) -> (Id, Option<&str>, &str) {
+        let language = (!self.language.is_empty()).then_some(self.language.as_str());
+        (self.id, language, &self.text[..self.tail_at])
+    }
+
+    /// Whether the colours it waited for are there.
+    fn is_outdated(&self) -> bool {
+        let (id, language, text) = self.file();
+        self.waiting && spans(id, language, text).is_some()
     }
 
     /// Roughly what it takes, without what the picture of its few drawn rows does.
@@ -434,6 +451,7 @@ thread_local! {
 fn card(text: &CardText, style: LineStyle) -> Rc<RefCell<Card>> {
     CARDS.with_borrow_mut(|cards| {
         let found = cards.iter().position(|card| card.borrow().is(text, &style));
+        let found = found.filter(|at| !cards[*at].borrow().is_outdated());
         let card = match found {
             Some(at) => cards.remove(at),
             None => {
@@ -531,6 +549,10 @@ impl Element for CardLines {
         let view = window.content_mask().bounds;
         let mut card = self.card.borrow_mut();
         let card = &mut *card;
+        if card.waiting {
+            let (id, language, text) = card.file();
+            wait_for_spans(id, language, text, window, cx);
+        }
         card.check_measure(window);
         let width = self
             .asked
@@ -654,7 +676,10 @@ mod tests {
     fn cards_are_kept_within_their_bytes() {
         // A file with a longer line has no colours.
         let lines = format!("{}\n", "a=1;".repeat(100)).repeat(120);
-        let show = |id: Id| card(&text(id, &lines), LineStyle::new(Some("lua"), true));
+        let show = |id: Id| {
+            super::super::file_text::read_spans(id, Some("lua"), &lines);
+            card(&text(id, &lines), LineStyle::new(Some("lua"), true))
+        };
         let is_kept =
             |card| CARDS.with_borrow(|cards| cards.iter().any(|one| Rc::ptr_eq(one, card)));
         let first = show(1);

@@ -614,7 +614,7 @@ pub fn step_bar(message: Id, current: &[(&Reaction, bool)]) -> Option<BarFrame> 
         }
 
         if any_moving {
-            super::keep_animating();
+            super::keep_gliding();
         }
 
         Some(BarFrame {
@@ -737,7 +737,7 @@ pub fn odometer_digits(pill_key: u64, count: u64) -> Option<Vec<DigitSlot>> {
             return None;
         }
 
-        super::keep_animating();
+        super::keep_gliding();
 
         let mut slots = Vec::with_capacity(width);
         for pos in 0..width {

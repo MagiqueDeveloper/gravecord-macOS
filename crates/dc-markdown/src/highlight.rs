@@ -121,8 +121,11 @@ pub enum Code {
     Ansi(Vec<ansi::Run>),
 }
 
-/// How many code blocks [`highlight_kept`] remembers: more than a window shows at once.
-const KEPT: usize = 32;
+/// How many code blocks [`keep`] remembers: more than a window shows at once.
+const KEPT: usize = 64;
+
+/// A longer text takes too much of a frame, whatever reads it.
+const SHORT: usize = 16_000;
 
 struct Known {
     language: Option<String>,
@@ -135,33 +138,60 @@ thread_local! {
     static HIGHLIGHTED: RefCell<Vec<Known>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A code block that is drawn again with every frame: the last ones are worked out once.
-pub fn highlight_kept(language: Option<&str>, code: &str) -> Rc<Code> {
-    HIGHLIGHTED.with_borrow_mut(|known| {
-        let found = known
+/// A code block that is drawn again with every frame: the last ones are worked out once. `None` for one that may take
+/// longer than a frame has ([`is_quick`]): [`highlight`] is for another thread then, and [`keep`] takes what it made.
+pub fn highlight_ready(language: Option<&str>, code: &str) -> Option<Rc<Code>> {
+    let kept = HIGHLIGHTED.with_borrow_mut(|known| {
+        let index = known
             .iter()
-            .position(|old| old.code == code && old.language.as_deref() == language);
-        let block = match found {
-            Some(index) => known.remove(index),
-            None => {
-                if known.len() == KEPT {
-                    known.remove(0);
-                }
-                Known {
-                    language: language.map(str::to_owned),
-                    code: code.to_owned(),
-                    drawn: Rc::new(if is_ansi(language) {
-                        Code::Ansi(ansi::runs(code))
-                    } else {
-                        Code::Lines(highlight(language, code))
-                    }),
-                }
-            }
-        };
+            .position(|old| old.code == code && old.language.as_deref() == language)?;
+        let block = known.remove(index);
         let drawn = block.drawn.clone();
         known.push(block);
-        drawn
+        Some(drawn)
+    });
+    kept.or_else(|| {
+        is_quick(language, code).then(|| {
+            let drawn = if is_ansi(language) {
+                Code::Ansi(ansi::runs(code))
+            } else {
+                Code::Lines(highlight(language, code))
+            };
+            keep(language, code, drawn)
+        })
     })
+}
+
+/// Remembers `drawn` as the block that [`highlight_ready`] finds for this code.
+pub fn keep(language: Option<&str>, code: &str, drawn: Code) -> Rc<Code> {
+    let drawn = Rc::new(drawn);
+    HIGHLIGHTED.with_borrow_mut(|known| {
+        if known.len() == KEPT {
+            known.remove(0);
+        }
+        known.push(Known {
+            language: language.map(str::to_owned),
+            code: code.to_owned(),
+            drawn: drawn.clone(),
+        });
+    });
+    drawn
+}
+
+/// Whether reading `code` takes a small part of a frame. A grammar of the syntax set compiles each of its rules when a
+/// text first meets it, some 50 ms for the first text however short that is.
+pub fn is_quick(language: Option<&str>, code: &str) -> bool {
+    let Some(grammar) = language.and_then(grammar) else {
+        return true;
+    };
+    match grammar {
+        "ansi" => true,
+        "markdown" | "diff" | "ini" => code.len() <= SHORT,
+        _ => match self::language(grammar) {
+            Some(known) => matches!(known.source, Source::Marks(_)) && code.len() <= SHORT,
+            None => scoped(grammar).is_none(),
+        },
+    }
 }
 
 fn is_ansi(language: Option<&str>) -> bool {
@@ -1276,22 +1306,43 @@ mod tests {
         );
     }
 
+    /// The block as it is drawn once its colours are there.
+    fn kept(language: Option<&str>, code: &str) -> Rc<Code> {
+        highlight_ready(language, code)
+            .unwrap_or_else(|| keep(language, code, Code::Lines(highlight(language, code))))
+    }
+
     #[test]
     fn a_block_drawn_again_is_not_worked_out_again() {
-        let first = highlight_kept(Some("rust"), "let x = 1;");
+        let first = kept(Some("rust"), "let x = 1;");
         assert_eq!(*first, Code::Lines(highlight(Some("rust"), "let x = 1;")));
-        assert!(Rc::ptr_eq(&first, &highlight_kept(Some("rust"), "let x = 1;")));
-        assert!(!Rc::ptr_eq(&first, &highlight_kept(None, "let x = 1;")));
+        assert!(Rc::ptr_eq(&first, &kept(Some("rust"), "let x = 1;")));
+        assert!(!Rc::ptr_eq(&first, &kept(None, "let x = 1;")));
         // A block that stays in sight stays known while others come and go.
         for n in 0..KEPT * 2 {
-            highlight_kept(None, &format!("{n}"));
-            assert!(Rc::ptr_eq(&first, &highlight_kept(Some("rust"), "let x = 1;")));
+            kept(None, &format!("{n}"));
+            assert!(Rc::ptr_eq(&first, &kept(Some("rust"), "let x = 1;")));
         }
         for n in 0..KEPT {
-            highlight_kept(None, &format!("{n}"));
+            kept(None, &format!("{n}"));
         }
-        assert!(!Rc::ptr_eq(&first, &highlight_kept(Some("rust"), "let x = 1;")));
+        assert!(!Rc::ptr_eq(&first, &kept(Some("rust"), "let x = 1;")));
         HIGHLIGHTED.with_borrow(|known| assert_eq!(known.len(), KEPT));
+    }
+
+    #[test]
+    fn a_text_that_needs_rules_or_is_long_is_not_read_while_drawing() {
+        let code = "let x = 1;";
+        assert!(highlight_ready(Some("rust"), code).is_none());
+        let read = Code::Lines(highlight(Some("rust"), code));
+        let read = keep(Some("rust"), code, read);
+        let found = highlight_ready(Some("rust"), code).unwrap();
+        assert!(Rc::ptr_eq(&read, &found));
+        assert!(highlight_ready(None, "+ a").is_some());
+        for language in ["nonsense", "ansi", "diff", "md", "json"] {
+            assert!(highlight_ready(Some(language), "+ a").is_some(), "{language}");
+        }
+        assert!(highlight_ready(Some("json"), &"[1],".repeat(SHORT)).is_none());
     }
 
     #[test]
@@ -1709,7 +1760,7 @@ mod tests {
         let code = "\x1b[31mred\x1b[0m";
         for name in ["ansi", "ANSI"] {
             assert_eq!(
-                *highlight_kept(Some(name), code),
+                *highlight_ready(Some(name), code).unwrap(),
                 Code::Ansi(ansi::runs(code))
             );
             assert_eq!(shown(Some(name), code), "red");

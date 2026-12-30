@@ -45,8 +45,11 @@ pub(in crate::ui) fn nitro_ribbon_icon() -> Arc<gpui::Image> {
 }
 /// The official Linux client's picker: the desktop's own picker (the ScreenCast portal) chooses the screen or window,
 /// so the Applications tab offers "Share entire screen" and "Share a window" instead of a grid of sources, and there is
-/// no Entire Screen tab. The stream's sound is chosen per application in the options menu instead.
-const PORTAL_PICKER: bool = cfg!(target_os = "linux");
+/// no Entire Screen tab. The stream's sound is chosen per application in the options menu instead. An X11 desktop
+/// without that portal gets the grid, as Windows does; that is known once the first list has arrived.
+fn portal_picker() -> bool {
+    screen::desktop_picks()
+}
 /// Where the per-application sound choice is kept (not in the pinned client, which has none).
 const AUDIO_STORE_KEY: &str = "GravecordStreamAudio";
 
@@ -912,7 +915,7 @@ static FAKE_DEVICES: std::sync::Mutex<Vec<dc_media::camera::CameraDevice>> =
 #[cfg(feature = "capture")]
 static FAKE_INPUT_DEVICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Where the Go Live modal is, on a platform whose desktop picks the source ([`screen::DESKTOP_PICKS`]).
+/// Where the Go Live modal is, on a desktop that picks the source itself ([`screen::desktop_picks`]).
 #[derive(Clone, Debug, Default)]
 pub(super) enum Step {
     /// Choosing what kind of source to share.
@@ -2317,14 +2320,15 @@ impl Root {
         let fit_width = 960f32.min((f32::from(viewport.width) - 48.).max(0.));
         let fit_height = 608f32.min((f32::from(viewport.height) - 112.).max(0.));
         let choose_channel = state.game.as_ref().is_some_and(|game| game.choose_channel);
+        let portal_picker = portal_picker();
 
         let tab = |tab: Tab, label: &'static str, glyph: &'static str, cx: &mut Context<Root>| {
             let selected = state.tab == tab;
             div()
                 .id(SharedString::from(format!("golive-tab-{glyph}")))
                 .debug_selector(move || format!("golive-tab-{glyph}"))
-                .when(PORTAL_PICKER, |this| this.flex_1())
-                .when(!PORTAL_PICKER, |this| this.w(px(298.)))
+                .when(portal_picker, |this| this.flex_1())
+                .when(!portal_picker, |this| this.w(px(298.)))
                 .h(px(32.))
                 .rounded(px(8.))
                 .flex()
@@ -2378,7 +2382,7 @@ impl Root {
                 "golive_tab_apps",
                 cx,
             ))
-            .when(!PORTAL_PICKER, |this| {
+            .when(!portal_picker, |this| {
                 this.child(tab(
                     Tab::Screen,
                     dc_intl::tr("Entire Screen"),
@@ -2768,7 +2772,7 @@ impl Root {
                     .child(super::login::wandering_cubes())
                     .into_any_element(),
                 Content::NoDevices => self.go_live_no_devices(cx),
-                Content::Cards if PORTAL_PICKER && state.tab == Tab::Applications => {
+                Content::Cards if portal_picker && state.tab == Tab::Applications => {
                     match &state.step {
                         Step::Choose => self.go_live_portal_choices(cx),
                         Step::Picking { window } => go_live_picking(*window),

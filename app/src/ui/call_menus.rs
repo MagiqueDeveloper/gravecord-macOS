@@ -750,6 +750,8 @@ pub(super) struct StreamFacts {
     pub is_device: bool,
     /// A desktop source with sound (`soundshare`), and whether its sound is shared.
     pub share_audio: Option<bool>,
+    /// The sound is the shared window's own, whatever applications are chosen.
+    pub window_sound: bool,
     pub own_hidden: bool,
     pub pause_preview: bool,
 }
@@ -908,7 +910,7 @@ pub(super) fn stream_tile_items(facts: &StreamFacts) -> Vec<Item> {
                 )
                 .check(on),
             ));
-            if dc_media::screen::CHOOSES_APPLICATIONS {
+            if dc_media::screen::CHOOSES_APPLICATIONS && !facts.window_sound {
                 out.push(Item::Line(Line::new(
                     "stream-settings-audio-apps",
                     "Stream Audio Settings",
@@ -1397,6 +1399,11 @@ impl Root {
             allowed,
             is_device,
             share_audio: own.then_some(prefs.sound),
+            window_sound: own
+                && self
+                    .own_started()
+                    .and_then(|started| started.screen_id())
+                    .is_some_and(dc_media::screen::hears_own_window),
             own_hidden: own_stream_hidden(channel),
             pause_preview: super::voice_video::pause_own_preview_unfocused(),
         }
@@ -2726,6 +2733,14 @@ mod tests {
                  Pause Preview When Discord Isn\u{2019}t Focused [x]; View Stream Privacy Code; Report Problem}}"
             )
         );
+
+        // A shared window that sends its own sound has no applications to choose.
+        let window_facts = StreamFacts {
+            window_sound: true,
+            ..facts.clone()
+        };
+        let rows = describe(&stream_tile_items(&window_facts));
+        assert!(rows.contains("Share Stream Audio [x]; |"), "{rows}");
 
         let device_facts = StreamFacts {
             is_device: true,

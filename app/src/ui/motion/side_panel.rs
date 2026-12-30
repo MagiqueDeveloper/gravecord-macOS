@@ -274,7 +274,7 @@ pub fn step(slot: Slot, shown: bool, full_width: f32) -> Option<Frame> {
         }
         let animating = !entry.spring.is_done();
         if animating {
-            super::keep_animating();
+            super::keep_gliding();
         }
         let progress = (entry.spring.value() as f32).clamp(0., 1.);
         if !shown && !animating && progress <= HIDE_EPSILON {

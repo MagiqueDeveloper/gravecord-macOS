@@ -116,7 +116,7 @@ pub fn frame(channel: Id, current: Option<Bar>) -> Option<Frame> {
             }
         }
         if !state.spring.is_done() {
-            super::keep_animating();
+            super::keep_gliding();
         }
         let bar = state.held.clone()?;
         let progress = (state.spring.position() as f32).clamp(0., 1.);

@@ -275,6 +275,28 @@ impl Drop for Portal {
     }
 }
 
+/// Whether the desktop has a portal that can share a screen or a window: false when there is no session bus, no
+/// portal, or none of its backends does it. `None` when it did not answer in time.
+pub(super) async fn offered() -> Option<bool> {
+    let types = async {
+        let connection = zbus::connection::Builder::session()
+            .map_err(|_| UNAVAILABLE)?
+            .build()
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        proxy(&connection, DESTINATION, DESKTOP, SCREENCAST)
+            .await?
+            .get_property::<u32>("AvailableSourceTypes")
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "the desktop portal shares no screens");
+                UNAVAILABLE
+            })
+    };
+    let answer = wait(types, &AtomicBool::new(false), CALL_TIMEOUT).await.ok()?;
+    Some(answer.is_ok_and(|types| types & (MONITOR | WINDOW) != 0))
+}
+
 /// The desktop's own colour picker (`Screenshot.PickColor`, version 2 of that portal), as RGB.
 pub(super) async fn pick_colour() -> Result<[u8; 3], &'static str> {
     const MISSING: &str = "This desktop has no color picker for other apps";

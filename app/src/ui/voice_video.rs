@@ -2683,7 +2683,7 @@ impl Root {
 
     /// The call is left: every stream watched or sent in it ends, and no watch waits for it any more.
     pub(crate) fn streams_stop_all(&mut self, cx: &mut Context<Self>) {
-        if dc_media::screen::DESKTOP_PICKS && self.go_live.is_some() {
+        if dc_media::screen::desktop_picks() && self.go_live.is_some() {
             self.close_go_live(cx);
         }
         self.video.pending_watch = None;

@@ -6,7 +6,7 @@ use crate::inline::{BoxStyle, Direction, Inline, Piece, SharedSelection, inline}
 use crate::net::{Request, Requests, Update};
 use crate::parity::Parity;
 use chrono::Datelike;
-use dc_markdown::highlight::{Code, Token, highlight_kept, shown};
+use dc_markdown::highlight::{Code, Token, shown};
 use dc_markdown::{Block, Kind, Span, parse, parse_with};
 use dc_state::grouping::starts_group;
 use dc_state::local_time::local_now;
@@ -91,6 +91,7 @@ mod chat_view;
 pub(crate) mod checkpoint;
 mod checkpoint_data;
 mod clips;
+mod code_colors;
 mod code_copy;
 mod color_memo;
 mod command_feedback;
@@ -22364,8 +22365,19 @@ impl Root {
             .map(|theme| theme.foreground)
             .unwrap_or_else(|| hsla("--text-code"));
         let mut pieces: Vec<Piece> = Vec::new();
-        match &*highlight_kept(language, text) {
-            Code::Lines(lines) => {
+        let code = code_colors::block(language, text);
+        match code.as_deref() {
+            Some(Code::Ansi(runs)) => {
+                pieces.extend(runs.iter().map(|(range, style)| {
+                    let text = text[range.clone()].to_owned();
+                    ansi_piece(&code_font, foreground, *style, text)
+                }));
+            }
+            code => {
+                let lines = match code {
+                    Some(Code::Lines(lines)) => lines.as_slice(),
+                    _ => &[],
+                };
                 for (line_ix, line) in text.lines().enumerate() {
                     if line_ix > 0 {
                         pieces.push(plain_code_piece(&code_font, foreground, "\n".to_owned()));
@@ -22387,12 +22399,6 @@ impl Root {
                         pieces.push(plain_code_piece(&code_font, foreground, text));
                     }
                 }
-            }
-            Code::Ansi(runs) => {
-                pieces.extend(runs.iter().map(|(range, style)| {
-                    let text = text[range.clone()].to_owned();
-                    ansi_piece(&code_font, foreground, *style, text)
-                }));
             }
         }
         inline(pieces, px(18.)).selectable(key, self.selection.clone(), hsla_from(SELECTION))

@@ -126,7 +126,7 @@ pub fn frame(
             return None;
         }
         if !state.spring.is_done() {
-            super::keep_animating();
+            super::keep_gliding();
         }
         let data = state.held?;
         Some(PillFrame {
