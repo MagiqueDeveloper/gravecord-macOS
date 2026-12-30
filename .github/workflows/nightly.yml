@@ -2,7 +2,8 @@ name: Rolling Nightly (macOS Apple Silicon)
 
 on:
   schedule:
-    - cron: "0 4 * * *"
+    # Avoid the top-of-hour rush for hosted runners.
+    - cron: "23 4 * * *"
   workflow_dispatch:
 
 permissions:
