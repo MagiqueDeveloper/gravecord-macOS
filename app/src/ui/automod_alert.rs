@@ -615,7 +615,7 @@ impl Root {
         let nick = self.profile_trigger(
             format!("automod-author-{id}"),
             author,
-            self.author_name(format!("automod-name-{id}"), &message.author),
+            self.author_name(format!("automod-name-{id}"), &message.author, false),
             cx,
         );
         let mut body = div()

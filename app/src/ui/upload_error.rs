@@ -55,7 +55,7 @@ pub(super) fn limit(premium: PremiumType, guild_features: &[String]) -> u64 {
 }
 
 /// `Hb` (the `filesize` library, base 2): "20 MB", "1.5 GB", at most two decimals.
-fn file_size(bytes: u64) -> String {
+pub(super) fn file_size(bytes: u64) -> String {
     let (value, unit) = scaled(bytes);
     format!("{value} {unit}")
 }

@@ -6779,8 +6779,11 @@ pub(crate) fn in_flight() -> usize {
     IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Whether the file at `url` is sticker art to draw a still of. A `.json` file sent in a message (`text:`) is shown as
+/// its text.
 pub(crate) fn is_lottie_still(key: &str, url: &str) -> bool {
     !key.starts_with("stickeranim:")
+        && !key.starts_with("text:")
         && !key.starts_with("giftboxanim:")
         && url
             .split('?')
@@ -8902,6 +8905,14 @@ Connection: close
             .unwrap(),
             json
         );
+    }
+
+    /// A `.json` file in a message is read as text: drawing a sticker from it failed, and its card stayed empty.
+    #[test]
+    fn a_json_file_in_a_message_is_not_a_sticker() {
+        let url = "https://cdn.discordapp.com/attachments/1/2/settings.json?ex=1&is=2&hm=3";
+        assert!(!super::is_lottie_still("text:2", url));
+        assert!(super::is_lottie_still("sticker:2", url));
     }
 
     #[test]

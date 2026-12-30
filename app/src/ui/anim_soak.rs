@@ -507,14 +507,17 @@ fn always_animate_multi_hour_soak_across_all_five_surfaces() {
         assert!(avatar_play::should_animate_guild_icon(
             true, true, false, always
         ));
-        assert!(member_avatars::should_animate_decoration(
-            true,
-            true,
-            false,
-            reduced_motion,
-            true,
-            always
-        ));
+        assert_eq!(
+            member_avatars::should_animate_decoration(
+                true,
+                true,
+                false,
+                reduced_motion,
+                true,
+                always
+            ),
+            !reduced_motion
+        );
         assert!(nameplates::should_animate_nameplate(
             true,
             true,
@@ -930,7 +933,7 @@ fn always_animate_multi_hour_soak_across_all_five_surfaces() {
                     false, true, false, true
                 ));
                 assert!(member_avatars::should_animate_decoration(
-                    false, true, false, true, true, true
+                    false, true, false, false, true, true
                 ));
                 assert!(nameplates::should_animate_nameplate(
                     false, true, true, false, false, true

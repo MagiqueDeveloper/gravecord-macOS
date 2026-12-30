@@ -152,13 +152,9 @@ impl Root {
 
     /// `onPageChange`: the same query again at `25 * index` (`fetchMessages`, module 252715 `N`).
     fn search_page(&mut self, page: u64, cx: &mut Context<Self>) {
-        let Some(query) = self.search.as_ref().and_then(|search| search.shown.clone()) else {
-            return;
-        };
-        if let Some(search) = self.search.as_mut() {
-            search.jump = None;
+        if self.search.as_ref().is_some_and(|search| search.shown.is_some()) {
+            self.fetch_search((page.max(1) - 1) * PAGE_SIZE, true, cx);
         }
-        self.run_search_at(query, (page.max(1) - 1) * PAGE_SIZE, cx);
     }
 
     /// Capture only: `search page <n>` turns to a page as the pager's buttons do.

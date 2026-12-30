@@ -79,11 +79,6 @@ pub(in crate::ui) fn better_search_filter(
     filter_in(key, value)
 }
 
-/// Whether a query key is one of the plugin's (sent as written).
-pub(in crate::ui) fn better_search_key(name: &str) -> bool {
-    FILTERS.iter().any(|(_, query_key, _)| *query_key == name)
-}
-
 /// The keys the Filters list adds, while the plugin is on.
 pub(in crate::ui) fn better_search_keys() -> Vec<&'static str> {
     if crate::plugins::bypassed() || !crate::plugin_on!("BetterSearch") {
@@ -122,7 +117,6 @@ mod tests {
         assert_eq!(filter_in("slop", "101"), None);
         assert_eq!(filter_in("slop", "07"), None);
         assert_eq!(filter_in("from", "x"), None);
-        assert!(better_search_key("mentions_role_id"));
         assert!(better_search_filter("slop", "5").is_none(), "off");
         assert!(better_search_keys().is_empty());
     }

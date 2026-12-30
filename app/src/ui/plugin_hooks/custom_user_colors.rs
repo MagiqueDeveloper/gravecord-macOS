@@ -306,3 +306,63 @@ mod tests {
         assert!(!dm_list_in(&state));
     }
 }
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use serde_json::json;
+
+    /// Someone with a gradient role in the open server, whose custom colour takes the gradient's place.
+    #[test]
+    fn a_custom_colour_takes_the_place_of_the_role_gradient() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| custom_over_gradient(&mut TestAppContext::single()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn custom_over_gradient(cx: &mut TestAppContext) {
+        const PERSON: Id = 910_011;
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        let user = json!({"id": PERSON.to_string(), "username": "ann", "discriminator": "0"});
+        root.update(cx, |root, _| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": "1", "username": "me", "discriminator": "0"},
+                    "guilds": [{
+                        "id": "100", "name": "fixture", "channels": [],
+                        "features": ["ENHANCED_ROLE_COLORS"],
+                        "roles": [{"id": "101", "name": "pair", "position": 3, "color": 1,
+                            "colors": {"primary_color": 1, "secondary_color": 2, "tertiary_color": null}}],
+                        "members": [{"user": user.clone(), "roles": ["101"]}],
+                    }],
+                    "private_channels": [],
+                }),
+            );
+            root.stores.dispatch(
+                "GUILD_MEMBER_ADD",
+                &json!({"guild_id": "100", "user": user.clone(), "roles": ["101"]}),
+            );
+            root.guild = Some(100);
+        });
+        let gradient = |cx: &mut gpui::VisualTestContext, member_list| {
+            root.read_with(cx, |root, _| {
+                let user = root.stores.users.get(&PERSON).unwrap().clone();
+                root.name_gradient_of(&user, member_list).is_some()
+            })
+        };
+        set_color_hex(PERSON, Some("#00ff00"));
+        assert!(gradient(cx, false) && gradient(cx, true), "the plugin is off");
+        crate::plugins::update(|state| state.set_enabled(ID, true));
+        let custom = (gradient(cx, false), gradient(cx, true));
+        crate::plugins::update(|state| state.set_enabled(ID, false));
+        set_color_hex(PERSON, None);
+        assert_eq!(custom, (false, false));
+    }
+}

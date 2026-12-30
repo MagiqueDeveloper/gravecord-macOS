@@ -244,6 +244,7 @@ impl Root {
                             .flex_col()
                             .gap(px(2.))
                             .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(px(15.))

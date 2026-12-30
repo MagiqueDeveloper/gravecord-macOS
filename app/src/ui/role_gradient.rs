@@ -70,16 +70,14 @@ pub(super) fn name(text: impl Into<SharedString>, colors: RoleColors) -> Gradien
     GradientName {
         text: text.into(),
         colors,
-        // Not in the pinned client: AlwaysAnimate's `roleGradients` (`plugin_hooks/always_animate.rs`).
-        animate: super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::RoleGradients)
-            && !super::motion::reduced(),
+        animate: false,
     }
 }
 
 impl GradientName {
     /// The background slides (the pointer is on the name or its message); not with reduced motion.
     pub(super) fn animate(mut self, animate: bool) -> Self {
-        self.animate = (self.animate || animate) && !super::motion::reduced();
+        self.animate = animate;
         self
     }
 }
@@ -129,7 +127,7 @@ type CenterCache = HashMap<CenterKey, CharCenters>;
 
 thread_local! {
     static CENTERS: RefCell<CenterCache> = RefCell::new(HashMap::new());
-    static GRADIENT_VIEWS: RefCell<HashSet<Option<EntityId>>> = RefCell::new(HashSet::new());
+    static GRADIENT_VIEWS: RefCell<HashSet<EntityId>> = RefCell::new(HashSet::new());
     static TICK_ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -175,22 +173,15 @@ fn char_centers(
 
 fn wake_gradient_views(cx: &mut App) {
     TICK_ARMED.set(false);
-    let views: Vec<Option<EntityId>> =
-        GRADIENT_VIEWS.with(|views| views.borrow_mut().drain().collect());
-    if views.is_empty() {
-        return;
+    let views: Vec<EntityId> = GRADIENT_VIEWS.with(|views| views.borrow_mut().drain().collect());
+    if !views.is_empty() {
+        super::regions::wake_views(cx, &views);
     }
-    if views.contains(&None) {
-        super::regions::notify_root(cx);
-        return;
-    }
-    let ids: Vec<EntityId> = views.into_iter().flatten().collect();
-    super::regions::wake_views(cx, &ids);
 }
 
-fn schedule_gradient_tick(cx: &mut App) {
+fn schedule_gradient_tick(view: EntityId, cx: &mut App) {
     GRADIENT_VIEWS.with(|views| {
-        views.borrow_mut().insert(super::motion::current_view());
+        views.borrow_mut().insert(view);
     });
     if TICK_ARMED.replace(true) {
         return;
@@ -212,31 +203,44 @@ pub(super) fn should_animate_gradient(
     animate && (capture || super::motion::effective_focus(focused, visible, always))
 }
 
+/// How far the background of a name in `view` has slid now; a sliding one asks for the next tick.
+/// Not in the pinned client: AlwaysAnimate's `roleGradients` slides every one (`plugin_hooks/always_animate.rs`).
+pub(super) fn offset(
+    animate: bool,
+    view: EntityId,
+    window: &Window,
+    cx: &mut App,
+) -> f32 {
+    let animate = (animate
+        || super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::RoleGradients))
+        && !super::motion::reduced();
+    let visible = super::memory_release::window_effectively_visible(window);
+    let always = (super::plugin_hooks::always_animate(
+        super::plugin_hooks::AnimatePart::RoleGradients,
+    ) || super::plugin_hooks::always_animate(
+        super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
+    ) || super::plugin_hooks::show_me_your_name::always_animate_effects())
+        && !super::voice_video::is_fake_unfocused();
+    if should_animate_gradient(
+        animate,
+        window.is_window_active(),
+        visible,
+        always,
+        cfg!(feature = "capture"),
+    ) {
+        schedule_gradient_tick(view, cx);
+        slide(started().elapsed().as_secs_f32())
+    } else {
+        0.
+    }
+}
+
 impl RenderOnce for GradientName {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = window.text_style();
         let whole = style.to_run(self.text.len());
         let centers = char_centers(&self.text, &style, window);
-        let visible = super::memory_release::window_effectively_visible(window);
-        let always = (super::plugin_hooks::always_animate(
-            super::plugin_hooks::AnimatePart::RoleGradients,
-        ) || super::plugin_hooks::always_animate(
-            super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
-        ) || super::plugin_hooks::show_me_your_name::always_animate_effects())
-            && !super::voice_video::is_fake_unfocused();
-        let active_anim = should_animate_gradient(
-            self.animate,
-            window.is_window_active(),
-            visible,
-            always,
-            cfg!(feature = "capture"),
-        );
-        let offset = if active_anim {
-            schedule_gradient_tick(cx);
-            slide(started().elapsed().as_secs_f32())
-        } else {
-            0.
-        };
+        let offset = offset(self.animate, window.current_view(), window, cx);
         let runs: Vec<TextRun> = centers
             .iter()
             .map(|&(len, middle)| TextRun {
@@ -391,5 +395,50 @@ mod tests {
         assert!(should_animate_gradient(true, false, true, true, false));
         assert!(!should_animate_gradient(true, false, false, true, false));
         assert!(should_animate_gradient(true, false, false, false, true));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use crate::ui::{motion, name_styles};
+    use gpui::{Render, TestAppContext, div};
+
+    /// A name with a font of its own, or without.
+    struct Names(bool);
+
+    impl Render for Names {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let styles = dc_state::display_name_styles::DisplayNameStyles {
+                font_id: 4,
+                ..Default::default()
+            };
+            let colors = RoleColors {
+                primary: 0xff4848,
+                secondary: Some(0x4870ff),
+                tertiary: None,
+            };
+            // Built where no view is known, as a row of a list is.
+            motion::leave_view();
+            let styles = self.0.then_some(&styles);
+            div().child(
+                name_styles::name("name", "Ann", styles, name_styles::Display::Font)
+                    .role_gradient(Some((colors, true))),
+            )
+        }
+    }
+
+    /// A sliding name draws the view it is painted in again, not the whole window.
+    #[test]
+    fn a_sliding_name_wakes_its_own_view() {
+        let mut cx = TestAppContext::single();
+        motion::force_reduced(Some(false));
+        motion::set_window_visible(true);
+        for styled in [true, false] {
+            GRADIENT_VIEWS.with(|views| views.borrow_mut().clear());
+            let (names, _) = cx.add_window_view(|_, _| Names(styled));
+            let woken: Vec<_> = GRADIENT_VIEWS.with(|views| views.borrow().iter().copied().collect());
+            assert_eq!(woken, [names.entity_id()], "styled: {styled}");
+        }
     }
 }

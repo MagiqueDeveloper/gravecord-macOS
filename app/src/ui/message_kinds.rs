@@ -9,6 +9,12 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, rgb,
 };
 
+/// Module 125858: the trophy after the winner's name.
+const WINNER: (&str, &str) = (
+    "system:leaderboard-winner",
+    "https://cdn.discordapp.com/assets/content/8f5f221111fa3615d69d879043b508468a28555a8f79f1d8c2c72c02d341f6cd.png",
+);
+
 /// The hover group of a system message's row, for a theme that shows its time only under the pointer.
 fn system_row_group(id: dc_state::Id) -> SharedString {
     SharedString::from(format!("system-row-{id}"))
@@ -55,10 +61,14 @@ pub(super) fn wanted(messages: &[Message]) -> Vec<(String, String)> {
         if message_kinds::presentation(message) != message_kinds::Presentation::System {
             continue;
         }
-        if let Some(line) = message_kinds::system_line(message, &LineContext::default())
-            && let Some((key, url)) = icon_image(line.icon)
-        {
-            images.push((key.to_owned(), url.to_owned()));
+        if let Some(line) = message_kinds::system_line(message, &LineContext::default()) {
+            let winner = line.parts.contains(&Part::Winner).then_some(WINNER);
+            images.extend(
+                icon_image(line.icon)
+                    .into_iter()
+                    .chain(winner)
+                    .map(|(key, url)| (key.to_owned(), url.to_owned())),
+            );
         }
     }
     images
@@ -88,7 +98,18 @@ impl Root {
                     .any(|dm| dm.id == channel && dm.kind == 3),
             in_forum_post,
             me: self.stores.current_user.as_ref().map_or(0, |user| user.id),
+            hub_users: Vec::new(),
         }
+    }
+
+    /// The people a Server Hub message names, as far as they are known.
+    pub(super) fn hub_message_users(&self, message: &Message) -> Vec<dc_state::User> {
+        let data = message.extra.guild_space.as_ref();
+        data.map(|data| data.users())
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.stores.users.get(&id).cloned())
+            .collect()
     }
 
     /// The message a thread starter stands for: the one it references, as the server embedded it, else one already
@@ -182,6 +203,11 @@ impl Root {
                 icon("system_game_controller", 18., "--channels-default").into_any_element()
             }
             LineIcon::Polls => icon("system_polls", 16., "--channels-default").into_any_element(),
+            LineIcon::Trophy => icon("inventory_trophy", 18., "--icon-muted").into_any_element(),
+            LineIcon::Music => icon("activity_music", 16., "--interactive-icon-default").into_any_element(),
+            LineIcon::Paintbrush => {
+                icon("system_paintbrush", 16., "--interactive-icon-default").into_any_element()
+            }
             // `BoostGemIcon` in `GUILD_BOOSTING_PINK`, 16px.
             LineIcon::Boost => svg_in("system_boost_gem", 16., rgb(0xff73fa)),
             _ => div().into_any_element(),
@@ -250,7 +276,11 @@ impl Root {
         if let Some(card) = card {
             return Some(card);
         }
-        let line = message_kinds::system_line(message, &self.line_context(message.channel_id))?;
+        let context = LineContext {
+            hub_users: self.hub_message_users(message),
+            ..self.line_context(message.channel_id)
+        };
+        let line = message_kinds::system_line(message, &context)?;
         // `.mentioned` (524434): the warning tint with a 2px warning bar, as on an ordinary message that mentions
         // this account (the poll-result line names its author).
         let mentioned = self.mentions_me(message);
@@ -452,6 +482,20 @@ impl Root {
                             .into_any_element(),
                     );
                 }
+                Part::Winner => pieces.push(
+                    div()
+                        .ml(px(4.))
+                        .mt(px(4.))
+                        .size(px(16.))
+                        .flex_none()
+                        .children(
+                            self.images
+                                .get(WINNER.0)
+                                .cloned()
+                                .map(|image| img(image).size(px(16.))),
+                        )
+                        .into_any_element(),
+                ),
                 Part::User(user) => pieces.push(self.system_username(
                     format!("system-{}-{index}", message.id),
                     user,
@@ -518,6 +562,28 @@ impl Root {
                         )
                     }),
             )
+            .children(match line.action {
+                Some(LineAction::ServerHub(text)) => {
+                    let channel = message.channel_id;
+                    Some(
+                        div().ml(px(3.)).flex().child("\u{2014}").child(
+                            div()
+                                .id(SharedString::from(format!("system-hub-{}", message.id)))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-link"))
+                                .cursor_pointer()
+                                .hover(|style| style.underline())
+                                .child(text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(guild) = this.guild_of_channel(channel) {
+                                        this.open_server_hub(guild, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                }
+                _ => None,
+            })
             .child(
                 div()
                     .ml(px(4.))

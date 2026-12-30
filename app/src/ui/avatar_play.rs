@@ -210,6 +210,19 @@ impl super::Root {
         self.live_avatar_drawn(&key, image, size, cx)
     }
 
+    /// [`Self::live_avatar`] in `guild`'s look (their server avatar first; none outside a server).
+    pub(super) fn live_avatar_in(
+        &self,
+        user: &User,
+        guild: Option<dc_state::Id>,
+        size: f32,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (key, image) = self.live_image_in(user, guild, size, hovered, cx)?;
+        self.live_avatar_drawn(&key, image, size, cx)
+    }
+
     /// The playing avatar of someone in a call, drawn `size` points wide in `guild`'s look (their server avatar
     /// first), while `plays` holds (`call_participant_plays`); `None` while it is still.
     pub(super) fn speaking_avatar(

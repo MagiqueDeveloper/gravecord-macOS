@@ -298,7 +298,14 @@ impl Root {
         }
         let status = self.voice_channel_status(channel.id).map(str::to_owned);
         let can_set = self.can_set_voice_status(channel);
-        (status.is_some() || (connected && can_set)).then_some(Line { status, can_set })
+        // `rD`: a set status, else the pencil line for the connected client, else the subtitle (`l8`, "Screensharing").
+        if status.is_none() && !(connected && can_set) {
+            return self.voice_row_go_live(channel).then(|| Line {
+                status: Some(dc_intl::t("Pa817q").to_owned()),
+                can_set: false,
+            });
+        }
+        Some(Line { status, can_set })
     }
 
     /// The row has the second line (`linkBottom_TNyK-N`), so it is the taller one.

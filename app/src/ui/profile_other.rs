@@ -526,7 +526,9 @@ impl Root {
                             .rounded_t(px((crate::ui::theme_radius(8.) - 2.).max(0.)))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(self.live_banner(id, 300., 105., cx)),
+                    .children(self.live_banner(id, 300., 105., cx))
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner("popout-banner", id, self.guild, cx)),
             )
             .child(
                 // `avatar_WRLIGC clickable`: "View Full Profile".
@@ -554,6 +556,7 @@ impl Root {
                                     ),
                                     div()
                                         .id("popout-avatar")
+                                        .map(super::plugin_hooks::over_banner)
                                         .group("other-popout-avatar")
                                         .relative()
                                         .size(px(80.))
@@ -597,6 +600,7 @@ impl Root {
             // 476897's banner holds only the bot overflow menu (module 630891).
             div()
                 .parity("profile-actions")
+                .map(super::plugin_hooks::over_banner)
                 .absolute()
                 .top(px(14.))
                 .right(px(10.))
@@ -606,6 +610,7 @@ impl Root {
         } else {
             div()
                 .parity("profile-actions")
+                .map(super::plugin_hooks::over_banner)
                 .absolute()
                 .top(px(if private { 46. } else { 14. }))
                 .right(px(10.))

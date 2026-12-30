@@ -67,7 +67,11 @@ pub(super) fn wanted(
     media.extend(super::files::wanted(message));
     media.extend(super::stickers::wanted(message));
     media.extend(super::poll::wanted(message));
-    media.extend(super::components::wanted(message, checkpoint_cards_enabled));
+    media.extend(super::components::wanted(
+        message,
+        animate_emoji,
+        checkpoint_cards_enabled,
+    ));
     for attachment in &message.attachments {
         let Some(url) = attachment_preview_url(attachment) else {
             continue;

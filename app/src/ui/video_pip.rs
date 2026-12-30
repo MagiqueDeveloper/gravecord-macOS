@@ -24,11 +24,15 @@
 //!   980 px while held and snapped to 40 px (200 to 960) on release (`T`, `PICTURE_IN_PICTURE_RESIZE`), never wider
 //!   than the window allows (`ensureWidth`). Corner and width are kept as `PictureInPictureStore` keeps them
 //!   (`openPosition`, `pipWidths`).
+//!
+//! The running activity's window (`activity_host.rs`) is the same kind of window: [`PipWindowKind`] says which of the
+//! two a place, a drag or a frame ([`Root::pip_frame`]) is for. They share the corner; only one shows at a time.
 
 use super::lottie_icon::{self, Anim};
 use super::tooltip::{Side, Tip};
 use super::video_tiles::TileKind;
 use super::{Root, avatar_source, color};
+use crate::parity::Parity;
 use dc_state::Id;
 use dc_tokens::Theme;
 use dc_voice::VideoSource;
@@ -62,7 +66,11 @@ fn control_icon_hover_color() -> Rgba {
 }
 
 fn popout_icon() -> gpui::Svg {
-    dark_icon("voice_view_popout", 24., "--interactive-text-default")
+    control_icon("voice_view_popout")
+}
+
+pub(super) fn control_icon(name: &str) -> gpui::Svg {
+    dark_icon(name, 24., "--interactive-text-default")
         .hover(|style| style.text_color(control_icon_hover_color()))
 }
 
@@ -81,6 +89,11 @@ pub(super) const PIP_DOCK_SPRING: super::motion::SpringConfig =
 const BOTTOM: f32 = 132.;
 const LEFT: f32 = 80.;
 const RIGHT: f32 = 80.;
+/// `borderRadius_69M0s9`.
+pub(super) const RADIUS: f32 = 8.;
+/// `pipMode*_t1zeBE` (module 411801): the activity's window at its default width, and expanded.
+const ACTIVITY_HEIGHT: f32 = 180.;
+const ACTIVITY_TALL: f32 = 410.;
 /// `resizeHandle_69M0s9`: 20 px, 7 px outside the window.
 const HANDLE: f32 = 20.;
 const HANDLE_OUT: f32 = 7.;
@@ -272,6 +285,50 @@ pub(super) enum PipWindowKind {
     Activity,
 }
 
+impl PipWindowKind {
+    fn id(self) -> &'static str {
+        match self {
+            PipWindowKind::Video => "video-pip",
+            PipWindowKind::Activity => "activity-pip",
+        }
+    }
+
+    /// The key of its width in `pipWidths`: the official activity window keeps none.
+    fn width_key(self) -> &'static str {
+        match self {
+            PipWindowKind::Video => "0",
+            PipWindowKind::Activity => "activity",
+        }
+    }
+}
+
+/// The activity window's height at `width`: 320 by 180, or 320 by 410 expanded as far as the app's window has room
+/// between the edge offsets.
+pub(super) fn activity_height(width: f32, tall: bool, max_y: f32) -> f32 {
+    let short = (width * ACTIVITY_HEIGHT / WIDTH).round();
+    if tall {
+        (width * ACTIVITY_TALL / WIDTH)
+            .round()
+            .min(max_y - TOP - BOTTOM)
+            .max(short)
+    } else {
+        short
+    }
+}
+
+/// A floating window as [`Root::pip_frame`] draws it.
+pub(super) struct PipFrame {
+    pub(super) kind: PipWindowKind,
+    /// Left, top, width and height ([`Root::pip_drawn`]).
+    pub(super) rect: (f32, f32, f32, f32),
+    /// How far the card reaches above the window (the activity's open header).
+    pub(super) lift: f32,
+    pub(super) inside: Vec<AnyElement>,
+    /// Drawn over the window and over what catches a drag, in the app window's coordinates.
+    pub(super) over: Vec<AnyElement>,
+    pub(super) max: (f32, f32),
+}
+
 /// Target entry in the PiP window switcher menu (module 6155 `C`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PipSwitchTarget<'a> {
@@ -300,17 +357,20 @@ pub(super) struct VideoPip {
     /// When the pointer last moved over the window.
     moved: Option<Instant>,
     /// The switcher menu of module 6155 is open.
-    switcher: bool,
+    pub(super) switcher: bool,
     /// Selected PiP window kind when both Video and Activity PiP exist (`PictureInPictureStore`).
     pub(super) selected: PipWindowKind,
     /// An idle check is waiting.
     idle_check: bool,
-    /// `openPosition` and `pipWidths[VIDEO]`, read from storage the first time.
-    place: Option<(Corner, f32)>,
+    /// `openPosition` and the width of each kind of window, read from storage the first time.
+    place: Option<(Corner, [f32; 2])>,
     /// Last rendered top-left corner so mid-flight re-grabs never jump.
     drawn_at: std::cell::Cell<Option<(f32, f32)>>,
     drag: Option<Drag>,
     resize: Option<Resize>,
+    /// The pointer is over the activity window's header, and over the resize handle.
+    pub(super) over_header: bool,
+    over_handle: bool,
 }
 
 /// What the window shows (`participantOnScreen`).
@@ -353,13 +413,8 @@ impl Root {
         if !call.connected || self.call_popped_out() {
             return None;
         }
-        // A full layer hides it (`m5.hasLayers()`), as does the call's own channel on screen.
-        if self.settings.is_some()
-            || self.profile_editor.is_some()
-            || self.server_settings.is_some()
-            || self.channel_settings.is_some()
-            || self.channel == Some(call.channel)
-        {
+        // A full layer hides it, as does the call's own channel on screen.
+        if self.pip_under_layer() || self.channel == Some(call.channel) {
             return None;
         }
         let streams: Vec<Id> = self.video.held_owners();
@@ -374,6 +429,14 @@ impl Root {
             return None;
         }
         Some((call.guild, call.channel, streams, cameras))
+    }
+
+    /// `m5.hasLayers()`: a full layer of the app is open, which hides the floating windows.
+    pub(super) fn pip_under_layer(&self) -> bool {
+        self.settings.is_some()
+            || self.profile_editor.is_some()
+            || self.server_settings.is_some()
+            || self.channel_settings.is_some()
     }
 
     /// Whether an embedded Activity PiP window is active alongside video.
@@ -427,8 +490,8 @@ impl Root {
         }
     }
 
-    /// `openPosition` and the video width of `PictureInPictureStore` (the defaults when nothing is stored).
-    fn video_pip_place(&self) -> (Corner, f32) {
+    /// `openPosition` and the widths of `PictureInPictureStore` (the defaults when nothing is stored).
+    fn pip_places(&self) -> (Corner, [f32; 2]) {
         if let Some(place) = self.video_pip.place {
             return place;
         }
@@ -437,33 +500,60 @@ impl Root {
             .as_str()
             .and_then(Corner::from_wire)
             .unwrap_or_default();
-        let width = stored["pipWidths"]["0"]
-            .as_f64()
-            .map_or(WIDTH, |w| w as f32);
-        (corner, width)
+        let width = |kind: PipWindowKind| {
+            stored["pipWidths"][kind.width_key()]
+                .as_f64()
+                .map_or(WIDTH, |w| w as f32)
+        };
+        (
+            corner,
+            [width(PipWindowKind::Video), width(PipWindowKind::Activity)],
+        )
     }
 
-    fn video_pip_store(&mut self, corner: Corner, width: f32) {
-        self.video_pip.place = Some((corner, width));
+    fn pip_place(&self, kind: PipWindowKind) -> (Corner, f32) {
+        let (corner, widths) = self.pip_places();
+        (corner, widths[kind as usize])
+    }
+
+    fn pip_store(&mut self, kind: PipWindowKind, corner: Corner, width: f32) {
+        let (_, mut widths) = self.pip_places();
+        widths[kind as usize] = width;
+        self.video_pip.place = Some((corner, widths));
         let stored = crate::storage::get(STORE).unwrap_or(serde_json::Value::Null);
         let camera = stored["pipWidths"]["1"].as_f64().unwrap_or(160.);
         crate::storage::set(
             STORE,
             serde_json::json!({
                 "openPosition": corner.wire(),
-                "pipWidths": {"0": width, "1": camera},
+                "pipWidths": {
+                    (PipWindowKind::Video.width_key()): widths[0],
+                    "1": camera,
+                    (PipWindowKind::Activity.width_key()): widths[1],
+                },
             }),
         );
     }
 
+    fn pip_height(&self, kind: PipWindowKind, width: f32, max_y: f32) -> f32 {
+        match kind {
+            PipWindowKind::Video => (width * 9. / 16.).round(),
+            PipWindowKind::Activity => activity_height(width, self.activities.pip_tall, max_y),
+        }
+    }
+
     /// The window's size and top left corner in an app window of `max`.
-    fn video_pip_rect(&self, max: (f32, f32)) -> ((f32, f32), (f32, f32)) {
-        let (corner, stored) = self.video_pip_place();
+    pub(super) fn pip_rect(
+        &self,
+        kind: PipWindowKind,
+        max: (f32, f32),
+    ) -> ((f32, f32), (f32, f32)) {
+        let (corner, stored) = self.pip_place(kind);
         let width = match self.video_pip.resize {
             Some(resize) => resize.width,
             None => stored.min(widest(max.0)),
         };
-        let size = (width, (width * 9. / 16.).round());
+        let size = (width, self.pip_height(kind, width, max.1));
         let at = match self.video_pip.drag.filter(|drag| drag.dragging) {
             Some(drag) => drag.at,
             None => docked(corner, size, max),
@@ -471,40 +561,97 @@ impl Root {
         (size, at)
     }
 
+    /// Where the window is drawn this frame (left, top, width, height): its size on the way to a new one, its corner
+    /// on the springs of a drag and of the docking after it.
+    pub(super) fn pip_drawn(&self, kind: PipWindowKind, max: (f32, f32)) -> (f32, f32, f32, f32) {
+        let ((target_width, target_height), _) = self.pip_rect(kind, max);
+        let id = kind.id();
+        let (width, height) = if self.video_pip.resize.is_some() {
+            (target_width, target_height)
+        } else {
+            let css = super::motion::css(200., super::motion::Ease::EaseInOut).full_motion();
+            let width = super::motion::value(super::motion::key(&(id, "width")), target_width, css);
+            let height = match kind {
+                PipWindowKind::Video => (width * 9. / 16.).round(),
+                PipWindowKind::Activity => {
+                    super::motion::value(super::motion::key(&(id, "height")), target_height, css)
+                        .round()
+                }
+            };
+            (width, height)
+        };
+        let (corner, _) = self.pip_place(kind);
+        let docked_at = docked(corner, (width, height), max);
+        let (target_at, spring) = match self.video_pip.drag.filter(|drag| drag.dragging) {
+            Some(drag) => (drag.at, PIP_DRAG_SPRING),
+            None => (docked_at, PIP_DOCK_SPRING),
+        };
+        let x = super::motion::spring_from(
+            super::motion::key(&(id, "x")),
+            docked_at.0,
+            target_at.0,
+            spring,
+        );
+        let y = super::motion::spring_from(
+            super::motion::key(&(id, "y")),
+            docked_at.1,
+            target_at.1,
+            spring,
+        );
+        self.video_pip.drawn_at.set(Some((x, y)));
+        (x, y, width, height)
+    }
+
+    /// A press on the window or its resize handle is held.
+    pub(super) fn pip_held(&self) -> bool {
+        self.video_pip.resize.is_some() || self.video_pip.drag.is_some()
+    }
+
+    /// The pointer is on what opens the activity window's header. The page is a window of its own: a pointer that
+    /// went onto it left this one without a last move, which `is_window_hovered` tells.
+    pub(super) fn pip_pointed(&self, window: &Window) -> bool {
+        (self.video_pip.over_header || self.video_pip.over_handle) && window.is_window_hovered()
+    }
+
     /// The press on the window (`handleMouseDown` with `dragAnywhere`).
-    fn video_pip_press(&mut self, pointer: (f32, f32), max: (f32, f32)) {
-        let (_, rect_at) = self.video_pip_rect(max);
+    fn pip_press(&mut self, kind: PipWindowKind, pointer: (f32, f32), max: (f32, f32)) {
+        let (_, rect_at) = self.pip_rect(kind, max);
         let at = self.video_pip.drawn_at.get().unwrap_or(rect_at);
         self.video_pip.drag = Some(Drag::new(pointer, at));
     }
 
     /// A move with the button held: the drag starts past 3 px, then the window follows; the handle resizes.
-    fn video_pip_drag_to(&mut self, pointer: (f32, f32), max: (f32, f32)) -> bool {
-        let (corner, _) = self.video_pip_place();
+    fn pip_drag_to(&mut self, kind: PipWindowKind, pointer: (f32, f32), max: (f32, f32)) -> bool {
+        let (corner, _) = self.pip_place(kind);
         if let Some(resize) = self.video_pip.resize.as_mut() {
             resize.width = resized(corner, resize.start_width, resize.start_x, pointer.0);
             return true;
         }
-        let (size, _) = self.video_pip_rect(max);
+        let (size, _) = self.pip_rect(kind, max);
         let Some(drag) = self.video_pip.drag.as_mut() else {
             return false;
         };
-        drag.follow(pointer, size, max)
+        let dragging = drag.follow(pointer, size, max);
+        if kind == PipWindowKind::Activity {
+            // The open header stays inside the app's window too.
+            drag.at.1 = drag.at.1.max(super::activity_host::HEADER_LIFT);
+        }
+        dragging
     }
 
     /// The button let go: a drag docks at its corner, a resize snaps to 40 px.
-    fn video_pip_release(&mut self, pointer: (f32, f32), max: (f32, f32)) {
-        let (corner, width) = self.video_pip_place();
+    fn pip_release(&mut self, kind: PipWindowKind, pointer: (f32, f32), max: (f32, f32)) {
+        let (corner, width) = self.pip_place(kind);
         if let Some(resize) = self.video_pip.resize.take() {
             let width = snap_width(resize.width).min(widest(max.0));
-            self.video_pip_store(corner, width);
+            self.pip_store(kind, corner, width);
             return;
         }
         if let Some(drag) = self.video_pip.drag.take()
             && drag.dragging
         {
             let next = settle(pointer, drag.velocity, max);
-            self.video_pip_store(next, width);
+            self.pip_store(kind, next, width);
         }
     }
 
@@ -526,22 +673,24 @@ impl Root {
         cx.notify();
     }
 
-    fn video_pip_button(
+    pub(super) fn video_pip_button(
         &self,
         id: &'static str,
         label: String,
+        margin: f32,
         child: AnyElement,
         run: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // `rightTrayIcon_ScIiLS`: 16px from the one before; `.controlIcon_K9Xq13` is `md` (24px) in `currentColor`.
+        // `margin`: 16px from the one before (`rightTrayIcon_ScIiLS`); `.controlIcon_K9Xq13` is `md` (24px) in
+        // `currentColor`.
         self.with_tip(
             format!("{id}-tip"),
             Tip::body(super::tooltip::Body::Text(label.into()), Side::Top),
             div()
                 .id(id)
                 .debug_selector(move || id.to_owned())
-                .ml(px(16.))
+                .ml(px(margin))
                 .size(px(24.))
                 .flex()
                 .items_center()
@@ -559,12 +708,13 @@ impl Root {
         .into_any_element()
     }
 
-    /// Switcher header button + dropdown over the Activity PiP window when a Video PiP source is also available
-    /// (module 6155 `A` / `C` + `31728.mf`).
-    pub(super) fn activity_pip_switcher_overlay(
+    /// The switcher of the activity window's header, and its menu under `top_right` while it is open, when a video
+    /// window is also available (module 6155 `A` / `C` + `31728.mf`).
+    pub(super) fn activity_pip_switcher(
         &self,
+        top_right: (f32, f32),
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<(AnyElement, Option<AnyElement>)> {
         let (_, _, streams, _) = self.video_pip_sources()?;
         let me = self.stores.current_user.as_ref().map_or(0, |me| me.id);
         let others: Vec<Id> = streams
@@ -627,8 +777,8 @@ impl Root {
                 .id("activity-pip-switch-menu")
                 .occlude()
                 .absolute()
-                .right(px(8.))
-                .top(px(36.))
+                .left(px(top_right.0 - 196.))
+                .top(px(top_right.1))
                 .w(px(188.))
                 .p(px(8.))
                 .rounded(px(8.))
@@ -637,33 +787,21 @@ impl Root {
                 .bg(color("--background-surface-higher"))
                 .children(rows)
         });
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .child(
-                    div()
-                        .id("activity-pip-switcher")
-                        .absolute()
-                        .top(px(8.))
-                        .right(px(8.))
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .bg(gpui::rgba(0x00000080))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .child(dark_icon("more_dots", 20., "--white"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.video_pip.switcher = !this.video_pip.switcher;
-                            cx.notify();
-                        })),
-                )
-                .children(menu)
-                .into_any_element(),
-        )
+        let button = div()
+            .id("activity-pip-switcher")
+            .flex_none()
+            .cursor_pointer()
+            .child(dark_icon("more_dots", 24., "--white"))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.video_pip.switcher = !this.video_pip.switcher;
+                cx.notify();
+            }));
+        Some((
+            button.into_any_element(),
+            menu.map(IntoElement::into_any_element),
+        ))
     }
 
     pub(super) fn video_pip_layer(
@@ -725,37 +863,7 @@ impl Root {
         let own_stream = on_screen == OnScreen::Stream(me);
         let size = window.viewport_size();
         let max = (f32::from(size.width), f32::from(size.height));
-        let ((target_width, _), _) = self.video_pip_rect(max);
-        let width = if self.video_pip.resize.is_some() {
-            target_width
-        } else {
-            super::motion::value(
-                super::motion::key("video-pip:width"),
-                target_width,
-                super::motion::css(200., super::motion::Ease::EaseInOut).full_motion(),
-            )
-        };
-        let height = (width * 9. / 16.).round();
-        let (corner, _) = self.video_pip_place();
-        let docked_at = docked(corner, (width, height), max);
-        let dragging = self.video_pip.drag.filter(|drag| drag.dragging);
-        let (target_at, spring) = match dragging {
-            Some(drag) => (drag.at, PIP_DRAG_SPRING),
-            None => (docked_at, PIP_DOCK_SPRING),
-        };
-        let x = super::motion::spring_from(
-            super::motion::key("video-pip:x"),
-            docked_at.0,
-            target_at.0,
-            spring,
-        );
-        let y = super::motion::spring_from(
-            super::motion::key("video-pip:y"),
-            docked_at.1,
-            target_at.1,
-            spring,
-        );
-        self.video_pip.drawn_at.set(Some((x, y)));
+        let (x, y, width, height) = self.pip_drawn(PipWindowKind::Video, max);
         // The picture, or the person's 80px avatar (module 806911 renders the video component's avatar fallback).
         let content = match (nv12, picture) {
             (Some(frame), _) => Self::video_nv12_view_rounded(frame, px(8.))
@@ -799,44 +907,12 @@ impl Root {
             .flex()
             .justify_between()
             .overflow_hidden()
-            .child(
-                div()
-                    .id("video-pip-title")
-                    .debug_selector(|| "video-pip-title".to_owned())
-                    .group("video-pip-title")
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .border_b_1()
-                    .border_color(gpui::transparent_black())
-                    .hover(|style| style.border_color(dark("--white")))
-                    .cursor_pointer()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.video_pip_jump(on_screen, cx);
-                    }))
-                    .child(
-                        div().flex_none().mr(px(2.)).child(
-                            dark_icon("clips_arrow_small_left", 20., "--primary-300")
-                                .group_hover("video-pip-title", |style| {
-                                    style.text_color(dark("--white"))
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink(1.)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(dark("--text-overlay-light"))
-                            .child(title),
-                    ),
-            )
+            .child(self.pip_title(
+                "video-pip-title",
+                title,
+                move |this, cx| this.video_pip_jump(on_screen, cx),
+                cx,
+            ))
             .children(switcher);
         let stop_label = if own_stream {
             dc_intl::t("S5anIc")
@@ -852,6 +928,7 @@ impl Root {
                 right.push(self.video_pip_button(
                     "video-pip-popout",
                     dc_intl::t("JzWezz").to_owned(),
+                    16.,
                     popout_icon().into_any_element(),
                     |this, window, cx| {
                         if !this.call_popped_out() {
@@ -865,6 +942,7 @@ impl Root {
                 self.video_pip_button(
                     "video-pip-stop",
                     stop_label.to_owned(),
+                    16.,
                     lottie_icon::icon(
                         "video-pip-stop-icon",
                         Anim::ScreenShare,
@@ -888,6 +966,7 @@ impl Root {
                 self.video_pip_button(
                     "video-pip-disconnect",
                     dc_intl::t("6vrfgt").to_owned(),
+                    16.,
                     lottie_icon::icon(
                         "video-pip-disconnect-icon",
                         Anim::Disconnect,
@@ -1037,18 +1116,95 @@ impl Root {
                 .bg(color("--background-surface-higher"))
                 .children(rows)
         });
+        Some(self.pip_frame(
+            PipFrame {
+                kind: PipWindowKind::Video,
+                rect: (x, y, width, height),
+                lift: 0.,
+                inside: vec![content, controls.into_any_element()],
+                over: menu.into_iter().map(IntoElement::into_any_element).collect(),
+                max,
+            },
+            move |this, cx| this.video_pip_jump(on_screen, cx),
+            cx,
+        ))
+    }
+
+    /// `X` of module 271195: the back arrow and the name.
+    pub(super) fn pip_title(
+        &self,
+        id: &'static str,
+        title: String,
+        jump: impl Fn(&mut Root, &mut Context<Root>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .group(id)
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(gpui::transparent_black())
+            .hover(|style| style.border_color(dark("--white")))
+            .cursor_pointer()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                jump(this, cx);
+            }))
+            .child(
+                div().flex_none().mr(px(2.)).child(
+                    dark_icon("clips_arrow_small_left", 20., "--primary-300")
+                        .group_hover(id, |style| style.text_color(dark("--white"))),
+                ),
+            )
+            .child(
+                div()
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(16.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(dark("--text-overlay-light"))
+                    .child(title),
+            )
+            .into_any_element()
+    }
+
+    /// The frame of a floating window: its card, the resize handle, and the drag that moves it from corner to corner.
+    /// A double click on the card does `jump`.
+    pub(super) fn pip_frame(
+        &self,
+        frame: PipFrame,
+        jump: impl Fn(&mut Root, &mut Context<Root>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let PipFrame {
+            kind,
+            rect: (x, y, width, height),
+            lift,
+            inside,
+            over,
+            max,
+        } = frame;
+        let id = kind.id();
+        let (corner, _) = self.pip_place(kind);
         let point = |event_position: gpui::Point<gpui::Pixels>| {
             (f32::from(event_position.x), f32::from(event_position.y))
         };
         // `resizeHandle*`: at the window's corner that faces the middle of the app's window.
         let handle = div()
-            .id("video-pip-resize")
-            .debug_selector(|| "video-pip-resize".to_owned())
+            .id((id, 1_usize))
+            .debug_selector(move || format!("{id}-resize"))
             .occlude()
             .absolute()
             .size(px(HANDLE))
             .when(corner.top(), |this| this.bottom(px(-HANDLE_OUT)))
-            .when(!corner.top(), |this| this.top(px(-HANDLE_OUT)))
+            .when(!corner.top(), |this| this.top(px(-HANDLE_OUT - lift)))
             .when(corner.right(), |this| this.left(px(-HANDLE_OUT)))
             .when(!corner.right(), |this| this.right(px(-HANDLE_OUT)))
             .cursor(if corner.top() == corner.right() {
@@ -1056,6 +1212,10 @@ impl Root {
             } else {
                 gpui::CursorStyle::ResizeUpLeftDownRight
             })
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.video_pip.over_handle = *over;
+                cx.notify();
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -1075,7 +1235,7 @@ impl Root {
             || self.video_pip.drag.is_some_and(|drag| drag.dragging);
         let catcher = held.then(|| {
             div()
-                .id("video-pip-dragging")
+                .id((id, 2_usize))
                 .occlude()
                 .absolute()
                 .inset_0()
@@ -1086,7 +1246,7 @@ impl Root {
                 })
                 .on_mouse_move(
                     cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                        if this.video_pip_drag_to(point(event.position), max) {
+                        if this.pip_drag_to(kind, point(event.position), max) {
                             cx.notify();
                         }
                     }),
@@ -1094,99 +1254,94 @@ impl Root {
                 .on_mouse_up(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                        this.video_pip_release(point(event.position), max);
+                        this.pip_release(kind, point(event.position), max);
                         cx.notify();
                     }),
                 )
         });
-        Some(
-            deferred(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_move(
-                        cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                            // A fast first move can already be outside the tile.
-                            if event.dragging()
-                                && this.video_pip.drag.is_some_and(|d| !d.dragging)
-                                && this.video_pip_drag_to(point(event.position), max)
-                            {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(y))
-                            .w(px(width))
-                            .h(px(height))
-                            .rounded(px(8.))
-                            .shadow(vec![super::shadow_high()])
-                            .child(
-                                div()
-                                    .id("video-pip")
-                                    .touch_drag()
-                                    .occlude()
-                                    .size_full()
-                                    .rounded(px(8.))
-                                    .overflow_hidden()
-                                    .bg(color("--primary-800"))
-                                    .cursor(gpui::CursorStyle::PointingHand)
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(
-                                            move |this, event: &gpui::MouseDownEvent, _, _| {
-                                                this.video_pip_press(point(event.position), max);
-                                            },
-                                        ),
-                                    )
-                                    .on_mouse_move(cx.listener(
-                                        move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                                            this.video_pip_moved(cx);
-                                            if event.dragging()
-                                                && this
-                                                    .video_pip_drag_to(point(event.position), max)
-                                            {
-                                                cx.notify();
-                                            }
-                                        },
-                                    ))
-                                    .on_mouse_up(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(
-                                            move |this, event: &gpui::MouseUpEvent, _, cx| {
-                                                this.video_pip_release(point(event.position), max);
-                                                cx.notify();
-                                            },
-                                        ),
-                                    )
-                                    .on_mouse_up_out(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
-                                            if this.video_pip.drag.is_some_and(|d| !d.dragging) {
-                                                this.video_pip.drag = None;
-                                            }
-                                        }),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, event: &gpui::ClickEvent, _, cx| {
-                                            if event.click_count() >= 2 {
-                                                this.video_pip_jump(on_screen, cx);
-                                            }
-                                        },
-                                    ))
-                                    .child(content)
-                                    .child(controls),
-                            )
-                            .child(handle),
-                    )
-                    .children(menu)
-                    .children(catcher),
+        let card = div()
+            .id(id)
+            .touch_drag()
+            .occlude()
+            .absolute()
+            .top(px(-lift))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .rounded(px(RADIUS))
+            .overflow_hidden()
+            .bg(match kind {
+                PipWindowKind::Video => color("--primary-800"),
+                PipWindowKind::Activity => dark("--black"),
+            })
+            .cursor(gpui::CursorStyle::PointingHand)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                    this.pip_press(kind, point(event.position), max);
+                }),
             )
-            .into_any_element(),
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    this.video_pip_moved(cx);
+                    if event.dragging() && this.pip_drag_to(kind, point(event.position), max) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.pip_release(kind, point(event.position), max);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
+                    if this.video_pip.drag.is_some_and(|d| !d.dragging) {
+                        this.video_pip.drag = None;
+                    }
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() >= 2 {
+                    jump(this, cx);
+                }
+            }))
+            .children(inside);
+        deferred(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_move(
+                    cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                        // A fast first move can already be outside the tile.
+                        if event.dragging()
+                            && this.video_pip.drag.is_some_and(|d| !d.dragging)
+                            && this.pip_drag_to(kind, point(event.position), max)
+                        {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .parity(id)
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(width))
+                        .h(px(height))
+                        .rounded(px(RADIUS))
+                        .shadow(vec![super::shadow_high()])
+                        .child(card)
+                        .child(handle),
+                )
+                .children(catcher)
+                .children(over),
         )
+        .into_any_element()
     }
 
     /// Capture only: `pip state` names what the window shows.
@@ -1224,8 +1379,8 @@ impl Root {
             // `pip place <w> <h>`: the corner, the stored width and the window's rect in an app window that size.
             ["place", w, h] => {
                 let max = (w.parse().unwrap_or(1280.), h.parse().unwrap_or(720.));
-                let (corner, width) = self.video_pip_place();
-                let (size, at) = self.video_pip_rect(max);
+                let (corner, width) = self.pip_place(PipWindowKind::Video);
+                let (size, at) = self.pip_rect(PipWindowKind::Video, max);
                 format!("pip place {corner:?} width {width} rect {at:?} {size:?}")
             }
             _ => "usage: pip state|wake|place <w> <h>".to_owned(),
@@ -1236,6 +1391,10 @@ impl Root {
 #[cfg(all(test, feature = "capture"))]
 #[path = "video_pip/window_tests.rs"]
 mod window_tests;
+
+#[cfg(all(test, feature = "capture"))]
+#[path = "video_pip/activity_tests.rs"]
+mod activity_tests;
 
 #[cfg(test)]
 mod tests {

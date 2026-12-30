@@ -53,6 +53,8 @@ pub(in crate::ui) struct Edit {
 struct Logged {
     /// The kept deleted messages and their channels.
     deleted: HashMap<Id, Id>,
+    /// The kept deleted messages themselves: a loaded page replaces its channel's list and does not have them.
+    kept: HashMap<Id, Message>,
     history: HashMap<Id, Vec<Edit>>,
     /// `firstEditTimestamp`: the message's edit time (else its time) when it was first seen.
     first_edit: HashMap<Id, DateTime<Utc>>,
@@ -88,6 +90,7 @@ impl Logged {
                 break;
             };
             self.deleted.remove(&oldest);
+            self.kept.remove(&oldest);
             self.history.remove(&oldest);
             self.first_edit.remove(&oldest);
             self.diff_off.remove(&oldest);
@@ -218,6 +221,7 @@ fn keep(message: &Message) -> bool {
         if kept {
             logged.record_id(message.id);
             logged.deleted.insert(message.id, message.channel_id);
+            logged.kept.insert(message.id, message.clone());
             for attachment in &message.attachments {
                 logged.attachment_owner.insert(attachment.id, message.id);
             }
@@ -772,6 +776,25 @@ impl Root {
 
     /// A kept deleted message leaves its channel's list and the window's caches (no second `MESSAGE_DELETE`: its
     /// mentions were counted off when it was deleted).
+    /// After a page of `channel` was loaded: the deleted messages kept there stay in it.
+    pub(in crate::ui) fn message_logger_put_back(&mut self, channel: Id) {
+        if !message_logger_on() {
+            return;
+        }
+        let kept: Vec<Message> = LOGGED.with(|logged| {
+            logged
+                .borrow()
+                .kept
+                .values()
+                .filter(|message| message.channel_id == channel)
+                .cloned()
+                .collect()
+        });
+        if !kept.is_empty() {
+            self.stores.put_back_deleted(channel, kept);
+        }
+    }
+
     fn message_logger_remove(&mut self, channel: Id, message: Id) {
         if let Some(list) = self.stores.messages.get_mut(&channel) {
             let window = self.stores.windows.entry(channel).or_default();
@@ -782,7 +805,11 @@ impl Root {
     fn message_logger_clear_inner(&mut self, channel: Id, message: Id) {
         // MessageLoggerEnhanced's `permanentlyRemoveLogByDefault` (`message_logger_enhanced.rs`).
         self.message_logger_enhanced_clear(message, false);
-        let deleted = LOGGED.with(|logged| logged.borrow_mut().deleted.remove(&message).is_some());
+        let deleted = LOGGED.with(|logged| {
+            let mut logged = logged.borrow_mut();
+            logged.kept.remove(&message);
+            logged.deleted.remove(&message).is_some()
+        });
         if deleted {
             // The original dispatches `MESSAGE_DELETE` with `mlDeleted`; its MessageStore drops the message, and the
             // read state already counted its mentions off at the real delete, so the row simply goes.
@@ -831,7 +858,7 @@ impl Root {
 
     /// "Clear Message Log": every message of the channel with history.
     pub(in crate::ui) fn message_logger_clear_channel(&mut self, channel: Id) {
-        let with_history: Vec<Id> = self
+        let mut with_history: HashSet<Id> = self
             .stores
             .messages
             .get(&channel)
@@ -840,6 +867,17 @@ impl Root {
             .filter(|message| message_logger_history(message))
             .map(|message| message.id)
             .collect();
+        // Those outside the loaded stretch too: they would come back with their page.
+        LOGGED.with(|logged| {
+            with_history.extend(
+                logged
+                    .borrow()
+                    .kept
+                    .values()
+                    .filter(|message| message.channel_id == channel)
+                    .map(|message| message.id),
+            );
+        });
         if with_history.is_empty() {
             return;
         }
@@ -973,8 +1011,8 @@ impl Root {
                 });
             }
             match block {
-                dc_markdown::Block::Code { text, .. } => spans.push(dc_markdown::Span {
-                    text: text.clone(),
+                dc_markdown::Block::Code { language, text, .. } => spans.push(dc_markdown::Span {
+                    text: dc_markdown::highlight::shown(language.as_deref(), text).into_owned(),
                     style: dc_markdown::Style {
                         code: true,
                         ..dc_markdown::Style::default()
@@ -1507,10 +1545,12 @@ mod tests {
         for id in 1..=(MAX_LOGGED_MESSAGES as Id + 5) {
             logged.record_id(id);
             logged.deleted.insert(id, 99);
+            logged.kept.insert(id, message(5, false, 99));
             logged.attachment_owner.insert(id + 10_000, id);
         }
         assert_eq!(logged.order.len(), MAX_LOGGED_MESSAGES);
         assert_eq!(logged.deleted.len(), MAX_LOGGED_MESSAGES);
+        assert_eq!(logged.kept.len(), MAX_LOGGED_MESSAGES);
         for dropped in 1..=5 {
             assert!(!logged.deleted.contains_key(&dropped));
             assert!(!logged.attachment_owner.contains_key(&(dropped + 10_000)));

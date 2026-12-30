@@ -92,7 +92,7 @@ impl Root {
             return false;
         };
         // `currChannel.guild_id && !PermissionStore.can(SEND_MESSAGES)`: nothing, the key still taken.
-        if !self.can_send_here() {
+        if !self.can_send_in(channel) {
             return true;
         }
         let me = self.stores.current_user.as_ref().map(|user| user.id);

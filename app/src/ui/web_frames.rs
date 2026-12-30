@@ -301,12 +301,21 @@ impl Painted {
 
     /// A box was painted at `placement`: its view moves there now, if it is not there already.
     fn place(&mut self, anchor: &str, placement: Placement) {
+        self.record(anchor, placement);
+        self.send(anchor, placement);
+    }
+
+    /// The box is in this frame, at `placement`.
+    fn record(&mut self, anchor: &str, placement: Placement) {
         match self.placed.get_mut(anchor) {
             Some(slot) => *slot = placement,
             None => {
                 self.placed.insert(anchor.to_owned(), placement);
             }
         }
+    }
+
+    fn send(&mut self, anchor: &str, placement: Placement) {
         let sent = SentPlacement {
             placement,
             viewport: self.viewport,
@@ -397,7 +406,7 @@ impl Painted {
 
     /// After a frame is drawn (its hitboxes are the window's last rendered frame): which of its boxes another layer
     /// lies over. Returns whether that changed.
-    fn test_layers(&mut self, window: &Window) -> bool {
+    pub(super) fn test_layers(&mut self, window: &Window) -> bool {
         let id = window.window_handle().window_id();
         let covers: Vec<(Bounds<Pixels>, CoverKind)> = TIP_COVERS.with(|covers| {
             covers
@@ -610,13 +619,20 @@ impl WebFrames {
             move |bounds, window, _| {
                 // A hitbox that takes nothing from the pointer: after the frame, a point of the box where it is not
                 // among the hovered ones has a mouse-blocking layer over it.
-                let area = bounds.intersect(&window.content_mask().bounds);
+                let mask = window.content_mask().bounds;
+                let area = bounds.intersect(&mask);
                 if area.size.width > px(0.) && area.size.height > px(0.) {
                     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                     hit_painted
                         .borrow_mut()
                         .hits
                         .insert(hit_anchor.clone(), (hitbox, area));
+                }
+                // The activity's floating window is a deferred layer: it is laid out before the sweep of the main
+                // tree is painted, but painted after it.
+                if ignore_tooltips {
+                    let placement = placement_of(bounds, mask, window.scale_factor());
+                    hit_painted.borrow_mut().record(&hit_anchor, placement);
                 }
             },
             move |bounds, _, window, _| {
@@ -629,7 +645,11 @@ impl WebFrames {
                 let placement = placement_of(bounds, window.content_mask().bounds, scale);
                 let mut painted = painted.borrow_mut();
                 painted.viewport = viewport;
-                painted.place(&anchor, placement);
+                if ignore_tooltips {
+                    painted.send(&anchor, placement);
+                } else {
+                    painted.place(&anchor, placement);
+                }
             },
         )
         .absolute()

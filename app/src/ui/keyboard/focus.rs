@@ -541,6 +541,8 @@ impl Root {
         self.group_transfer_owner.is_some(),
         self.security_actions.is_some(),
         self.sent_edit.is_some(),
+        // The form of a bot. With no text field in it, a letter must not reach the composer behind it.
+        self.interaction_ui.form.is_some(),
         self.upload_error.is_some(),
         self.shop.modal.is_some(),
         self.screening.is_some(),

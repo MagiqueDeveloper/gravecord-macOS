@@ -2,8 +2,8 @@
 //! `design/dom/popouts/search-focus-darker-cozy.json` and `channel/search-results-darker-cozy.json`, requests as
 //! `TRAFFIC/search.json` records: `GET /guilds/{id}/messages/search?content=…&sort_by=timestamp&sort_order=desc
 //! &offset=0` (or `/channels/{id}/messages/search` in a DM). The panel (`searchResultsWrap_QHVbp3`, 418 wide) groups
-//! results by channel, highlights the searched words, and opens a result in its channel on click. The filter rows put
-//! their operator into the field; `from:`, `mentions:`, `in:` and `has:` are sent as their query parameters.
+//! results by channel, highlights the searched words, and opens a result in its channel on click. The box's text is read
+//! by `tokens`, completed by `suggest` and `popout`, and turned into the request by `query`.
 
 use super::{Root, avatar_source, color, editor_style, icon};
 use crate::editor::{Editor, EditorEvent};
@@ -11,13 +11,19 @@ use crate::net::Request;
 use dc_state::{Id, Message};
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, SharedString, StyledText,
-    Subscription, TextRun, Window, deferred, div, img, prelude::*, px,
+    Subscription, Window, deferred, div, img, prelude::*, px,
 };
 
 mod history;
-mod inline;
+mod places;
+mod popout;
 mod prefill;
+mod query;
+pub(super) mod stem;
+pub(super) mod suggest;
 pub(crate) mod tokens;
+#[cfg(all(test, feature = "capture"))]
+mod window_tests;
 
 pub(crate) use history::forget as forget_history;
 
@@ -46,17 +52,36 @@ pub(crate) enum SortMode {
 pub(crate) struct Search {
     pub field: Entity<Editor>,
     _events: Subscription,
+    /// The list under the box is open.
     pub focused: bool,
-    selected_option: usize,
-    scope: (Option<Id>, Option<Id>),
+    suggestions: popout::Suggestions,
+    /// A chosen suggestion was written and searched for: the list stays closed at the change of the text.
+    written: bool,
+    /// The caret as last drawn. Moving it opens the list again.
+    caret: Option<usize>,
+    /// The wait before the server is asked for members.
+    members_task: Option<gpui::Task<()>>,
+    /// The authors of a server's earlier results, in the order they were found (module 268988).
+    recent_authors: std::collections::HashMap<Id, Vec<Id>>,
+    /// Whose search this is, and those of the other places.
+    place: Option<suggest::Place>,
+    parked: std::collections::HashMap<suggest::Place, places::Parked>,
+    /// The number of the last request of the search on show, and of the last one sent for any.
     request_generation: u64,
+    generations: u64,
+    /// How often the request was sent again while its place is indexed, and the wait before the next time.
+    attempts: u32,
+    retry: Option<gpui::Task<()>>,
     _focus_events: Vec<Subscription>,
-    /// The query the panel shows results for.
+    /// The text the panel shows results for, and what it asks for.
     pub shown: Option<String>,
+    query: query::Query,
     /// Last shown query retained while the search panel plays its close animation.
     pub last_shown: Option<String>,
     pub sort: SortMode,
     pub sort_open: bool,
+    /// The menu of the settings button beside Sort is open.
+    pub settings_open: bool,
     /// The method and route of the last search request, for the harness.
     pub last_route: Option<String>,
     /// The offset of the page shown (`getSearchResultsOffset`): 25 times the page index.
@@ -151,83 +176,6 @@ pub(super) fn total_of(fetched: &serde_json::Value) -> Option<u64> {
     results_body(fetched)["total_results"].as_u64()
 }
 
-/// The words of the query outside operators, which the results highlight.
-pub(crate) fn plain_words(query: &str) -> Vec<String> {
-    operators(query)
-        .1
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// The words of a query, with a quoted `in:` value (a thread or a group named with spaces) kept as one word.
-fn split_words(query: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut rest = query.trim_start();
-    while !rest.is_empty() {
-        let mut len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let mut word = rest[..len].to_owned();
-        if let Some(value) = rest.strip_prefix("in:") {
-            let after = value.trim_start();
-            if let Some(end) = tokens::quoted_end(after) {
-                word = format!("in:{}", &after[..end]);
-                len = rest.len() - after.len() + end;
-            }
-        }
-        words.push(word);
-        rest = rest[len..].trim_start();
-    }
-    words
-}
-
-/// `from:name in:channel has:link mentions:name` and the rest as `content`.
-pub(crate) fn operators(query: &str) -> (Vec<(&'static str, String)>, String) {
-    let mut found = Vec::new();
-    let mut content = Vec::new();
-    let mut words = split_words(query).into_iter().peekable();
-    while let Some(word) = words.next() {
-        let joined;
-        let word = if matches!(word.as_str(), "from:" | "mentions:" | "in:" | "has:")
-            && words.peek().is_some_and(|next| !next.contains(':'))
-        {
-            joined = format!("{word}{}", words.next().unwrap());
-            joined.as_str()
-        } else {
-            word.as_str()
-        };
-        match word.split_once(':') {
-            Some(("from", value)) if !value.is_empty() => found.push(("from", value.to_owned())),
-            Some(("mentions", value)) if !value.is_empty() => {
-                found.push(("mentions", value.to_owned()))
-            }
-            Some(("in", value)) if !value.is_empty() => {
-                let value = value.trim_start_matches('#');
-                let value = if value.starts_with('"') {
-                    tokens::unquote(value)
-                } else {
-                    value.to_owned()
-                };
-                found.push(("in", value))
-            }
-            Some(("has", value)) if !value.is_empty() => found.push(("has", value.to_owned())),
-            Some((key, value)) if !value.is_empty() => match key.to_lowercase().as_str() {
-                "authortype" => found.push(("author_type", value.to_lowercase())),
-                "pinned" => found.push(("pinned", value.to_lowercase())),
-                "before" => found.push(("before", value.to_owned())),
-                "after" => found.push(("after", value.to_owned())),
-                "during" => found.push(("during", value.to_owned())),
-                // Not in the pinned client: BetterSearch's filters (`plugin_hooks/better_search.rs`).
-                _ => match super::plugin_hooks::better_search_filter(key, value) {
-                    Some(filter) => found.push(filter),
-                    None => content.push(word.to_owned()),
-                },
-            },
-            _ => content.push(word.to_owned()),
-        }
-    }
-    (found, content.join(" "))
-}
-
 /// What a result's message leaves for its text and pictures: the 378px card without its borders, 72px before the text
 /// and 16px after it.
 const RESULT_CONTENT_WIDTH: f32 = 288.;
@@ -235,18 +183,25 @@ const RESULT_CONTENT_WIDTH: f32 = 288.;
 /// "By default, searching in DMs..." (`isCrossDmSearchEnabled`, settings proto `text_and_images.is_cross_dm_search_enabled`,
 /// off by default): its second option searches across all DMs.
 const CROSS_DM_SEARCH: &str = "message_search_default_dm_search_behavior";
-/// `tc619d`.
-const ALL_DMS_SUBTITLE: &str = "in all Direct Messages";
+/// `getArticleURL(SEARCH_INDEXING)`.
+const INDEXING_ARTICLE: &str = "https://support.discord.com/hc/articles/115000414847";
+/// The hint about bots over the results (module 926916): from this many results on, and for this share of them.
+const HINT_RESULTS: usize = 10;
+const HINT_SHARE: f64 = 0.75;
 /// `SEARCH_TABS_DMS`.
 const DMS_TABS_ROUTE: &str = "/users/@me/messages/search/tabs";
 /// `getLimit` of the DM search (module 753806).
 const TABS_LIMIT: u64 = 25;
+/// `insertText` of module 804227: the longest text the box takes.
+const MAX_TEXT: usize = 512;
+/// How many authors of earlier results are kept for a server (module 268988).
+const RECENT_AUTHORS: usize = 15;
 
 /// `SearchFetchManager.createRequestPayload` (module 956467) for the messages tab: the query's fields under
 /// `tabs.messages` with the sort, the offset and the limit, `track_exact_total_hits` set. Parsed queries (module 822382
 /// `Zf`) hold `content` as one string, `pinned` as one boolean, `min_id`/`max_id` as ids, and every other field as a
-/// list.
-fn tabs_payload(params: &[String]) -> serde_json::Value {
+/// list. The channels searched stand beside the tabs (`channel_ids`).
+fn tabs_payload(params: &[String], channels: &[Id]) -> serde_json::Value {
     use serde_json::{Map, Value, json};
     let mut tab = Map::new();
     let mut content = Vec::new();
@@ -264,7 +219,9 @@ fn tabs_payload(params: &[String]) -> serde_json::Value {
                 tab.insert(key.to_owned(), json!(value.parse::<u64>().unwrap_or(0)));
             }
             "pinned" => {
-                tab.insert(key.to_owned(), Value::Bool(value == "true"));
+                // Any `pinned: true` of several counts.
+                let pinned = tab.get(key).and_then(Value::as_bool).unwrap_or(false);
+                tab.insert(key.to_owned(), Value::Bool(pinned || value == "true"));
             }
             _ => {
                 let list = tab
@@ -281,7 +238,11 @@ fn tabs_payload(params: &[String]) -> serde_json::Value {
         tab.insert("content".to_owned(), Value::String(content));
     }
     tab.insert("limit".to_owned(), json!(TABS_LIMIT));
-    json!({"tabs": {"messages": tab}, "track_exact_total_hits": true})
+    let mut body = json!({"tabs": {"messages": tab}, "track_exact_total_hits": true});
+    if !channels.is_empty() {
+        body["channel_ids"] = channels.iter().map(Id::to_string).collect();
+    }
+    body
 }
 
 /// The reverse of `encode`.
@@ -380,7 +341,7 @@ impl Root {
                         field.text(),
                         field.collapsed_caret(),
                         search.shown,
-                        search.request_generation,
+                        search.generations,
                         search.focused,
                     )
                 },
@@ -434,6 +395,7 @@ impl Root {
             // Enter leaves the query as typed, trailing space included (module 586944 `K` never edits it).
             field.set_keeps_text(true);
             field.set_token_fallback(tokens::lenient);
+            field.set_max_utf16(MAX_TEXT);
             field
         });
         let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
@@ -441,15 +403,16 @@ impl Root {
                 // Module 586944 `K`: the search runs and `B` closes the filters popout, but the field keeps the
                 // focus, so the query can be edited and searched again.
                 EditorEvent::Submit(_) => {
-                    let query = editor.read(cx).text().trim().to_owned();
+                    let query = editor.read(cx).text().to_owned();
                     this.run_search(query, cx);
                 }
                 EditorEvent::Cancel => this.clear_search(cx),
                 EditorEvent::Edited => {
                     this.refresh_search_tokens(&editor, cx);
-                    if let Some(search) = this.search.as_mut() {
+                    if let Some(search) = this.search.as_mut()
+                        && !std::mem::take(&mut search.written)
+                    {
                         search.focused = true;
-                        search.selected_option = 0;
                     }
                 }
             }
@@ -462,24 +425,43 @@ impl Root {
             }
             cx.notify();
         });
-        let blur = cx.on_blur(&handle, window, |this, _, cx| {
+        let blur = cx.on_blur(&handle, window, |this, window, cx| {
+            // The box is still the one with the focus when another window comes to the front.
+            if !window.is_window_active() {
+                return;
+            }
+            // `B` of module 804227: a box left empty takes its results along.
+            let empty = |search: &Search| search.field.read(cx).text().is_empty();
+            if this.search.as_ref().is_some_and(empty) {
+                this.clear_search(cx);
+            }
             if let Some(search) = this.search.as_mut() {
                 search.focused = false;
             }
             cx.notify();
         });
         self.search = Some(Search {
-            selected_option: 0,
-            scope: self.header_search_scope(),
+            suggestions: popout::Suggestions::default(),
+            written: false,
+            caret: None,
+            members_task: None,
+            recent_authors: std::collections::HashMap::new(),
+            place: self.search_place(),
+            parked: std::collections::HashMap::new(),
             request_generation: 0,
+            generations: 0,
+            attempts: 0,
+            retry: None,
             _focus_events: vec![focus, blur],
             field: field.clone(),
             _events: events,
             focused: false,
             shown: None,
+            query: query::Query::default(),
             last_shown: None,
             sort: SortMode::default(),
             sort_open: false,
+            settings_open: false,
             last_route: None,
             offset: 0,
             carried_total: None,
@@ -490,41 +472,11 @@ impl Root {
         field
     }
 
-    fn header_search_scope(&self) -> (Option<Id>, Option<Id>) {
-        (
-            self.guild,
-            self.guild.is_none().then_some(self.channel).flatten(),
-        )
-    }
-
-    pub(super) fn search_response_key(&self, key: String) -> Option<String> {
-        let Some(generation) = key.strip_prefix("search-results:") else {
-            return Some(key);
-        };
-        let search = self.search.as_ref()?;
-        (generation.parse() == Ok(search.request_generation)
-            && search.shown.is_some()
-            && search.scope == self.header_search_scope())
-        .then(|| RESULTS_KEY.to_owned())
-    }
-
     pub(super) fn search_placeholder(&self) -> String {
         // Module 586944: "Search <name>" for the channel searched, a DM by its person's tag (`E3` of module 822382,
         // `getUserTag`) and a group DM by its name; "Search in DMs" is the search of all DMs.
         if let Some(channel) = self.current_dm() {
-            let name = if channel.kind == 1 {
-                channel
-                    .recipients
-                    .first()
-                    .and_then(|id| self.stores.users.get(id))
-                    .map(|user| match user.discriminator.as_str() {
-                        "" | "0" => user.username.clone(),
-                        legacy => format!("{}#{legacy}", user.username),
-                    })
-            } else {
-                Some(self.private_channel_name(channel))
-            };
-            match name {
+            match self.dm_search_name(channel) {
                 Some(name) => dc_intl::t!("LDZtFO", name = name.as_str()).to_owned(),
                 None => dc_intl::t!("m7OrlR").to_owned(),
             }
@@ -542,19 +494,47 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Entity<Editor> {
         let field = self.ensure_search(window, cx);
-        let scope = self.header_search_scope();
-        if self
-            .search
-            .as_ref()
-            .is_some_and(|search| search.scope != scope)
-        {
-            self.clear_search(cx);
-            self.search.as_mut().unwrap().scope = scope;
-        }
+        self.enter_search_place(cx);
         let placeholder = self.search_placeholder();
         field.update(cx, |editor, _| editor.set_placeholder(placeholder));
         self.refresh_search_tokens(&field, cx);
+        // `Z` of module 804227: the list opens as the caret moves too.
+        let (caret, focused) = (
+            field.read(cx).collapsed_caret(),
+            self.search_field_focused(window, cx),
+        );
+        if let Some(search) = self.search.as_mut()
+            && search.caret != caret
+        {
+            search.caret = caret;
+            search.focused |= focused;
+        }
+        self.sync_search_popout(cx);
         field
+    }
+
+    /// The authors of what was found in a server before.
+    fn recent_result_authors(&self, guild: Id) -> &[Id] {
+        let search = self.search.as_ref();
+        search
+            .and_then(|search| search.recent_authors.get(&guild))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Module 268988: the authors of the results, those not known yet after those that are.
+    pub(super) fn remember_result_authors(&mut self, messages: &[Message]) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let Some(suggest::Place::Guild(guild)) = search.place else {
+            return;
+        };
+        let known = search.recent_authors.entry(guild).or_default();
+        for id in messages.iter().map(|message| message.author.id) {
+            if known.len() < RECENT_AUTHORS && !known.contains(&id) {
+                known.push(id);
+            }
+        }
     }
 
     pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -588,9 +568,37 @@ impl Root {
                 cx.notify();
             });
             search.focused = true;
-            search.selected_option = 0;
         }
         cx.notify();
+    }
+
+    /// The cross in the box (`el` of module 804227): it empties the box and ends the search. The box keeps the focus it
+    /// had, and takes it where there is nothing to empty.
+    pub(super) fn press_search_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = |search: &Search| !search.field.read(cx).text().is_empty();
+        let typed = self.search.as_ref().is_some_and(typed);
+        let focused = self.search_field_focused(window, cx);
+        if typed {
+            self.clear_search(cx);
+        }
+        if focused || !typed {
+            self.focus_search(window, cx);
+        }
+    }
+
+    /// Whether the results are open. They stand where the member list or the profile does (`w` of module 799704).
+    pub(super) fn search_results_open(&self) -> bool {
+        self.search.as_ref().is_some_and(|search| search.shown.is_some())
+    }
+
+    /// Whether the panel the results stand in for is shown after a press of its button (`j` of module 799704): open
+    /// results give way to it (`SEARCH_RESULTS_CLOSE`), else it comes or goes.
+    pub(super) fn toggled_beside_search(&mut self, shown: bool, cx: &mut Context<Self>) -> bool {
+        if !self.search_results_open() {
+            return !shown;
+        }
+        self.clear_search(cx);
+        true
     }
 
     pub(super) fn clear_search(&mut self, cx: &mut Context<Self>) {
@@ -599,380 +607,106 @@ impl Root {
             search.shown = None;
             search.focused = false;
             search.sort_open = false;
+            search.settings_open = false;
+            search.retry = None;
             // `cleanUpSearchState`: the choice to show blocked results goes with the search.
             search.show_blocked = false;
         }
         cx.notify();
     }
 
-    pub(super) fn run_search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.run_search_at(query, 0, cx);
+    /// `K` of module 804227: searches for a text, the newest results first.
+    pub(super) fn run_search(&mut self, text: String, cx: &mut Context<Self>) {
+        self.start_search(text, SortMode::Newest, cx);
     }
 
-    /// A search for one page of results: `offset` is 25 times the page index.
-    pub(super) fn run_search_at(&mut self, query: String, offset: u64, cx: &mut Context<Self>) {
-        if query.trim().is_empty() {
+    /// Searches for a text without its filters that have no answer. A search that waits for its answer goes first.
+    fn start_search(&mut self, text: String, sort: SortMode, cx: &mut Context<Self>) {
+        if self.is_searching() {
             return;
         }
-        // `searchResultsPaginationKey`: the same query in the same sort keeps the count while the page loads.
-        let carried = self.search.as_ref().and_then(|search| {
-            (search.shown.as_deref() == Some(query.as_str()))
-                .then(|| {
-                    self.fetched
-                        .get(RESULTS_KEY)
-                        .and_then(total_of)
-                        .or(search.carried_total)
-                })
-                .flatten()
-        });
-        let (found, content) = operators(&query);
-        let mut params: Vec<String> = Vec::new();
-        let mut channels = Vec::new();
-        if !content.is_empty() {
-            params.push(format!("content={}", encode(&content)));
+        let tokens = self.scan_search(&text);
+        let (text, query) = query::read(&text, &tokens);
+        if query.is_empty() {
+            return;
         }
-        for (name, value) in found {
-            let lower = value.to_lowercase();
-            match name {
-                "from" | "mentions" => {
-                    if let Some(user) = self.search_user_id(&value) {
-                        let key = if name == "from" {
-                            "author_id"
-                        } else {
-                            "mentions"
-                        };
-                        params.push(format!("{key}={user}"));
-                    } else {
-                        return;
-                    }
-                }
-                "in" => {
-                    if let Some(channel) = self.search_channel_id(&value) {
-                        channels.push(channel);
-                        params.push(format!("channel_id={channel}"));
-                    } else {
-                        return;
-                    }
-                }
-                "author_type" => params.push(format!("author_type={}", encode(&lower))),
-                "pinned" => params.push(format!("pinned={}", encode(&lower))),
-                "before" | "after" | "during" => {
-                    let kind = match name {
-                        "before" => super::search_filters::DateKind::Before,
-                        "after" => super::search_filters::DateKind::After,
-                        _ => super::search_filters::DateKind::During,
-                    };
-                    if let Some(date) = super::search_filters::parse_date(&value) {
-                        let (min, max) =
-                            super::search_filters::date_bounds(&chrono::Local, kind, date);
-                        if let Some(min) = min {
-                            params.push(format!("min_id={min}"));
-                        }
-                        if let Some(max) = max {
-                            params.push(format!("max_id={max}"));
-                        }
-                    }
-                }
-                "has" if lower == "forward" => params.push("has=snapshot".to_owned()),
-                // Not in the pinned client: BetterSearch's query keys (`plugin_hooks/better_search.rs`).
-                name if super::plugin_hooks::better_search_key(name) => {
-                    params.push(format!("{name}={}", encode(&value)))
-                }
-                _ => params.push(format!("has={}", encode(&lower))),
-            }
-        }
-        let sort_mode = self
-            .search
-            .as_ref()
-            .map_or(SortMode::Newest, |search| search.sort);
-        params.extend(sort_query_params(sort_mode, offset));
-        self.remember_search(&query);
-        self.fetched.remove(RESULTS_KEY);
-        let all_dms = self.search_all_dms()
-            && !(channels.len() == 1 && self.channel == channels.first().copied());
         let Some(search) = self.search.as_mut() else {
             return;
         };
-        search.request_generation += 1;
-        let request_key = format!("{RESULTS_KEY}:{}", search.request_generation);
-        search.offset = offset;
-        search.carried_total = carried;
-        search.jump = None;
-        search.scroll.set_offset(gpui::point(px(0.), px(0.)));
-        search.last_route = Some(if all_dms {
-            format!("POST {DMS_TABS_ROUTE}")
-        } else {
-            match (self.guild, self.channel) {
-                (Some(guild), _) => format!("GET /guilds/{guild}/messages/search"),
-                (None, Some(channel)) => format!("GET /channels/{channel}/messages/search"),
-                _ => String::new(),
-            }
-        });
-        if all_dms {
-            // `{type: DMS}` has no GET route: the tabs search (`SearchTabFetcher`, module 177068) posts the query.
-            let _ = self.requests.send(Request::Rest {
-                key: Some(request_key),
-                method: reqwest::Method::POST,
-                route: DMS_TABS_ROUTE.to_owned(),
-                body: Some(tabs_payload(&params)),
-            });
-        } else {
-            let route = match (self.guild, self.channel) {
-                (Some(guild), _) => {
-                    format!("/guilds/{guild}/messages/search?{}", params.join("&"))
-                }
-                (None, Some(channel)) => {
-                    format!("/channels/{channel}/messages/search?{}", params.join("&"))
-                }
-                _ => return,
-            };
-            let _ = self.requests.send(Request::Fetch {
-                key: request_key,
-                route,
-            });
-        }
-        search.shown = Some(query.clone());
-        search.last_shown = Some(query);
+        // `searchResultsPaginationKey`: the same query keeps its count while it loads.
+        let same = search.shown.as_deref() == Some(text.as_str()) && search.sort == sort;
+        search.query = query;
+        search.sort = sort;
+        search.shown = Some(text.clone());
+        search.last_shown = Some(text.clone());
         search.focused = false;
+        search.show_blocked = false;
+        search.caret = search.field.read(cx).collapsed_caret();
+        self.remember_search(&text);
+        self.fetch_search(0, same, cx);
+    }
+
+    /// Asks for one page of the shown search: `offset` is 25 times the page index. `carry` keeps the count of the
+    /// answer before while the page loads.
+    pub(super) fn fetch_search(&mut self, offset: u64, carry: bool, cx: &mut Context<Self>) {
+        let answered = self.fetched.remove(RESULTS_KEY);
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let known = answered.as_ref().and_then(total_of).or(search.carried_total);
+        search.carried_total = known.filter(|_| carry);
+        search.offset = offset;
+        search.jump = None;
+        search.attempts = 0;
+        search.retry = None;
+        search.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.send_search();
         cx.notify();
     }
 
-    /// The Filters popout under the focused, empty field: each row puts its operator into the field.
-    pub(super) fn search_popout(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let search = self.search.as_ref()?;
-        let focused = gpui::Focusable::focus_handle(search.field.read(cx), cx).is_focused(window);
-        if !focused || !search.focused {
-            return None;
-        }
-        let anchor = self.tip_anchors.borrow().get("header-search").copied()?;
-        let inline = self.inline_search_rows(cx);
-        let past = self.search_history_rows(cx);
-        let row = |name: &'static str,
-                   title: &'static str,
-                   operator: &'static str,
-                   hint: &'static str| {
-            div()
-                .id(SharedString::from(format!("search-filter-{name}")))
-                .h(px(44.))
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .hover(|style| style.bg(color("--interactive-background-hover")))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if operator.is_empty() {
-                        this.open_search_filters(window, cx);
-                        return;
-                    }
-                    if let Some(search) = this.search.as_ref() {
-                        search.field.update(cx, |editor, cx| {
-                            inline::insert_operator(editor, operator, cx)
-                        });
-                    }
-                    this.focus_search(window, cx);
-                }))
-                .child(icon(name, 20., "--text-muted"))
-                .child(
-                    div()
-                        .ml(px(8.))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(dc_intl::tr(title)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(4.))
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .when(!operator.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .font_weight(FontWeight(600.))
-                                            .text_color(color("--text-subtle"))
-                                            .child(operator),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(color("--text-muted"))
-                                        .child(dc_intl::tr(hint)),
-                                ),
-                        ),
-                )
+    /// Sends the request of the shown page.
+    fn send_search(&mut self) {
+        let Some(search) = self.search.as_mut() else {
+            return;
         };
-        Some(
-            deferred(
-                div()
-                    .absolute()
-                    .left((anchor.right() - px(360.)).max(px(8.)))
-                    .top(anchor.bottom() + px(8.))
-                    .child(
-                        div()
-                            .id("search-popout")
-                            .occlude()
-                            .w(px(356_f32.min((self.viewport.0 - 16.).max(260.))))
-                            .pt(px(12.))
-                            .pb(px(12.))
-                            .px(px(8.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
-                            .when_some(
-                                super::theme_interactions::Popup::Suggestions.surface(),
-                                |panel, surface| surface.paint(panel),
-                            )
-                            .shadow(vec![super::shadow_high()])
-                            .on_mouse_down_out(cx.listener(
-                                |this, event: &gpui::MouseDownEvent, window, cx| {
-                                    let in_input = this
-                                        .tip_anchors
-                                        .borrow()
-                                        .get("header-search")
-                                        .is_some_and(|b| b.contains(&event.position));
-                                    if !in_input {
-                                        window.focus(&this.focus, cx);
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .children(inline)
-                            .when(self.active_search_filter(cx).is_none(), |menu| {
-                                menu.child(
-                                    div()
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(color("--text-subtle"))
-                                        .child(dc_intl::tr("Filters")),
-                                )
-                                .child(row("search_from", "From a specific user", "from:", "user"))
-                                .child(row(
-                                    "search_in",
-                                    "Sent in a specific channel",
-                                    "in:",
-                                    "channel",
-                                ))
-                                .child(row(
-                                    "search_has",
-                                    "Includes a specific type of data",
-                                    "has:",
-                                    "link, embed or file",
-                                ))
-                                .child(row(
-                                    "search_mentions",
-                                    "Mentions a specific user",
-                                    "mentions:",
-                                    "user",
-                                ))
-                                .child(row(
-                                    "search_more",
-                                    "More filters",
-                                    "",
-                                    "dates, author type, and more",
-                                ))
-                                // Not in the pinned client: BetterSearch's filters (`icon: () => null`, `label: null`).
-                                .children(
-                                    super::plugin_hooks::better_search_keys().into_iter().map(
-                                        |key| {
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "search-filter-{key}"
-                                                )))
-                                                .h(px(32.))
-                                                .px(px(8.))
-                                                .rounded(px(8.))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(14.))
-                                                .font_weight(FontWeight(500.))
-                                                .text_color(color("--text-strong"))
-                                                .hover(|style| {
-                                                    style
-                                                        .bg(color("--interactive-background-hover"))
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        if let Some(search) = this.search.as_ref() {
-                                                            search.field.update(
-                                                                cx,
-                                                                |editor, cx| {
-                                                                    inline::insert_operator(
-                                                                        editor,
-                                                                        &format!("{key}:"),
-                                                                        cx,
-                                                                    )
-                                                                },
-                                                            );
-                                                        }
-                                                        this.focus_search(window, cx);
-                                                    },
-                                                ))
-                                                .child(format!("{key}:"))
-                                        },
-                                    ),
-                                )
-                                .children(past)
-                            }),
-                    ),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        let Some(place) = search.place else {
+            return;
+        };
+        search.generations += 1;
+        search.request_generation = search.generations;
+        let key = format!("{RESULTS_KEY}:{}", search.request_generation);
+        let mut params = search.query.params(place != suggest::Place::Dms);
+        params.extend(sort_query_params(search.sort, search.offset));
+        let route = match place {
+            suggest::Place::Guild(guild) => format!("/guilds/{guild}/messages/search"),
+            suggest::Place::Dm(channel) => format!("/channels/{channel}/messages/search"),
+            suggest::Place::Dms => {
+                // `{type: DMS}` has no GET route: the tabs search (`SearchTabFetcher`, module 177068) posts the query.
+                search.last_route = Some(format!("POST {DMS_TABS_ROUTE}"));
+                let _ = self.requests.send(Request::Rest {
+                    key: Some(key),
+                    method: reqwest::Method::POST,
+                    route: DMS_TABS_ROUTE.to_owned(),
+                    body: Some(tabs_payload(&params, &search.query.channels)),
+                });
+                return;
+            }
+        };
+        search.last_route = Some(format!("GET {route}"));
+        let _ = self.requests.send(Request::Fetch {
+            key,
+            route: format!("{route}?{}", params.join("&")),
+        });
     }
 
-    /// A message's text with the searched words on the highlight colour.
-    fn highlighted(&self, text: &str, words: &[String], size: f32, weight: f32) -> AnyElement {
-        let needles: Vec<&str> = words.iter().map(String::as_str).collect();
-        let mut base = gpui::font(super::ui_font());
-        base.weight = FontWeight(weight);
-        base.letter_spacing = super::ui_letter_spacing();
-        let run = |len: usize, marked: bool| TextRun {
-            len,
-            font: base.clone(),
-            color: color("--text-default").into(),
-            background_color: marked.then(|| gpui::rgba(HIGHLIGHT).into()),
-            underline: None,
-            strikethrough: None,
+    /// A channel's name with the searched words on the highlight colour. It takes the rest of its style from around it.
+    fn highlighted(&self, text: &str, words: &[String]) -> StyledText {
+        let style = gpui::HighlightStyle {
+            background_color: Some(gpui::rgba(HIGHLIGHT).into()),
+            ..Default::default()
         };
-        let mut runs: Vec<TextRun> = Vec::new();
-        let mut index = 0;
-        for found in match_ranges(text, &needles) {
-            if found.start > index {
-                runs.push(run(found.start - index, false));
-            }
-            runs.push(run(found.len(), true));
-            index = found.end;
-        }
-        if index < text.len() {
-            runs.push(run(text.len() - index, false));
-        }
-        div()
-            .text_size(px(size))
-            .line_height(px(22.))
-            .child(StyledText::new(text.to_owned()).with_runs(runs))
-            .into_any_element()
+        let marked = stem::marked(text, words);
+        StyledText::new(text.to_owned()).with_highlights(marked.into_iter().map(|word| (word, style)))
     }
 
     fn search_system_line(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1005,10 +739,12 @@ impl Root {
                 .child(line)
                 .into_any_element();
         }
-        let avatar = self
-            .images
-            .get(&self.guild_avatar_source(&message.author).0)
-            .cloned();
+        // Asked for here as well as when the results arrive: a member that comes in later can bring a server avatar.
+        let (avatar_key, avatar_url) = self.guild_avatar_source(&message.author);
+        let avatar = self.images.get(&avatar_key).cloned();
+        if avatar.is_none() {
+            self.want_image(avatar_key, avatar_url, cx);
+        }
         let avatar_trigger = self.message_author_trigger(
             format!("search-avatar-{}", message.id),
             message,
@@ -1066,18 +802,25 @@ impl Root {
                     .child(avatar_trigger),
             )
             .child(
+                // `.cozy_2i8Bfm .header_2i8Bfm` is a line of text (`display: block`, at least 22px): a name too long
+                // for it breaks, and the date goes to the next line.
                 div()
-                    .h(px(22.))
+                    .min_h(px(22.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .child(
                         div()
                             .id("search-result-author")
+                            .max_w_full()
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(author_trigger),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "search-result-date".into())
+                            .flex_none()
+                            .line_height(px(22.))
                             .ml(px(8.))
                             .text_size(px(12.))
                             .font_weight(FontWeight(500.))
@@ -1101,6 +844,62 @@ impl Root {
             .into_any_element()
     }
 
+    /// The results' authors in the open server whose roles are not known yet: without them a name has no role colour
+    /// (module 949744 requests the members of `SEARCH_MESSAGES_SUCCESS` as it does those of a channel's messages).
+    fn request_result_members(&mut self, messages: &[Message]) {
+        if let Some(guild) = self.guild {
+            let authors = messages
+                .iter()
+                .filter(|message| message.webhook_id.is_none())
+                .map(|message| message.author.id);
+            self.request_display_members(guild, authors);
+        }
+    }
+
+    /// `L` of module 222: a result of a spoiler channel that was not agreed to says who wrote it and no more.
+    fn search_result_spoiler(&self, message: &Message) -> AnyElement {
+        let author = &message.author;
+        let name = author.global_name.as_deref().unwrap_or(&author.username);
+        let (avatar_key, avatar_url) = avatar_source(author);
+        let avatar = self.images.get(&avatar_key).cloned();
+        if avatar.is_none() {
+            self.images.want(avatar_key, avatar_url);
+        }
+        div()
+            .debug_selector(|| "search-result-spoiler".into())
+            .flex()
+            .gap(px(16.))
+            .px(px(16.))
+            .py(px(8.))
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(40.))
+                    .children(avatar.map(|image| img(image).size(px(40.)).rounded_full())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-default"))
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .italic()
+                            .text_color(color("--text-muted"))
+                            .child(dc_intl::t("5uaI/7")),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// `jumpTo` of module 36544: `k.A(e, n) && n()`, the check of module 81437 before the route changes.
     fn jump_to_result(&mut self, message: &Message, cx: &mut Context<Self>) {
         if self.jump_allowed(message) {
@@ -1115,6 +914,7 @@ impl Root {
         card_index: usize,
         words: &[String],
         card: Option<gpui::Rgba>,
+        hidden: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let target = message.clone();
@@ -1167,7 +967,11 @@ impl Root {
             .overflow_hidden()
             // `searchResult_N3Anbl`: the same under the pointer.
             .bg(card.unwrap_or_else(|| color("--background-base-lower")))
-            .child(self.search_result_body(message, card_index, words, cx))
+            .child(if hidden {
+                self.search_result_spoiler(message)
+            } else {
+                self.search_result_body(message, card_index, words, cx)
+            })
             // `buttonsContainer_N3Anbl` with `button_N3Anbl` (module 36544): shown while the card is hovered.
             .child(
                 div()
@@ -1251,50 +1055,6 @@ impl Root {
         card: Option<gpui::Rgba>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let guild = self.current_guild();
-        let guild_id = guild.map(|g| g.id);
-        enum GroupKind {
-            GuildChannel,
-            Thread,
-            Dm,
-            GroupDm,
-        }
-        let channel_name = |id: Id| -> (String, GroupKind, String) {
-            if let Some((_, name, parent)) = threads.iter().find(|(thread, _, _)| *thread == id) {
-                let parent_name = guild
-                    .and_then(|guild| guild.channels.iter().find(|channel| channel.id == *parent))
-                    .map(|channel| channel.name.clone())
-                    .unwrap_or_default();
-                return (name.clone(), GroupKind::Thread, parent_name);
-            }
-            if let Some(channel) =
-                guild.and_then(|guild| guild.channels.iter().find(|channel| channel.id == id))
-            {
-                let category = channel
-                    .parent_id
-                    .and_then(|parent| {
-                        guild.and_then(|guild| guild.channels.iter().find(|known| known.id == parent))
-                    })
-                    .map(|category| category.name.clone())
-                    .unwrap_or_default();
-                return (channel.name.clone(), GroupKind::GuildChannel, category);
-            }
-            if let Some(dm) = self
-                .stores
-                .private_channels
-                .iter()
-                .find(|dm| dm.id == id)
-            {
-                let name = self.private_channel_name(dm);
-                let kind = if dm.kind == 3 {
-                    GroupKind::GroupDm
-                } else {
-                    GroupKind::Dm
-                };
-                return (name, kind, String::new());
-            }
-            (String::new(), GroupKind::GuildChannel, String::new())
-        };
         let mut groups: Vec<AnyElement> = Vec::new();
         let mut index = 0;
         while index < results.len() {
@@ -1303,83 +1063,396 @@ impl Root {
             while end < results.len() && results[end].channel_id == channel {
                 end += 1;
             }
-            let (name, kind, parent) = channel_name(channel);
-            let is_thread = matches!(kind, GroupKind::Thread);
-            let (lead_icon, is_dm) = match kind {
-                GroupKind::Thread => ("search_thread", false),
-                GroupKind::GuildChannel => ("text_channel", false),
-                GroupKind::Dm => ("inbox_at", true),
-                GroupKind::GroupDm => ("roles_group", true),
-            };
-            groups.push(
-                div()
-                    .mb(px(24.))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("search-group-{channel}-{index}")))
-                            .mb(px(8.))
-                            .h(px(20.))
-                            .cursor_pointer()
-                            .hover(|style| style.underline())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_dm {
-                                    this.select_home(Some(channel));
-                                } else if let Some(gid) = guild_id {
-                                    this.select(gid, Some(channel));
-                                }
-                                cx.notify();
-                            }))
-                            .flex()
-                            .items_center()
-                            .child(div().pr(px(4.)).child(icon(
-                                lead_icon,
-                                16.,
-                                "--text-strong",
-                            )))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(self.highlighted(&name, words, 16., 500.)),
-                            )
-                            .when(!parent.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .child(div().ml(px(4.)).pr(px(4.)).child(icon(
-                                            if is_thread {
-                                                "text_channel"
-                                            } else {
-                                                "search_category"
-                                            },
-                                            12.,
-                                            "--text-default",
-                                        )))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .font_weight(FontWeight(500.))
-                                                .text_color(color("--text-default"))
-                                                .child(parent),
-                                        ),
-                                )
-                            }),
-                    )
-                    .children(
-                        results[index..end]
-                            .iter()
-                            .enumerate()
-                            .map(|(offset, message)| {
-                                self.search_result(message, index + offset, words, card, cx)
-                            }),
-                    )
-                    .into_any_element(),
-            );
+            // A result whose channel is not known is left out.
+            if let Some(head) = self.result_channel(channel, threads) {
+                let hidden = head.hidden;
+                let mut cards: Vec<AnyElement> = Vec::new();
+                for (offset, message) in results[index..end].iter().enumerate() {
+                    cards.push(self.search_result(
+                        message,
+                        index + offset,
+                        words,
+                        card,
+                        hidden,
+                        cx,
+                    ));
+                }
+                groups.push(
+                    div()
+                        .mb(px(24.))
+                        .child(self.result_channel_line(channel, index, head, words, cx))
+                        .children(cards)
+                        .into_any_element(),
+                );
+            }
             index = end;
         }
         groups
+    }
+
+    /// The channel of some results; `threads` are those the answer brought.
+    fn result_channel(&self, id: Id, threads: &[(Id, String, Id)]) -> Option<ResultChannel> {
+        let Some(guild) = self.current_guild() else {
+            let dm = self
+                .stores
+                .private_channels
+                .iter()
+                .find(|dm| dm.id == id)?;
+            return Some(ResultChannel {
+                name: self.private_channel_name(dm),
+                glyph: if dm.kind == 3 {
+                    "roles_group"
+                } else {
+                    "inbox_at"
+                },
+                parent: None,
+                hidden: false,
+            });
+        };
+        let channel_of = |id: Id| guild.channels.iter().find(|channel| channel.id == id);
+        let glyph = |channel| super::server_onboarding::channel_glyph(guild, channel, None);
+        let me = self.stores.current_user.as_ref().map(|me| me.id);
+        let agreed = |channel: Id| super::spoiler_gate::did_agree(me, channel);
+        if let Some(channel) = channel_of(id) {
+            let parent = channel.parent_id.and_then(channel_of);
+            let hidden = super::spoiler_gate::gating_channel(Some(channel), parent, agreed);
+            return Some(ResultChannel {
+                name: channel.name.clone(),
+                glyph: glyph(channel),
+                parent: parent.map(|parent| ResultParent {
+                    id: parent.id,
+                    name: parent.name.clone(),
+                    glyph: "search_category",
+                    opens: false,
+                }),
+                hidden: hidden.is_some(),
+            });
+        }
+        let (name, parent) = match guild.threads.iter().find(|thread| thread.id == id) {
+            Some(thread) => (thread.name.clone(), thread.parent_id),
+            None => {
+                let (_, name, parent) = threads.iter().find(|(thread, _, _)| *thread == id)?;
+                (name.clone(), *parent)
+            }
+        };
+        let parent = channel_of(parent);
+        Some(ResultChannel {
+            name,
+            glyph: "search_thread",
+            parent: parent.map(|parent| ResultParent {
+                id: parent.id,
+                name: parent.name.clone(),
+                glyph: glyph(parent),
+                opens: super::channel_settings::should_slug_channel_name(parent.kind),
+            }),
+            hidden: super::spoiler_gate::gating_channel(parent, None, agreed).is_some(),
+        })
+    }
+
+    /// `V` of module 222: the channel of some results is opened, unless it is open.
+    fn open_result_channel(&mut self, channel: Id, cx: &mut Context<Self>) {
+        if self.channel == Some(channel) {
+            return;
+        }
+        match self.guild {
+            Some(guild) => self.select(guild, Some(channel)),
+            None => self.select_home(Some(channel)),
+        }
+        cx.notify();
+    }
+
+    /// `channelNameContainer_3Zk3yP` (module 222): the channel over its results, and its category or a thread's
+    /// channel after it, which opens too.
+    fn result_channel_line(
+        &self,
+        channel: Id,
+        index: usize,
+        head: ResultChannel,
+        words: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("search-group-{channel}-{index}")))
+            .debug_selector(|| "search-group".into())
+            .mb(px(8.))
+            .h(px(20.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.open_result_channel(channel, cx)))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .flex_none()
+                    .pr(px(4.))
+                    .child(icon(head.glyph, 16., "--text-strong")),
+            )
+            .child(
+                div().flex_1().min_w(px(0.)).flex().child(
+                    div()
+                        .id("search-group-name")
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-strong"))
+                        .hover(|style| style.underline())
+                        .child(self.highlighted(&head.name, words)),
+                ),
+            )
+            .children(head.parent.map(|parent| {
+                let (id, opens) = (parent.id, parent.opens);
+                div()
+                    .id(SharedString::from(format!("search-group-parent-{index}")))
+                    .debug_selector(|| "search-group-parent".into())
+                    .flex()
+                    .items_center()
+                    .min_w(px(0.))
+                    .max_w(px(240.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .ml(px(4.))
+                            .pr(px(4.))
+                            .child(icon(parent.glyph, 12., "--text-default")),
+                    )
+                    .child(
+                        div()
+                            .id("search-group-parent-name")
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-default"))
+                            .when(opens, |name| name.hover(|style| style.underline()))
+                            .child(parent.name),
+                    )
+                    .when(opens, |parent| {
+                        parent.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_result_channel(id, cx);
+                        }))
+                    })
+            }))
+            .into_any_element()
+    }
+
+    /// `eJ` of module 926916: the count, or what the search is still doing.
+    fn search_status(
+        &self,
+        search: &Search,
+        total: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let line = |tint: &'static str| {
+            div()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(color(tint))
+        };
+        // `spinnerWrapper_DAJqRF`
+        let spinner = || {
+            div()
+                .flex_none()
+                .size(px(16.))
+                .ml(px(8.))
+                .child(super::command_popout::spinning_circle(16.))
+        };
+        let answer = self.fetched.get(RESULTS_KEY);
+        if let Some(count) = answer.and_then(places::indexed_so_far) {
+            let count = dc_intl::Arg::Num(count as f64);
+            let tip = dc_intl::format("4Y3O+O", &[("count", count)]);
+            let label = div()
+                .flex()
+                .items_center()
+                .child(
+                    line("--text-muted")
+                        .id("search-indexing")
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.follow_link(INDEXING_ARTICLE, "", cx);
+                        }))
+                        .child(dc_intl::t("G3EA+4")),
+                )
+                .child(spinner());
+            let tip = super::tooltip::Tip::body(
+                super::tooltip::Body::Text(tip.into()),
+                super::tooltip::Side::Top,
+            );
+            return self
+                .with_tip("search-indexing", tip, label, cx)
+                .into_any_element();
+        }
+        if self.search_state() == places::State::Searching {
+            return div()
+                .flex()
+                .items_center()
+                .child(line("--text-default").child(dc_intl::t("uixzLf")))
+                .child(spinner())
+                .into_any_element();
+        }
+        let total = total.or(search.carried_total).unwrap_or(0);
+        let count = &[("count", dc_intl::Arg::Num(total as f64))];
+        let count = line("--text-strong").child(dc_intl::format("ZGVL3g", count));
+        if search.place != Some(suggest::Place::Dms) {
+            return count.into_any_element();
+        }
+        // Across all direct messages: in how many conversations, or in all of them.
+        let subtitle = match search.query.channels.len() {
+            0 => dc_intl::t("tc619d").to_owned(),
+            some => {
+                let some = dc_intl::Arg::Num(some as f64);
+                dc_intl::format("A2dqWG", &[("filterCount", some)])
+            }
+        };
+        // `totalResultsWithSubtitle_DAJqRF`: a column, 2px above and below; the second line is `body-xs/medium`.
+        div()
+            .flex()
+            .flex_col()
+            .py(px(2.))
+            .child(count)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-subtle"))
+                    .child(subtitle),
+            )
+            .into_any_element()
+    }
+
+    /// `emptyResultsWrap_QHVbp3`: a line in the middle of the panel, under the 160px its picture takes. The pictures
+    /// (`0dfcd735f1a5349c.svg` and `c451b132a4f69f5b.svg` in a dark theme) are not in the snapshot: a magnifier stands
+    /// in their place. An index that is still being built has none.
+    fn search_message(&self, text: &'static str, width: f32, picture: bool) -> AnyElement {
+        div()
+            .size_full()
+            .p(px(20.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .pb(px(40.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .when(picture, |content| {
+                        content.child(
+                            div()
+                                .size(px(160.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("search", 36., "--text-muted")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w(px(width))
+                            .mt(px(40.))
+                            .text_size(px(16.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight(500.))
+                            .text_center()
+                            .text_color(color("--text-default"))
+                            .child(text),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// `eC` of module 926916: whether the first page holds so many bots that the author type filter is brought up.
+    fn bots_fill_results(search: &Search, results: &[Message]) -> bool {
+        let bots = results
+            .iter()
+            .filter(|message| message.author.bot || message.webhook_id.is_some())
+            .count();
+        search.offset == 0
+            && results.len() >= HINT_RESULTS
+            && bots as f64 / results.len() as f64 >= HINT_SHARE
+            && !search.query.has("author_type")
+    }
+
+    /// `gQeg/R` in an information notice: its link adds the filter to the query and searches again.
+    fn search_bots_hint(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut text = String::new();
+        let mut links = Vec::new();
+        for (run, tag) in dc_intl::format_runs("gQeg/R", &[]) {
+            let start = text.len();
+            text.push_str(&run);
+            if tag.is_some() {
+                links.push(start..text.len());
+            }
+        }
+        let style = gpui::HighlightStyle {
+            color: Some(color("--text-link").into()),
+            ..Default::default()
+        };
+        let highlights: Vec<_> = links.iter().map(|link| (link.clone(), style)).collect();
+        let add = cx.listener(|this, _: &usize, _, cx| this.leave_out_bots(cx));
+        div()
+            .id("search-bots-hint")
+            .debug_selector(|| "search-bots-hint".into())
+            .mb(px(16.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--inlinenotice-border-info"))
+            .bg(color("--background-feedback-mod-info"))
+            .flex()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(18.))
+                    .flex()
+                    .items_center()
+                    .child(icon("settings_notice_info", 16., "--icon-feedback-info")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .text_color(color("--text-strong"))
+                    .child(
+                        gpui::InteractiveText::new(
+                            "search-bots-hint-text",
+                            gpui::StyledText::new(text).with_highlights(highlights),
+                        )
+                        .on_click(links, move |index, window, cx| add(&index, window, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// `appendToSearchInputText` with the filter for messages of people.
+    fn leave_out_bots(&mut self, cx: &mut Context<Self>) {
+        if self.is_searching() {
+            return;
+        }
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        let mut text = search.field.read(cx).text().to_owned();
+        if !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        let people = tokens::written(&tokens::AUTHOR_TYPES[0]);
+        text.push_str(&format!("{}: {people} ", tokens::Filter::AuthorType.key()));
+        search.field.clone().update(cx, |field, cx| {
+            field.set_text(&text);
+            cx.notify();
+        });
+        self.run_search(text, cx);
     }
 
     /// `searchResultsWrap_QHVbp3`: the count, Filters and Sort, then results grouped by channel.
@@ -1387,22 +1460,15 @@ impl Root {
         let search = self.search.as_ref()?;
         let closing =
             super::motion::side_panel::is_closing(super::motion::side_panel::Slot::Search);
-        let query = search
+        search
             .shown
-            .clone()
-            .or_else(|| closing.then(|| search.last_shown.clone()).flatten())?;
-        let words = plain_words(&query);
+            .as_ref()
+            .or_else(|| search.last_shown.as_ref().filter(|_| closing))?;
+        let words = stem::stems(&search.query.content);
         let body = self.fetched.get(RESULTS_KEY).map(results_body);
         let total = body.and_then(|body| body["total_results"].as_u64());
-        // `el` of module 252715: across all DMs the count gets "in all Direct Messages" under it (`tc619d`).
-        // While searching (`er`) there is no subtitle.
-        let subtitle = (search
-            .last_route
-            .as_deref()
-            .is_some_and(|route| route.starts_with("POST"))
-            && total.is_some())
-        .then(|| dc_intl::tr(ALL_DMS_SUBTITLE));
         let (results, threads) = result_messages(body);
+        let hint = Self::bots_fill_results(search, &results);
         // Module 956972: how many results are blocked (or else ignored), and module 36544 leaves them out until the
         // line under the results shows them.
         let (mut blocked, mut ignored) = (0u64, 0u64);
@@ -1423,7 +1489,7 @@ impl Root {
         let pager_total = self.search_pager_total(total);
         let page_warning =
             total.is_some() && super::search_pager::limits(pager_total, search.offset).warning;
-        let button = |id: &'static str, name: &'static str, label: &'static str| {
+        let button = |id: &'static str, name: &'static str, label: Option<SharedString>| {
             div()
                 .id(id)
                 .h(px(32.))
@@ -1441,11 +1507,40 @@ impl Root {
                 .font_weight(FontWeight(500.))
                 .text_color(color("--control-secondary-text-default"))
                 .child(icon(name, 16., "--control-secondary-text-default"))
-                .child(label)
+                .children(label)
         };
-        let shown = query.clone();
-        let empty = total == Some(0) && groups.is_empty() && blocked == 0 && ignored == 0;
-        let sort_popout = self.search_sort_popout(shown, search, cx);
+        let message = match self.search_state() {
+            places::State::Searching => None,
+            places::State::Failed => Some(self.search_message(dc_intl::t("uvDZBZ"), 300., true)),
+            places::State::Indexing => {
+                // `Y7` of module 822382.
+                let text = match search.place {
+                    Some(suggest::Place::Dm(_)) => "Q0JJjv",
+                    Some(suggest::Place::Dms) => "Br0xJA",
+                    _ => "AXPbZr",
+                };
+                Some(self.search_message(dc_intl::t(text), 300., false))
+            }
+            places::State::Found => {
+                (total == Some(0)).then(|| self.search_message(dc_intl::t("V6nAfF"), 280., true))
+            }
+        };
+        let filled = message.is_none();
+        let menu = self
+            .search_sort_menu(search, cx)
+            .or_else(|| self.search_settings_menu(search, cx));
+        let status = self.search_status(search, total, cx);
+        let in_dms = matches!(
+            search.place,
+            Some(suggest::Place::Dm(_) | suggest::Place::Dms)
+        );
+        let filters = match search.query.filters {
+            0 => dc_intl::t("UdhTtk").to_owned(),
+            some => {
+                let some = dc_intl::Arg::Num(some as f64);
+                dc_intl::format("uaR4sI", &[("filterCount", some)])
+            }
+        };
         Some(
             div()
                 .flex_none()
@@ -1458,41 +1553,15 @@ impl Root {
                 .flex_col()
                 .child(
                     div()
-                        .map(|header| match subtitle {
+                        .map(|header| match search.place {
                             // `searchHeaderWithSubtitle_DAJqRF`: at least 58px.
-                            Some(_) => header.min_h(px(58.)),
-                            None => header.h(px(49.)),
+                            Some(suggest::Place::Dms) => header.min_h(px(58.)),
+                            _ => header.h(px(49.)),
                         })
                         .px(px(16.))
                         .flex()
                         .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .line_height(px(20.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                // `totalResultsWithSubtitle_DAJqRF`: a column, 2px above and below.
-                                .when(subtitle.is_some(), |count| {
-                                    count.flex().flex_col().py(px(2.))
-                                })
-                                .child(match total {
-                                    Some(count) => dc_intl::format(
-                                        "ZGVL3g",
-                                        &[("count", dc_intl::Arg::Num(count as f64))],
-                                    ),
-                                    None => dc_intl::tr("Searching\u{2026}").to_owned(),
-                                })
-                                .children(subtitle.map(|subtitle| {
-                                    // `body-xs/medium` in `--text-subtle`.
-                                    div()
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(color("--text-subtle"))
-                                        .child(subtitle)
-                                })),
-                        )
+                        .child(div().flex_1().min_w(px(0.)).flex().child(status))
                         .child(
                             div()
                                 .flex()
@@ -1501,7 +1570,7 @@ impl Root {
                                     button(
                                         "search-filters",
                                         "search_filters",
-                                        dc_intl::tr("Filters"),
+                                        Some(filters.into()),
                                     )
                                     .on_click(
                                         cx.listener(|this, _, window, cx| {
@@ -1510,16 +1579,33 @@ impl Root {
                                     ),
                                 )
                                 .child(
-                                    button("search-sort", "search_sort", dc_intl::tr("Sort"))
+                                    button("search-sort", "search_sort", Some(dc_intl::t("XvNMNk").into()))
                                         .relative()
                                         .child(self.anchor_probe("search-sort"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(search) = this.search.as_mut() {
                                                 search.sort_open = !search.sort_open;
+                                                search.settings_open = false;
                                             }
                                             cx.notify();
                                         })),
-                                ),
+                                )
+                                // `e5`: only where the search is one of direct messages.
+                                .when(in_dms, |buttons| {
+                                    buttons.child(
+                                        button("search-settings", "settings_small", None)
+                                            .debug_selector(|| "search-settings".into())
+                                            .relative()
+                                            .child(self.anchor_probe("search-settings"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(search) = this.search.as_mut() {
+                                                    search.settings_open = !search.settings_open;
+                                                    search.sort_open = false;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         ),
                 )
                 .child(
@@ -1539,26 +1625,8 @@ impl Root {
                                 .pt(px(16.))
                                 // `w && !s.isSearching`: the 400-page warning over the results.
                                 .when(page_warning, |this| this.child(self.search_page_warning()))
-                                .when(empty, |this| {
-                                    this.child(
-                                        div()
-                                            .py(px(64.))
-                                            .px(px(16.))
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .gap(px(12.))
-                                            .child(icon("search", 36., "--text-muted"))
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .line_height(px(20.))
-                                                    .text_color(color("--text-muted"))
-                                                    .text_center()
-                                                    .child(dc_intl::t("V6nAfF")),
-                                            ),
-                                    )
-                                })
+                                .when(hint, |this| this.child(self.search_bots_hint(cx)))
+                                .children(message)
                                 .children(groups)
                                 .children((blocked > 0 || ignored > 0).then(|| {
                                     self.blocked_results_line(
@@ -1577,51 +1645,99 @@ impl Root {
                         )
                         .child(super::scrollbar::thin_vertical_fade(search.scroll.clone())),
                 )
-                .children(self.search_pager(pager_total, search.offset, cx))
-                .children(sort_popout)
+                .when(filled, |panel| {
+                    panel.children(self.search_pager(pager_total, search.offset, cx))
+                })
+                .children(menu)
                 .into_any_element(),
         )
     }
 
-    fn search_sort_popout(
-        &self,
-        shown: String,
-        search: &Search,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    fn search_sort_menu(&self, search: &Search, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !search.sort_open {
             return None;
         }
-        let anchor = self.tip_anchors.borrow().get("search-sort").copied()?;
-        let options = [
-            (SortMode::Newest, dc_intl::t("CbaapP")),
-            (SortMode::Oldest, dc_intl::t("OukXZj")),
-            (SortMode::MostRelevant, dc_intl::t("q8gB52")),
+        let sort = |mode: SortMode, label: &str| MenuRow {
+            label: dc_intl::t(label),
+            chosen: search.sort == mode,
+            choose: Box::new(move |this, cx| {
+                if !this.is_searching()
+                    && let Some(search) = this.search.as_mut()
+                {
+                    search.sort = mode;
+                    this.fetch_search(0, false, cx);
+                }
+            }),
+        };
+        let rows = vec![
+            sort(SortMode::Newest, "CbaapP"),
+            sort(SortMode::Oldest, "OukXZj"),
+            sort(SortMode::MostRelevant, "q8gB52"),
         ];
+        self.search_menu("search-sort", None, rows, cx)
+    }
+
+    /// "By default..." (`e5` of module 926916): what a search in direct messages covers.
+    fn search_settings_menu(&self, search: &Search, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !search.settings_open {
+            return None;
+        }
+        let all_dms = self.search_all_dms();
+        let covers = |all: bool, label: &str| MenuRow {
+            label: dc_intl::t(label),
+            chosen: all_dms == all,
+            choose: Box::new(move |this, cx| this.choose_dm_search(all, cx)),
+        };
+        let rows = vec![covers(false, "jRkYAh"), covers(true, "lWpJ/t")];
+        self.search_menu("search-settings", Some(dc_intl::t("/tMwrA")), rows, cx)
+    }
+
+    /// A menu of choices under a button of the panel's header.
+    fn search_menu(
+        &self,
+        button: &'static str,
+        title: Option<&'static str>,
+        rows: Vec<MenuRow>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let anchor = self.tip_anchors.borrow().get(button).copied()?;
         let menu = div()
             .id("search-sort-menu")
             .occlude()
-            .w(px(188.))
+            .min_w(px(188.))
             .p(px(8.))
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-high"))
             .shadow(vec![super::shadow_high()])
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if let Some(search) = this.search.as_mut() {
-                    search.sort_open = false;
-                }
-                cx.notify();
-            }))
+            .on_mouse_down_out(
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    // The button closes its own menu as it is let go.
+                    if !anchor.contains(&event.position) {
+                        this.close_search_menus();
+                        cx.notify();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .gap(px(2.))
-            .children(options.into_iter().map(|(mode, label)| {
-                let selected = search.sort == mode;
-                let shown = shown.clone();
+            .children(title.map(|title| {
                 div()
-                    .id(SharedString::from(format!("sort-by-{mode:?}")))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-muted"))
+                    .child(title)
+            }))
+            .children(rows.into_iter().enumerate().map(|(index, row)| {
+                let choose = row.choose;
+                div()
+                    .id((button, index))
+                    .debug_selector(move || format!("{button}-{index}"))
                     .h(px(34.))
                     .px(px(8.))
                     .rounded(px(4.))
@@ -1630,14 +1746,11 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(search) = this.search.as_mut() {
-                            search.sort = mode;
-                            search.sort_open = false;
-                            search.carried_total = None;
-                        }
-                        this.fetched.remove(RESULTS_KEY);
-                        this.run_search(shown.clone(), cx);
+                        this.close_search_menus();
+                        choose(this, cx);
+                        cx.notify();
                     }))
                     .child(
                         div()
@@ -1645,9 +1758,9 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(label),
+                            .child(row.label),
                     )
-                    .child(super::settings::radio_dot(selected))
+                    .child(super::settings::radio_dot(row.chosen))
             }));
         Some(
             gpui::deferred(
@@ -1661,6 +1774,39 @@ impl Root {
             .into_any_element(),
         )
     }
+
+    fn close_search_menus(&mut self) {
+        if let Some(search) = self.search.as_mut() {
+            search.sort_open = false;
+            search.settings_open = false;
+        }
+    }
+}
+
+type Choose = Box<dyn Fn(&mut Root, &mut Context<Root>)>;
+
+/// One choice of a menu of the panel's header.
+struct MenuRow {
+    label: &'static str,
+    chosen: bool,
+    choose: Choose,
+}
+
+/// What the line over some results says of their channel.
+struct ResultChannel {
+    name: String,
+    glyph: &'static str,
+    parent: Option<ResultParent>,
+    /// Its messages are behind a spoiler that was not opened.
+    hidden: bool,
+}
+
+struct ResultParent {
+    id: Id,
+    name: String,
+    glyph: &'static str,
+    /// A thread's channel opens, a category does not.
+    opens: bool,
 }
 
 #[cfg(test)]
@@ -1713,7 +1859,7 @@ mod tests {
     }
 
     use super::{
-        blocked_results_text, decode, encode, operators, plain_words, results_body, tabs_payload,
+        blocked_results_text, decode, encode, results_body, tabs_payload,
     };
 
     #[test]
@@ -1751,7 +1897,7 @@ mod tests {
             "offset=0".to_owned(),
         ];
         assert_eq!(
-            tabs_payload(&params),
+            tabs_payload(&params, &[]),
             json!({"tabs": {"messages": {
                 "content": "hello world", "author_id": ["42"], "has": ["link", "image"],
                 "pinned": true, "min_id": "100", "sort_by": "timestamp", "sort_order": "desc",
@@ -1759,6 +1905,11 @@ mod tests {
             }}, "track_exact_total_hits": true})
         );
         assert_eq!(decode(&encode("a b%ç")), "a b%ç");
+        // The conversations of `in:` stand beside the tab.
+        let params = ["pinned=true".to_owned(), "pinned=false".to_owned()];
+        let payload = tabs_payload(&params, &[7, 8]);
+        assert_eq!(payload["channel_ids"], json!(["7", "8"]));
+        assert_eq!(payload["tabs"]["messages"], json!({"pinned": true, "limit": 25}));
     }
 
     #[test]
@@ -1773,55 +1924,13 @@ mod tests {
     }
 
     #[test]
-    fn spaced_filters_do_not_become_message_content() {
-        let (filters, content) = operators("from: alice budget mentions:bob has: image");
-        assert_eq!(content, "budget");
-        assert_eq!(
-            filters,
-            [
-                ("from", "alice".into()),
-                ("mentions", "bob".into()),
-                ("has", "image".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn operators_leave_the_content() {
-        let (found, content) = operators("from:onugeccen hello in:#general has:link world");
-        assert_eq!(content, "hello world");
-        assert_eq!(found.len(), 3);
-        assert_eq!(found[1], ("in", "general".to_owned()));
-        assert_eq!(plain_words("from:x Fixture"), vec!["fixture".to_owned()]);
-    }
-
-    #[test]
-    fn the_ctrl_f_filter_is_read_back_as_the_channel_it_names() {
-        for (scope, name) in [
-            (super::tokens::Scope::Channel("general"), "general"),
-            (super::tokens::Scope::Thread("my thread"), "my thread"),
-            (super::tokens::Scope::Group("a, b"), "a, b"),
-            (super::tokens::Scope::Dm("lorean"), "lorean"),
-            (super::tokens::Scope::Thread("say \"hi\""), "say \"hi\""),
-        ] {
-            let query = format!("{}hello world", super::tokens::prefill(scope));
-            let (found, content) = operators(&query);
-            assert_eq!(found, vec![("in", name.to_owned())], "{query}");
-            assert_eq!(content, "hello world");
-        }
-        let (found, content) = operators("in: \"my thread\" from:x");
-        assert_eq!(found[0], ("in", "my thread".to_owned()));
-        assert_eq!((found.len(), content.as_str()), (2, ""));
-    }
-
-    #[test]
     fn most_relevant_sort_emits_relevance_and_preserves_tabs_payload() {
         let params = super::sort_query_params(super::SortMode::MostRelevant, 25);
         assert_eq!(
             params,
             vec!["sort_by=relevance", "sort_order=desc", "offset=25"]
         );
-        let payload = tabs_payload(&params);
+        let payload = tabs_payload(&params, &[]);
         assert_eq!(payload["tabs"]["messages"]["sort_by"], "relevance");
         assert_eq!(payload["tabs"]["messages"]["sort_order"], "desc");
         assert_eq!(payload["tabs"]["messages"]["offset"], 25);
@@ -1918,7 +2027,7 @@ mod focus_tests {
             gpui::div().size_full().child(
                 gpui::div().w(px(378.)).child(
                     self.0
-                        .update(cx, |root, cx| root.search_result(&message, 0, &[], None, cx)),
+                        .update(cx, |root, cx| root.search_result(&message, 0, &[], None, false, cx)),
                 ),
             )
         }
@@ -1967,6 +2076,61 @@ mod focus_tests {
         assert!(!pressed(card.origin + point(px(37.), px(31.))), "the avatar");
     }
 
+    #[gpui::test]
+    fn a_long_name_leaves_the_date_inside_the_card(cx: &mut gpui::TestAppContext) {
+        use gpui::px;
+        use serde_json::json;
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let message = dc_state::Message::from_value(&json!({
+            "id": "1581311190500000000", "channel_id": "52", "type": 0,
+            "author": {"id": "40", "username": "someone", "global_name": "a name of many words ".repeat(5)},
+            "content": "hello", "timestamp": "2026-12-05T12:14:00Z"
+        }))
+        .unwrap();
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let root = cx.new(|cx| Root::new(requests, updates, cx));
+            Results(root, message)
+        });
+        cx.run_until_parked();
+        let card = cx.debug_bounds("search-result").expect("the card");
+        let date = cx.debug_bounds("search-result-date").expect("the date");
+        assert!(date.size.width > px(0.));
+        assert!(date.right() <= card.right() - px(16.), "{date:?} in {card:?}");
+        assert!(date.top() >= card.top() + px(1. + 8. + 22.), "under the name");
+    }
+
+    #[gpui::test]
+    fn the_members_who_wrote_the_results_are_asked_for(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, _| {
+            let message = |id: &str, author: &str, webhook: bool| {
+                let mut message = json!({
+                    "id": id, "channel_id": "52", "type": 0, "content": "hello",
+                    "author": {"id": author, "username": "someone"},
+                    "timestamp": "2026-12-05T12:14:00Z"
+                });
+                if webhook {
+                    message["webhook_id"] = json!(author);
+                }
+                dc_state::Message::from_value(&message).unwrap()
+            };
+            root.request_result_members(&[
+                message("1", "40", false),
+                message("2", "40", false),
+                message("3", "41", true),
+            ]);
+        });
+        let asked: Vec<_> = std::iter::from_fn(|| queue.try_recv())
+            .filter_map(|request| match request {
+                Request::GuildMembers { guilds, user_ids, .. } => Some((guilds, user_ids)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [(vec![GUILD], vec![40])]);
+    }
+
     fn type_and_enter(root: &Entity<Root>, text: &str, cx: &mut VisualTestContext) {
         let field = field(root, cx);
         field.update(cx, |field, cx| field.insert(text, cx));
@@ -1976,6 +2140,14 @@ mod focus_tests {
         );
         field.update(cx, |field, cx| field.submit(cx));
         cx.run_until_parked();
+    }
+
+    /// The search found nothing, so the next one may start.
+    fn answered(root: &Entity<Root>, cx: &mut VisualTestContext) {
+        let nothing = serde_json::json!({"total_results": 0, "messages": []});
+        root.update(cx, |root, _| {
+            root.fetched.insert(super::RESULTS_KEY.to_owned(), nothing);
+        });
     }
 
     fn searched(queue: &mut RequestQueue) -> Vec<String> {
@@ -2069,6 +2241,7 @@ mod focus_tests {
         );
 
         // Typing again goes to the field, and Enter sends a second search with the edited query.
+        answered(&root, cx);
         type_and_enter(&root, " world", cx);
         assert_field_kept(&root, "hello world", cx);
         let second = searched(&mut queue);
@@ -2076,6 +2249,7 @@ mod focus_tests {
         assert!(second[0].contains("content=hello%20world&"), "{second:?}");
 
         // A trailing space stays in the field, so the next word starts after it; the search trims it.
+        answered(&root, cx);
         type_and_enter(&root, " ", cx);
         assert_field_kept(&root, "hello world ", cx);
         let third = searched(&mut queue);

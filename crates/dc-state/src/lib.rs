@@ -6,6 +6,7 @@ pub mod autocomplete;
 pub mod automod_messages;
 pub mod calls;
 pub mod channel_member_counts;
+pub mod channel_sections;
 pub mod channel_status;
 pub mod coded_links;
 pub mod collectibles;
@@ -38,6 +39,7 @@ pub mod guild_subscriptions;
 pub mod interactions;
 pub mod last_online;
 pub mod local_activity;
+pub mod local_time;
 pub mod location_metadata;
 pub mod member_list;
 pub mod member_list_sim;
@@ -298,6 +300,19 @@ impl User {
     /// `isNonUserBot` of module 619019: the system account, or a bot whose tag is `0000`.
     pub fn non_user_bot(&self) -> bool {
         self.system || (self.bot && self.discriminator == "0000")
+    }
+
+    /// The four digits of an account without a unique username (`hasUniqueUsername`), which bots still are.
+    pub fn legacy_discriminator(&self) -> Option<&str> {
+        (!matches!(self.discriminator.as_str(), "" | "0")).then_some(&self.discriminator)
+    }
+
+    /// `getUserTag` (module 427262): the username, with `#1234` where it is not unique.
+    pub fn user_tag(&self) -> String {
+        match self.legacy_discriminator() {
+            Some(number) => format!("{}#{number}", self.username),
+            None => self.username.clone(),
+        }
     }
 
     /// `isVerifiedBot` of module 619019: the system account, or `VERIFIED_BOT` (1 << 16) in the user's flags.
@@ -2585,7 +2600,7 @@ impl Forwarded {
     }
 
     pub fn local_time(&self) -> DateTime<Local> {
-        self.timestamp.with_timezone(&Local)
+        local_time::local(self.timestamp)
     }
 }
 
@@ -2754,7 +2769,7 @@ impl Message {
     }
 
     pub fn local_time(&self) -> DateTime<Local> {
-        self.timestamp.with_timezone(&Local)
+        local_time::local(self.timestamp)
     }
 }
 
@@ -3332,6 +3347,9 @@ pub struct Stores {
     /// Per guild, the last `unread::guild_counts` answer, for guilds that are not drawn; cleared by every event that
     /// can change one.
     counts_cache: std::sync::Mutex<HashMap<Id, unread::CountsEntry>>,
+    /// `NewChannelsStore` (module 454058): per guild, the channels that were new when first asked for
+    /// (`channel_sections`).
+    new_channels: std::sync::Mutex<HashMap<Id, HashSet<Id>>>,
     /// Where [`Stores::guild`] last found each guild.
     guild_places: GuildPlaces,
     /// Monotonic access sequence for channel LRU eviction in [`Self::enforce_budget`].
@@ -3646,6 +3664,10 @@ impl Stores {
                 // 963307 `GUILD_DELETE`: the guild's member lists go.
                 if let Some(guild) = id(&data["id"]) {
                     self.member_lists.remove(&guild);
+                    self.new_channels
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&guild);
                 }
                 // Module 543897: `GUILD_DELETE` drops a server, then `GUILD_GEO_RESTRICTED` adds it (replacing an
                 // earlier entry) when it went away for its region; `GUILD_DELETE` alone removes the entry.
@@ -4010,6 +4032,11 @@ impl Stores {
             }
             "CHANNEL_CREATE" | "CHANNEL_UPDATE" => match id(&data["guild_id"]) {
                 Some(guild) => {
+                    if name == "CHANNEL_CREATE"
+                        && let Some(channel) = Channel::from_value(data)
+                    {
+                        self.note_new_channel(guild, &channel);
+                    }
                     if let (Some(channel), Some(guild)) = (
                         Channel::from_value(data),
                         self.guilds.iter_mut().find(|known| known.id == guild),
@@ -6039,6 +6066,38 @@ impl Stores {
             } else {
                 window.truncate_with(list, false, true, limit, keep);
             }
+        }
+    }
+
+    /// Not in the pinned client: the deleted messages MessageLogger kept go back into the window a page just filled.
+    /// The page does not have them, and it replaced what the gateway had brought. Only those of the stretch the window
+    /// covers; the others come back with their own page.
+    pub fn put_back_deleted(&mut self, channel: Id, kept: Vec<Message>) {
+        let Some(list) = self.messages.get_mut(&channel) else {
+            return;
+        };
+        let window = self.windows.entry(channel).or_default();
+        let after = window
+            .has_more_before
+            .then(|| list.first().map(|first| first.id))
+            .flatten();
+        let before = window
+            .has_more_after
+            .then(|| list.last().map(|last| last.id))
+            .flatten();
+        for message in kept {
+            let id = message.id;
+            if after.is_some_and(|first| id < first)
+                || before.is_some_and(|last| id > last)
+                || list
+                    .iter()
+                    .chain(window.before_cache().messages())
+                    .chain(window.after_cache().messages())
+                    .any(|known| known.id == id)
+            {
+                continue;
+            }
+            message_window::insert_in_order(list, message);
         }
     }
 
@@ -9182,6 +9241,47 @@ mod tests {
             stores.load_messages_since(20, &json!([]), u64::MAX);
             assert!(stores.messages[&20].is_empty());
         }
+    }
+
+    #[test]
+    fn a_kept_deleted_message_returns_after_the_channels_first_page() {
+        let row = |id: u64| {
+            json!({
+                "id":id.to_string(), "channel_id":"20", "timestamp":"2026-11-09T12:00:00Z",
+                "author":{"id":"2","username":"sender"}, "content":"still here"
+            })
+        };
+        let ids = |stores: &Stores| -> Vec<Id> {
+            stores.messages[&20].iter().map(|known| known.id).collect()
+        };
+        // Sent and deleted before the channel was ever opened.
+        let mut stores = Stores {
+            keep_deleted: Some(|_| true),
+            ..Stores::default()
+        };
+        stores.dispatch("MESSAGE_CREATE", &row(201));
+        stores.dispatch("MESSAGE_DELETE", &json!({"id":"201", "channel_id":"20"}));
+        let kept = stores.messages[&20].clone();
+        assert_eq!(kept.len(), 1);
+        stores.load_messages_since(20, &json!([row(203), row(200)]), u64::MAX);
+        assert_eq!(ids(&stores), [200, 203]);
+        stores.put_back_deleted(20, kept.clone());
+        assert_eq!(ids(&stores), [200, 201, 203]);
+        stores.put_back_deleted(20, kept.clone());
+        assert_eq!(ids(&stores), [200, 201, 203]);
+        // Older than a window that has more above it, newer than one that has more below: not in its stretch.
+        stores.load_messages_since(20, &json!([row(203), row(202)]), u64::MAX);
+        stores.windows.get_mut(&20).unwrap().has_more_before = true;
+        stores.put_back_deleted(20, kept.clone());
+        assert_eq!(ids(&stores), [202, 203]);
+        stores.load_messages_since(20, &json!([row(200), row(199)]), u64::MAX);
+        stores.windows.get_mut(&20).unwrap().has_more_after = true;
+        stores.put_back_deleted(20, kept.clone());
+        assert_eq!(ids(&stores), [199, 200]);
+        // The only message there ever was.
+        stores.load_messages_since(20, &json!([]), u64::MAX);
+        stores.put_back_deleted(20, kept);
+        assert_eq!(ids(&stores), [201]);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use super::data::{self, Product, item_animated};
 use super::{Root, color, icon, text};
 use crate::parity::Parity;
+use crate::ui::plugin_hooks::{AnimatePart, always_animate};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ObjectFit, SharedString, Window, div, img,
     linear_color_stop, linear_gradient, prelude::*, px,
@@ -107,7 +108,7 @@ fn shop_deco_avatar_circle(
     brand: bool,
     hovering: bool,
     bundle_dark: bool,
-    user_avatar: Option<std::sync::Arc<gpui::Image>>,
+    user_avatar: Option<AnyElement>,
 ) -> gpui::Div {
     let avatar_t = if brand {
         1.
@@ -144,19 +145,14 @@ fn shop_deco_avatar_circle(
             if brand { "--white" } else { "--text-muted" },
         ));
     match user_avatar {
-        Some(image) if avatar_t > 0.005 => base.child(
+        Some(picture) if avatar_t > 0.005 => base.child(
             div()
                 .absolute()
                 .inset_0()
                 .rounded_full()
                 .overflow_hidden()
                 .opacity(avatar_t)
-                .child(
-                    img(image)
-                        .size_full()
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover),
-                ),
+                .child(picture),
         ),
         _ => base,
     }
@@ -189,6 +185,12 @@ pub(super) fn shop_price_aria_label(
         ),
         (false, None) => dc_intl::format("6C36MF", &[("price", price_text.into())]),
     }
+}
+
+/// Whether a preview plays its item: a `highlighted` one, and with AlwaysAnimate every decoration (`canAnimate`, module
+/// 215689) and every nameplate (`animate`, module 214881).
+fn item_plays(highlighted: bool, part: AnimatePart) -> bool {
+    highlighted || always_animate(part)
 }
 
 /// Whether a Shop preview element's laid-out `bounds` intersect the active scroll/clip `mask`.
@@ -381,17 +383,7 @@ impl Root {
         let resolved = product.resolved_variant(self.shop_active_variant_index(product));
         let product = &resolved;
         let item = product.items.first();
-        let user_avatar = matches!(
-            product.kind,
-            data::KIND_AVATAR_DECORATION | data::KIND_BUNDLE
-        )
-        .then(|| {
-            self.stores
-                .current_user
-                .clone()
-                .and_then(|u| self.shop_user_avatar_image(&u, 160))
-        })
-        .flatten();
+        let shopper = self.stores.current_user.clone();
         // Module 929283: the avatar with its decoration, "Avatar Decoration Preview: {label}".
         let deco = |this: &mut Root,
                     window: &mut Window,
@@ -401,11 +393,14 @@ impl Root {
                     avatar: f32,
                     ring: f32|
          -> AnyElement {
+            let user_avatar = shopper
+                .as_ref()
+                .and_then(|u| this.shop_avatar_art(u, avatar, 160, hovering || brand, cx));
             let art = this.shop_animated_media(
                 &format!("shop-deco-{surface}-{id}"),
                 &item_animated(id),
                 &item_static(id),
-                hovering || brand,
+                item_plays(hovering || brand, AnimatePart::Icons),
                 (ring, ring),
                 0.,
                 false,
@@ -435,7 +430,7 @@ impl Root {
                             brand,
                             hovering,
                             false,
-                            user_avatar.clone(),
+                            user_avatar,
                         ))
                         .children(art),
                 )
@@ -682,7 +677,7 @@ impl Root {
             &format!("shop-plate-card-{id}"),
             &item_animated(id),
             &item_static(id),
-            hovering,
+            item_plays(hovering, AnimatePart::Nameplates),
             (width, plate_height),
             8.,
             true,
@@ -862,7 +857,7 @@ impl Root {
             &format!("shop-plate-{surface}-{id}"),
             &item_animated(id),
             &item_static(id),
-            hovering,
+            item_plays(hovering, AnimatePart::Nameplates),
             (inner_w, row_h),
             radius,
             true,
@@ -1165,7 +1160,7 @@ impl Root {
             self.stores
                 .current_user
                 .clone()
-                .and_then(|u| self.shop_user_avatar_image(&u, 160))
+                .and_then(|u| self.shop_avatar_art(&u, avatar, 160, hovering || brand, cx))
         });
         let decoration_art = decoration.as_ref().map(|item| {
             let ring = avatar * 1.2;
@@ -1173,7 +1168,7 @@ impl Root {
                 &format!("shop-bundle-deco-{surface}-{}", item.sku_id),
                 &item_animated(&item.sku_id),
                 &item_static(&item.sku_id),
-                hovering || brand,
+                item_plays(hovering || brand, AnimatePart::Icons),
                 (ring, ring),
                 0.,
                 false,
@@ -1195,7 +1190,7 @@ impl Root {
                     brand,
                     hovering,
                     true,
-                    bundle_user_avatar.clone(),
+                    bundle_user_avatar,
                 ))
                 .children(art)
         });
@@ -1206,7 +1201,7 @@ impl Root {
                 &format!("shop-bundle-plate-{surface}-{}", item.sku_id),
                 &item_animated(&item.sku_id),
                 &item_static(&item.sku_id),
-                hovering,
+                item_plays(hovering, AnimatePart::Nameplates),
                 (width, np_height),
                 8.,
                 true,

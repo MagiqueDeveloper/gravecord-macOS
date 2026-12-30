@@ -2,7 +2,7 @@
 //! video too long to be held decoded. Both read their file through its [`Source`], as the pictures of a video do.
 
 use crate::media_file::MAX_FILE_BYTES;
-use crate::video_container::{Fmp4Stream, FragmentSamples, Scan};
+use crate::video_container::{Fmp4Stream, FragmentSamples, Scan, trak_samples};
 use crate::video_source::{self, ReadError, Reader, Source};
 use dc_voice::stream::{Cancel, Decoder, Media, TrackPackets};
 use dc_voice::voice_player::Clip;
@@ -124,6 +124,42 @@ pub(crate) fn open_fragments(
     Decoder::of_mp4_track(header, track, seconds, packets).map(Clip::streamed)
 }
 
+/// The sound at the `trak` index `track` of an MP4 without fragments, decoded while it plays from the packets its index
+/// lists. `head` is the file's `ftyp` and `moov`. Nothing but those packets is read, so a video sought before its
+/// start is in has its sound there.
+pub(crate) fn open_indexed(source: &Arc<Source>, head: Vec<u8>, track: u32) -> Result<Clip, String> {
+    let samples = trak_samples(&head, source.total().unwrap_or(usize::MAX), track as usize)
+        // Uncompressed sound is listed frame by frame; the demuxer reads those many at once.
+        .filter(|samples| {
+            samples.times.first().is_some_and(|first| first.duration_100ns >= 10_000)
+        })
+        .ok_or("no indexed sound track")?;
+    let mut packets = Vec::with_capacity(samples.times.len());
+    for (&(offset, len), time) in samples.located.iter().zip(&samples.times) {
+        FragmentSamples::push(&mut packets, offset, len, time.pts_100ns, 0, true);
+    }
+    if packets.len() != samples.times.len() {
+        return Err("an index past 4 GB".to_owned());
+    }
+    let packets = Indexed {
+        source: Arc::clone(source),
+        located: packets,
+        next: 0,
+    };
+    let seconds = samples.length_100ns as f64 / 1e7;
+    Decoder::of_mp4_track(head, track, Some(seconds), packets).map(Clip::streamed)
+}
+
+/// The `ftyp` and `moov` boxes of the MP4 `file`, without its media data.
+pub(crate) fn mp4_head(file: &[u8]) -> Option<Vec<u8>> {
+    let tops = video_source::top_boxes(file, 0, Some(file.len()));
+    let part = |kind: &[u8; 4]| {
+        let top = tops.iter().find(|top| &top.kind == kind)?;
+        file.get(top.offset..top.offset.checked_add(top.len?)?)
+    };
+    Some([part(b"ftyp")?, part(b"moov")?].concat())
+}
+
 /// Where a sound packet lies in the file and when it plays.
 #[derive(Clone, Copy)]
 struct Located {
@@ -146,6 +182,59 @@ impl FragmentSamples for Vec<Located> {
                 pts_100ns,
             });
         }
+    }
+}
+
+/// Reads the packet at `at` once it is in, looking at `cancel` while it is not.
+fn read_packet(
+    source: &Source,
+    at: Located,
+    cancel: &dyn Fn() -> bool,
+) -> std::io::Result<(Vec<u8>, f64)> {
+    let data = source
+        .read(at.offset as usize, at.len as usize, cancel, <[u8]>::to_vec)
+        .map_err(video_source::read_error)?;
+    Ok((data, at.pts_100ns as f64 / 1e7))
+}
+
+/// The place in `located` of the last packet that plays at `seconds` or before.
+fn packet_at(located: &[Located], seconds: f64) -> usize {
+    let target = (seconds * 1e7) as i64;
+    located
+        .partition_point(|packet| packet.pts_100ns <= target)
+        .saturating_sub(1)
+}
+
+/// The sound packets of an MP4 whose index lists them all.
+struct Indexed {
+    source: Arc<Source>,
+    located: Vec<Located>,
+    next: usize,
+}
+
+impl TrackPackets for Indexed {
+    fn first_time(&self) -> Option<f64> {
+        self.located.first().map(|first| first.pts_100ns as f64 / 1e7)
+    }
+
+    fn next(&mut self, cancel: &Cancel) -> std::io::Result<Option<(Vec<u8>, f64)>> {
+        let Some(&at) = self.located.get(self.next) else {
+            return Ok(None);
+        };
+        // The download goes where the pictures are read. A seek starts it at a keyframe, and the sound that leads up to
+        // the place sought lies before that.
+        let waiting = || {
+            self.source.go_back_for(at.offset as usize, at.len as usize);
+            cancel()
+        };
+        let packet = read_packet(&self.source, at, &waiting)?;
+        self.next += 1;
+        Ok(Some(packet))
+    }
+
+    fn seek(&mut self, seconds: f64, _: &Cancel) -> std::io::Result<()> {
+        self.next = packet_at(&self.located, seconds);
+        Ok(())
     }
 }
 
@@ -183,13 +272,10 @@ impl Fragments {
 impl TrackPackets for Fragments {
     fn next(&mut self, cancel: &Cancel) -> std::io::Result<Option<(Vec<u8>, f64)>> {
         loop {
-            if let Some(&Located { offset, len, pts_100ns }) = self.located.get(self.next) {
-                let data = self
-                    .source
-                    .read(offset as usize, len as usize, &**cancel, <[u8]>::to_vec)
-                    .map_err(video_source::read_error)?;
+            if let Some(&at) = self.located.get(self.next) {
+                let packet = read_packet(&self.source, at, &**cancel)?;
                 self.next += 1;
-                return Ok(Some((data, pts_100ns as f64 / 1e7)));
+                return Ok(Some(packet));
             }
             if self.all {
                 return Ok(None);
@@ -203,10 +289,7 @@ impl TrackPackets for Fragments {
         while !self.all && self.located.last().is_none_or(|last| last.pts_100ns <= target) {
             self.scan(cancel)?;
         }
-        self.next = self
-            .located
-            .partition_point(|packet| packet.pts_100ns <= target)
-            .saturating_sub(1);
+        self.next = packet_at(&self.located, seconds);
         Ok(())
     }
 }

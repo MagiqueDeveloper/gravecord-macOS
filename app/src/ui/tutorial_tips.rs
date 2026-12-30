@@ -771,6 +771,7 @@ impl Root {
                     .sidebar_rows()
                     .into_iter()
                     .filter(|row| self.sidebar_can_view(guild, row))
+                    .filter(|row| self.followed_sidebar_row(guild, row))
                     .collect();
                 let first =
                     |kind: ChannelKind| rows.iter().find(|row| row.kind == kind).map(|row| row.id);

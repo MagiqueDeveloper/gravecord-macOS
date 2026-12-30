@@ -67,6 +67,10 @@ window.relay={open:s=>{fr.src=s},post:(d,o)=>{if(fr&&fr.contentWindow)fr.content
 if(document.getElementById('frame'))start();else document.addEventListener('DOMContentLoaded',start);
 })();"#;
 
+fn lower_corners_script(radius: f32) -> String {
+    format!("document.getElementById('frame').style.borderRadius='0 0 {radius}px {radius}px'")
+}
+
 /// The frame attributes the official client gives a provider's player (`Z` of module 265705, `PE` of module 693942),
 /// with fullscreen allowed as its `allowFullScreen` default does. `referrerpolicy` is the browser default the official
 /// iframe runs under: the request for the player carries the framing page's origin as its `Referer`, which is how
@@ -2229,6 +2233,11 @@ impl WebHost {
         self.send(Command::Reload);
     }
 
+    /// Rounds the lower corners of the framed page, in CSS pixels; the app shows through where they were.
+    pub fn round_lower_corners(&self, radius: f32) {
+        self.evaluate(&lower_corners_script(radius));
+    }
+
     /// Asks for one picture of the page (PNG), read with [`WebHost::take_still`] once the webview has made it.
     pub fn capture(&self) {
         self.send(Command::Still);
@@ -2428,6 +2437,11 @@ mod tests {
         );
         assert!(RELAY_SCRIPT.contains("if(window!==window.top)return;"));
         assert!(RELAY_PAGE.contains("<link rel=\"icon\" href=\"data:,\">"));
+        assert!(RELAY_PAGE.contains("<iframe id=\"frame\""));
+        assert_eq!(
+            lower_corners_script(8.),
+            "document.getElementById('frame').style.borderRadius='0 0 8px 8px'"
+        );
     }
 
     #[test]

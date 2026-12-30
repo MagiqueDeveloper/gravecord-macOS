@@ -21,7 +21,8 @@ pub fn system_idle_ms() -> Option<u64> {
 
 /// How long ago the user gave input anywhere in the session. On Wayland: GNOME's Mutter idle monitor over D-Bus, else
 /// the compositor's ext-idle-notify-v1 (KDE, wlroots, COSMIC), which only tells when a minute has passed without
-/// input, so less reads as none. On X11: the screen saver extension. A Wayland session's X server only sees its own X
+/// input, so less reads as none. What keeps the screen on (a video, a call) does not count as input where the compositor
+/// has version 2 of it. On X11: the screen saver extension. A Wayland session's X server only sees its own X
 /// clients' input, so it is not asked there. After Serein's `platform/src/idle.rs`.
 #[cfg(target_os = "linux")]
 pub fn system_idle_ms() -> Option<u64> {
@@ -110,7 +111,7 @@ mod wayland {
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
     use wayland_client::{
-        Connection, Dispatch, QueueHandle, delegate_noop,
+        Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
         protocol::{wl_registry, wl_seat::WlSeat},
     };
     use wayland_protocols::ext::idle_notify::v1::client::{
@@ -166,7 +167,13 @@ mod wayland {
         let _registry = connection.display().get_registry(&handle, ());
         queue.roundtrip(&mut state).ok()?;
         let (seat, notifier) = (state.seat.take()?, state.notifier.take()?);
-        notifier.get_idle_notification(THRESHOLD.as_millis() as u32, &seat, &handle, ());
+        let threshold = THRESHOLD.as_millis() as u32;
+        // The older request never turns idle while an app holds an idle inhibitor.
+        if notifier.version() >= 2 {
+            notifier.get_input_idle_notification(threshold, &seat, &handle, ());
+        } else {
+            notifier.get_idle_notification(threshold, &seat, &handle, ());
+        }
         std::thread::Builder::new()
             .name("dc-hotkey-idle".into())
             .spawn(move || {
@@ -188,13 +195,15 @@ mod wayland {
             handle: &QueueHandle<Self>,
         ) {
             if let wl_registry::Event::Global {
-                name, interface, ..
+                name,
+                interface,
+                version,
             } = event
             {
                 if interface == "wl_seat" && state.seat.is_none() {
                     state.seat = Some(registry.bind(name, 1, handle, ()));
                 } else if interface == "ext_idle_notifier_v1" && state.notifier.is_none() {
-                    state.notifier = Some(registry.bind(name, 1, handle, ()));
+                    state.notifier = Some(registry.bind(name, version.min(2), handle, ()));
                 }
             }
         }

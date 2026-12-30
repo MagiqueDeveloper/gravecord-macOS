@@ -2517,6 +2517,31 @@ mod tests {
         );
     }
 
+    /// A stream as GPU encoders send it: High profile, picture order count type 0 and no B-frames. The bundled openh264
+    /// never gave the pictures of such a stream back, so it failed every few pictures and waited for the next keyframe.
+    #[test]
+    fn a_high_profile_stream_decodes_every_picture_at_once() {
+        let stream = include_bytes!("../../tests/data/high_poc0.h264");
+        let mut starts: Vec<usize> = (0..stream.len() - 4)
+            .filter(|at| stream[*at..].starts_with(&[0, 0, 0, 1, 9]))
+            .collect();
+        starts.push(stream.len());
+        assert_eq!(starts.len(), 41);
+        let mut decoder = Decoder::software().unwrap();
+        let mut last = Vec::new();
+        for (index, unit) in starts.windows(2).enumerate() {
+            let picture = decoder
+                .decode(&stream[unit[0]..unit[1]])
+                .unwrap_or_else(|error| panic!("picture {index}: {error}"))
+                .unwrap_or_else(|| panic!("picture {index} came late"));
+            let pixels = picture.materialize().unwrap().to_vec();
+            // The stream itself repeats these two.
+            let repeated = matches!(index, 33 | 39);
+            assert_eq!(pixels == last, repeated, "picture {index}");
+            last = pixels;
+        }
+    }
+
     /// Decoding paused for a while (no access unit fed) and resumed at a keyframe gives the very pictures an
     /// uninterrupted decoder gives from that keyframe on: nothing of what came before the gap leaks into them. Run on
     /// the decoder calls use (`Decoder::new`, Media Foundation where present) and on openh264.

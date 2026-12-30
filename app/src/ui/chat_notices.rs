@@ -825,6 +825,7 @@ impl Root {
         });
         own.flags |= OPT_IN_ENABLED;
         let flags = own.flags;
+        self.data_revision += 1;
         let _ = self.requests.send(Request::GuildSettings {
             body: json!({"guilds": {guild.to_string(): {"channel_overrides": {channel.to_string(): {"flags": flags}}}}}),
         });

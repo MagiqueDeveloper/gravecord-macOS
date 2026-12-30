@@ -42,12 +42,17 @@ pub(super) struct Slide {
 }
 
 impl Slide {
-    pub fn unread_dot(&self) -> gpui::Div {
+    /// `.unread_TNyK-N`: `--channels-default`, or `--interactive-text-active` with `.unreadImportant_TNyK-N`.
+    pub fn unread_dot(&self, important: bool) -> gpui::Div {
         let dot = div()
             .absolute()
             .top(px(13.))
             .h(px(8.))
-            .bg(super::color("--interactive-text-active"));
+            .bg(super::color(if important {
+                "--interactive-text-active"
+            } else {
+                "--channels-default"
+            }));
         let dot_radius = super::theme_radii().xs_or(4.);
         match self.dot {
             Some(left) => dot.left(px(left)).w(px(8.)).rounded(px(dot_radius)),

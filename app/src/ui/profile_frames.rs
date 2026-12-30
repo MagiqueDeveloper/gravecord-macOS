@@ -258,7 +258,7 @@ pub(super) fn rail_hidden(layer: &Layer, width: f32, height: f32) -> bool {
 }
 
 /// A picture's own size, read from its header.
-fn natural_size(image: &gpui::Image) -> Option<(f32, f32)> {
+pub(super) fn natural_size(image: &gpui::Image) -> Option<(f32, f32)> {
     let reader = image::ImageReader::new(std::io::Cursor::new(image.bytes()))
         .with_guessed_format()
         .ok()?;

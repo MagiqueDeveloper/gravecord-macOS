@@ -6,6 +6,10 @@
 //! `discord_voice.node`). A duplicated monitor shows whatever is on it, so the pictures are only used while
 //! [`check`] holds: the window is in the foreground, covers the monitor, owns it exclusively and has nothing above it.
 //! Each picture is checked again after it was taken, and the first failed check ends the duplication.
+//!
+//! Not every game that presents straight to the display is reported as `QUNS_RUNNING_D3D_FULL_SCREEN`: some only as
+//! `QUNS_BUSY`, "a full-screen application is running", which a borderless window gets too. The monitor of such a window
+//! is used when the current method hardly gets a picture of it (see [`ExclusiveWatch::record_rate`]).
 #![allow(unsafe_code)]
 
 use super::SourceId;
@@ -19,7 +23,7 @@ use windows::Win32::{
     Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
     System::Performance::QueryPerformanceCounter,
     UI::{
-        Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
+        Shell::{QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
         WindowsAndMessaging::{
             GW_HWNDNEXT, GWL_EXSTYLE, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW,
             IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
@@ -37,8 +41,10 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(500);
 /// Black samples in a row, taken while the window owns its monitor, that show the current method cannot see it.
 const BLACK_SAMPLES: u32 = 2;
-/// A game that owns its monitor presents all the time: a method without one picture for this long cannot see it.
-const SILENT: Duration = Duration::from_secs(3);
+/// A game that owns its monitor presents all the time: a method that gets no more than [`FEW_PICTURES`] in this long
+/// cannot see it. A silent method is started again every few seconds and gets one picture each time.
+const RATE_WINDOW: Duration = Duration::from_secs(3);
+const FEW_PICTURES: u32 = 3;
 /// How long a new duplication may stay without a picture presented after it started.
 const FIRST_PICTURE: Duration = Duration::from_secs(2);
 /// A duplication that ends sooner than this counts as failed and delays the next one.
@@ -72,8 +78,18 @@ pub(crate) struct WindowState {
     pub rect: Option<ScreenRect>,
     /// The `HMONITOR` the window is on and its rectangle.
     pub monitor: Option<(usize, ScreenRect)>,
-    pub exclusive: bool,
+    pub shell: ShellState,
     pub above: Above,
+}
+
+/// What the shell says about the foreground application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellState {
+    /// Direct3D exclusive fullscreen.
+    Exclusive,
+    /// Some fullscreen application, exclusive or not.
+    Fullscreen,
+    Other,
 }
 
 /// Why the monitor must not be shown for the shared window.
@@ -128,6 +144,8 @@ impl Blocked {
 pub(crate) struct Owned {
     pub monitor: usize,
     pub rect: ScreenRect,
+    /// The shell calls it exclusive ([`ShellState::Exclusive`]).
+    pub exclusive: bool,
 }
 
 pub(crate) type Gate = Result<Owned, Blocked>;
@@ -163,13 +181,14 @@ pub(crate) fn check(state: &WindowState) -> Gate {
     if state.see_through {
         return Err(Blocked::SeeThrough);
     }
-    if !state.exclusive {
+    if state.shell == ShellState::Other {
         return Err(Blocked::NotExclusive);
     }
     match state.above {
         Above::Clear => Ok(Owned {
             monitor,
             rect: screen,
+            exclusive: state.shell == ShellState::Exclusive,
         }),
         Above::Covered => Err(Blocked::Covered),
         Above::ClickThrough => Err(Blocked::ClickThroughAbove),
@@ -205,9 +224,9 @@ fn read_window(handle: u64, identity: WindowIdentity) -> WindowState {
     };
     let monitor = gdi::monitor_rect(monitor).map(|rect| (monitor.0 as usize, rect));
     // The remaining questions cost more and only matter for the foreground window.
-    let (exclusive, above) = match monitor {
-        Some((_, screen)) if foreground => (exclusive_fullscreen(), above(hwnd, screen)),
-        _ => (false, Above::Unknown),
+    let (shell, above) = match monitor {
+        Some((_, screen)) if foreground => (shell_state(), above(hwnd, screen)),
+        _ => (ShellState::Other, Above::Unknown),
     };
     WindowState {
         same_window: gdi::window_matches_identity(gdi::window_identity(hwnd), identity),
@@ -219,15 +238,35 @@ fn read_window(handle: u64, identity: WindowIdentity) -> WindowState {
         foreground,
         rect: gdi::window_extended_rect(hwnd),
         monitor,
-        exclusive,
+        shell,
         above,
     }
 }
 
-fn exclusive_fullscreen() -> bool {
+/// How the shell sees the window while it is in front over its whole monitor; `None` when it is not.
+pub(super) fn fullscreen(hwnd: HWND) -> Option<ShellState> {
+    // SAFETY: read-only queries on a handle that may have closed.
+    let (front, monitor) = unsafe {
+        (
+            GetForegroundWindow() == hwnd,
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL),
+        )
+    };
+    let (rect, screen) = (gdi::window_extended_rect(hwnd)?, gdi::monitor_rect(monitor)?);
+    let covers = rect.left <= screen.left
+        && rect.top <= screen.top
+        && rect.right >= screen.right
+        && rect.bottom >= screen.bottom;
+    (front && covers).then(shell_state)
+}
+
+fn shell_state() -> ShellState {
     // SAFETY: plain query without arguments.
-    unsafe { SHQueryUserNotificationState() }
-        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN) => ShellState::Exclusive,
+        Ok(QUNS_BUSY) => ShellState::Fullscreen,
+        _ => ShellState::Other,
+    }
 }
 
 /// Looks from the top of the Z-order down to `target` for visible windows on `screen`. Walking the order itself also
@@ -343,7 +382,7 @@ pub(crate) fn run(
         let next = desk.next();
         // The picture no longer changes, so this check covers everything it can show.
         match gate() {
-            Ok(now) if now == owned => {}
+            Ok(now) if (now.monitor, now.rect) == (owned.monitor, owned.rect) => {}
             Ok(_) => break Some(Why::MonitorChanged),
             Err(blocked) => break Some(Why::Blocked(blocked)),
         }
@@ -395,6 +434,13 @@ pub(crate) struct ExclusiveWatch {
     owned_since: Option<Instant>,
     last_sample: Option<Instant>,
     black: u32,
+    /// Since when `pictures` are counted, while the window owns its monitor.
+    counted_since: Option<Instant>,
+    pictures: u32,
+    /// The method in use gets hardly any picture of the window.
+    starved: bool,
+    /// The window is a running game (see [`Self::set_game`]).
+    game: bool,
     /// The method in use before could not see this window in exclusive fullscreen, so it is not asked again.
     confirmed: bool,
     /// The method to go back to.
@@ -413,6 +459,10 @@ impl ExclusiveWatch {
             owned_since: None,
             last_sample: None,
             black: 0,
+            counted_since: None,
+            pictures: 0,
+            starved: false,
+            game: false,
             confirmed: false,
             before: Method::GraphicsCapture,
             entered: None,
@@ -452,13 +502,40 @@ impl ExclusiveWatch {
         };
     }
 
-    /// The current method has delivered nothing for `silent`.
-    pub(crate) fn record_silence(&mut self, now: Instant, silent: Duration) {
-        let owned = self
-            .owned_since
-            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
-        if owned.min(silent) >= SILENT {
-            self.black = BLACK_SAMPLES;
+    /// Counts the pictures of the current method, once per turn of the worker. `held` is a share that is paused.
+    pub(crate) fn record_rate(&mut self, now: Instant, fresh: bool, held: bool) {
+        if held || self.owned_since.is_none() {
+            self.uncount();
+            return;
+        }
+        let since = *self.counted_since.get_or_insert(now);
+        self.pictures += u32::from(fresh);
+        if now.saturating_duration_since(since) >= RATE_WINDOW {
+            self.starved = self.pictures <= FEW_PICTURES;
+            self.counted_since = Some(now);
+            self.pictures = 0;
+        }
+    }
+
+    /// Tells whether the window is a running game. No game lets the desktop through, so a black one counts as unseen
+    /// in a borderless window too.
+    pub(crate) fn set_game(&mut self, game: bool) {
+        self.game = game;
+    }
+
+    fn uncount(&mut self) {
+        self.counted_since = None;
+        self.pictures = 0;
+        self.starved = false;
+    }
+
+    /// Whether the current method cannot see the window that owns its monitor. A window the shell does not call
+    /// exclusive may really be black, or let the desktop through, which looks black: there only the rate counts.
+    fn blind(&self, exclusive: bool) -> bool {
+        if exclusive || self.game {
+            self.confirmed || self.starved || self.black >= BLACK_SAMPLES
+        } else {
+            (self.confirmed || self.starved) && self.black == 0
         }
     }
 
@@ -478,6 +555,10 @@ impl ExclusiveWatch {
             let ran = self
                 .entered
                 .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            if why == Why::NoPicture {
+                // Nothing moves on the monitor either: the method before may see the window well.
+                self.confirmed = false;
+            }
             self.left(now, ran < SHORT_RUN || why == Why::NoPicture);
             return Some(Switch {
                 to: self.before,
@@ -494,16 +575,17 @@ impl ExclusiveWatch {
         self.last_check = Some(now);
         let gate = gate();
         self.log(gate);
-        if gate.is_err() {
+        let Ok(owned) = gate else {
             self.owned_since = None;
             self.last_sample = None;
             self.black = 0;
+            self.uncount();
             return None;
-        }
+        };
         self.owned_since.get_or_insert(now);
         if !self.settled(now)
             || self.retry_at.is_some_and(|at| now < at)
-            || !(self.confirmed || self.black >= BLACK_SAMPLES)
+            || !self.blind(owned.exclusive)
         {
             return None;
         }
@@ -528,6 +610,7 @@ impl ExclusiveWatch {
         self.owned_since = None;
         self.last_sample = None;
         self.black = 0;
+        self.uncount();
         self.last_check = None;
         self.last_label = "";
         if failed {
@@ -549,7 +632,8 @@ impl ExclusiveWatch {
             Ok(owned) => tracing::info!(
                 width = owned.rect.width(),
                 height = owned.rect.height(),
-                "the shared window owns its monitor in exclusive fullscreen"
+                exclusive = owned.exclusive,
+                "the shared window owns its monitor in fullscreen"
             ),
             Err(blocked) if blocked.fullscreen() || before == "owned" => tracing::info!(
                 reason = label,
@@ -609,6 +693,12 @@ mod tests {
     const OWNED: Owned = Owned {
         monitor: 7,
         rect: FULL_HD,
+        exclusive: true,
+    };
+    /// A fullscreen game the shell does not call exclusive.
+    const BUSY: Owned = Owned {
+        exclusive: false,
+        ..OWNED
     };
 
     fn game() -> WindowState {
@@ -622,7 +712,7 @@ mod tests {
             foreground: true,
             rect: Some(FULL_HD),
             monitor: Some((7, FULL_HD)),
-            exclusive: true,
+            shell: ShellState::Exclusive,
             above: Above::Clear,
         }
     }
@@ -630,6 +720,11 @@ mod tests {
     #[test]
     fn only_an_exclusive_foreground_window_over_its_whole_monitor_is_shown() {
         assert_eq!(check(&game()), Ok(OWNED));
+        let busy = WindowState {
+            shell: ShellState::Fullscreen,
+            ..game()
+        };
+        assert_eq!(check(&busy), Ok(BUSY));
         let one_by_one = ScreenRect {
             right: 1,
             bottom: 1,
@@ -716,7 +811,7 @@ mod tests {
             ),
             (
                 WindowState {
-                    exclusive: false,
+                    shell: ShellState::Other,
                     ..game()
                 },
                 Blocked::NotExclusive,
@@ -1015,22 +1110,117 @@ mod tests {
     fn a_method_without_any_picture_of_an_exclusive_game_is_left_too() {
         let mut watch = ExclusiveWatch::new(SourceId::Window(1));
         let start = Instant::now();
-        let mut look = |at: u64, gate: Gate, silent: u64| {
+        let mut look = |at: u64, gate: Gate| {
             let now = start + Duration::from_millis(at);
-            watch.record_silence(now, Duration::from_millis(silent));
+            watch.record_rate(now, false, false);
             watch.poll(now, Method::GraphicsCapture, || gate, None)
         };
         // A still window that does not own the monitor may stay silent for good.
-        assert_eq!(look(0, Err(Blocked::NotExclusive), 60_000), None);
+        assert_eq!(look(0, Err(Blocked::NotExclusive)), None);
+        assert_eq!(look(60_000, Err(Blocked::NotExclusive)), None);
         // The silence counts from when the monitor is owned.
-        assert_eq!(look(1_000, Ok(OWNED), 61_000), None);
-        assert_eq!(look(3_900, Ok(OWNED), 63_900), None);
-        // One picture meanwhile: it is seen.
-        assert_eq!(look(4_100, Ok(OWNED), 100), None);
+        assert_eq!(look(61_000, Ok(OWNED)), None);
+        assert_eq!(look(61_100, Ok(OWNED)), None);
+        assert_eq!(look(64_000, Ok(OWNED)), None);
         assert_eq!(
-            look(7_000, Ok(OWNED), 3_000).map(|switch| switch.to),
+            look(64_200, Ok(OWNED)).map(|switch| switch.to),
             Some(Method::ExclusiveWindow)
         );
+    }
+
+    /// Steps of 50 ms with one picture every `every` ms (0: none) of the class `class`; the method at the end.
+    fn shared_for(millis: u64, every: u64, gate: Gate, class: FrameClass) -> Method {
+        let mut share = Driver::new();
+        for at in (0..millis).step_by(50) {
+            let fresh = every != 0 && at % every == 0;
+            share.watch.record_rate(share.now, fresh, false);
+            share.now += Duration::from_millis(50);
+            if fresh && share.watch.should_sample(share.now) {
+                share.watch.mark_sample_started(share.now);
+                share.watch.record_sample(class);
+            }
+            if let Some(switch) = share.watch.poll(share.now, share.method, || gate, None) {
+                return switch.to;
+            }
+        }
+        share.method
+    }
+
+    #[test]
+    fn a_fullscreen_game_that_shows_one_picture_every_few_seconds_is_left_too() {
+        let monitor = Method::ExclusiveWindow;
+        let graphics = Method::GraphicsCapture;
+        for gate in [Ok(OWNED), Ok(BUSY)] {
+            for every in [0, 1_000, 2_000, 5_000] {
+                assert_eq!(
+                    shared_for(12_000, every, gate, FrameClass::Real),
+                    monitor,
+                    "{gate:?} {every}"
+                );
+            }
+            // Five pictures a second and more: it is seen.
+            assert_eq!(shared_for(60_000, 200, gate, FrameClass::Real), graphics);
+        }
+        // Black, but not called exclusive: it may be a window the desktop shows through.
+        assert_eq!(
+            shared_for(60_000, 200, Ok(BUSY), FrameClass::Black),
+            graphics
+        );
+        assert_eq!(
+            shared_for(60_000, 1_000, Ok(BUSY), FrameClass::Black),
+            graphics
+        );
+        // A game is not.
+        for every in [200, 1_000] {
+            let mut share = Driver::new();
+            share.watch.set_game(true);
+            for at in (0..12_000).step_by(50) {
+                let fresh = at % every == 0;
+                share.watch.record_rate(share.now, fresh, false);
+                share.now += Duration::from_millis(50);
+                if fresh && share.watch.should_sample(share.now) {
+                    share.watch.mark_sample_started(share.now);
+                    share.watch.record_sample(FrameClass::Black);
+                }
+                if let Some(switch) = share.watch.poll(share.now, share.method, || Ok(BUSY), None) {
+                    share.method = switch.to;
+                    break;
+                }
+            }
+            assert_eq!(share.method, monitor, "{every}");
+        }
+        // A paused share counts nothing.
+        let mut watch = ExclusiveWatch::new(SourceId::Window(1));
+        let start = Instant::now();
+        for at in (0..60_000).step_by(50) {
+            let now = start + Duration::from_millis(at);
+            watch.record_rate(now, false, true);
+            assert_eq!(watch.poll(now, graphics, || Ok(BUSY), None), None);
+        }
+    }
+
+    #[test]
+    fn a_still_fullscreen_window_goes_back_and_is_asked_less_and_less_often() {
+        let mut share = Driver::new();
+        let start = share.now;
+        let mut entered = Vec::new();
+        while share.now - start < Duration::from_secs(120) {
+            share.watch.record_rate(share.now, false, false);
+            share.step(Ok(BUSY), FrameClass::Real, None);
+            if share.method == Method::ExclusiveWindow {
+                entered.push(share.now);
+                share.now += FIRST_PICTURE;
+                share.step(Ok(BUSY), FrameClass::Real, Some(Why::NoPicture));
+                assert_eq!(share.method, Method::GraphicsCapture);
+            }
+        }
+        assert!((4..=8).contains(&entered.len()), "{}", entered.len());
+        // Pictures arrive again: it stays.
+        for _ in 0..1_200 {
+            share.watch.record_rate(share.now, true, false);
+            share.step(Ok(BUSY), FrameClass::Real, None);
+            assert_eq!(share.method, Method::GraphicsCapture);
+        }
     }
 
     #[test]

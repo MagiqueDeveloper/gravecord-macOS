@@ -1,5 +1,5 @@
 //! Ctrl+F and the token checks of the search box, against what the client knows of channels, threads and people.
-use super::tokens::{self, Names, Scope};
+use super::tokens::{self, Filter, Names, Scope, Token};
 use super::*;
 use dc_state::{Channel, ChannelKind, Guild};
 
@@ -30,42 +30,55 @@ pub(in crate::ui) fn guild_channel_names(guild: &Guild) -> Vec<(Id, String)> {
 struct Known<'a>(&'a Root);
 
 impl Names for Known<'_> {
-    fn user(&self, value: &str) -> bool {
-        let root = self.0;
+    fn user(&self, value: &str) -> Option<Id> {
+        let stores = &self.0.stores;
         if value == "@me" {
-            return root.stores.current_user.is_some();
+            return stores.current_user.as_ref().map(|me| me.id);
         }
-        root.stores
-            .current_user
-            .iter()
-            .chain(root.stores.users.values())
-            .any(|user| user.username == value)
-            || root.current_guild().is_some_and(|guild| {
-                root.stores
-                    .members
-                    .of(guild.id)
-                    .iter()
-                    .any(|member| member.user.username == value)
-            })
+        // Where a tag has a number, the name alone names nobody.
+        let (name, number) = match value.split_once('#') {
+            Some((name, number)) => (name, Some(number)),
+            None => (value, None),
+        };
+        let named = |user: &&dc_state::User| {
+            user.username == name && user.legacy_discriminator() == number
+        };
+        let mut known = stores.current_user.iter().chain(stores.users.values());
+        let found = known.find(named).or_else(|| {
+            let members = stores.members.of(self.0.guild?);
+            members.iter().map(|member| &member.user).find(named)
+        });
+        found.map(|user| user.id)
     }
 
-    fn channel(&self, name: &str) -> bool {
+    fn channels(&self, name: &str) -> Vec<Id> {
         let root = self.0;
         if let Some(guild) = root.current_guild() {
-            return guild_channel_names(guild)
-                .iter()
-                .any(|(_, known)| known == name)
-                || guild.threads.iter().any(|thread| thread.name == name);
+            // Every channel of the name, or the one told apart by its number.
+            let told_apart = guild_channel_names(guild).into_iter();
+            let channels = told_apart.filter(|(id, known)| {
+                known == name
+                    || guild
+                        .channels
+                        .iter()
+                        .any(|channel| channel.id == *id && channel.name == name)
+            });
+            let threads = guild.threads.iter().filter(|thread| thread.name == name);
+            return channels
+                .map(|(id, _)| id)
+                .chain(threads.map(|thread| thread.id))
+                .collect();
         }
-        root.stores.private_channels.iter().any(|dm| {
-            if dm.kind == 1 {
-                root.stores
-                    .dm_recipient(dm)
-                    .is_some_and(|user| user.username == name)
-            } else {
-                root.private_channel_name(dm) == name
-            }
-        })
+        root.stores
+            .private_channels
+            .iter()
+            .filter(|dm| root.dm_search_name(dm).is_some_and(|known| known == name))
+            .map(|dm| dm.id)
+            .collect()
+    }
+
+    fn offers(&self, filter: Filter) -> bool {
+        self.0.search_offers(filter)
     }
 }
 
@@ -86,6 +99,11 @@ impl Root {
         tokens::tokenize(text, &Known(self))
     }
 
+    /// The tokens of a query with what each answer stands for.
+    pub(in crate::ui) fn scan_search(&self, text: &str) -> Vec<Token> {
+        tokens::scan(text, &Known(self))
+    }
+
     /// The text Ctrl+F puts in the box (`FOCUS_SEARCH` with `prefillCurrentChannel`, module 586944 `ee`): the filter
     /// for the open channel, thread or conversation. Nothing for a place the filter cannot name: no open channel, or
     /// one the server obfuscates.
@@ -104,15 +122,14 @@ impl Root {
             let thread = self.current_thread()?;
             return (!thread.name.is_empty()).then(|| tokens::prefill(Scope::Thread(&thread.name)));
         }
-        let dm = self.current_dm()?;
-        if dm.kind == 1 {
-            let user = self.stores.dm_recipient(dm)?;
-            Some(tokens::prefill(Scope::Dm(&user.username)))
+        // A search of one conversation has no `in:` filter: the box is only focused.
+        let dm = self.current_dm().filter(|_| self.search_all_dms())?;
+        let name = self.dm_search_name(dm)?;
+        Some(tokens::prefill(if dm.kind == 1 {
+            Scope::Dm(&name)
         } else {
-            Some(tokens::prefill(Scope::Group(
-                &self.private_channel_name(dm),
-            )))
-        }
+            Scope::Group(&name)
+        }))
     }
 
     /// Ctrl+F: the box is replaced by the open place's `in:` filter and focused, with the caret after it. Where
@@ -127,23 +144,12 @@ impl Root {
             return;
         };
         let field = self.ensure_search(window, cx);
-        // A search of another place is cleared by the header; clear it here so the filter is not wiped after.
-        let scope = self.header_search_scope();
-        if self
-            .search
-            .as_ref()
-            .is_some_and(|search| search.scope != scope)
-        {
-            self.clear_search(cx);
-            self.search.as_mut().unwrap().scope = scope;
-        }
+        // The header takes out the place's own search; done here so the filter is not wiped after.
+        self.enter_search_place(cx);
         field.update(cx, |editor, cx| {
             editor.set_text(&query);
             cx.notify();
         });
-        if let Some(search) = self.search.as_mut() {
-            search.selected_option = 0;
-        }
         self.focus_search(window, cx);
     }
 }

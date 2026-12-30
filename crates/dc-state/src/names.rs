@@ -409,6 +409,17 @@ struct Hit<'a> {
     name: &'a str,
 }
 
+/// Which of the people the account knows are looked through.
+#[derive(Clone, Copy)]
+enum Among<'a> {
+    /// Everyone but the account itself.
+    Known,
+    /// Friends and the members of a server, without the account itself. Only that server's nicknames count.
+    FriendsAndMembers(Id),
+    /// The members of a server and those who wrote there, the account itself too. Nicknames of every server count.
+    Writers(Id, &'a [Id]),
+}
+
 /// Everyone the account knows whose names match `query`, by id (`450827` / `787578`): the people of `stores.users`
 /// and `stores.members` without the account itself, those it blocked and those it ignores. With `only` they are
 /// friends or members of that server, and of the server nicknames only the ones there count.
@@ -416,12 +427,32 @@ struct Hit<'a> {
 /// The names of one person are tried in the order username, friend nickname, global name, server nicknames; the
 /// first of the best ones is given. Someone whose id is `query` matches by it.
 pub fn people<'a>(stores: &'a Stores, query: Option<&str>, only: Option<Id>) -> Vec<Person<'a>> {
+    matching(stores, query, only.map_or(Among::Known, Among::FriendsAndMembers))
+}
+
+/// The people a message search of `guild` can name whose names match `query`, by id: its members and `wrote`, the
+/// authors of the messages there that are loaded, whom the worker takes for members too (`787578`). The account itself
+/// is one of them. An account that still has a discriminator is found by `name#1234`.
+pub fn writers<'a>(stores: &'a Stores, query: &str, guild: Id, wrote: &[Id]) -> Vec<Person<'a>> {
+    matching(stores, Some(query), Among::Writers(guild, wrote))
+}
+
+fn matching<'a>(stores: &'a Stores, query: Option<&str>, among: Among) -> Vec<Person<'a>> {
     let typed = query.map(Typed::new);
     let score = |name: &str| typed.as_ref().map_or(0., |typed| typed.person(name));
+    let (only, guild) = match among {
+        Among::Known => (None, None),
+        Among::FriendsAndMembers(guild) => (Some(guild), Some(guild)),
+        Among::Writers(guild, _) => (None, Some(guild)),
+    };
+    let tags = matches!(among, Among::Writers(..)) && query.is_some_and(|query| query.contains('#'));
     let mut hits: Vec<Hit<'a>> = Vec::new();
     let mut own_names = |user: &'a User| {
         let (mut place, mut name) = (0, user.username.as_str());
-        let mut best = score(name);
+        let mut best = match user.legacy_discriminator() {
+            Some(number) if tags => score(&format!("{name}#{number}")),
+            _ => score(name),
+        };
         if let Some(global) = user.global_name.as_deref()
             && best < 10.
             && typed.is_some()
@@ -446,16 +477,25 @@ pub fn people<'a>(stores: &'a Stores, query: Option<&str>, only: Option<Id>) -> 
         known.insert(*id);
         own_names(user);
     }
+    if let Some(me) = &stores.current_user
+        && matches!(among, Among::Writers(..))
+        && known.insert(me.id)
+    {
+        own_names(me);
+    }
     let mut nicknames = Vec::new();
     let mut here = IdSet::default();
-    for (index, guild) in stores.guilds.iter().enumerate() {
-        let is_only = only == Some(guild.id);
-        for member in stores.members.of(guild.id) {
+    if let Among::Writers(_, wrote) = among {
+        here.extend(wrote);
+    }
+    for (index, known_guild) in stores.guilds.iter().enumerate() {
+        let is_only = only == Some(known_guild.id);
+        for member in stores.members.of(known_guild.id) {
             let id = member.user.id;
             if known.insert(id) {
                 own_names(&member.user);
             }
-            if is_only {
+            if guild == Some(known_guild.id) {
                 here.insert(id);
             }
             if (is_only || only.is_none())
@@ -526,11 +566,12 @@ pub fn people<'a>(stores: &'a Stores, query: Option<&str>, only: Option<Id>) -> 
         let id = names[0].id;
         let relationship = relationships.get(&id).copied();
         let friend = relationship == Some(FRIEND);
-        if Some(id) == me
-            || relationship == Some(BLOCKED)
-            || stores.ignored.contains(&id)
-            || (only.is_some() && !friend && !here.contains(&id))
-        {
+        let listed = match among {
+            Among::Known => Some(id) != me,
+            Among::FriendsAndMembers(_) => Some(id) != me && (friend || here.contains(&id)),
+            Among::Writers(..) => here.contains(&id),
+        };
+        if !listed || relationship == Some(BLOCKED) || stores.ignored.contains(&id) {
             continue;
         }
         let mut best = &names[0];
@@ -553,6 +594,44 @@ pub fn people<'a>(stores: &'a Stores, query: Option<&str>, only: Option<Id>) -> 
         });
     }
     people
+}
+
+/// The people of a list that `query` finds (`eN`, module 53799), by id, at most `limit`. A name that starts with the
+/// query counts ten, one that only looks as if it did counts one, both times `boost`; the names that have the query's
+/// letters in order fill what is left. An empty query finds everyone. Each person comes with their nickname, and the
+/// found ones with the name they are sorted by.
+pub fn listed_people<'a>(
+    query: &str,
+    people: impl Iterator<Item = (&'a User, Option<&'a str>)>,
+    boost: impl Fn(Id) -> f64,
+    limit: usize,
+) -> Vec<Listed<'a, Id>> {
+    /// How many names may match by their letters alone.
+    const LOOSE: usize = 50;
+    let query = query.to_lowercase();
+    let alike = skeleton(&query);
+    let (mut firm, mut loose) = (Best::default(), Best::default());
+    for (user, nickname) in people {
+        let global = user.global_name.as_deref();
+        let name = global.or(nickname).unwrap_or(&user.username);
+        let names = [Some(user.username.as_str()), nickname, global];
+        let any = |found: &dyn Fn(&str) -> bool| names.iter().flatten().any(|name| found(name));
+        if any(&|name| name.to_lowercase().starts_with(&query) || fold(name).starts_with(&query)) {
+            firm.push(10. * boost(user.id), name, user.id);
+        } else if any(&|name| skeleton(&fold(name)).starts_with(&alike)) {
+            firm.push(boost(user.id), name, user.id);
+        } else if loose.0.len() < LOOSE
+            && any(&|name| {
+                let name = fold(name);
+                fuzzy(&query, &name) || fuzzy(&alike, &skeleton(&name))
+            })
+        {
+            loose.push(boost(user.id), name, user.id);
+        }
+    }
+    let mut found = firm.first(limit, |_| true);
+    found.extend(loose.first(limit - found.len(), |_| true));
+    found
 }
 
 /// The first bytes of a name that is ASCII or in lower case already, as a number in the order of the lower-case names.

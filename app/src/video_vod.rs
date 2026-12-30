@@ -47,6 +47,9 @@ const INDEX_REBUILD: Duration = Duration::from_millis(250);
 /// The longest sound of a video that is decoded whole (17 MB); a longer one, and one whose length is not known, is
 /// decoded while it plays.
 const WHOLE_SOUND_SECS: f64 = 60.0;
+/// The sound of a shorter video in a file larger than this is decoded while it plays too as long as the file arrives:
+/// decoded whole, it would come in only from the start on, long after a seek.
+const WHOLE_SOUND_FILE: usize = 8 * 1024 * 1024;
 
 /// Whether `clip` can start playing right now at `position` without wrapping to 0 or stalling on missing samples.
 fn audio_ready_at(clip: &Clip, position: f64) -> bool {
@@ -1332,14 +1335,14 @@ impl VodPlayer {
         }
         // The picture from before the seek stays until the first one after it is decoded.
         self.frame_stale = self.current_frame.is_some();
+        if audio.as_ref().is_none_or(|clip| clip.is_streamed()) {
+            // Its sound from there is decoded in a moment; the picture waits for it as at the start.
+            self.sound_hold_since = None;
+        }
         if self.audio_started
             && let Some(clip) = audio
         {
             let status = self.audio_engine().status();
-            if clip.is_streamed() {
-                // Its sound from there is decoded in a moment; the picture waits for it as at the start.
-                self.sound_hold_since = None;
-            }
             if !audio_ready_at(&clip, clamped) {
                 if self.engine_asked.take().is_some()
                     || status.key.as_deref() == Some(&self.key)
@@ -2121,7 +2124,8 @@ fn publish_sound(sync: &SyncState, clip: &Arc<Clip>) {
 
 enum AudioRead {
     Whole,
-    Indexed,
+    /// An MP4's sound track at this `trak` index, read at the places its index (`header`) lists.
+    Indexed { header: Vec<u8>, track: Option<u32> },
     Sequential,
     /// A fragmented MP4's sound track at this `trak` index, read from the fragments as they arrive (`header` is the
     /// file's `ftyp` and `moov`).
@@ -2136,9 +2140,20 @@ fn open_long_sound(
     seconds: Option<f64>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Clip, String> {
+    let indexed = |header: Vec<u8>, track: Option<u32>| {
+        let track = track.ok_or("no sound track")?;
+        sound_file::open_indexed(source, header, track)
+    };
     let opened = match mode {
-        AudioRead::Whole => Err("needs the whole file".to_owned()),
-        AudioRead::Indexed => sound_file::open_video_sound(source, preferred_track, false),
+        AudioRead::Whole => match source.file().and_then(|file| sound_file::mp4_head(&file)) {
+            Some(header) => {
+                let track = first_enabled_sound_track(&header);
+                indexed(header, track)
+            }
+            None => Err("needs the whole file".to_owned()),
+        },
+        AudioRead::Indexed { header, track } => indexed(header, track)
+            .or_else(|_| sound_file::open_video_sound(source, preferred_track, false)),
         AudioRead::Sequential => sound_file::open_video_sound(source, preferred_track, true),
         AudioRead::Fragments { header, track } => {
             sound_file::open_fragments(source, header, track, seconds)
@@ -2175,7 +2190,10 @@ fn decode_sound(
         move || sync.shared.lock().map_or(true, |shared| shared.shutdown)
     };
     let mut done = false;
-    let long = seconds.is_none_or(|seconds| seconds > WHOLE_SOUND_SECS);
+    let long = seconds.is_none_or(|seconds| seconds > WHOLE_SOUND_SECS)
+        || matches!(mode, AudioRead::Indexed { .. })
+            && source.file().is_none()
+            && source.total().is_none_or(|total| total > WHOLE_SOUND_FILE);
     if long && !source.file().as_ref().is_some_and(has_mixed_sound) {
         match open_long_sound(&source, mode, preferred_track, seconds, &stopped) {
             Ok(clip) => publish_sound(&sync, &Arc::new(clip)),
@@ -2206,7 +2224,7 @@ fn decode_sound(
                 followed = all;
                 result
             }
-            AudioRead::Indexed | AudioRead::Whole => {
+            AudioRead::Indexed { .. } | AudioRead::Whole => {
                 let scanned = source.demux_len().map(|len| len as u64);
                 dc_voice::sound::decode_stream_track(reader(), scanned, preferred_track, write)
             }
@@ -2498,7 +2516,10 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         }
         AudioRead::Sequential
     } else if whole.is_none() && codec.audio_codec.is_some() {
-        AudioRead::Indexed
+        AudioRead::Indexed {
+            header: header.clone(),
+            track: preferred_audio_track,
+        }
     } else {
         AudioRead::Whole
     };
@@ -2519,7 +2540,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             } else {
                 match audio_mode {
                     AudioRead::Whole => "Whole",
-                    AudioRead::Indexed => "Indexed",
+                    AudioRead::Indexed { .. } => "Indexed",
                     AudioRead::Sequential => "Sequential",
                     AudioRead::Fragments { .. } => "Fragments",
                 }
@@ -3367,6 +3388,19 @@ pub(crate) fn synthetic_mp4(
     palette: &[[u8; 3]],
     keyframe_interval: usize,
 ) -> Result<Vec<u8>, String> {
+    synthetic_film((width, height), fps, palette, keyframe_interval, &|_| 0, &[])
+}
+
+/// [`synthetic_mp4`] with sound tracks, and with `filler(index)` more bytes in each picture that decoders skip.
+#[cfg(any(test, feature = "capture"))]
+fn synthetic_film(
+    (width, height): (u32, u32),
+    fps: u32,
+    palette: &[[u8; 3]],
+    keyframe_interval: usize,
+    filler: &dyn Fn(usize) -> usize,
+    audio: &[dc_clips::mp4::AudioInput],
+) -> Result<Vec<u8>, String> {
     use openh264::encoder::{
         BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType,
     };
@@ -3436,7 +3470,17 @@ pub(crate) fn synthetic_mp4(
                 _ => {}
             }
         }
-        let data = dc_clips::mp4::to_length_prefixed(&annex_b);
+        let mut data = dc_clips::mp4::to_length_prefixed(&annex_b);
+        let extra = filler(idx);
+        if extra > 0 {
+            // A filler data unit: its header, 0xFF bytes and the stop bit.
+            let mut padded = data.to_vec();
+            padded.extend_from_slice(&(extra as u32 + 2).to_be_bytes());
+            padded.push(12);
+            padded.resize(padded.len() + extra, 0xFF);
+            padded.push(0x80);
+            data = padded.into();
+        }
         let sync = dc_media::h264::is_keyframe(&annex_b);
         samples.push(dc_clips::mp4::VideoSample {
             data,
@@ -3455,7 +3499,7 @@ pub(crate) fn synthetic_mp4(
         samples,
     };
     let mut mp4 = Vec::new();
-    dc_clips::mp4::write(&mut mp4, &video, &[], b"{}").map_err(|e| e.to_string())?;
+    dc_clips::mp4::write(&mut mp4, &video, audio, b"{}").map_err(|e| e.to_string())?;
     Ok(mp4)
 }
 
@@ -3902,12 +3946,13 @@ mod tests {
 
     fn wait_ready(player: &mut VodPlayer) -> TickResult {
         for _ in 0..200 {
-            let tick = player.tick();
+            // Before the tick, which then has the sound.
             let audio_done = player
                 .sync
                 .shared
                 .lock()
                 .is_ok_and(|shared| shared.audio_done);
+            let tick = player.tick();
             if matches!(tick.status, LoadStatus::Ready) && tick.frame.is_some() && audio_done {
                 return tick;
             }
@@ -4540,8 +4585,16 @@ mod tests {
         let header_len = fragmented.windows(4).position(|kind| kind == b"moof").unwrap() - 4;
         let header = fragmented[..header_len].to_vec();
         let track = first_enabled_sound_track(&header).unwrap();
-        let files: [(&str, &[u8], AudioRead, &[f64]); 4] = [
-            ("mp4", include_bytes!("../../tests/fixtures/av1_clip.mp4"), AudioRead::Indexed, &[0., 0.8]),
+        let indexed = include_bytes!("../../tests/fixtures/av1_clip.mp4");
+        let in_index = {
+            let header = sound_file::mp4_head(indexed).unwrap();
+            let track = first_enabled_sound_track(&header);
+            assert!(track.is_some());
+            AudioRead::Indexed { header, track }
+        };
+        let files: [(&str, &[u8], AudioRead, &[f64]); 5] = [
+            ("mp4", indexed, in_index, &[0., 0.8]),
+            ("whole mp4", indexed, AudioRead::Whole, &[0.8, 0.]),
             ("webm", include_bytes!("../../tests/fixtures/av1_clip.webm"), AudioRead::Sequential, &[0., 0.8]),
             ("fragments", fragmented, AudioRead::Fragments { header, track }, &[0., 50., 20.]),
             ("whole", fragmented, AudioRead::Whole, &[0., 50., 20.]),
@@ -4554,6 +4607,50 @@ mod tests {
                 assert!(most < 1e-3, "{name} at {at}: {most}");
             }
             assert_eq!(clip.failure(), None, "{name}");
+        }
+    }
+
+    /// 100 seconds with a keyframe every two, `first` bytes in its first picture and 20 kB in the others.
+    fn long_film(first: usize) -> Vec<u8> {
+        let sound = dc_clips::mp4::AudioInput {
+            name: "sound".to_owned(),
+            channels: 2,
+            pre_skip: 0,
+            // Silence, 20 ms.
+            packets: vec![vec![0xF8, 0xFF, 0xFE]; 5_000],
+        };
+        let filler = |index| if index == 0 { first } else { 20_000 };
+        synthetic_film((64, 64), 10, &[[40, 90, 160]; 1_000], 20, &filler, &[sound]).unwrap()
+    }
+
+    #[test]
+    fn a_video_sought_while_it_arrives_plays_its_sound_there() {
+        voice_player::set_silent(true);
+        // One sought before its first picture is in, so nothing of its sound is, and one that plays already.
+        for (name, first, playing) in [("at once", 6_000_000, false), ("playing", 20_000, true)] {
+            let file = long_film(first);
+            // The place is just after a keyframe: the sound from a second before it lies before that picture.
+            let (url, _) = crate::video_source::tests::serve_slowly(file, 5_000_000);
+            let mut player = VodPlayer::new(format!("video:test-sought-{name}"), url, None);
+            let engine = Arc::new(voice_player::Engine::start(true));
+            player.test_engine = Some(Arc::clone(&engine));
+            player.play(1., false);
+            crate::sound_file::tests::until("the start", || {
+                let tick = player.tick();
+                matches!(tick.status, LoadStatus::Ready) && (!playing || tick.position > 0.2)
+            });
+            player.seek(60.1);
+            let asked = Instant::now();
+            crate::sound_file::tests::until("the sound", || {
+                std::thread::sleep(Duration::from_millis(5));
+                let position = player.tick().position;
+                let status = engine.status();
+                position > 60.3 && status.playing && status.position > 60.3
+            });
+            let source = player.sync.shared.lock().unwrap().source.clone().unwrap();
+            assert!(source.file().is_none(), "{name}: only with the whole file in, {:?}", asked.elapsed());
+            assert!(player.position_secs < 61.5, "{name}: silent until {}", player.position_secs);
+            let _ = player.take_all_images();
         }
     }
 

@@ -855,17 +855,18 @@ impl Root {
         let holder = target_user
             .cloned()
             .or_else(|| self.stores.current_user.clone());
-        let user_avatar = holder
-            .as_ref()
-            .and_then(|u| self.shop_user_avatar_image(u, 160));
         let display_name = holder.as_ref().map(user_display).unwrap_or_default();
-        let avatar_circle = |avatar_px: f32, fallback_name: &str| -> AnyElement {
-            let inner: AnyElement = match user_avatar.clone() {
-                Some(image) => img(image)
-                    .size_full()
-                    .rounded_full()
-                    .object_fit(gpui::ObjectFit::Cover)
-                    .into_any_element(),
+        let avatar_circle = |this: &mut Self,
+                             avatar_px: f32,
+                             highlighted: bool,
+                             fallback_name: &str,
+                             cx: &mut Context<Self>|
+         -> AnyElement {
+            let picture = holder
+                .as_ref()
+                .and_then(|u| this.shop_avatar_art(u, avatar_px, 160, highlighted, cx));
+            let inner = match picture {
+                Some(picture) => picture,
                 None => text(avatar_px * 0.44, avatar_px * 0.55, 700., "--white")
                     .child(
                         fallback_name
@@ -916,7 +917,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(avatar_circle(avatar_px, &display_name))
+                            .child(avatar_circle(self, avatar_px, true, &display_name, cx))
                             .children(deco_art),
                     )
                     .into_any_element()
@@ -1004,7 +1005,7 @@ impl Root {
                                     .p(px(3.))
                                     .rounded_full()
                                     .bg(color("--background-surface-high"))
-                                    .child(avatar_circle(size * 0.22, &display_name)),
+                                    .child(avatar_circle(self, size * 0.22, false, &display_name, cx)),
                             )
                             .when(!display_name.is_empty(), |card| {
                                 card.child(

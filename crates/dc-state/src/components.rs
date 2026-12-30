@@ -24,7 +24,11 @@ pub const FILE: u64 = 13;
 pub const SEPARATOR: u64 = 14;
 pub const CONTAINER: u64 = 17;
 pub const LABEL: u64 = 18;
+pub const FILE_UPLOAD: u64 = 19;
 pub const CHECKPOINT_CARD: u64 = 20;
+pub const RADIO_GROUP: u64 = 21;
+pub const CHECKBOX_GROUP: u64 = 22;
+pub const CHECKBOX: u64 = 23;
 
 /// Message flags this module's callers read (`pr7`).
 pub const FLAG_EPHEMERAL: u64 = 1 << 6;
@@ -113,7 +117,7 @@ pub struct GalleryItem {
     pub spoiler: bool,
 }
 
-/// One option of a string select.
+/// One option of a string select, a radio group or a checkbox group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectOption {
     pub label: String,
@@ -168,6 +172,46 @@ pub struct TextInput {
     pub required: bool,
     pub min_length: Option<u64>,
     pub max_length: Option<u64>,
+}
+
+/// Radio buttons in a modal, of which one can be picked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadioGroup {
+    pub id: String,
+    pub custom_id: Option<String>,
+    pub required: bool,
+    pub options: Vec<SelectOption>,
+}
+
+/// Checkboxes in a modal that answer together. A limit that is not sent does not apply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckboxGroup {
+    pub id: String,
+    pub custom_id: Option<String>,
+    pub required: bool,
+    pub min_values: Option<u64>,
+    pub max_values: Option<u64>,
+    pub options: Vec<SelectOption>,
+}
+
+/// One checkbox in a modal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checkbox {
+    pub id: String,
+    pub custom_id: Option<String>,
+    pub default: bool,
+}
+
+/// The files a modal asks for. A limit that is not sent does not apply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileUpload {
+    pub id: String,
+    pub custom_id: Option<String>,
+    pub required: bool,
+    pub min_values: Option<u64>,
+    pub max_values: Option<u64>,
+    /// The file types it takes; empty for every type.
+    pub file_types: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,6 +276,10 @@ pub enum Component {
         description: Option<String>,
         component: Box<Component>,
     },
+    FileUpload(FileUpload),
+    RadioGroup(RadioGroup),
+    CheckboxGroup(CheckboxGroup),
+    Checkbox(Checkbox),
     /// `CHECKPOINT_CARD` (20): shared Checkpoint year-in-review card (`257249` / `878358`).
     CheckpointCard {
         id: String,
@@ -256,6 +304,10 @@ impl Component {
             | Self::CheckpointCard { id, .. } => id,
             Self::Select(select) => &select.id,
             Self::TextInput(input) => &input.id,
+            Self::FileUpload(upload) => &upload.id,
+            Self::RadioGroup(group) => &group.id,
+            Self::CheckboxGroup(group) => &group.id,
+            Self::Checkbox(checkbox) => &checkbox.id,
         }
     }
 
@@ -274,7 +326,11 @@ impl Component {
             Self::Separator { .. } => SEPARATOR,
             Self::Container { .. } => CONTAINER,
             Self::Label { .. } => LABEL,
+            Self::FileUpload(_) => FILE_UPLOAD,
             Self::CheckpointCard { .. } => CHECKPOINT_CARD,
+            Self::RadioGroup(_) => RADIO_GROUP,
+            Self::CheckboxGroup(_) => CHECKBOX_GROUP,
+            Self::Checkbox(_) => CHECKBOX,
         }
     }
 
@@ -293,6 +349,10 @@ impl Component {
             Self::Button { custom_id, .. } => custom_id.as_deref(),
             Self::Select(select) => select.custom_id.as_deref(),
             Self::TextInput(input) => input.custom_id.as_deref(),
+            Self::FileUpload(upload) => upload.custom_id.as_deref(),
+            Self::RadioGroup(group) => group.custom_id.as_deref(),
+            Self::CheckboxGroup(group) => group.custom_id.as_deref(),
+            Self::Checkbox(checkbox) => checkbox.custom_id.as_deref(),
             _ => None,
         }
     }
@@ -383,6 +443,21 @@ fn children(value: &Value, path: &[usize]) -> Vec<Component> {
         .collect()
 }
 
+fn options(value: &Value) -> Vec<SelectOption> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|option| SelectOption {
+            label: text(&option["label"]).unwrap_or_default(),
+            value: text(&option["value"]).unwrap_or_default(),
+            description: optional_text(&option["description"]),
+            emoji: ComponentEmoji::from_value(&option["emoji"]),
+            default: option["default"].as_bool().unwrap_or(false),
+        })
+        .collect()
+}
+
 fn select(value: &Value, path: &[usize], kind: u64) -> Select {
     Select {
         id: path_id(path),
@@ -393,18 +468,7 @@ fn select(value: &Value, path: &[usize], kind: u64) -> Select {
         placeholder: optional_text(&value["placeholder"]),
         min_values: value["min_values"].as_u64().unwrap_or(1),
         max_values: value["max_values"].as_u64().unwrap_or(1),
-        options: value["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|option| SelectOption {
-                label: text(&option["label"]).unwrap_or_default(),
-                value: text(&option["value"]).unwrap_or_default(),
-                description: optional_text(&option["description"]),
-                emoji: ComponentEmoji::from_value(&option["emoji"]),
-                default: option["default"].as_bool().unwrap_or(false),
-            })
-            .collect(),
+        options: options(&value["options"]),
         channel_types: value["channel_types"]
             .as_array()
             .into_iter()
@@ -530,10 +594,42 @@ fn parse_one(value: &Value, path: &[usize]) -> Option<Component> {
                 component: Box::new(parse_one(&value["component"], &inner)?),
             }
         }
+        FILE_UPLOAD => Component::FileUpload(FileUpload {
+            id: own,
+            custom_id: text(&value["custom_id"]),
+            required: value["required"].as_bool().unwrap_or(false),
+            min_values: value["min_values"].as_u64(),
+            max_values: value["max_values"].as_u64(),
+            file_types: value["file_types"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(text)
+                .collect(),
+        }),
         CHECKPOINT_CARD => Component::CheckpointCard {
             id: own,
             data: value["checkpoint_data"].clone(),
         },
+        RADIO_GROUP => Component::RadioGroup(RadioGroup {
+            id: own,
+            custom_id: text(&value["custom_id"]),
+            required: value["required"].as_bool().unwrap_or(false),
+            options: options(&value["options"]),
+        }),
+        CHECKBOX_GROUP => Component::CheckboxGroup(CheckboxGroup {
+            id: own,
+            custom_id: text(&value["custom_id"]),
+            required: value["required"].as_bool().unwrap_or(false),
+            min_values: value["min_values"].as_u64(),
+            max_values: value["max_values"].as_u64(),
+            options: options(&value["options"]),
+        }),
+        CHECKBOX => Component::Checkbox(Checkbox {
+            id: own,
+            custom_id: text(&value["custom_id"]),
+            default: value["default"].as_bool().unwrap_or(false),
+        }),
         _ => return None,
     })
 }
@@ -793,5 +889,60 @@ mod tests {
         };
         assert_eq!(label.as_deref(), Some("Story"));
         assert!(matches!(&**component, Component::TextInput(input) if input.paragraph));
+    }
+
+    #[test]
+    fn a_modal_label_wraps_the_choices_and_the_file_upload() {
+        let parsed = parse(&json!([
+            {"type": 18, "label": "Size", "component": {"type": 21, "custom_id": "size", "required": true, "options": [
+                {"label": "Small", "value": "s"},
+                {"label": "Large", "value": "l", "description": "The big one", "default": true},
+            ]}},
+            {"type": 18, "label": "Days", "component": {"type": 22, "custom_id": "days", "min_values": 1, "max_values": 2, "options": [
+                {"label": "Monday", "value": "mon", "default": true},
+                {"label": "Friday", "value": "fri"},
+            ]}},
+            {"type": 18, "label": "I agree", "component": {"type": 23, "custom_id": "agree", "default": true}},
+            {"type": 18, "label": "Proof", "component": {"type": 19, "custom_id": "proof", "min_values": 0, "max_values": 3, "file_types": ["image", ".pdf"]}},
+        ]));
+        let inner: Vec<&Component> = parsed
+            .iter()
+            .map(|label| match label {
+                Component::Label { component, .. } => &**component,
+                _ => panic!(),
+            })
+            .collect();
+        let seen: Vec<(&str, u64, Option<&str>)> = inner
+            .iter()
+            .map(|component| (component.id(), component.type_number(), component.custom_id()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("0,0", RADIO_GROUP, Some("size")),
+                ("1,0", CHECKBOX_GROUP, Some("days")),
+                ("2,0", CHECKBOX, Some("agree")),
+                ("3,0", FILE_UPLOAD, Some("proof")),
+            ]
+        );
+        let Component::RadioGroup(radio) = inner[0] else {
+            panic!()
+        };
+        assert!(radio.required);
+        assert_eq!(radio.options[0].value, "s");
+        assert_eq!(radio.options[1].description.as_deref(), Some("The big one"));
+        assert!(!radio.options[0].default && radio.options[1].default);
+        let Component::CheckboxGroup(group) = inner[1] else {
+            panic!()
+        };
+        // Not required unless the payload says so.
+        assert!(!group.required);
+        assert_eq!((group.min_values, group.max_values), (Some(1), Some(2)));
+        assert!(matches!(inner[2], Component::Checkbox(checkbox) if checkbox.default));
+        let Component::FileUpload(upload) = inner[3] else {
+            panic!()
+        };
+        assert_eq!((upload.min_values, upload.max_values), (Some(0), Some(3)));
+        assert_eq!(upload.file_types, ["image", ".pdf"]);
     }
 }

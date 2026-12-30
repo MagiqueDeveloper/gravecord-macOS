@@ -234,6 +234,66 @@ pub(super) const CHAT_WIDTH: f32 = 450.;
 /// Minimum width the call grid keeps beside a docked voice chat panel (`maxSidebarWidth: o - 550` in module 540462).
 const CALL_MIN_BESIDE_CHAT: f32 = 550.;
 const MORE_WIDTH: f32 = 239.6;
+/// `.flexible_M3qk4j`: how wide a call menu grows for a long label or a longer language. Past it the label ends in "…".
+pub(super) const MENU_MAX_WIDTH: f32 = 320.;
+
+/// Lets a menu panel grow from its own width to `MENU_MAX_WIDTH`. Goes inside `menu_slot`.
+fn flexible_menu(panel: gpui::Div, width: f32) -> gpui::Div {
+    panel
+        .w_auto()
+        .flex_none()
+        .min_w(px(width))
+        .max_w(px(MENU_MAX_WIDTH))
+}
+
+/// The room a flexible menu grows in, `MENU_MAX_WIDTH` wide with its corner at `left`, `top`. It draws nothing.
+pub(super) fn menu_slot(left: f32, top: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(MENU_MAX_WIDTH))
+        .flex()
+        .items_start()
+}
+
+/// `.label_M3qk4j`: takes the row's room and gives way to the icon or checkbox after it.
+fn menu_label(label: SharedString, tone: Rgba) -> gpui::Div {
+    div()
+        .flex_auto()
+        .min_w_0()
+        .truncate()
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(500.))
+        .text_color(tone)
+        .child(label)
+}
+
+fn menu_checkbox(on: bool) -> gpui::Div {
+    div()
+        .ml(px(8.))
+        .flex_none()
+        .size(px(20.))
+        .rounded(px(crate::ui::theme_radius(4.)))
+        .border_1()
+        .border_color(if on {
+            color("--checkbox-border-selected-default")
+        } else {
+            color("--checkbox-border-default")
+        })
+        .bg(if on {
+            color("--checkbox-background-selected-default")
+        } else {
+            color("--checkbox-background-default")
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |this| {
+            this.child(icon("checkbox_check", 18., "--white"))
+        })
+}
 
 /// `(chat_room, panel_width)` for a voice/stage call area `container_width` wide when chat is open.
 ///
@@ -5468,9 +5528,8 @@ impl Root {
     // ---- menus ----
 
     pub(super) fn menu_panel(&self, width: f32, theme_mid: bool) -> gpui::Div {
-        let panel = div()
+        let panel = flexible_menu(div(), width)
             .occlude()
-            .w(px(width))
             .p(px(8.))
             .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
@@ -5567,41 +5626,22 @@ impl Root {
                 run(this, window, cx);
                 cx.notify();
             }))
-            .children(glyph.map(|glyph| div().mr(px(8.)).child(icon(glyph, 20., subtle))))
-            .child(
+            .children(glyph.map(|glyph| {
                 div()
-                    .flex_1()
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(strong)
-                    .child(label.into()),
-            )
-            .when(caret, |this| {
-                this.child(icon("menu_caret_right", 20., "--interactive-icon-default"))
-            })
-            .children(checked.map(|on| {
-                div()
-                    .size(px(20.))
-                    .rounded(px(crate::ui::theme_radius(4.)))
-                    .border_1()
-                    .border_color(if on {
-                        color("--checkbox-border-selected-default")
-                    } else {
-                        color("--checkbox-border-default")
-                    })
-                    .bg(if on {
-                        color("--checkbox-background-selected-default")
-                    } else {
-                        color("--checkbox-background-default")
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(on, |this| {
-                        this.child(icon("checkbox_check", 18., "--white"))
-                    })
+                    .mr(px(8.))
+                    .flex_none()
+                    .child(icon(glyph, 20., subtle))
             }))
+            .child(menu_label(label.into(), strong))
+            .when(caret, |this| {
+                this.child(
+                    div()
+                        .ml(px(8.))
+                        .flex_none()
+                        .child(icon("menu_caret_right", 20., "--interactive-icon-default")),
+                )
+            })
+            .children(checked.map(menu_checkbox))
             .into_any_element()
     }
 
@@ -5772,7 +5812,7 @@ impl Root {
                 }
                 // Right edges meet, 16px above the button.
                 let (ox, oy) = self.call_origin();
-                let left = f32::from(anchor.right()) - MORE_WIDTH - ox;
+                let left = f32::from(anchor.right()) - MENU_MAX_WIDTH - ox;
                 // Over the button when there is room, under it in a call area at the top of the window.
                 let top = super::audio_menu::popout_top(
                     f32::from(anchor.top()),
@@ -5783,7 +5823,7 @@ impl Root {
                 ) - oy;
                 vec![
                     deferred(
-                        div().absolute().left(px(left)).top(px(top)).child(
+                        menu_slot(left, top).justify_end().child(
                             self.menu_panel(MORE_WIDTH, true)
                                 .id("voice-more-menu")
                                 .popout("voice-more-menu", PopKind::Fade, PopSide::Top)
@@ -5857,14 +5897,14 @@ impl Root {
                 this.end_guild_event(guild, event, cx);
             },
         );
-        let width = 220.;
-        let Some((left, top)) = self.menu_at("call-end-group", width, 36. + 16.) else {
+        let height = 36. + 16.;
+        let Some((left, top)) = self.menu_at("call-end-group", MENU_MAX_WIDTH, height) else {
             return Vec::new();
         };
         vec![
             deferred(
-                div().absolute().left(px(left)).top(px(top)).child(
-                    self.menu_panel(width, true)
+                menu_slot(left, top).justify_center().child(
+                    self.menu_panel(220., true)
                         .id("voice-exit-options")
                         .popout("voice-exit-options", PopKind::Fade, PopSide::Top)
                         .on_mouse_down_out(cx.listener(
@@ -6739,6 +6779,59 @@ mod tests {
     }
 
     use super::*;
+
+    struct CheckRow(&'static str);
+
+    impl gpui::Render for CheckRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().relative().child(
+                menu_slot(0., 0.).justify_end().child(
+                    flexible_menu(div(), MORE_WIDTH)
+                        .p(px(8.))
+                        .debug_selector(|| "menu".into())
+                        .child(
+                            div()
+                                .h(px(36.))
+                                .p(px(8.))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    menu_label(self.0.into(), color("--text-strong"))
+                                        .debug_selector(|| "label".into()),
+                                )
+                                .child(menu_checkbox(false).debug_selector(|| "check".into())),
+                        ),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_call_menu_grows_for_a_long_label_and_keeps_its_checkbox_inside(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut widths = Vec::new();
+        for label in [
+            "Kamera",
+            "Görüntüsü Olmayan Katılımcıları",
+            "Görüntüsü Olmayan Katılımcıları Göster ve Görüntüsü Olmayan Katılımcıları Gizle",
+        ] {
+            let (_, cx) = cx.add_window_view(|_, _| CheckRow(label));
+            cx.run_until_parked();
+            let menu = cx.debug_bounds("menu").expect("the menu");
+            let text = cx.debug_bounds("label").expect("the label");
+            let check = cx.debug_bounds("check").expect("the checkbox");
+            assert_eq!(check.right(), menu.right() - px(16.), "{label}");
+            assert_eq!(check.size.width, px(20.), "{label}");
+            assert_eq!(text.right(), check.left() - px(8.), "{label}");
+            // The right edge stays under the button.
+            assert_eq!(menu.right(), px(MENU_MAX_WIDTH), "{label}");
+            widths.push(f32::from(menu.size.width));
+        }
+        assert_eq!(widths[0], MORE_WIDTH);
+        assert!(widths[1] > MORE_WIDTH, "{widths:?}");
+        assert_eq!(widths[2], MENU_MAX_WIDTH);
+    }
 
     #[test]
     fn a_row_centred_on_a_half_pixel_starts_on_the_next_whole_one() {

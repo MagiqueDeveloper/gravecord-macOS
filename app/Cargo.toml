@@ -55,7 +55,8 @@ sha2 = "0.10"
 scrypt = { version = "0.11", default-features = false }
 # Standard stickers are Lottie JSON (module 148355 draws them with lottie-web); rasterlottie (MIT OR Apache-2.0) draws
 # them on the CPU, as Serein does.
-rasterlottie = { version = "=0.2.2", default-features = false }
+# `images`: the super reaction effects draw the emoji as a picture layer.
+rasterlottie = { version = "=0.2.2", default-features = false, features = ["images"] }
 # The ClearURLs plugin runs the ClearURLs project's rules (plugins/clear_urls.rs); both crates are already in the tree.
 regex = "1"
 openh264.workspace = true

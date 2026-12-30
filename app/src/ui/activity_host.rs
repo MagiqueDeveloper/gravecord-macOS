@@ -2,23 +2,36 @@
 //! behind it, and the answers to the commands that need the network or the user.
 //!
 //! Compositing (Appendix C spike 5): the surface paints above GPUI, so it is hidden whenever one of the app's overlays
-//! (a menu, a modal, the shelf) is open, and when the call view is not the page on screen.
+//! (a menu, a modal, the shelf) is open.
+//!
+//! With the call view off screen the page is in the floating window, which moves, docks and resizes as the video one
+//! does (`video_pip.rs`). The page fills it under the 12px black strip an interactive activity has in the official
+//! client (`pipHeader_W1lBQu`, module 56129): a press on the page is the page's own, the strip is what drags. The
+//! pointer on it opens the 40px header with the controls. The official header opens over the page; the surface is
+//! above everything gpui draws, so here it opens upwards and the page neither moves nor changes size.
 
 use super::activity_launch::ACTIVITY_PREFIX;
-use super::tooltip::{Body, Side, Tip};
+use super::tooltip::{Side, Tip};
+use super::video_pip::{self, PipFrame, PipWindowKind};
 use super::{Root, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
 use dc_state::Id;
 use dc_webhost::sdk::{self, Action, Ask, Bridge};
 use dc_webhost::{Area, HostEvent, Placement, WebHost};
-use gpui::{AnyElement, Context, FontWeight, Task, Window, deferred, div, img, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, Task, Window, div, img, prelude::*, px};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
 
 /// The activity stage's box among the boxes tested for layers over them (`web_frames.rs`).
 const STAGE_ANCHOR: &str = "activity-stage-web";
+/// The floating window's page among the same boxes: it follows that box's paint.
+pub(super) const PIP_ANCHOR: &str = "activity-pip-web";
+/// `pipHeader_W1lBQu` and `pipHeaderContentOpen_W1lBQu`: the strip over the page, and open.
+const HEADER: f32 = 12.;
+const HEADER_OPEN: f32 = 40.;
+pub(super) const HEADER_LIFT: f32 = HEADER_OPEN - HEADER;
 const POLL: Duration = Duration::from_millis(40);
 #[cfg(target_os = "macos")]
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,27 +48,15 @@ pub(crate) struct ActivityHost {
     visible: bool,
     bounds: Placement,
     viewport: (i32, i32),
+    /// The page follows the floating window's box, not the stage.
+    in_pip: bool,
+    /// The radius the page's lower corners have.
+    corners: f32,
     /// Commands waiting for an answer: nonce to (command, the token the page handed over).
     pending: HashMap<String, (String, Option<String>)>,
     /// The commands the page sent, for the harness.
     seen: Vec<String>,
     _poll: Task<()>,
-}
-
-/// The picture-in-picture window (`pictureInPictureWindow_69M0s9`): 320 by 180, measured at 400 from the right edge and
-/// 312 from the bottom of the 1280 by 720 frame.
-fn pip_bounds(window: &Window) -> (f32, f32, f32, f32) {
-    let size = window.viewport_size();
-    let vw = f32::from(size.width);
-    let vh = f32::from(size.height);
-    let w = 320_f32.min((vw - 16.).max(160.));
-    let h = 180_f32.min((vh - 16.).max(90.));
-    (
-        (vw - 400.).clamp(8., (vw - w - 8.).max(8.)),
-        (vh - 312.).clamp(8., (vh - h - 8.).max(8.)),
-        w,
-        h,
-    )
 }
 
 /// A user as the SDK commands carry one (module 639621): `flags` and `public_flags` are both the public flags,
@@ -175,51 +176,20 @@ fn percent_decode(input: &str) -> String {
 }
 
 impl ActivityHost {
-    /// For the capture harness: created, relay ready, handshake done, authenticated, commands seen.
+    /// For the capture harness: created, relay ready, handshake done, authenticated, where its window is on the
+    /// screen, commands seen.
     #[cfg(feature = "capture")]
     pub(super) fn state(&self) -> String {
+        let surface = self.web.shown();
+        let on_screen = surface.visible.then_some(surface.screen);
         format!(
-            "ready={} handshake={} authed={} visible={} commands={}",
+            "ready={} handshake={} authed={} visible={} at={on_screen:?} commands={}",
             self.ready,
             self.bridge.origin().is_some(),
             self.bridge.authenticated(),
             self.visible,
             self.seen.join(",")
         )
-    }
-}
-
-/// Module 677793: secondary-bundle (`590467.js`) intl helper with English fallback when the key
-/// is not present in the primary `177354.js` table.
-pub(crate) fn pip_intl_or(key: &'static str, fallback: &'static str) -> String {
-    if dc_intl::has_key(key) {
-        dc_intl::t(key).to_owned()
-    } else {
-        fallback.to_owned()
-    }
-}
-
-/// Module 677793 (`dPf03z` "Open {appName}"): tooltip for maximizing the Activity PiP back into stage.
-pub(crate) fn pip_open_label(app_name: &str) -> String {
-    if dc_intl::has_key("dPf03z") {
-        dc_intl::format(
-            "dPf03z",
-            &[(
-                "appName",
-                dc_intl::Arg::Str(std::borrow::Cow::Borrowed(app_name)),
-            )],
-        )
-    } else {
-        format!("Open {app_name}")
-    }
-}
-
-/// Module 677793: audio mute toggle label (`dxBzpe` "Turn off sound" / `bd0Ufh` "Turn on sound").
-pub(crate) fn pip_mute_label(muted: bool) -> String {
-    if muted {
-        pip_intl_or("bd0Ufh", "Turn on sound")
-    } else {
-        pip_intl_or("dxBzpe", "Turn off sound")
     }
 }
 
@@ -442,7 +412,7 @@ impl Root {
             let (guild, channel) = (running.guild, running.channel);
             self.with_tip(
                 "activity-panel-open-tip",
-                Tip::body(Body::Text(pip_open_label(&name).into()), Side::Top),
+                Tip::body(super::tooltip::Body::Text(panel_open_label(&name).into()), Side::Top),
                 div()
                     .id("activity-panel-open")
                     .size(px(32.))
@@ -472,7 +442,9 @@ impl Root {
                 .flex_none()
                 .px(px(12.))
                 .py(px(12.))
-                .bg(color("--background-surface-high"))
+                .when_some(super::settings::client_theme::panel_fill(), |panel, fill| {
+                    panel.bg(fill)
+                })
                 .border_b_1()
                 .border_color(color("--background-mod-subtle"))
                 .flex()
@@ -521,10 +493,8 @@ impl Root {
         )
     }
 
-    /// Module 677793 — Floating Activity / Conjure Frame PiP window (`card_SX_Cl2`, 320x180):
-    /// renders the activity's cover art, a 40px top hover toolbar (`toolbar_SX_Cl2`, mini guild
-    /// icon, app name, Open/Maximize, Hide overlay, and `VkMnR2` "Close App"), plus the
-    /// bottom-right audio mute pill (`dxBzpe` / `bd0Ufh`). Drawn above the consent scrim.
+    /// The activity's floating window (module 449571 with the header of module 56129, `tM`): the page under its strip,
+    /// or the spinner until the page has an address.
     pub(super) fn activity_pip_layer(
         &self,
         window: &Window,
@@ -533,306 +503,206 @@ impl Root {
         // The video window takes the place first (`pipVideoWindow ?? pipActivityWindow`, module 197808), unless the
         // user switched to Activity via module 6155 (`PictureInPictureStore`).
         if !self.activities.pip
-            || self.activities.pip_hidden
+            || self.pip_under_layer()
             || self.video_pip_shown()
             || (cfg!(target_os = "macos") && self.activities.stage_seen)
         {
             return None;
         }
         let running = self.activities.running.as_ref()?;
-        let (x, y, width, height) = pip_bounds(window);
-        let app_id = running.application_id.clone();
-        let raw_app_name = if running.name.is_empty() {
-            self.activities
-                .names
-                .get(&app_id)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            running.name.clone()
-        };
-        let target_guild = running.guild;
-        let target_channel = running.channel;
-        let ch_name = self
-            .stores
-            .guild(target_guild)
-            .and_then(|g| g.channels.iter().find(|c| c.id == target_channel))
-            .map(|c| c.name.as_str());
-        let resolved_title = pip_activity_title(
-            (!raw_app_name.is_empty()).then_some(raw_app_name.as_str()),
-            ch_name,
-        );
-        let app_name = if resolved_title.is_empty() {
-            "Activity".to_owned()
-        } else {
-            resolved_title.to_owned()
-        };
-        let me_id = self.stores.current_user.as_ref().map(|u| u.id).unwrap_or(0);
-        let pip_candidates: Vec<ActivityPipCandidate> = self
-            .stores
-            .voice_members(target_guild, target_channel)
-            .iter()
-            .map(|vs| ActivityPipCandidate {
-                user_id: vs.user_id,
-                is_activity: false,
-                is_stream: vs.self_stream,
-                has_video: vs.self_video || vs.self_stream,
-            })
-            .collect();
-        let _featured_pip_participant = select_activity_pip_participant(&pip_candidates, me_id);
-        let cover = self.images.get(&format!("shelf-banner:{app_id}")).cloned();
-        let guild_icon_img = self.images.get(&format!("guild:{target_guild}")).cloned();
-        let guild_acronym: String = self
-            .stores
-            .guild(target_guild)
-            .map(|g| {
-                g.name
-                    .split_whitespace()
-                    .filter_map(|w| w.chars().next())
-                    .take(2)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let guild_badge = (target_guild != 0).then(|| match guild_icon_img {
-            Some(pic) => img(pic)
-                .size(px(20.))
-                .rounded(px(4.))
-                .flex_none()
-                .into_any_element(),
-            None => div()
-                .size(px(20.))
-                .rounded(px(4.))
-                .flex_none()
-                .bg(color("--background-brand"))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(9.))
-                .font_weight(FontWeight(600.))
-                .text_color(color("--white"))
-                .child(guild_acronym)
-                .into_any_element(),
-        });
-        let muted = self.activities.pip_muted;
-        let open_tip = pip_open_label(&app_name);
-        let hide_tip = pip_intl_or("tfKtLw", "Hide overlay");
-        let close_tip = dc_intl::t("VkMnR2");
-        let mute_tip = pip_mute_label(muted);
+        let size = window.viewport_size();
+        let max = (f32::from(size.width), f32::from(size.height));
+        let rect = self.pip_drawn(PipWindowKind::Activity, max);
+        let (x, y, width, height) = rect;
         #[cfg(feature = "capture")]
-        let controls_always_visible = self.activities.pip_controls_pinned;
+        let pinned = self.activities.pip_controls_pinned;
         #[cfg(not(feature = "capture"))]
-        let controls_always_visible = cfg!(target_os = "macos");
+        let pinned = cfg!(target_os = "macos");
+        let open =
+            pinned || self.pip_held() || self.video_pip.switcher || self.pip_pointed(window);
+        let lift = if open { HEADER_LIFT } else { 0. };
 
-        let toolbar_btn = |id: &'static str, glyph: &'static str, tint: &'static str| {
-            div()
-                .id(id)
-                .size(px(26.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(color("--interactive-background-hover")))
-                .child(icon(glyph, 16., tint))
-        };
-
-        let open_btn = self.with_tip(
-            "activity-pip-open-tip",
-            Tip::body(Body::Text(open_tip.into()), Side::Top),
-            toolbar_btn(
-                "activity-pip-open",
-                "maximize",
-                "--interactive-icon-default",
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.show_running_activity(cx))),
-            cx,
-        );
-        let hide_btn = self.with_tip(
-            "activity-pip-hide-tip",
-            Tip::body(Body::Text(hide_tip.into()), Side::Top),
-            toolbar_btn(
-                "activity-pip-hide",
-                "minimize",
-                "--interactive-icon-default",
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.activities.pip_hidden = true;
-                cx.notify();
-            })),
-            cx,
-        );
-        let app_id_num = app_id.parse::<dc_state::Id>().unwrap_or_default();
-        let more_btn = self.with_tip(
-            "activity-pip-more-tip",
-            Tip::text(dc_intl::t("SS9Y6P"), Side::Top),
-            toolbar_btn(
-                "activity-pip-more",
-                "more_horizontal",
-                "--interactive-icon-default",
-            )
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if app_id_num != 0 {
-                    this.open_context_menu(
-                        super::context_menu::Target::ActivityPopoutOverflow {
-                            app_id: app_id_num,
-                            show_device_permissions: false,
-                        },
-                        event.position(),
-                        cx,
-                    );
-                }
-            })),
-            cx,
-        );
-        let close_btn = self.with_tip(
-            "activity-pip-close-tip",
-            Tip::text(close_tip, Side::Top),
-            toolbar_btn("activity-pip-close", "close", "--interactive-icon-default").on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.leave_activity_by_hand(cx);
-                    cx.notify();
-                }),
-            ),
-            cx,
-        );
-
-        let toolbar = div()
-            .parity("activity-pip-toolbar")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(px(40.))
-            .px(px(10.))
-            .bg(color("--background-surface-high"))
-            .border_b_1()
-            .border_color(color("--border-subtle"))
+        let mut over: Vec<AnyElement> = Vec::new();
+        let header = div()
+            .id("activity-pip-header")
+            .debug_selector(|| "activity-pip-header".to_owned())
+            .h(px(HEADER + lift))
+            .w_full()
+            .px(px(8.))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.))
-            .when(!controls_always_visible, |bar| {
-                bar.invisible()
-                    .group_hover("activity-pip-card", |s| s.visible())
-            })
-            .child(
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.video_pip.over_header = *over;
+                cx.notify();
+            }));
+        let header = if open {
+            let switcher = self
+                .activity_pip_switcher((x + width, y + HEADER), cx)
+                .map(|(button, menu)| {
+                    over.extend(menu);
+                    button
+                });
+            header
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .flex()
+                        .justify_between()
+                        .overflow_hidden()
+                        .child(self.pip_title(
+                            "activity-pip-title",
+                            self.activity_pip_title(running),
+                            |this, cx| this.show_running_activity(cx),
+                            cx,
+                        ))
+                        .children(switcher),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .children(self.activity_pip_buttons(running, cx)),
+                )
+        } else {
+            header.child(video_pip::dark_icon("more_horizontal", 12., "--white"))
+        };
+
+        // The page is laid out at the size the window is on its way to (`iframe_t1zeBE` has no transition of its own)
+        // and shows as far as the window goes.
+        let page = if running.url.is_some() {
+            let (_, target) = self.pip_rect(PipWindowKind::Activity, max).0;
+            over.insert(
+                0,
                 div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(guild_badge)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y + HEADER))
+                    .w(px(width))
+                    .h(px(height - HEADER))
+                    .overflow_hidden()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child(app_name),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(more_btn)
-                    .child(open_btn)
-                    .child(hide_btn)
-                    .child(close_btn),
+                            .relative()
+                            .w_full()
+                            .h(px(target - HEADER))
+                            .child(self.web_frames.probe_stage(PIP_ANCHOR.to_owned())),
+                    )
+                    .into_any_element(),
             );
-
-        let mute_badge = div().absolute().bottom(px(8.)).right(px(8.)).child(
-            self.with_tip(
-                "activity-pip-mute-tip",
-                Tip::body(Body::Text(mute_tip.into()), Side::Top),
+            None
+        } else {
+            Some(
                 div()
-                    .id("activity-pip-mute")
-                    .size(px(28.))
-                    .rounded_full()
-                    .bg(gpui::rgba(0x111214cc))
-                    .border_1()
-                    .border_color(gpui::rgba(0xffffff22))
+                    .h(px(height - HEADER))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(gpui::rgba(0x111214ee)))
-                    .child(icon(
-                        if muted {
-                            "clips_voice_off"
-                        } else {
-                            "clips_voice_on"
-                        },
-                        16.,
-                        if muted { "--status-danger" } else { "--white" },
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.activities.pip_muted = !this.activities.pip_muted;
-                        cx.notify();
-                    })),
-                cx,
-            ),
-        );
-
-        let switcher = self.activity_pip_switcher_overlay(cx);
-        Some(
-            deferred(
-                div()
-                    .parity("activity-pip")
-                    .id("activity-pip")
-                    .group("activity-pip-card")
-                    .occlude()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(width))
-                    .h(px(height))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .overflow_hidden()
-                    .bg(color("--background-surface-high"))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.32),
-                        offset: gpui::point(px(0.), px(8.)),
-                        blur_radius: px(20.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .children(cover.map(|cover| {
-                        img(cover)
-                            .size_full()
-                            .rounded(px(7.))
-                            .object_fit(gpui::ObjectFit::Cover)
-                    }))
-                    .when(
-                        self.images.get(&format!("shelf-banner:{app_id}")).is_none(),
-                        |card| {
-                            card.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .bg(gpui::rgba(0x1b1e2bff))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("activity_game", 44., "--text-muted")),
-                            )
-                        },
-                    )
-                    .child(toolbar)
-                    .when(!cfg!(target_os = "macos"), |card| card.child(mute_badge))
-                    .children(switcher),
+                    .child(super::voice_view::spinner())
+                    .into_any_element(),
             )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        };
+        let mut inside = vec![header.into_any_element()];
+        inside.extend(page);
+        Some(self.pip_frame(
+            PipFrame {
+                kind: PipWindowKind::Activity,
+                rect,
+                lift,
+                inside,
+                over,
+                max,
+            },
+            |this, cx| this.show_running_activity(cx),
+            cx,
+        ))
+    }
+
+    fn activity_pip_title(&self, running: &super::activity_launch::Running) -> String {
+        let app = Some(running.name.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.activities
+                    .names
+                    .get(&running.application_id)
+                    .map(String::as_str)
+            });
+        let channel = self
+            .stores
+            .guild(running.guild)
+            .and_then(|g| g.channels.iter().find(|c| c.id == running.channel))
+            .map(|c| c.name.as_str());
+        match pip_activity_title(app, channel) {
+            "" => "Activity".to_owned(),
+            title => title.to_owned(),
+        }
+    }
+
+    /// The buttons on the header's right: expand or collapse (not for an activity of a text channel), the app's
+    /// overflow menu, and Leave Activity.
+    fn activity_pip_buttons(
+        &self,
+        running: &super::activity_launch::Running,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut buttons = Vec::new();
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.channel == running.channel)
+        {
+            let tall = self.activities.pip_tall;
+            // `arrowIcon_W1lBQu`: the small down chevron, turned to the right while collapsed.
+            let turned = gpui::percentage(if tall { 0. } else { 0.75 });
+            buttons.push(
+                self.video_pip_button(
+                    "activity-pip-expand",
+                    pip_expand_aria_label(tall).to_owned(),
+                    6.,
+                    video_pip::control_icon("chevron_down")
+                        .with_transformation(gpui::Transformation::rotate(turned))
+                        .into_any_element(),
+                    |this, _, _| this.activities.pip_tall = !this.activities.pip_tall,
+                    cx,
+                ),
+            );
+        }
+        if let Some(app_id) = running
+            .application_id
+            .parse::<Id>()
+            .ok()
+            .filter(|id| *id != 0)
+        {
+            buttons.push(self.video_pip_button(
+                "activity-pip-more",
+                dc_intl::t("SS9Y6P").to_owned(),
+                6.,
+                video_pip::control_icon("more_horizontal").into_any_element(),
+                move |this, window, cx| {
+                    this.open_context_menu(
+                        super::context_menu::Target::ActivityPopoutOverflow {
+                            app_id,
+                            show_device_permissions: false,
+                        },
+                        window.mouse_position(),
+                        cx,
+                    );
+                },
+                cx,
+            ));
+        }
+        // `leaveActivityIcon_W1lBQu`.
+        buttons.push(self.video_pip_button(
+            "activity-pip-leave",
+            dc_intl::t("R/FK4A").to_owned(),
+            6.,
+            video_pip::control_icon("activity_leave").into_any_element(),
+            |this, _, cx| this.leave_activity_by_hand(cx),
+            cx,
+        ));
+        buttons
     }
 
     fn activity_context(&self) -> Option<sdk::Context> {
@@ -1066,9 +936,7 @@ impl Root {
     }
 
     pub(super) fn open_activity_stage(&mut self, guild: Id, channel: Id, cx: &mut Context<Self>) {
-        self.activities.stage_minimized = false;
         self.activities.text_stage_minimized = false;
-        self.activities.pip_hidden = false;
         self.vv.focus.activity();
         // Selecting a hub's private channel would unmount its whiteboard.
         #[cfg(target_os = "macos")]
@@ -1137,7 +1005,7 @@ impl Root {
         };
         let minimize = control("text-activity-minimize", "minimize", "Minimize Activity")
             .on_click(cx.listener(|this, _, _, cx| {
-                this.activities.stage_minimized = true;
+                this.activities.text_stage_minimized = true;
                 this.activities.stage_seen = false;
                 if let Some(host) = this.activities.host.as_mut() {
                     host.web.set_visible(false);
@@ -1193,8 +1061,7 @@ impl Root {
             .running
             .as_ref()
             .is_some_and(|running| running.channel == 0)
-            && !self.activities.text_stage_minimized
-            && !self.activities.pip_hidden;
+            && !self.activities.text_stage_minimized;
         let hub_clip = self.server_hub_clip();
         let stage_seen = std::mem::take(&mut self.activities.stage_seen)
             && (!cfg!(target_os = "macos")
@@ -1202,6 +1069,9 @@ impl Root {
                 || frame_stage_open
                 || hub_clip.is_some()
                 || self.activities.expanded_in(self.channel));
+        if self.activities.running.is_none() {
+            self.activities.pip_tall = false;
+        }
         self.activities.pip = self.activities.running.is_some() && !stage_seen;
         let Some((launch_id, url)) = wanted else {
             if self.activities.host.take().is_some() {
@@ -1221,10 +1091,10 @@ impl Root {
         let pip = !stage_seen;
         // On the stage it steps aside for any layer of the app drawn over it (`web_frames.rs`) and for the sign-in
         // page, a web view of its own that no hitbox stands for.
-        let visible = if cfg!(target_os = "macos") {
-            !pip && !self.overlay_open(false) && self.web_surface_shown(STAGE_ANCHOR)
-        } else if pip {
-            !self.overlay_open(true)
+        let visible = if pip {
+            !self.overlay_open(true) && self.web_surface_shown(PIP_ANCHOR)
+        } else if cfg!(target_os = "macos") {
+            !self.overlay_open(false) && self.web_surface_shown(STAGE_ANCHOR)
         } else {
             !self.oauth_open() && self.web_surface_shown(STAGE_ANCHOR)
         };
@@ -1234,14 +1104,10 @@ impl Root {
             (f32::from(viewport_size.width) * scale).round() as i32,
             (f32::from(viewport_size.height) * scale).round() as i32,
         );
-        let stage = if pip {
-            Some(pip_bounds(window))
-        } else {
-            self.activity_stage()
-        }
-        .map(|bounds| {
+        // In the floating window the page goes where the window is painted (`activity_page_place`).
+        let stage = self.activity_stage().filter(|_| !pip).map(|bounds| {
             let whole = Placement::whole(Area::logical(bounds, scale));
-            match hub_clip.filter(|_| !pip) {
+            match hub_clip {
                 Some(clip) => Placement {
                     shown: super::web_frames::placement_of(clip, clip, scale).shown,
                     ..whole
@@ -1250,7 +1116,8 @@ impl Root {
             }
         });
         if self.activities.host.is_none() {
-            let (Some(bounds), Some(ctx)) = (stage, self.activity_context()) else {
+            let start = stage.or(pip.then(Placement::default));
+            let (Some(bounds), Some(ctx)) = (start, self.activity_context()) else {
                 return;
             };
             let Some(dir) = crate::storage::data_dir().map(|dir| dir.join("webview")) else {
@@ -1287,10 +1154,13 @@ impl Root {
                         visible,
                         bounds,
                         viewport,
+                        in_pip: false,
+                        corners: 0.,
                         pending: HashMap::new(),
                         seen: Vec::new(),
                         _poll: task,
                     });
+                    self.activity_page_place(pip, stage, viewport);
                     tracing::info!("activity page created");
                 }
                 Err(error) => {
@@ -1314,9 +1184,35 @@ impl Root {
                 self.activity_actions(actions, cx);
             }
         }
+        self.activity_page_place(pip, stage, viewport);
         let Some(host) = self.activities.host.as_mut() else {
             return;
         };
+        if visible != host.visible {
+            host.web.set_visible(visible);
+            host.visible = visible;
+        }
+        let actions = host.bridge.set_pip(pip);
+        self.activity_actions(actions, cx);
+    }
+
+    /// Puts the page over the `stage`, or has it follow the floating window: that window's paint moves the page in the
+    /// frame it is drawn in, and takes it off the screen in a frame the window is not drawn in (`web_frames.rs`). There
+    /// the page has the window's lower corners.
+    fn activity_page_place(&mut self, pip: bool, stage: Option<Placement>, viewport: (i32, i32)) {
+        let Some(host) = self.activities.host.as_mut() else {
+            return;
+        };
+        if pip != host.in_pip {
+            let mut painted = self.web_frames.painted.borrow_mut();
+            if pip {
+                painted.link(PIP_ANCHOR, host.web.placer(), host.bounds);
+            } else {
+                painted.unlink(PIP_ANCHOR);
+                host.bounds = Placement::default();
+            }
+            host.in_pip = pip;
+        }
         if let Some(bounds) =
             stage.filter(|bounds| *bounds != host.bounds || viewport != host.viewport)
         {
@@ -1324,12 +1220,11 @@ impl Root {
             host.bounds = bounds;
             host.viewport = viewport;
         }
-        if visible != host.visible {
-            host.web.set_visible(visible);
-            host.visible = visible;
+        let corners = if pip { video_pip::RADIUS } else { 0. };
+        if host.ready && corners != host.corners {
+            host.web.round_lower_corners(corners);
+            host.corners = corners;
         }
-        let actions = host.bridge.set_pip(pip);
-        self.activity_actions(actions, cx);
     }
 
     /// The relay page's events since the last poll.
@@ -1370,6 +1265,8 @@ impl Root {
                 HostEvent::Ready => {
                     host.ready = true;
                     host.web.open(&host.url);
+                    // The next frame rounds the page's corners.
+                    cx.notify();
                 }
                 HostEvent::Loaded => {
                     // The frame's query parameters, as the page gets them in HELLO.
@@ -1922,12 +1819,16 @@ impl Root {
         self.activity_actions(vec![action], cx);
     }
 
+    /// `activity-pip [closed] [tall] [page]`: the floating window with a made-up activity of the call, or of the open
+    /// channel, and its header open, or `closed`, expanded with `tall`, and with `page` a page of the harness's own
+    /// that loads nothing; `close` ends it.
     #[cfg(feature = "capture")]
     pub(crate) fn script_activity_pip(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
         if arg.eq_ignore_ascii_case("close") {
             self.activities.pip = false;
             self.activities.pip_controls_pinned = false;
             self.activities.running = None;
+            self.activities.host = None;
             cx.notify();
             return "activity-pip: closed".to_owned();
         }
@@ -1935,14 +1836,21 @@ impl Root {
             .guild
             .or_else(|| self.stores.guilds.first().map(|g| g.id))
             .unwrap_or(1);
-        let cid = self.channel.unwrap_or(1);
-        self.activities.running = Some(capture_activity(gid, cid, Vec::new()));
+        let cid = match self.call.as_ref() {
+            Some(call) => call.channel,
+            None => self.channel.unwrap_or(1),
+        };
+        let mut running = capture_activity(gid, cid, Vec::new());
+        if arg.contains("page") {
+            running.url = Some(SAMPLE_PAGE.to_owned());
+        }
+        self.activities.running = Some(running);
+        self.activities.text_stage_minimized = true;
         self.activities.pip = true;
-        self.activities.pip_hidden = false;
-        self.activities.pip_muted = arg.eq_ignore_ascii_case("muted");
-        self.activities.pip_controls_pinned = true;
+        self.activities.pip_tall = arg.contains("tall");
+        self.activities.pip_controls_pinned = !arg.contains("closed");
         cx.notify();
-        format!("activity-pip: open muted={}", self.activities.pip_muted)
+        format!("activity-pip: open tall={}", self.activities.pip_tall)
     }
 
     /// `activity demo [others|off]`: a made-up activity in the call a `dmcall`, `callsim` or `ch call` step shows, with
@@ -1982,6 +1890,10 @@ impl Root {
         format!("{} instance(s)", self.activities.instances.len())
     }
 }
+
+/// The page `activity-pip page` shows: a grid that fills it, so a cut or a gap at its edges is seen.
+#[cfg(feature = "capture")]
+const SAMPLE_PAGE: &str = "data:text/html,<body style='margin:0;height:100vh;box-sizing:border-box;border:4px solid gold;background:repeating-linear-gradient(45deg,teal 0 16px,navy 16px 32px)'>";
 
 /// The activity the capture steps show. It has no url, so no page is made for it.
 #[cfg(feature = "capture")]
@@ -2026,31 +1938,6 @@ pub(crate) enum VoiceAppSurfaceState {
     Loading,
 }
 
-/// Module 12830: candidate voice participant for the single-slot Activity PiP overlay.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ActivityPipCandidate {
-    pub user_id: dc_state::Id,
-    pub is_activity: bool,
-    pub is_stream: bool,
-    pub has_video: bool,
-}
-
-/// Module 12830 (`A`): selects the single priority non-self video participant for the PiP overlay
-/// (excludes `ACTIVITY`, self, and non-video; prefers first `STREAM` participant else first video).
-pub(crate) fn select_activity_pip_participant(
-    candidates: &[ActivityPipCandidate],
-    me_id: dc_state::Id,
-) -> Option<dc_state::Id> {
-    let eligible = candidates
-        .iter()
-        .filter(|c| !c.is_activity && c.user_id != me_id && c.has_video);
-    eligible
-        .clone()
-        .find(|c| c.is_stream)
-        .or_else(|| eligible.into_iter().next())
-        .map(|c| c.user_id)
-}
-
 /// Module 12830 (`378859.A`): localized status heading & optional error line for each non-launched state.
 pub(crate) fn voice_app_surface_status_copy(
     state: VoiceAppSurfaceState,
@@ -2081,27 +1968,28 @@ pub(crate) fn voice_app_surface_status_copy(
     }
 }
 
-/// Module 56129 (`Mp` / `gE` / `tM`): embedded-activity PiP control modes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum EmbeddedActivityPipMode {
-    /// `tM`: interactive PiP collapsible 12px -> 40px top header with `2TiKgS` / `oN8bqe` chevron.
-    InteractiveHeader { expanded: bool, show_expand: bool },
-    /// `Mp`: text-channel activity PiP overlay (top back/title + bottom participants + leave).
-    TextActivity,
-    /// `gE`: voice-channel non-interactive activity PiP overlay (video toggle + popout + leave).
-    VoiceActivity {
-        can_popout: bool,
-        camera_unavailable: bool,
-    },
-}
-
 /// Module 56129 (`F`): expand/collapse aria-label (`2TiKgS` "Collapse" vs `oN8bqe` "Picture in Picture, Expand").
 pub(crate) fn pip_expand_aria_label(expanded: bool) -> &'static str {
     if expanded {
         dc_intl::t("2TiKgS")
     } else {
         dc_intl::t("oN8bqe")
+    }
+}
+
+/// The Mac activity panel can reopen the stage even when the floating window is hidden.
+#[cfg(target_os = "macos")]
+fn panel_open_label(app_name: &str) -> String {
+    if dc_intl::has_key("dPf03z") {
+        dc_intl::format(
+            "dPf03z",
+            &[(
+                "appName",
+                dc_intl::Arg::Str(std::borrow::Cow::Borrowed(app_name)),
+            )],
+        )
+    } else {
+        format!("Open {app_name}")
     }
 }
 
@@ -2124,7 +2012,7 @@ impl Root {
         let Some(running) = self.activities.running.as_ref() else {
             return false;
         };
-        if running.url.is_none() || self.activities.pip_hidden {
+        if running.url.is_none() {
             return false;
         }
         let in_running_call = self
@@ -2171,7 +2059,6 @@ impl Root {
         let running = self.activities.running.as_ref()?;
         if running.channel != 0
             || self.activities.text_stage_minimized
-            || self.activities.pip_hidden
         {
             return None;
         }
@@ -2404,7 +2291,6 @@ impl Root {
         let current_channel = self.channel?;
         if running.channel != current_channel
             || self.activities.text_stage_minimized
-            || self.activities.pip_hidden
             || self.call.as_ref().is_some_and(|c| c.channel == running.channel)
         {
             return None;
@@ -2580,143 +2466,12 @@ impl Root {
             .child(div().size_full().child(stage_inner))
             .into_any_element()
     }
-
-    /// Module 56129 (`tM` / `Mp` / `gE` / `ll`): renders the embedded-activity PiP controls bar.
-    #[allow(dead_code)]
-    pub(super) fn render_embedded_activity_pip_controls(
-        &self,
-        mode: EmbeddedActivityPipMode,
-        title: &str,
-        show_toggle_participants: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match mode {
-            EmbeddedActivityPipMode::InteractiveHeader {
-                expanded,
-                show_expand,
-            } => div()
-                .w_full()
-                .h(if expanded { px(40.) } else { px(12.) })
-                .px(px(8.))
-                .bg(color("--black"))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
-                        .child(if expanded {
-                            title.to_owned()
-                        } else {
-                            String::new()
-                        }),
-                )
-                .when(expanded, |row| {
-                    row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .when(show_expand, |btns| {
-                                btns.child(
-                                    div()
-                                        .id("pip-activity-expand")
-                                        .size(px(24.))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .aria_label(gpui::SharedString::from(
-                                            pip_expand_aria_label(expanded),
-                                        ))
-                                        .child(icon("chevron_down", 16., "--white")),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("pip-activity-leave")
-                                    .size(px(24.))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .aria_label(gpui::SharedString::from(dc_intl::t("R/FK4A")))
-                                    .child(icon("modal_close", 14., "--white"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.leave_activity(cx);
-                                    })),
-                            ),
-                    )
-                })
-                .into_any_element(),
-            EmbeddedActivityPipMode::TextActivity
-            | EmbeddedActivityPipMode::VoiceActivity { .. } => div()
-                .relative()
-                .size_full()
-                .p(px(8.))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(icon("clips_back", 16., "--white"))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color("--white"))
-                                .child(title.to_owned()),
-                        ),
-                )
-                .when(show_toggle_participants, |box_el| {
-                    box_el.child(
-                        div()
-                            .id("pip-activity-participants-toggle")
-                            .absolute()
-                            .right(px(16.))
-                            .top(px(72.))
-                            .size(px(28.))
-                            .rounded_full()
-                            .bg(gpui::rgba(0x00000099))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("members_nav", 14., "--white")),
-                    )
-                })
-                .child(
-                    div().flex().items_center().justify_end().child(
-                        div()
-                            .id("pip-activity-bottom-leave")
-                            .size(px(28.))
-                            .rounded_full()
-                            .bg(color("--control-critical-primary-background-default"))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .aria_label(gpui::SharedString::from(dc_intl::t("R/FK4A")))
-                            .child(icon("modal_close", 14., "--white"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.leave_activity(cx);
-                            })),
-                    ),
-                )
-                .into_any_element(),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivityPipCandidate, VoiceAppSurfaceState, elapsed_text, pip_activity_title,
-        pip_expand_aria_label, pip_mute_label, pip_open_label, select_activity_pip_participant,
+        VoiceAppSurfaceState, elapsed_text, pip_activity_title, pip_expand_aria_label,
         voice_app_surface_status_copy,
     };
 
@@ -2770,40 +2525,10 @@ mod tests {
     }
 
     #[test]
-    fn pip_toolbar_labels_match_module_677793() {
-        assert!(pip_open_label("Watch Together").contains("Watch Together"));
-        assert_eq!(pip_mute_label(false), "Turn off sound");
-        assert_eq!(pip_mute_label(true), "Turn on sound");
-        assert_eq!(dc_intl::t("VkMnR2"), "Close App");
-    }
-
-    #[test]
     fn voice_app_surface_12830_and_pip_controls_56129() {
         for key in ["2KIDX+", "VquUff", "Sd9D/R", "2TiKgS", "oN8bqe", "R/FK4A"] {
             assert!(dc_intl::has_key(key), "missing 12830/56129 key {key}");
         }
-        let cands = vec![
-            ActivityPipCandidate {
-                user_id: 1,
-                is_activity: false,
-                is_stream: true,
-                has_video: true,
-            },
-            ActivityPipCandidate {
-                user_id: 2,
-                is_activity: false,
-                is_stream: false,
-                has_video: true,
-            },
-            ActivityPipCandidate {
-                user_id: 3,
-                is_activity: false,
-                is_stream: true,
-                has_video: true,
-            },
-        ];
-        // Self (1) excluded; stream (3) preferred over non-stream video (2).
-        assert_eq!(select_activity_pip_participant(&cands, 1), Some(3));
         assert!(voice_app_surface_status_copy(VoiceAppSurfaceState::RenderingElsewhere).is_some());
         assert!(voice_app_surface_status_copy(VoiceAppSurfaceState::Error).is_some());
         assert_eq!(pip_expand_aria_label(true), dc_intl::t("2TiKgS"));
@@ -2932,7 +2657,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "capture"))]
-mod call_tests {
+pub(super) mod call_tests {
     use super::super::Root;
     use dc_state::Id;
     use gpui::{Entity, TestAppContext, VisualContext as _, VisualTestContext, px, size};
@@ -2941,9 +2666,9 @@ mod call_tests {
     const ME: Id = 1;
     const DM: Id = 600;
     const GROUP: Id = 601;
-    const VOICE: Id = 502;
+    pub(in crate::ui) const VOICE: Id = 502;
 
-    fn root(app: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+    pub(in crate::ui) fn root(app: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
         let (requests, _queue) = crate::net::request_channel();
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
@@ -2980,7 +2705,12 @@ mod call_tests {
     }
 
     /// This account and user 2 in the call of `channel`, without video.
-    fn enter(root: &mut Root, guild: Id, channel: Id, cx: &mut gpui::Context<Root>) {
+    pub(in crate::ui) fn enter(
+        root: &mut Root,
+        guild: Id,
+        channel: Id,
+        cx: &mut gpui::Context<Root>,
+    ) {
         for (user, session) in [(ME, "s1"), (2, "s2")] {
             let mut state = json!({
                 "channel_id": channel.to_string(),
@@ -3018,7 +2748,7 @@ mod call_tests {
     }
 
     /// The window's element tree is deep: an unoptimized build needs more stack than a test thread has.
-    fn with_stack(test: fn()) {
+    pub(in crate::ui) fn with_stack(test: fn()) {
         std::thread::Builder::new()
             .stack_size(128 << 20)
             .spawn(test)

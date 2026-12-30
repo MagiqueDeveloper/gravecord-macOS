@@ -1443,9 +1443,10 @@ impl Root {
             dc_state::ChannelKind::Category => 4,
             dc_state::ChannelKind::Other(other) => other,
         });
-        let manage_messages = channel.is_some_and(|channel| {
-            self.can_in_channel(channel, dc_state::permissions::MANAGE_MESSAGES)
-        });
+        // A thread's come from its parent: it is no channel of the server's list.
+        let place = self.menu_channel(message);
+        let can = |permission| place.and_then(|channel| self.can_in_chat(channel, permission));
+        let manage_messages = can(dc_state::permissions::MANAGE_MESSAGES) == Some(true);
         let own_message = found.is_some_and(|known| {
             self.stores
                 .current_user
@@ -1511,9 +1512,7 @@ impl Root {
             reacted,
             manage_reactions: reacted
                 && found.is_some_and(|known| known.extra.poll.is_none())
-                && channel.is_some_and(|channel| {
-                    self.can_in_channel(channel, dc_state::permissions::MANAGE_MESSAGES)
-                }),
+                && can(dc_state::permissions::MANAGE_MESSAGES) == Some(true),
             poll_end: found.is_some_and(|known| self.poll_endable(known)),
             poll: found.is_some_and(|known| known.extra.poll.is_some()),
             selection: !self.menu_extra.selection.is_empty(),
@@ -1565,32 +1564,21 @@ impl Root {
                 _ => None,
             },
             no_react: !self.pref_on("chat_emoji_render_reactions", true)
-                || channel.is_some_and(|channel| {
-                    !self.can_in_channel(channel, dc_state::permissions::ADD_REACTIONS)
-                }),
+                || can(dc_state::permissions::ADD_REACTIONS) == Some(false),
             no_reply: found.is_some_and(|known| !super::hover_bar::REPLYABLE.contains(&known.kind))
-                || channel.is_some_and(|channel| {
-                    !self.can_in_channel(
-                        channel,
-                        dc_state::permissions::SEND_MESSAGES
-                            | dc_state::permissions::READ_MESSAGE_HISTORY,
-                    )
-                }),
+                || can(
+                    dc_state::permissions::SEND_MESSAGES
+                        | dc_state::permissions::READ_MESSAGE_HISTORY,
+                ) == Some(false),
             no_pin: found
                 .is_some_and(|known| !super::hover_bar::USER_MESSAGE.contains(&known.kind))
                 || matches!(channel_type, Some(2 | 13))
-                || channel.is_some_and(|channel| {
-                    !self.can_in_channel(
-                        channel,
-                        super::hover_bar::PIN_MESSAGES
-                            | dc_state::permissions::READ_MESSAGE_HISTORY,
-                    )
-                }),
+                || can(
+                    super::hover_bar::PIN_MESSAGES | dc_state::permissions::READ_MESSAGE_HISTORY,
+                ) == Some(false),
             delete_other: found
                 .is_some_and(|known| !super::hover_bar::UNDELETABLE.contains(&known.kind))
-                && channel.is_some_and(|channel| {
-                    self.can_in_channel(channel, dc_state::permissions::MANAGE_MESSAGES)
-                }),
+                && can(dc_state::permissions::MANAGE_MESSAGES) == Some(true),
             developer: self.pref_on("developer_mode", false),
         }
     }

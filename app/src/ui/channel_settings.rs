@@ -12,7 +12,8 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Transitions as _;
-use dc_state::{ChannelKind, Id};
+use dc_state::permissions::MANAGE_THREADS;
+use dc_state::{Channel, ChannelKind, Id};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
     deferred, div, img, prelude::*, px,
@@ -93,6 +94,20 @@ struct Values {
     rtc_region: Option<String>,
     default_forum_layout: u64,
     default_sort_order: u64,
+    /// A private thread's "Anyone can invite".
+    invitable: bool,
+}
+
+/// What the account may change of the thread whose settings are open (module 406704).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadRights {
+    /// `H_`: MANAGE_THREADS. Slowmode and deleting need it.
+    moderator: bool,
+    /// `NI`: a moderator, or the owner while it is not locked.
+    manage: bool,
+    /// MANAGE_CHANNELS, which marking it as a spoiler needs.
+    channels: bool,
+    forum_post: bool,
 }
 
 pub(crate) struct ChannelSettings {
@@ -111,6 +126,7 @@ pub(crate) struct ChannelSettings {
     rtc_region: Option<String>,
     default_forum_layout: u64,
     default_sort_order: u64,
+    invitable: bool,
     saved: Values,
     pub(super) open_select: Option<Select>,
     pub(super) scroll: gpui::ScrollHandle,
@@ -205,6 +221,37 @@ fn channel_settings_patch_body(
     (name, body)
 }
 
+/// The body for a thread (`RT` in module 435183): what changed only, so an owner who is no moderator is not refused for
+/// a field they may not set. An archived thread is opened again first (`unarchiveThreadIfNecessary`), here in one go.
+fn thread_settings_patch_body(
+    values: &Values,
+    saved: &Values,
+    base_flags: u64,
+    archived: bool,
+) -> (String, serde_json::Value) {
+    let name = values.name.trim().to_owned();
+    let mut body = serde_json::Map::new();
+    if name != saved.name {
+        body.insert("name".to_owned(), name.clone().into());
+    }
+    if values.slowmode != saved.slowmode {
+        body.insert("rate_limit_per_user".to_owned(), values.slowmode.into());
+    }
+    if values.archive != saved.archive {
+        body.insert("auto_archive_duration".to_owned(), values.archive.into());
+    }
+    if values.invitable != saved.invitable {
+        body.insert("invitable".to_owned(), values.invitable.into());
+    }
+    if values.spoiler != saved.spoiler {
+        body.insert("flags".to_owned(), (base_flags ^ IS_SPOILER_CHANNEL).into());
+    }
+    if archived {
+        body.insert("archived".to_owned(), false.into());
+    }
+    (name, body.into())
+}
+
 /// Localized Overview name field label: `"Category Name"` (`OCAkGP`) for categories, `"Channel Name"` (`PVbHDl`) otherwise.
 fn overview_name_label(kind: ChannelKind) -> &'static str {
     if kind == ChannelKind::Category {
@@ -268,11 +315,57 @@ impl ChannelSettings {
             rtc_region: self.rtc_region.clone(),
             default_forum_layout: self.default_forum_layout,
             default_sort_order: self.default_sort_order,
+            invitable: self.invitable,
         }
     }
 }
 
 impl Root {
+    /// The channel or thread `id` with the fields its settings edit.
+    fn settings_channel(&self, id: Id) -> Option<Channel> {
+        let guild = self.stores.guild_of_channel(id)?;
+        if let Some(known) = guild.channels.iter().find(|known| known.id == id) {
+            return Some(known.clone());
+        }
+        let thread = guild.threads.iter().find(|known| known.id == id)?;
+        let hours = thread.auto_archive_duration;
+        Some(Channel {
+            id,
+            name: thread.name.clone(),
+            kind: ChannelKind::Other(thread.kind),
+            position: 0,
+            parent_id: Some(thread.parent_id),
+            last_message_id: thread.last_message_id,
+            overwrites: Vec::new(),
+            user_limit: 0,
+            bitrate: 0,
+            video_quality_mode: 0,
+            topic: None,
+            rate_limit_per_user: thread.rate_limit_per_user,
+            flags: thread.flags,
+            nsfw: false,
+            default_auto_archive_duration: (hours > 0).then_some(hours),
+            application_id: None,
+            extras: Default::default(),
+        })
+    }
+
+    /// `None` for a channel.
+    fn thread_rights(&self, id: Id) -> Option<ThreadRights> {
+        let guild = self.stores.guild_of_channel(id)?;
+        let thread = guild.threads.iter().find(|known| known.id == id)?;
+        let parent = guild.channels.iter().find(|known| known.id == thread.parent_id);
+        let can = |bit| parent.is_some_and(|parent| self.can_in_channel(parent, bit));
+        let me = self.stores.current_user.as_ref().map(|user| user.id);
+        let moderator = can(MANAGE_THREADS);
+        Some(ThreadRights {
+            moderator,
+            manage: moderator || (!thread.locked && me.is_some() && thread.owner_id == me),
+            channels: can(dc_state::permissions::MANAGE_CHANNELS),
+            forum_post: parent.is_some_and(Channel::is_forum),
+        })
+    }
+
     pub(super) fn channel_settings_dirty(&self, cx: &Context<Self>) -> bool {
         self.channel_settings
             .as_ref()
@@ -285,16 +378,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(known) = self
-            .stores
-            .guilds
-            .iter()
-            .flat_map(|guild| &guild.channels)
-            .find(|known| known.id == channel)
-            .cloned()
-        else {
+        let Some(known) = self.settings_channel(channel) else {
             return;
         };
+        let invitable = self
+            .stores
+            .guild_of_channel(channel)
+            .and_then(|guild| guild.threads.iter().find(|known| known.id == channel))
+            .is_none_or(|thread| thread.invitable);
         let saved = Values {
             name: known.name.clone(),
             topic: known.topic.clone().unwrap_or_default(),
@@ -308,6 +399,7 @@ impl Root {
             rtc_region: known.rtc_region.clone(),
             default_forum_layout: known.default_forum_layout,
             default_sort_order: known.default_sort_order.unwrap_or(0),
+            invitable,
         };
         let name = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
@@ -376,6 +468,7 @@ impl Root {
             rtc_region: saved.rtc_region.clone(),
             default_forum_layout: saved.default_forum_layout,
             default_sort_order: saved.default_sort_order,
+            invitable: saved.invitable,
             saved,
             open_select: None,
             scroll: gpui::ScrollHandle::new(),
@@ -413,6 +506,7 @@ impl Root {
         open.rtc_region = saved.rtc_region.clone();
         open.default_forum_layout = saved.default_forum_layout;
         open.default_sort_order = saved.default_sort_order;
+        open.invitable = saved.invitable;
         open.perm_edits.clear();
         cx.notify();
     }
@@ -440,13 +534,18 @@ impl Root {
             });
         }
         let overview_dirty = values != open.saved;
-        let base_flags = self
+        let base_flags = self.settings_channel(channel).map_or(0, |known| known.flags);
+        let archived = self
             .stores
-            .guilds
-            .iter()
-            .flat_map(|guild| &guild.channels)
-            .find(|known| known.id == channel)
-            .map_or(0, |known| known.flags);
+            .guild_of_channel(channel)
+            .and_then(|guild| guild.threads.iter().find(|known| known.id == channel))
+            .is_some_and(|thread| thread.archived);
+        let of_thread = is_thread_kind(kind)
+            .then(|| thread_settings_patch_body(&values, &open.saved, base_flags, archived));
+        if of_thread.as_ref().is_some_and(|(name, _)| name.is_empty()) {
+            // `uXA573`: a thread needs a name; the change stays unsaved.
+            return;
+        }
         if let Some(open) = self.channel_settings.as_mut() {
             open.perm_edits.clear();
         }
@@ -454,7 +553,8 @@ impl Root {
             cx.notify();
             return;
         }
-        let (name, body) = channel_settings_patch_body(kind, &values, base_flags);
+        let (name, body) =
+            of_thread.unwrap_or_else(|| channel_settings_patch_body(kind, &values, base_flags));
         let _ = self.requests.send(Request::Rest {
             key: Some(SAVE_KEY.to_owned()),
             method: reqwest::Method::PATCH,
@@ -474,7 +574,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if report["ok"] == true {
-            self.stores.dispatch("CHANNEL_UPDATE", &report["body"]);
+            // A thread's change comes by THREAD_UPDATE; the answer lacks the account's own membership.
+            if !report["body"]["type"].as_u64().is_some_and(|kind| (10..=12).contains(&kind)) {
+                self.stores.dispatch("CHANNEL_UPDATE", &report["body"]);
+            }
             if let Some(open) = self.channel_settings.as_mut()
                 && let Some(name) = report["body"]["name"].as_str()
             {
@@ -643,11 +746,21 @@ impl Root {
         let is_voice = kind == ChannelKind::Voice;
         let is_stage = kind == ChannelKind::Other(13);
         let is_forum = matches!(kind, ChannelKind::Other(15 | 16));
-        let has_topic = !is_category && !is_voice;
+        let thread = self.thread_rights(open.channel);
+        let has_topic = !is_category && !is_voice && thread.is_none();
         let has_slowmode = !is_category;
-        let has_visibility = !is_category;
+        let has_visibility = !is_category && thread.is_none();
         let has_spoiler = !is_category && !is_voice && !is_stage;
         let has_archive = !is_category && !is_voice && !is_stage;
+        // What the account may not change stays in sight, dimmed.
+        let held = |field: gpui::Div, held: bool| {
+            field.when(held, |field| {
+                field
+                    .relative()
+                    .opacity(0.5)
+                    .child(div().absolute().inset_0().occlude())
+            })
+        };
         let topic_length = open.topic.read(cx).text().chars().count();
         let topic_ed = open.topic.clone();
         let name_ed = open.name.clone();
@@ -705,7 +818,11 @@ impl Root {
         let name_field = div()
             .flex()
             .flex_col()
-            .child(Self::field_label(overview_name_label(kind)))
+            .child(Self::field_label(match thread {
+                Some(rights) if rights.forum_post => dc_intl::t("uyVrTN"),
+                Some(_) => dc_intl::t("j3XWjD"),
+                None => overview_name_label(kind),
+            }))
             .child(
                 div()
                     .id("channel-settings-name-box")
@@ -809,7 +926,7 @@ impl Root {
                 )
         });
         let slowmode = has_slowmode.then(|| {
-            div()
+            held(div(), thread.is_some_and(|rights| !rights.moderator))
                 .mb(px(8.))
                 .flex()
                 .flex_col()
@@ -820,9 +937,11 @@ impl Root {
                     open.open_select == Some(Select::Slowmode),
                     cx,
                 ))
-                .child(Self::helper(
-                    "Members will be restricted to sending one message and creating one thread per this interval, unless they have the Bypass Slowmode permission.",
-                ))
+                .child(Self::helper(if thread.is_some() {
+                    dc_intl::t("OMmNCv")
+                } else {
+                    "Members will be restricted to sending one message and creating one thread per this interval, unless they have the Bypass Slowmode permission."
+                }))
         });
         let radio = |id: &'static str,
                      title: &'static str,
@@ -911,8 +1030,8 @@ impl Root {
             .find(|(minutes, _)| *minutes == open.archive)
             .map_or_else(|| "3 Days".to_owned(), |(_, label)| (*label).to_owned());
         let archive = has_archive.then(|| {
-            div()
-                .mt(px(16.))
+            held(div(), thread.is_some_and(|rights| !rights.manage))
+                .when(thread.is_none(), |field| field.mt(px(16.)))
                 .flex()
                 .flex_col()
                 .child(Self::field_label("Hide After Inactivity"))
@@ -922,9 +1041,72 @@ impl Root {
                     open.open_select == Some(Select::Archive),
                     cx,
                 ))
-                .child(Self::helper(
-                    "New threads will not show in the channel list after being inactive for the specified duration.",
-                ))
+                .child(Self::helper(match thread {
+                    Some(rights) if rights.forum_post => dc_intl::t("3aJN9M"),
+                    Some(_) => dc_intl::t("YUXr4Z"),
+                    None => {
+                        "New threads will not show in the channel list after being inactive for the specified duration."
+                    }
+                }))
+        });
+        // `e9.d`: the label over its description, the switch at the right.
+        let switch = |id: &'static str,
+                      title: &'static str,
+                      detail: &'static str,
+                      on: bool,
+                      set: fn(&mut ChannelSettings)| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .line_height(px(20.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-strong"))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .text_color(color("--text-subtle"))
+                                .child(detail),
+                        ),
+                )
+                .child(super::create_channel::switch(on))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(settings) = this.channel_settings.as_mut() {
+                        set(settings);
+                    }
+                    cx.notify();
+                }))
+        };
+        let invitable = thread.filter(|_| kind == ChannelKind::Other(12)).map(|rights| {
+            held(div(), !rights.manage).child(switch(
+                "channel-settings-invitable",
+                dc_intl::t("s2rpNf"),
+                dc_intl::t("cSyXJk"),
+                open.invitable,
+                |settings| settings.invitable = !settings.invitable,
+            ))
+        });
+        let thread_spoiler = thread.map(|rights| {
+            held(div(), !rights.channels).child(switch(
+                "channel-settings-thread-spoiler",
+                dc_intl::t("TvUHTb"),
+                dc_intl::t("ddWXHa"),
+                open.spoiler,
+                |settings| settings.spoiler = !settings.spoiler,
+            ))
         });
         let voice_controls = (is_voice || is_stage).then(|| {
             let bitrate_label = format!("{} kbps", open.bitrate / 1000);
@@ -1158,7 +1340,9 @@ impl Root {
                     .children(visibility)
                     .children(voice_controls)
                     .children(forum_controls)
-                    .children(archive),
+                    .children(archive)
+                    .children(invitable)
+                    .children(thread_spoiler),
             )
             .child(
                 div().mt(px(60.)).flex().justify_center().children(
@@ -1350,16 +1534,8 @@ impl Root {
     pub(super) fn channel_settings_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.channel_settings.as_ref()?;
         let channel_id = open.channel;
-        let guild = self
-            .stores
-            .guilds
-            .iter()
-            .find(|guild| guild.channels.iter().any(|known| known.id == channel_id))?;
-        let channel = guild
-            .channels
-            .iter()
-            .find(|known| known.id == channel_id)?
-            .clone();
+        let guild = self.stores.guild_of_channel(channel_id)?;
+        let channel = self.settings_channel(channel_id)?;
         let category = channel
             .parent_id
             .and_then(|parent| guild.channels.iter().find(|known| known.id == parent))
@@ -1422,7 +1598,8 @@ impl Root {
             }
         };
         let is_category = channel.kind == ChannelKind::Category;
-        let is_thread = is_thread_kind(channel.kind);
+        let thread = self.thread_rights(channel_id);
+        let is_thread = thread.is_some();
         let webhook_capable = matches!(
             channel.kind,
             ChannelKind::Text | ChannelKind::Voice | ChannelKind::Other(5 | 15 | 16)
@@ -1437,6 +1614,8 @@ impl Root {
         let show_integrations = webhook_capable && (can_manage_webhooks || can_manage_channels);
         let delete_label = if is_category {
             dc_intl::t("ifbXnL")
+        } else if thread.is_some_and(|rights| rights.forum_post) {
+            dc_intl::t("nEOg1N")
         } else if is_thread {
             dc_intl::t("H7vTe2")
         } else {
@@ -1496,7 +1675,7 @@ impl Root {
                             go(Section::Integrations),
                         ))
                     })
-                    .when(can_manage_channels, |nav| {
+                    .when(thread.map_or(can_manage_channels, |rights| rights.moderator), |nav| {
                         nav.child(
                             div()
                                 .mx(px(10.))
@@ -1690,8 +1869,11 @@ impl Root {
         }
         let channel = open.channel;
         let name = open.saved.name.clone();
+        let parent = self.settings_channel(channel).and_then(|known| known.parent_id);
         let delete_title = if open.kind == ChannelKind::Category {
             dc_intl::t("ifbXnL")
+        } else if self.thread_rights(channel).is_some_and(|rights| rights.forum_post) {
+            dc_intl::t("nEOg1N")
         } else if is_thread_kind(open.kind) {
             dc_intl::t("H7vTe2")
         } else {
@@ -1734,9 +1916,12 @@ impl Root {
                                 route: format!("/channels/{channel}"),
                                 body: None,
                             });
-                            this.channel_settings = None;
+                            let of_thread = this
+                                .channel_settings
+                                .take()
+                                .is_some_and(|open| is_thread_kind(open.kind));
                             if let Some(guild) = this.guild {
-                                this.select(guild, None);
+                                this.select(guild, parent.filter(|_| of_thread));
                             }
                         },
                     ),
@@ -1755,8 +1940,8 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        Values, channel_settings_patch_body, overview_name_label, overview_topic_label,
-        should_slug_channel_name, slowmode_label,
+        IS_SPOILER_CHANNEL, Values, channel_settings_patch_body, overview_name_label,
+        overview_topic_label, should_slug_channel_name, slowmode_label, thread_settings_patch_body,
     };
     use dc_state::ChannelKind;
 
@@ -1796,7 +1981,23 @@ mod tests {
             rtc_region: Some("rotterdam".to_owned()),
             default_forum_layout: 2,
             default_sort_order: 1,
+            invitable: true,
         };
+        let edited = Values {
+            name: " Renamed ".to_owned(),
+            archive: 60,
+            spoiler: false,
+            ..base.clone()
+        };
+        let (thread_name, thread_body) =
+            thread_settings_patch_body(&edited, &base, IS_SPOILER_CHANNEL | 2, false);
+        assert_eq!(thread_name, "Renamed");
+        assert_eq!(
+            thread_body,
+            serde_json::json!({ "name": "Renamed", "auto_archive_duration": 60, "flags": 2 })
+        );
+        let (_, reopened) = thread_settings_patch_body(&edited, &edited, 0, true);
+        assert_eq!(reopened["archived"], false);
         let (cat_name, cat_body) = channel_settings_patch_body(ChannelKind::Category, &base, 0);
         assert_eq!(cat_name, "General Voice");
         assert_eq!(cat_body, serde_json::json!({ "name": "General Voice" }));

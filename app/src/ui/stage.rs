@@ -272,16 +272,19 @@ impl Root {
         let Some(guild) = self.current_guild() else {
             return false;
         };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or_default();
         new_channel_pill(
             channel,
             guild.features.iter().any(|feature| feature == "COMMUNITY"),
             guild.joined_snowflake(),
             self.stores.read_states.acked(channel.id, 0),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis() as u64)
-                .unwrap_or_default(),
-        )
+            now_ms,
+            // Where channels are opt-in only the ones nobody followed are new: they are Suggested.
+        ) && (!dc_state::unread::opt_in_enabled(&self.stores, guild)
+            || self.stores.new_channels(guild, now_ms).contains(&channel.id))
     }
 
     /// `O` of module 454058: opening a new channel acks it at the moment before it was made (it is no longer new).

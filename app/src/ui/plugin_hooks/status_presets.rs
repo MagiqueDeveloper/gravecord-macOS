@@ -1,6 +1,7 @@
 //! StatusPresets (Equicord `src/equicordplugins/statusPresets`, GPL-3.0-or-later):
 //! Keep button in Custom Status modal, Presets submenu in account status menu, and card preset list.
 
+use super::super::status_menu::STATUS_MENU_LEFT;
 use super::super::{Root, color, icon};
 use crate::plugins::State;
 use crate::plugins::status_presets::{
@@ -24,6 +25,22 @@ pub(in crate::ui) fn status_presets_on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(on_in)
 }
 
+const MENU_MAX: f32 = 300.;
+const MENU_PADDING: f32 = 9.;
+/// A preset's two lines and its padding.
+const ROW: f32 = 40.;
+const GAP: f32 = 2.;
+
+/// Where the list of `rows` presets starts in a window `window_height` high: its first row is level with the pointer,
+/// which entered the popout's row at `entered_at`, unless the list would leave the window. Going straight across then
+/// passes over no other row of the popout, which would close the list.
+fn submenu_top(entered_at: f32, rows: usize, window_height: f32) -> f32 {
+    let rows = rows.max(1) as f32;
+    let height = (rows * ROW + (rows - 1.) * GAP + 2. * MENU_PADDING + 2.).min(MENU_MAX);
+    let lowest = (window_height - height - 8.).max(8.);
+    (entered_at - MENU_PADDING - ROW / 2.).clamp(8., lowest)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -45,8 +62,12 @@ impl Root {
             return;
         }
         let clear_after_ms = open.clear.millis();
+        let (emoji_name, emoji_id) = open
+            .emoji
+            .as_ref()
+            .map_or((String::new(), 0), |emoji| (emoji.name.clone(), emoji.id));
         crate::plugins::note(ID);
-        if keep_preset(&text, clear_after_ms, "", 0).is_some() {
+        if keep_preset(&text, clear_after_ms, &emoji_name, emoji_id).is_some() {
             self.show_success_toast("Saved status preset".to_owned(), cx);
         }
         cx.notify();
@@ -76,14 +97,49 @@ impl Root {
         cx.notify();
     }
 
-    /// Floating submenu off the account status popout listing saved presets.
+    /// The emoji of a kept status, still; `None` for one without.
+    fn preset_emoji(&self, id: u64, name: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = (id != 0).then(|| id.to_string());
+        let name = (!name.is_empty()).then_some(name);
+        self.status_emoji(id.as_deref(), name, false, 16., cx)
+    }
+
+    /// The account popout's row that opens the custom status and lists the presets: its label and its icon, the
+    /// emoji of the status that is set.
+    pub(in crate::ui) fn status_presets_row(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (&'static str, AnyElement) {
+        let set = self
+            .stores
+            .status_state()
+            .and_then(|state| state.custom)
+            .filter(|custom| {
+                !custom.text.is_empty() || custom.emoji_id != 0 || !custom.emoji_name.is_empty()
+            });
+        let emoji = set
+            .as_ref()
+            .and_then(|custom| self.preset_emoji(custom.emoji_id, &custom.emoji_name, cx));
+        let label = if set.is_some() {
+            "Edit Custom Status"
+        } else {
+            "Set Custom Status"
+        };
+        (label, emoji.unwrap_or_else(|| div().into_any_element()))
+    }
+
+    /// Floating submenu off the account status popout listing saved presets, beside the row it belongs to.
     pub(in crate::ui) fn status_presets_submenu(
         &self,
         menu_bg: gpui::Rgba,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let saved = presets();
-        let top = (self.viewport.1 - 320.).clamp(8., (self.viewport.1 - 240.).max(8.));
+        let entered_at = self
+            .status_popout
+            .as_ref()
+            .map_or(0., |popout| popout.entered_at);
+        let top = submenu_top(entered_at, saved.len(), self.viewport.1);
         let mut rows: Vec<AnyElement> = saved
             .into_iter()
             .enumerate()
@@ -106,6 +162,7 @@ impl Root {
                         this.apply_status_preset(preset_apply.clone(), cx);
                         cx.stop_propagation();
                     }))
+                    .children(self.preset_emoji(preset.emoji_id, &preset.emoji_name, cx))
                     .child(
                         div()
                             .flex_1()
@@ -168,11 +225,12 @@ impl Root {
             .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .absolute()
-            .left(px(591.))
+            .left(px(STATUS_MENU_LEFT))
             .top(px(top))
             .w(px(240.))
-            .max_h(px(300.))
-            .p(px(9.))
+            .max_h(px(MENU_MAX))
+            .overflow_y_scroll()
+            .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
             .border_1()
@@ -295,6 +353,17 @@ use gpui::prelude::FluentBuilder as _;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_presets_open_level_with_the_pointer() {
+        let one = submenu_top(500., 1, 900.);
+        assert!(one + MENU_PADDING < 500. && 500. < one + MENU_PADDING + ROW);
+        // A long list near the bottom moves up and still has the pointer beside it.
+        let many = submenu_top(840., 20, 900.);
+        assert_eq!(many, 900. - MENU_MAX - 8.);
+        assert_eq!(submenu_top(10., 3, 900.), 8.);
+        assert_eq!(submenu_top(10., 3, 60.), 8.);
+    }
 
     #[test]
     fn off_state_disables_status_presets() {

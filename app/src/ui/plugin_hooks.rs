@@ -4,6 +4,7 @@ mod account_panel;
 pub(in crate::ui) mod add_attachments;
 mod alt_krisp_switch;
 pub(in crate::ui) use alt_krisp_switch::noise_popout_off;
+pub(in crate::ui) use super_reaction_tweaks::super_reaction_limit;
 pub(in crate::ui) mod always_animate;
 pub(in crate::ui) mod animalese;
 pub(in crate::ui) mod at_someone;
@@ -193,9 +194,7 @@ pub(in crate::ui) use better_plus_reacts::{better_plus_reacts_rule, better_plus_
 mod better_role_context;
 mod better_search;
 pub(in crate::ui) use better_role_context::role_icon_format_setting;
-pub(in crate::ui) use better_search::{
-    better_search_filter, better_search_key, better_search_keys,
-};
+pub(in crate::ui) use better_search::{better_search_filter, better_search_keys};
 mod better_role_dot;
 mod bigger_stream_preview;
 mod block_keywords;
@@ -387,6 +386,7 @@ pub(in crate::ui) use unlocked_avatar_zoom::crop_max_zoom;
 mod valid_reply;
 mod valid_user;
 mod view_icons;
+pub(in crate::ui) use view_icons::{over_banner, view_icons_group, view_icons_on};
 mod voice_message_transcriber;
 pub(in crate::ui) use voice_message_transcriber::{transcriber_button, transcriber_embed};
 mod voice_chat_double_click;

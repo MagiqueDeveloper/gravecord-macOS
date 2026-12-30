@@ -333,7 +333,7 @@ impl Root {
 
     /// The server tag as the message header draws it. `clanTagChiplet`: 6px before it; `chipletContainerInner`: 4px
     /// radius, 0 4px padding, 17.94px tall beside a 14px badge and 11.52px semibold text (the capture).
-    pub(super) fn author_tag_chip(&self, tag: &dc_state::ServerTag) -> gpui::Div {
+    pub(super) fn author_tag_chip(&self, tag: &dc_state::ServerTag, badge_size: f32) -> gpui::Div {
         let badge = tag.badge_url().and_then(|url| {
             let found = self.images.get(&url).cloned();
             if found.is_none() {
@@ -350,7 +350,7 @@ impl Root {
             .flex()
             .flex_none()
             .items_center()
-            .children(badge.map(|image| img(image).size(px(14.)).mr(px(2.))))
+            .children(badge.map(|image| img(image).size(px(badge_size)).mr(px(2.))))
             .child(
                 div()
                     .max_w(px(70.))
@@ -364,22 +364,25 @@ impl Root {
             )
     }
 
-    pub(super) fn message_author_tag(
+    /// `y.Cw`: the server tag, which is a button opening the server's profile. Without `cx` it is only drawn.
+    fn author_tag_button(
         &self,
-        message: &Message,
-        cx: &mut Context<Self>,
+        author: &dc_state::User,
+        key: String,
+        badge_size: f32,
+        cx: Option<&mut Context<Self>>,
     ) -> Option<AnyElement> {
-        let author = &message.author;
-        let id = message.id;
-        // `y.Cw`: the server tag, which is a button opening the server's profile.
-        if !super::plugin_hooks::declutter::hides_clan_tag()
-            && let Some(tag) = author.tag.as_ref()
-        {
-            let guild = tag.guild_id;
-            let key = format!("message-tag-{id}");
-            let chip = self
-                .author_tag_chip(tag)
-                .id(SharedString::from(key.clone()))
+        if super::plugin_hooks::declutter::hides_clan_tag() {
+            return None;
+        }
+        let tag = author.tag.as_ref()?;
+        let chip = self.author_tag_chip(tag, badge_size);
+        let Some(cx) = cx else {
+            return Some(chip.into_any_element());
+        };
+        let guild = tag.guild_id;
+        Some(
+            chip.id(SharedString::from(key.clone()))
                 .relative()
                 .cursor_pointer()
                 .hover(|style| style.bg(color("--background-mod-muted")))
@@ -390,10 +393,61 @@ impl Root {
                     if let Some(anchor) = anchor {
                         this.open_guild_tag_popout(guild, anchor, cx);
                     }
-                }));
-            return Some(chip.into_any_element());
-        }
-        None
+                }))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn message_author_tag(
+        &self,
+        message: &Message,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.author_tag_button(
+            &message.author,
+            format!("message-tag-{}", message.id),
+            14.,
+            Some(cx),
+        )
+    }
+
+    /// The app tag before the name in a reply's line and the server tag after it (module 315934 with `compact`):
+    /// `.botTagCompact_2i8Bfm` 4px before the name, `.repliedMessage_2i8Bfm .clanTagChiplet_2i8Bfm` 6px after it at
+    /// 64% with a 12px badge. `OP` is not one of them: the replied message is drawn without its forum post.
+    pub(super) fn reply_author_tags(
+        &self,
+        row: Id,
+        referenced: &Message,
+        mut cx: Option<&mut Context<Self>>,
+    ) -> (Option<AnyElement>, Option<AnyElement>) {
+        let author = &referenced.author;
+        let app = message_tag(
+            author.system,
+            is_crosspost(referenced),
+            app_tag(author.bot, author.flags | author.public_flags, false),
+        )
+        .filter(|kind| {
+            !(matches!(kind, AppTag::App { .. })
+                && super::plugin_hooks::more_user_tags_hides_bot_tag())
+        })
+        .map(|kind| {
+            // `.repliedMessage_2i8Bfm .botTag_2i8Bfm { top: 0 }`.
+            div()
+                .flex_none()
+                .mt(px(-1.6))
+                .child(self.app_tag_chip(kind, format!("reply-{row}"), cx.as_deref_mut()))
+                .into_any_element()
+        });
+        let server = self
+            .author_tag_button(author, format!("reply-tag-{row}"), 12., cx)
+            .map(|chip| {
+                div()
+                    .flex_none()
+                    .opacity(0.64)
+                    .child(chip)
+                    .into_any_element()
+            });
+        (app, server)
     }
 
     /// The chips after the name, in the official order: tag, role icon, app tag.
@@ -466,7 +520,7 @@ impl Root {
             && !(matches!(kind, AppTag::App { .. })
                 && super::plugin_hooks::more_user_tags_hides_bot_tag())
         {
-            chips.push(self.app_tag_chip(kind, id, cx));
+            chips.push(self.app_tag_chip(kind, id, Some(cx)));
         }
         // Not in the pinned client: MoreUserTags (`plugin_hooks/more_user_tags.rs`).
         chips.extend(self.more_user_tags_message_tag(message));
@@ -631,8 +685,8 @@ impl Root {
     pub(super) fn app_tag_chip(
         &self,
         kind: AppTag,
-        message: Id,
-        cx: &mut Context<Self>,
+        message: impl std::fmt::Display,
+        mut cx: Option<&mut Context<Self>>,
     ) -> AnyElement {
         let op = kind == AppTag::OriginalPoster;
         let official = kind == AppTag::Official;
@@ -656,9 +710,15 @@ impl Root {
             .text_color(color(if op { "--brand-560" } else { "--white" }))
             .children(verified.then(|| {
                 // `botTagVerified`: a 16px tick, 3.2px into the tag's padding.
-                let key = format!("message-verified-{message}");
+                let tick = div()
+                    .ml(px(-3.2))
+                    .size(px(16.))
+                    .child(icon("select_check", 16., "--white"));
+                let Some(cx) = cx.as_deref_mut() else {
+                    return tick.into_any_element();
+                };
                 self.with_tip(
-                    key,
+                    format!("message-verified-{message}"),
                     // `g76OcH`, or `7s687k` for the system account.
                     Tip::body(
                         Body::Text(
@@ -671,12 +731,10 @@ impl Root {
                         ),
                         Side::Top,
                     ),
-                    div()
-                        .ml(px(-3.2))
-                        .size(px(16.))
-                        .child(icon("select_check", 16., "--white")),
+                    tick,
                     cx,
                 )
+                .into_any_element()
             }))
             .child(
                 div()
@@ -697,7 +755,7 @@ impl Root {
                         AppTag::Official => dc_intl::t("lKQ7Wt"),
                     }),
             );
-        if op {
+        if op && let Some(cx) = cx {
             // `uN6Emt`.
             return self
                 .with_tip(

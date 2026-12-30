@@ -7,19 +7,23 @@
 //! wrong. Try again."
 
 use super::modal::{self, Spec, Tone};
-use super::{Root, color, icon};
+use super::{Root, color, icon, keyboard, motion};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use dc_state::Id;
-use dc_state::components::{self as model, Component, Select};
+use dc_state::components::{
+    self as model, CheckboxGroup, Component, FileUpload, RadioGroup, Select,
+};
 use dc_state::interactions::{Kind as InteractionKind, ModalState};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
-    deferred, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, KeyDownEvent, KeyboardButton,
+    SharedString, Stateful, Subscription, Window, deferred, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
+
+mod files;
 
 /// `Z.IN_FLIGHT` waits ten seconds (module 750128).
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,6 +45,22 @@ pub(super) enum Input {
         chosen: Vec<(String, String)>,
         open: bool,
     },
+    Radio {
+        group: RadioGroup,
+        chosen: Option<String>,
+    },
+    /// The ticked values in the order they were ticked, or `None` while no box was touched or preselected.
+    Checkboxes {
+        group: CheckboxGroup,
+        ticked: Option<Vec<String>>,
+    },
+    /// One checkbox. It shows the label and the description of its field itself.
+    Checkbox(bool),
+    /// The files given to the field, or `None` before the first one.
+    Files {
+        upload: FileUpload,
+        files: Option<Vec<files::FormFile>>,
+    },
     Display(String),
 }
 
@@ -61,6 +81,8 @@ pub(super) struct Form {
     pub focus_first: bool,
     /// Enter in a short field submits the form (`enter_submits`).
     pub enter_submits: bool,
+    /// How many files the form was given so far.
+    given_files: u64,
     pub _events: Vec<Subscription>,
 }
 
@@ -82,6 +104,20 @@ pub(super) fn enter_submits(components: &[Component]) -> bool {
     }
     components.iter().map(count).sum::<usize>() == 1
 }
+
+/// What a checkbox row draws: box `index` of the field `id`, which `value` names in its group.
+struct Tick<'a> {
+    id: &'a str,
+    index: usize,
+    value: &'a str,
+    label: &'a str,
+    description: Option<&'a str>,
+    checked: bool,
+    disabled: bool,
+}
+
+/// The keyboard stop of the whole form.
+const FORM_FOCUS: &str = "interaction-modal";
 
 /// Each field's value by field id, and why a field does not validate (module 911408).
 pub(super) fn form_values(
@@ -113,10 +149,57 @@ pub(super) fn form_values(
                 let picked: Vec<&String> = chosen.iter().map(|(value, _)| value).collect();
                 values.insert(field.id.clone(), json!(picked));
             }
+            Input::Radio { chosen, .. } => {
+                errors.extend(choice_error(field).map(|error| (field.id.clone(), error)));
+                values.insert(field.id.clone(), json!(chosen));
+            }
+            Input::Checkboxes { ticked, .. } => {
+                errors.extend(choice_error(field).map(|error| (field.id.clone(), error)));
+                values.insert(field.id.clone(), json!(ticked));
+            }
+            Input::Checkbox(checked) => {
+                values.insert(field.id.clone(), json!(checked));
+            }
+            Input::Files { .. } => {
+                errors.extend(choice_error(field).map(|error| (field.id.clone(), error)));
+                values.insert(field.id.clone(), files::places(fields, field));
+            }
             Input::Display(_) => {}
         }
     }
     (values, errors)
+}
+
+/// Why a radio group, a checkbox group or a field for files does not validate (`eJEUvD`, `Jmwzdx`, `LDvfRP`; module
+/// 911408). One checkbox always does.
+fn choice_error(field: &Field) -> Option<String> {
+    match &field.input {
+        Input::Radio { chosen, .. } => {
+            (field.required && chosen.is_none()).then(|| REQUIRED.to_owned())
+        }
+        Input::Checkboxes { group, ticked } => picks_error(
+            ticked.as_ref().map_or(0, Vec::len) as u64,
+            field.required,
+            group.min_values.unwrap_or(0),
+            group.max_values.unwrap_or(u64::MAX),
+        ),
+        Input::Files { upload, files } => files::files_error(
+            files.as_ref().map_or(0, Vec::len) as u64,
+            field.required,
+            upload,
+        ),
+        _ => None,
+    }
+}
+
+/// The radio button an arrow key moves to from `at` in a group of `count`: Right and Down go to the next, Left and Up to
+/// the previous, around the ends (module 189367).
+fn radio_step(key: &str, at: usize, count: usize) -> Option<usize> {
+    match key {
+        "right" | "down" => Some((at + 1) % count),
+        "left" | "up" => Some((at + count - 1) % count),
+        _ => None,
+    }
 }
 
 fn field_of(
@@ -158,6 +241,55 @@ fn field_of(
                 },
             });
         }
+        Component::RadioGroup(group) => fields.push(Field {
+            id: group.id.clone(),
+            label,
+            description,
+            required: group.required,
+            input: Input::Radio {
+                group: group.clone(),
+                chosen: group
+                    .options
+                    .iter()
+                    .find(|option| option.default)
+                    .map(|option| option.value.clone()),
+            },
+        }),
+        Component::CheckboxGroup(group) => {
+            let ticked: Vec<String> = group
+                .options
+                .iter()
+                .filter(|option| option.default)
+                .map(|option| option.value.clone())
+                .collect();
+            fields.push(Field {
+                id: group.id.clone(),
+                label,
+                description,
+                required: group.required,
+                input: Input::Checkboxes {
+                    group: group.clone(),
+                    ticked: (!ticked.is_empty()).then_some(ticked),
+                },
+            });
+        }
+        Component::Checkbox(checkbox) => fields.push(Field {
+            id: checkbox.id.clone(),
+            label,
+            description,
+            required: false,
+            input: Input::Checkbox(checkbox.default),
+        }),
+        Component::FileUpload(upload) => fields.push(Field {
+            id: upload.id.clone(),
+            label,
+            description,
+            required: upload.required,
+            input: Input::Files {
+                upload: upload.clone(),
+                files: None,
+            },
+        }),
         Component::TextDisplay { id, content } => fields.push(Field {
             id: id.clone(),
             label: None,
@@ -274,9 +406,9 @@ pub(super) fn picks_error(count: u64, required: bool, min: u64, max: u64) -> Opt
         return Some(REQUIRED.to_owned());
     }
     if count < min && (count > 0 || required) {
-        return Some(format!("Select at least {min}"));
+        return Some(dc_intl::t!("Jmwzdx", count = min));
     }
-    (count > max).then(|| format!("Select at most {max}"))
+    (count > max).then(|| dc_intl::t!("LDvfRP", count = max))
 }
 
 impl Root {
@@ -318,12 +450,32 @@ impl Root {
         for component in &modal.components {
             field_of(component, None, None, &mut fields, &mut make);
         }
+        for field in &mut fields {
+            if let Input::Choose { select, chosen, .. } = &mut field.input {
+                *chosen = self.preselected(select);
+            }
+        }
+        // A group the payload ticks is validated at once, one it leaves alone on submit (module 911408).
+        let errors = fields
+            .iter()
+            .filter(|field| {
+                matches!(
+                    field.input,
+                    Input::Checkboxes {
+                        ticked: Some(_),
+                        ..
+                    }
+                )
+            })
+            .filter_map(|field| Some((field.id.clone(), choice_error(field)?)))
+            .collect();
         self.interaction_ui.form = Some(Form {
             fields,
-            errors: HashMap::new(),
+            errors,
             nonce: None,
             focus_first: true,
             enter_submits: enter_submits(&modal.components),
+            given_files: 0,
             _events: events,
         });
         cx.notify();
@@ -335,7 +487,32 @@ impl Root {
         self.stores.interactions.close_modal();
     }
 
-    /// Called at the top of every frame: the first field takes the keyboard once.
+    /// The `onKeyDown` of the form (module 121338): Ctrl+Enter submits from any of its controls. The key is not used
+    /// up, as `CALL_ACCEPT` of module 774603 has it too.
+    pub(super) fn interaction_modal_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        let ctrl = if cfg!(target_os = "macos") {
+            modifiers.platform
+        } else {
+            modifiers.control
+        };
+        if ctrl
+            && event.keystroke.key == "enter"
+            && !event.is_held
+            && self.interaction_ui.form.is_some()
+            && self.stop(FORM_FOCUS, cx).contains_focused(window, cx)
+        {
+            self.submit_interaction_modal(cx);
+        }
+    }
+
+    /// Called for every frame, before the tree is built: the first text field takes the keyboard once, or the form itself
+    /// when it has none.
     pub(super) fn interaction_modal_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.interaction_ui.form.as_mut() else {
             return;
@@ -349,9 +526,11 @@ impl Root {
             Input::Text { editor, .. } => Some(editor.clone()),
             _ => None,
         });
-        if let Some(editor) = first {
-            window.focus(&editor.read(cx).focus_handle(cx), cx);
-        }
+        let handle = match first {
+            Some(editor) => editor.read(cx).focus_handle(cx),
+            None => self.stop(FORM_FOCUS, cx),
+        };
+        window.focus(&handle, cx);
     }
 
     /// Escape: an open list closes first, then the dialog (or active iframe modal). True when it closed something.
@@ -660,8 +839,21 @@ impl Root {
         self.stores.interactions.begin_modal_submit(&nonce);
         let session = self.stores.session_id.clone().unwrap_or_default();
         let body = modal_body(&nonce, self.guild, &modal, &session, &values);
+        let uploads = files::form_uploads(&form.fields);
+        let timeout = if uploads.is_empty() {
+            SUBMIT_TIMEOUT
+        } else {
+            files::UPLOAD_TIMEOUT
+        };
         if self.interaction_ui.hold_posts {
             self.interaction_ui.held.insert(nonce.clone());
+        } else if !uploads.is_empty() {
+            let _ = self.requests.send(Request::CommandWithFiles {
+                key: format!("interaction:{nonce}"),
+                channel: modal.channel_id,
+                body,
+                files: uploads,
+            });
         } else {
             let _ = self.requests.send(Request::Rest {
                 key: Some(format!("interaction:{nonce}")),
@@ -670,8 +862,24 @@ impl Root {
                 body: Some(body),
             });
         }
+        self.expire_submit(nonce, timeout, cx);
+        cx.notify();
+    }
+
+    /// The post of a submit was taken: a form whose files went up first has ten seconds from here (module 750128).
+    pub(super) fn interaction_modal_posted(&self, nonce: &str, cx: &mut Context<Self>) {
+        let uploaded = self.interaction_ui.form.as_ref().is_some_and(|form| {
+            form.nonce.as_deref() == Some(nonce) && !files::form_uploads(&form.fields).is_empty()
+        });
+        if uploaded {
+            self.expire_submit(nonce.to_owned(), SUBMIT_TIMEOUT, cx);
+        }
+    }
+
+    /// A submit that is still in flight `after` this long has failed.
+    fn expire_submit(&self, nonce: String, after: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SUBMIT_TIMEOUT).await;
+            cx.background_executor().timer(after).await;
             let _ = this.update(cx, |this, cx| {
                 if this.interaction_ui.held.contains(&nonce) {
                     return;
@@ -683,7 +891,6 @@ impl Root {
             });
         })
         .detach();
-        cx.notify();
     }
 
     /// A picked option of a select field.
@@ -721,6 +928,217 @@ impl Root {
         cx.notify();
     }
 
+    /// The answer of a field that is not text changes, and the field is validated again (module 911408).
+    fn modal_answer(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut Input),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.interaction_ui.form.as_mut() else {
+            return;
+        };
+        let Some(field) = form.fields.iter_mut().find(|field| field.id == id) else {
+            return;
+        };
+        change(&mut field.input);
+        match choice_error(field) {
+            Some(error) => form.errors.insert(field.id.clone(), error),
+            None => form.errors.remove(&field.id),
+        };
+        cx.notify();
+    }
+
+    fn modal_radio(&mut self, id: &str, value: Option<&str>, cx: &mut Context<Self>) {
+        self.modal_answer(
+            id,
+            |input| {
+                if let Input::Radio { chosen, .. } = input {
+                    *chosen = value.map(str::to_owned);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn modal_tick(&mut self, id: &str, value: &str, cx: &mut Context<Self>) {
+        self.modal_answer(
+            id,
+            |input| match input {
+                Input::Checkbox(checked) => *checked = !*checked,
+                Input::Checkboxes { ticked, .. } => {
+                    let ticked = ticked.get_or_insert_default();
+                    match ticked.iter().position(|held| held == value) {
+                        Some(at) => {
+                            ticked.remove(at);
+                        }
+                        None => ticked.push(value.to_owned()),
+                    }
+                }
+                _ => {}
+            },
+            cx,
+        );
+    }
+
+    /// The options of a radio group, and the button that takes the choice back unless one is required (modules 771871
+    /// and 713235).
+    fn modal_radio_group(
+        &self,
+        id: &str,
+        group: &RadioGroup,
+        chosen: Option<&str>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handles: std::rc::Rc<[gpui::FocusHandle]> = (0..group.options.len())
+            .map(|index| self.stop(&format!("modal-choice-{id}-{index}"), cx))
+            .collect();
+        let focused = handles.iter().position(|handle| handle.is_focused(window));
+        let held = group
+            .options
+            .iter()
+            .position(|option| Some(option.value.as_str()) == chosen);
+        let values: std::rc::Rc<[String]> = group
+            .options
+            .iter()
+            .map(|option| option.value.clone())
+            .collect();
+        // One Tab stop: the chosen radio button. With none chosen Tab enters at the first and Shift+Tab at the last,
+        // and the one that has focus is then the only one.
+        let stop = held.or(focused);
+        let rows: Vec<AnyElement> = group
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let key = format!("modal-choice-{id}-{index}");
+                let selected = held == Some(index);
+                let (clicked, value) = (id.to_owned(), option.value.clone());
+                let (moved, handles, values) = (id.to_owned(), handles.clone(), values.clone());
+                choice_row(
+                    &key,
+                    super::settings::row_radio_dot(selected, key.clone().into()).into_any_element(),
+                    &option.label,
+                    "--text-default",
+                    option.description.as_deref(),
+                )
+                .cursor_pointer()
+                .map(|row| {
+                    let current = stop.is_none_or(|stop| stop == index);
+                    choice_stop(row, &handles[index], current, self.keyboard_mode(), window)
+                })
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if let Some(to) = radio_step(&event.keystroke.key, index, values.len()) {
+                        window.focus(&handles[to], cx);
+                        this.modal_radio(&moved, Some(&values[to]), cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_click(cx.listener(move |this, event, _, cx| {
+                    if !by_enter(event) {
+                        this.modal_radio(&clicked, Some(&value), cx);
+                    }
+                }))
+                .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .child(choice_group().children(rows))
+            .when(!group.required, |this| {
+                // `clearButtonContainer__6hu9E`: shut while nothing is chosen. The button stays, and keeps the focus.
+                let shown = motion::value(
+                    motion::key(&("modal-radio-clear", id)),
+                    if held.is_some() { 1. } else { 0. },
+                    motion::css(200., motion::Ease::EaseInOut),
+                );
+                let cleared = id.to_owned();
+                let mut button = modal::button(
+                    "modal-radio-clear",
+                    dc_intl::t("5uAtZN"),
+                    Tone::Secondary,
+                    move |this, _, cx| this.modal_radio(&cleared, None, cx),
+                );
+                button.focus = Some(self.stop(&format!("modal-radio-clear-{id}"), cx));
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("modal-radio-clear-{id}")))
+                        .debug_selector(|| format!("modal-radio-clear-{id}"))
+                        .flex()
+                        .justify_end()
+                        .mt(px(4. * shown))
+                        .max_h(px(100. * shown))
+                        .opacity(shown)
+                        .when(shown < 1., |this| this.overflow_hidden())
+                        .child(modal::small_footer_button(button, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A checkbox row (module 568385).
+    fn modal_checkbox(
+        &self,
+        tick: Tick,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Tick {
+            id,
+            index,
+            value,
+            label,
+            description,
+            checked,
+            disabled,
+        } = tick;
+        let key = format!("modal-choice-{id}-{index}");
+        let group = SharedString::from(key.clone());
+        // The row fades when it is disabled, and the box with it.
+        let indicator = super::server_onboarding::checkbox(checked, false).when(!disabled, |this| {
+            this.group_hover(group, |style| {
+                style
+                    .bg(color(if checked {
+                        "--checkbox-background-selected-hover"
+                    } else {
+                        "--checkbox-background-hover"
+                    }))
+                    .border_color(color(if checked {
+                        "--checkbox-border-selected-hover"
+                    } else {
+                        "--checkbox-border-hover"
+                    }))
+            })
+        });
+        let row = choice_row(
+            &key,
+            indicator.into_any_element(),
+            label,
+            "--text-strong",
+            description,
+        );
+        if disabled {
+            return row.opacity(0.5).cursor_not_allowed().into_any_element();
+        }
+        let (field, value) = (id.to_owned(), value.to_owned());
+        let handle = self.stop(&key, cx);
+        choice_stop(
+            row.cursor_pointer(),
+            &handle,
+            true,
+            self.keyboard_mode(),
+            window,
+        )
+        .on_click(cx.listener(move |this, event, _, cx| {
+            if !by_enter(event) {
+                this.modal_tick(&field, &value, cx);
+            }
+        }))
+        .into_any_element()
+    }
+
     fn modal_field(&self, field: &Field, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let error = self
             .interaction_ui
@@ -729,41 +1147,55 @@ impl Root {
             .and_then(|form| form.errors.get(&field.id))
             .cloned();
         let id = field.id.clone();
-        let heading = field.label.as_ref().map(|label| {
-            div()
-                .mb(px(8.))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(px(20.))
-                        .flex()
-                        .gap(px(4.))
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(label.clone()),
-                        )
-                        .when(field.required, |this| {
-                            this.child(
-                                div()
-                                    .text_color(color("--text-feedback-critical"))
-                                    .child("*"),
-                            )
-                        }),
-                )
-                .children(field.description.clone().map(|text| {
-                    div()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(color("--text-muted"))
-                        .child(text)
-                }))
-        });
+        // A checkbox shows its field's label and description itself (module 713235, `lI`).
+        let heading = (!matches!(field.input, Input::Checkbox(_))
+            && (field.label.is_some() || error.is_some()))
+        .then(|| field_heading(field, error.as_deref()));
         let input: AnyElement = match &field.input {
+            Input::Radio { group, chosen } => {
+                self.modal_radio_group(&id, group, chosen.as_deref(), window, cx)
+            }
+            Input::Checkboxes { group, ticked } => {
+                let ticked = ticked.as_deref().unwrap_or_default();
+                let full = group
+                    .max_values
+                    .is_some_and(|max| ticked.len() as u64 >= max);
+                let rows: Vec<AnyElement> = group
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        let checked = ticked.contains(&option.value);
+                        let tick = Tick {
+                            id: &id,
+                            index,
+                            value: &option.value,
+                            label: &option.label,
+                            description: option.description.as_deref(),
+                            checked,
+                            disabled: full && !checked,
+                        };
+                        self.modal_checkbox(tick, window, cx)
+                    })
+                    .collect();
+                choice_group().children(rows).into_any_element()
+            }
+            Input::Checkbox(checked) => {
+                let tick = Tick {
+                    id: &id,
+                    index: 0,
+                    value: "",
+                    label: field.label.as_deref().unwrap_or_default(),
+                    description: field.description.as_deref(),
+                    checked: *checked,
+                    disabled: false,
+                };
+                self.modal_checkbox(tick, window, cx)
+            }
+            Input::Files { upload, files } => {
+                let files = files.as_deref().unwrap_or_default();
+                self.modal_files(&id, upload, files, error.is_some(), window, cx)
+            }
             Input::Display(content) => div()
                 .text_size(px(14.))
                 .line_height(px(18.))
@@ -991,21 +1423,6 @@ impl Root {
             .flex_col()
             .children(heading)
             .child(input)
-            .children(error.map(|text| {
-                div()
-                    .mt(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(icon("login_error", 16., "--text-feedback-critical"))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(color("--text-feedback-critical"))
-                            .child(text),
-                    )
-            }))
             .into_any_element()
     }
 
@@ -1122,7 +1539,10 @@ impl Root {
         body = body.child(
             div()
                 .id("interaction-modal-fields")
-                .max_h(px(380.))
+                // Room for what stands out of a control: its focus ring, and Remove at the corner of a file.
+                .m(px(-12.))
+                .p(px(12.))
+                .max_h(px(404.))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -1134,7 +1554,7 @@ impl Root {
         } else {
             Tone::Primary
         };
-        Some(modal::render(
+        let dialog = modal::render(
             Spec {
                 id: "interaction-modal",
                 title: modal.title.clone().into(),
@@ -1161,12 +1581,153 @@ impl Root {
                 close: Box::new(|this, _, _| this.close_interaction_modal()),
             },
             cx,
-        ))
+        );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .track_focus(&self.stop(FORM_FOCUS, cx))
+                .child(dialog)
+                .into_any_element(),
+        )
     }
 }
 
+/// `group_oJuRbG`, and the same box around a group of checkboxes (module 390019).
+fn choice_group() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .pt(px(8.))
+        .pb(px(4.))
+}
+
+/// The row of a radio button or a checkbox, which is the hover group `key`: the 20px `indicator`, the label 12px after
+/// it and the description under the label (`radioGroupOption_oJuRbG`, `labeled_vTUVyc`).
+fn choice_row(
+    key: &str,
+    indicator: AnyElement,
+    label: &str,
+    label_color: &str,
+    description: Option<&str>,
+) -> Stateful<gpui::Div> {
+    let selector = key.to_owned();
+    div()
+        .id(SharedString::from(key.to_owned()))
+        .debug_selector(move || selector)
+        .group(SharedString::from(key.to_owned()))
+        .relative()
+        .min_h(px(20.))
+        .rounded(px(8.))
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .child(indicator)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .text_color(color(label_color))
+                        .child(label.to_owned()),
+                )
+                .children(description.map(|text| {
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-subtle"))
+                        .child(text.to_owned())
+                })),
+        )
+}
+
+/// Makes a choice row take the focus, with the ring around the whole row (`ringTarget`, module 559106).
+fn choice_stop(
+    row: Stateful<gpui::Div>,
+    handle: &gpui::FocusHandle,
+    current: bool,
+    keyboard_mode: bool,
+    window: &Window,
+) -> Stateful<gpui::Div> {
+    keyboard::tab_stop(row, handle, current)
+        .when(keyboard_mode && handle.is_focused(window), |row| {
+            row.child(keyboard::hollow_ring(8.))
+        })
+}
+
+/// A click made with Enter. A radio button and a checkbox take only Space and the mouse.
+fn by_enter(event: &ClickEvent) -> bool {
+    matches!(event, ClickEvent::Keyboard(click) if click.button == KeyboardButton::Enter)
+}
+
+/// The title and the description over a field (modules 742158 and 405388). The error stands in the title, which turns
+/// red and loses its star (`error_csPsk2`, `errorSeparator_csPsk2`, `errorMessage_csPsk2`).
+fn field_heading(field: &Field, error: Option<&str>) -> gpui::Div {
+    let title = color(if error.is_some() {
+        "--text-feedback-critical"
+    } else {
+        "--text-strong"
+    });
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .mb(px(8.))
+                .flex()
+                .flex_wrap()
+                .items_baseline()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(title)
+                .children(
+                    field
+                        .label
+                        .clone()
+                        .map(|label| div().min_w(px(0.)).child(label)),
+                )
+                .when(field.required && error.is_none(), |this| {
+                    this.child(
+                        div()
+                            .pl(px(4.))
+                            .text_color(color("--text-feedback-critical"))
+                            .child("*"),
+                    )
+                })
+                .children(error.map(|error| {
+                    div()
+                        .min_w(px(0.))
+                        .flex()
+                        .text_size(px(12.))
+                        .italic()
+                        .when(field.label.is_some(), |this| {
+                            this.child(div().flex_none().px(px(4.)).child("-"))
+                        })
+                        .child(div().min_w(px(0.)).child(dc_intl::tr(error).to_owned()))
+                })),
+        )
+        .children(field.description.clone().map(|text| {
+            div()
+                .mb(px(8.))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(400.))
+                .text_color(color("--text-default"))
+                .child(text)
+        }))
+}
+
 /// The body of `POST /interactions` for a submitted form (type 5): the form's `custom_id` and each field's value,
-/// laid out as the form was (rows and labels around the inputs).
+/// laid out as the form was (rows and labels around the inputs, texts between them; module 969508). The files of the
+/// form join it as its `attachments` once they are up.
 pub(super) fn modal_body(
     nonce: &str,
     guild: Option<Id>,
@@ -1186,6 +1747,26 @@ pub(super) fn modal_body(
                 "custom_id": select.custom_id,
                 "values": values.get(&select.id).cloned().unwrap_or(json!([])),
             })),
+            Component::RadioGroup(group) => Some(json!({
+                "type": model::RADIO_GROUP,
+                "custom_id": group.custom_id,
+                "value": values.get(&group.id),
+            })),
+            Component::CheckboxGroup(group) => Some(json!({
+                "type": model::CHECKBOX_GROUP,
+                "custom_id": group.custom_id,
+                "values": values.get(&group.id),
+            })),
+            Component::Checkbox(checkbox) => Some(json!({
+                "type": model::CHECKBOX,
+                "custom_id": checkbox.custom_id,
+                "value": values.get(&checkbox.id).cloned().unwrap_or(json!(false)),
+            })),
+            Component::FileUpload(upload) => Some(json!({
+                "type": model::FILE_UPLOAD,
+                "custom_id": upload.custom_id,
+                "values": values.get(&upload.id),
+            })),
             Component::ActionRow { components, .. } => Some(json!({
                 "type": 1,
                 "components": components.iter().filter_map(|inner| answer(inner, values)).collect::<Vec<_>>(),
@@ -1194,6 +1775,8 @@ pub(super) fn modal_body(
                 "type": 18,
                 "component": answer(component, values),
             })),
+            // Text between the fields is answered too: a form that comes back without it is refused.
+            Component::TextDisplay { .. } => Some(json!({"type": 10})),
             _ => None,
         }
     }
@@ -1207,7 +1790,6 @@ pub(super) fn modal_body(
             "id": modal.interaction_id.to_string(),
             "custom_id": modal.custom_id,
             "components": modal.components.iter().filter_map(|component| answer(component, values)).collect::<Vec<_>>(),
-            "attachments": [],
         },
     });
     if let Some(guild) = guild {
@@ -1216,9 +1798,52 @@ pub(super) fn modal_body(
     body
 }
 
-/// Capture only: the sample form `interaction modal` opens.
+/// Capture only: the sample form `interaction modal choices` opens.
 #[cfg(feature = "capture")]
-pub(super) fn sample_modal(channel: Id) -> Value {
+fn sample_choices() -> Value {
+    json!([
+        {"type": 18, "label": "Size", "description": "Pick the size of the shirt.", "component": {"type": 21, "custom_id": "size", "required": true, "options": [
+            {"label": "Small", "value": "s"},
+            {"label": "Medium", "value": "m", "description": "Fits most people", "default": true}
+        ]}},
+        {"type": 18, "label": "Colour", "component": {"type": 21, "custom_id": "colour", "required": false, "options": [
+            {"label": "Black", "value": "black", "default": true},
+            {"label": "White", "value": "white"}
+        ]}},
+        {"type": 18, "label": "Days", "component": {"type": 22, "custom_id": "days", "required": true, "min_values": 2, "max_values": 2, "options": [
+            {"label": "Monday", "value": "mon"},
+            {"label": "Wednesday", "value": "wed", "description": "In the afternoon"},
+            {"label": "Friday", "value": "fri"}
+        ]}},
+        {"type": 18, "label": "Send me a reminder", "description": "One message on the day before.", "component": {"type": 23, "custom_id": "remind", "default": true}}
+    ])
+}
+
+/// Capture only: the sample form `interaction modal files` opens.
+#[cfg(feature = "capture")]
+fn sample_files() -> Value {
+    json!([
+        {"type": 18, "label": "Receipt", "description": "A photo or a PDF of the receipt.", "component": {"type": 19, "custom_id": "receipt", "required": true, "min_values": 1, "max_values": 1, "file_types": ["image", ".pdf"]}},
+        {"type": 18, "label": "Pictures", "component": {"type": 19, "custom_id": "pictures", "required": false, "min_values": 2, "max_values": 3}}
+    ])
+}
+
+/// Capture only: the sample form `interaction modal` opens, with the fields of `kind`.
+#[cfg(feature = "capture")]
+pub(super) fn sample_modal(channel: Id, kind: &str) -> Value {
+    let mut modal = sample_text_modal(channel);
+    if kind == "choices" {
+        modal["title"] = json!("Order a shirt");
+        modal["components"] = sample_choices();
+    } else if kind == "files" {
+        modal["title"] = json!("Return an item");
+        modal["components"] = sample_files();
+    }
+    modal
+}
+
+#[cfg(feature = "capture")]
+fn sample_text_modal(channel: Id) -> Value {
     json!({
         "id": "5550001",
         "nonce": "sample-modal-nonce",
@@ -1269,6 +1894,12 @@ pub(super) fn iframe_modal_url(
     }
     url
 }
+
+#[cfg(all(test, feature = "capture"))]
+mod choice_tests;
+
+#[cfg(all(test, feature = "capture"))]
+mod file_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1356,10 +1987,13 @@ mod tests {
             title: "T".to_owned(),
             components: dc_state::components::parse(&json!([
                 {"type": 18, "component": {"type": 4, "custom_id": "name", "style": 1}},
-                {"type": 1, "components": [{"type": 4, "custom_id": "more", "style": 2}]}
+                {"type": 1, "components": [{"type": 4, "custom_id": "more", "style": 2}]},
+                {"type": 10, "content": "a note"},
+                {"type": 18, "label": "Who", "component": {"type": 7, "custom_id": "who"}}
             ])),
         };
         let mut values = HashMap::new();
+        values.insert("3,0".to_owned(), json!(["12"]));
         values.insert("0".to_owned(), json!("Ada"));
         values.insert("1,0".to_owned(), json!("hi"));
         let body = modal_body("n1", Some(5), &modal, "sess", &values);
@@ -1376,6 +2010,11 @@ mod tests {
         assert_eq!(
             body["data"]["components"][1]["components"][0]["value"],
             "hi"
+        );
+        assert_eq!(body["data"]["components"][2], json!({"type": 10}));
+        assert_eq!(
+            body["data"]["components"][3],
+            json!({"type": 18, "component": {"type": 7, "custom_id": "who", "values": ["12"]}})
         );
     }
 
@@ -1625,6 +2264,38 @@ mod focus_tests {
 
     fn text(editor: &Entity<Editor>, cx: &gpui::VisualTestContext) -> String {
         editor.read_with(cx, |editor, _| editor.text().to_owned())
+    }
+
+    #[test]
+    fn people_and_roles_a_form_preselects_are_chosen_when_it_opens() {
+        super::super::jump::first_page_tests::with_window(|cx| {
+            let (root, _queue, cx) = super::super::jump::first_page_tests::root(cx);
+            root.update(cx, |root, cx| {
+                root.stores.interactions.modal = Some(dc_state::interactions::Modal {
+                    interaction_id: 7,
+                    nonce: None,
+                    channel_id: 3,
+                    custom_id: "allowed".to_owned(),
+                    application: dc_state::interactions::Application {
+                        id: 9,
+                        name: "Helper".to_owned(),
+                        icon: None,
+                        bot_name: None,
+                        bot_id: None,
+                    },
+                    title: "Allowed".to_owned(),
+                    components: dc_state::components::parse(&json!([
+                        {"type": 18, "label": "Who", "component": {"type": 7, "custom_id": "who", "max_values": 5,
+                            "default_values": [{"id": "77", "type": "user"}, {"id": "88", "type": "role"}]}}
+                    ])),
+                });
+                root.open_interaction_modal(cx);
+                let fields = &root.interaction_ui.form.as_ref().unwrap().fields;
+                let (values, errors) = form_values(fields, cx);
+                assert!(errors.is_empty());
+                assert_eq!(values["0,0"], json!(["77", "88"]));
+            });
+        });
     }
 
     /// The form of issue #224: one short field and a paragraph. Typing and Enter submit the typed value under the

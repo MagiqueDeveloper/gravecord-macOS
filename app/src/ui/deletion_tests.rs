@@ -515,6 +515,28 @@ fn channel_settings_close_when_their_server_goes() {
     });
 }
 
+/// "Edit Thread" (module 200273) opens the same settings for a thread, which close with it.
+#[test]
+fn a_thread_has_settings_which_close_when_it_is_deleted() {
+    run(|app| {
+        let (root, _queue, cx) = windowed(app);
+        root.update_in(cx, |root, window, cx| {
+            root.select(GUILD, Some(SECOND));
+            root.open_channel_settings(THREAD, window, cx);
+            assert!(root.channel_settings.as_ref().is_some_and(|open| open.channel == THREAD));
+            assert!(root.channel_settings_layer(cx).is_some());
+        });
+        gw(
+            &root,
+            cx,
+            "THREAD_DELETE",
+            json!({"id": THREAD.to_string(), "guild_id": GUILD.to_string(),
+                "parent_id": SECOND.to_string(), "type": 11}),
+        );
+        root.read_with(cx, |root, _| assert!(root.channel_settings.is_none()));
+    });
+}
+
 /// ChannelSettingsStore (module 863036) `CHANNEL_DELETE`: the settings of the deleted channel close.
 #[test]
 fn channel_settings_close_when_their_channel_is_deleted() {

@@ -1,4 +1,6 @@
-use super::{Best, Person, Typed, compare_with, fold, people, plain, plain_skeleton, skeleton_of};
+use super::{
+    Best, Person, Typed, compare_with, fold, listed_people, people, plain, plain_skeleton, skeleton_of, writers,
+};
 use crate::autocomplete::{self, EmojiQuery, channel_results, match_sort, rank_members};
 use crate::confusables::SKELETON;
 use crate::members::Member;
@@ -289,6 +291,75 @@ fn a_name_scores_by_how_it_matches() {
     assert_eq!(score("gncht", "general-chat"), 5. * (5. / 12.));
     assert_eq!(score("xyz", "general-chat"), 0.);
     assert_eq!(score("cafe", "caf\u{e9}-lounge"), 9.);
+}
+
+fn someone(id: Id, username: &str, global_name: Option<&str>) -> User {
+    User {
+        id,
+        username: username.to_owned(),
+        global_name: global_name.map(str::to_owned),
+        ..User::default()
+    }
+}
+
+#[test]
+fn a_message_search_finds_a_servers_people_by_every_name() {
+    let mut stores = Stores::default();
+    let mut join = |guild: Id, user: User, nick: Option<&str>| {
+        if stores.guild(guild).is_none() {
+            stores.guilds.push(Guild {
+                id: guild,
+                ..Guild::default()
+            });
+        }
+        let member = Member::from_value_with_user(&json!({ "nick": nick }), user);
+        stores.members.upsert(guild, member);
+    };
+    join(100, someone(1, "river", Some("Zo\u{eb} Example")), Some("Captain"));
+    join(200, someone(1, "river", Some("Zo\u{eb} Example")), Some("Navigator"));
+    join(200, someone(2, "riverside", None), None);
+    let bot = User {
+        bot: true,
+        discriminator: "4821".into(),
+        ..someone(3, "My Bot", None)
+    };
+    join(100, bot, None);
+    stores.users.insert(4, someone(4, "rivers", None));
+    stores.current_user = Some(someone(5, "riverman", None));
+    let found = |query: &str, wrote: &[Id]| -> Vec<(Id, f64)> {
+        writers(&stores, query, 100, wrote).iter().map(|one| (one.id, one.score)).collect()
+    };
+    // The username, the global name without its mark, the nickname here and the one elsewhere.
+    for query in ["riv", "zoe", "capt", "naviga"] {
+        assert_eq!(found(query, &[]), [(1, 10.)], "{query}");
+    }
+    // Someone of another server counts once a message of theirs is loaded here, the account itself too.
+    assert_eq!(found("river", &[4, 5]), [(1, 10.), (4, 10.), (5, 10.)]);
+    assert_eq!(found("my bot#48", &[]), [(3, 10.)]);
+    assert_eq!(found("my bot#49", &[]), []);
+}
+
+#[test]
+fn a_list_of_people_puts_names_that_start_alike_first() {
+    let all = [
+        someone(1, "maria", None),
+        someone(2, "anna", Some("\u{c9}mile")),
+        someone(3, "tamar", None),
+        someone(4, "smalls", None),
+        someone(5, "marc", None),
+    ];
+    let people = || all.iter().map(|user| (user, (user.id == 3).then_some("Marble")));
+    let boost = |id: Id| if id == 5 { 2. } else { 1. };
+    let found = |query: &str, limit: usize| -> Vec<Id> {
+        listed_people(query, people(), boost, limit).iter().map(|one| one.item).collect()
+    };
+    assert_eq!(found("mar", 10), [5, 3, 1]);
+    // An accent in a name does not matter, one that was typed does.
+    assert_eq!(found("em", 10), [2]);
+    assert_eq!(found("\u{e9}m", 10), [2]);
+    // The letters in order are enough where nothing starts with them.
+    assert_eq!(found("ml", 10), [2, 3, 4]);
+    assert_eq!(found("", 2), [5, 2]);
 }
 
 #[test]

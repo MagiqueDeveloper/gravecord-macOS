@@ -595,7 +595,21 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.group_art(channel, size, None)),
+                    .child(self.group_art(channel, size, None))
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .when(super::plugin_hooks::view_icons_group(channel), |this| {
+                        this.relative().child(
+                            div()
+                                .id("group-header-icon")
+                                .absolute()
+                                .inset_0()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tip = None;
+                                    this.view_icons_open_group(id, cx);
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -630,9 +644,11 @@ impl Root {
         .into_any_element()
     }
 
-    /// Whether the member list shows beside a group DM (on by default, as in the official client).
+    /// Whether the member list shows beside a group DM (on by default, as in the official client). Search results take
+    /// its place.
     pub(super) fn group_members_shown(&self) -> bool {
         self.group_members
+            && !self.search_results_open()
             && self.current_dm().is_some_and(|channel| channel.kind == 3)
             && self.new_thread.is_none()
     }
@@ -646,6 +662,7 @@ impl Root {
     ) -> AnyElement {
         let id = channel.id;
         let name = self.private_channel_name(channel);
+        let opens_picture = super::plugin_hooks::view_icons_group(channel);
         let prefix = "Welcome to the beginning of the ";
         let text = gpui::StyledText::new(format!("{prefix}{name} group.")).with_highlights([(
             prefix.len()..prefix.len() + name.len(),
@@ -704,6 +721,11 @@ impl Root {
                             .size(px(80.))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                                if opens_picture {
+                                    this.view_icons_open_group(id, cx);
+                                    return;
+                                }
                                 this.open_group_edit(id, window, cx);
                             }))
                             .child(self.group_art(channel, 80., None)),

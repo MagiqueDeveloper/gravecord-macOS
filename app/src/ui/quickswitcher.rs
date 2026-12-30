@@ -321,7 +321,7 @@ fn is_vocal_kind(kind: ChannelKind) -> bool {
     matches!(kind, ChannelKind::Voice | STAGE_KIND)
 }
 
-fn can_view_guild_channel(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
+pub(super) fn can_view_guild_channel(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
     if channel.is_obfuscated() {
         return false;
     }
@@ -334,7 +334,7 @@ fn can_view_guild_channel(stores: &Stores, guild: &Guild, channel: &Channel) -> 
     permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL)
 }
 
-fn can_view_guild_thread(stores: &Stores, guild: &Guild, thread: &Thread) -> bool {
+pub(super) fn can_view_guild_thread(stores: &Stores, guild: &Guild, thread: &Thread) -> bool {
     const PRIVATE_THREAD: u64 = 12;
     const MANAGE_THREADS: u64 = 1 << 34;
     let Some(parent) = guild.channels.iter().find(|ch| ch.id == thread.parent_id) else {
@@ -463,6 +463,49 @@ struct SwitcherContext<'a> {
     frequent_ids: &'a [Id],
     known_games: &'a [(Id, String)],
     now: chrono::DateTime<chrono::Utc>,
+}
+
+/// How much the account uses its conversations, as the booster of people reads it (`X3`, module 53799).
+pub(super) struct ChannelUse {
+    scores: HashMap<Id, f64>,
+    /// The ids `getFrequently` lists: only their use counts.
+    frequent: std::collections::HashSet<Id>,
+    most: f64,
+}
+
+impl ChannelUse {
+    pub(super) fn new(scores: &HashMap<String, f64>, frequent: &[Id]) -> Self {
+        let scores: HashMap<Id, f64> = scores
+            .iter()
+            .filter_map(|(key, score)| Some((key.parse().ok()?, *score)))
+            .collect();
+        let frequent: std::collections::HashSet<Id> = frequent.iter().copied().collect();
+        let most = frequent.iter().filter_map(|id| scores.get(id)).copied().fold(0., f64::max);
+        Self {
+            scores,
+            frequent,
+            most,
+        }
+    }
+
+    /// The frecency score itself.
+    pub(super) fn score(&self, id: Id) -> f64 {
+        self.scores.get(&id).copied().unwrap_or(0.)
+    }
+
+    /// The booster of a channel: one, and up to one more the closer it comes to the most used of all.
+    pub(super) fn channel(&self, id: Id) -> f64 {
+        if self.most <= 0. || !self.frequent.contains(&id) {
+            return 1.;
+        }
+        1. + self.score(id) / self.most
+    }
+
+    /// The booster of a person: that of the direct message with them, 0.2 more for a friend and 0.1 more for having
+    /// the direct message.
+    pub(super) fn person(&self, dm: Option<Id>, friend: bool) -> f64 {
+        dm.map_or(1., |dm| self.channel(dm) + 0.1) + if friend { 0.2 } else { 0. }
+    }
 }
 
 /// What the channel frecency adds to a score, by id.
@@ -895,20 +938,14 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
     // 1. Users (`787578` + `450827`).
     if matches!(mode, None | Some(QueryMode::User | QueryMode::UserGlobal)) {
         let strict_guild = mode == Some(QueryMode::User) && ctx.current_guild.is_some();
+        let used = ChannelUse::new(ctx.frecency_scores, ctx.frequent_ids);
         let mut found = Best::default();
         for person in people(
             ctx.stores,
             Some(query),
             ctx.current_guild.filter(|_| strict_guild),
         ) {
-            let dm_frecency = person.dm.map_or(0.0, |dm_id| boosts.of(dm_id));
-            let mut booster = 1.0 + dm_frecency.max(boosts.of(person.id));
-            if person.friend {
-                booster += 0.2;
-            }
-            if person.dm.is_some() {
-                booster += 0.1;
-            }
+            let booster = used.person(person.dm, person.friend);
             found.push(person.score * booster, person.name, person.id);
         }
         user_matches = best_rows(found, |id| Destination::User(*id), |_| true);
@@ -2618,7 +2655,7 @@ mod tests {
         parse_query_mode, rotated_svg, step_selection, switcher_member_request_target,
         user_display_nickname,
     };
-    use dc_state::Stores;
+    use dc_state::{Id, Stores, User};
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -2739,6 +2776,42 @@ mod tests {
             }),
         );
         stores
+    }
+
+    #[test]
+    fn the_person_written_to_most_comes_before_a_better_match() {
+        let mut stores = Stores::default();
+        for (id, username) in [(1, "alexis"), (2, "an_alex"), (3, "alexandra")] {
+            let user = User {
+                id,
+                username: username.to_owned(),
+                ..User::default()
+            };
+            stores.users.insert(id, user);
+        }
+        for (dm, user) in [("50", "2"), ("51", "3")] {
+            stores.add_private_channel(&json!({"id": dm, "type": 1, "recipient_ids": [user]}));
+        }
+        let frecency = HashMap::from([("50".to_owned(), 400.), ("51".to_owned(), 40.)]);
+        let found = |frequent: &[Id]| -> Vec<Destination> {
+            let ctx = SwitcherContext {
+                stores: &stores,
+                current_guild: None,
+                current_channel: None,
+                channel_history: &[],
+                draft_channels: &[],
+                frecency_scores: &frecency,
+                frequent_ids: frequent,
+                known_games: &[],
+                now: chrono::Utc::now(),
+            };
+            build_switcher_rows(&ctx, "@@alex").iter().filter_map(SwitcherRow::destination).collect()
+        };
+        let user = Destination::User;
+        // 5 * (1 + 400/400 + 0.1), 10 * (1 + 40/400 + 0.1) and 10.
+        assert_eq!(found(&[50, 51]), [user(3), user(2), user(1)]);
+        assert_eq!(found(&[50]), [user(3), user(2), user(1)]);
+        assert_eq!(found(&[]), [user(3), user(1), user(2)]);
     }
 
     #[test]

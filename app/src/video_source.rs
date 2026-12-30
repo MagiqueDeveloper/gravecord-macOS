@@ -653,6 +653,29 @@ impl Source {
         }
     }
 
+    /// Sends the download back for the first byte of `offset..offset + len` that is not in yet, when it has gone past
+    /// it: bytes ahead of it come by themselves, but those come only after the rest of the file. A place asked for
+    /// and not taken up yet goes first.
+    pub(crate) fn go_back_for(&self, offset: usize, len: usize) {
+        let passed = self.state.lock().is_ok_and(|mut state| {
+            let run = state.run_from(offset).len();
+            let missing = offset + run;
+            let passed = run < len
+                && state.ranges
+                && !state.complete
+                && !state.closed
+                && state.seek_target.is_none()
+                && missing < state.active_cursor;
+            if passed {
+                state.seek_target = Some(missing);
+            }
+            passed
+        });
+        if passed {
+            self.seek_notify.notify_one();
+        }
+    }
+
     pub(crate) fn is_sparse(&self) -> bool {
         self.sparse_flag.load(Ordering::Relaxed)
     }
@@ -701,7 +724,8 @@ impl Source {
             return None;
         }
         let total = state.total?;
-        let from = state.seek_target.take().unwrap_or(0);
+        // Without a place asked for it goes on from where it is, and fills what it left out before at the end.
+        let from = state.seek_target.take().unwrap_or(state.active_cursor);
         let range = next_gap(&state.have, from, total)?;
         state.active_cursor = range.0;
         Some(range)
@@ -2061,6 +2085,15 @@ pub(crate) mod tests {
         // One whose bytes are in asks for nothing.
         source.prioritize_missing(10_000, 2_000);
         assert_eq!(source.state.lock().unwrap().seek_target, None);
+        // The sound before the place the download went to is fetched next, and the download goes on after that.
+        assert!(source.range_piece(1_100_000, &bytes[1_100_000..1_200_000]));
+        source.go_back_for(1_250_000, 500);
+        source.go_back_for(1_150_000, 500);
+        assert_eq!(source.state.lock().unwrap().seek_target, None, "on its way, or in");
+        source.go_back_for(990_000, 500);
+        assert_eq!(source.next_range(), Some((990_000, 999_999)));
+        assert!(source.range_piece(990_000, &bytes[990_000..1_000_000]));
+        assert_eq!(source.next_range(), Some((1_200_000, 1_999_999)));
     }
 
     #[test]
@@ -2105,6 +2138,19 @@ pub(crate) mod tests {
         file: Vec<u8>,
         answer: impl Fn(usize, &str) -> (u16, &'static str, usize) + Send + 'static,
     ) -> (String, Asked) {
+        serve_at(file, usize::MAX, answer)
+    }
+
+    /// A file server that sends `speed` bytes of each answer a second.
+    pub(crate) fn serve_slowly(file: Vec<u8>, speed: usize) -> (String, Asked) {
+        serve_at(file, speed, |_, _| (206, "a", usize::MAX))
+    }
+
+    fn serve_at(
+        file: Vec<u8>,
+        speed: usize,
+        answer: impl Fn(usize, &str) -> (u16, &'static str, usize) + Send + 'static,
+    ) -> (String, Asked) {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -2136,7 +2182,18 @@ pub(crate) mod tests {
                     "HTTP/1.1 {status} X\r\nconnection: close\r\netag: \"{etag}\"\r\ncontent-length: {length}\r\n\
                      content-range: bytes {from}-{to}/{total}\r\n\r\n",
                 );
-                let _ = stream.write_all(&body[..sent.min(length)]);
+                let body = &body[..sent.min(length)];
+                if speed == usize::MAX {
+                    let _ = stream.write_all(body);
+                    continue;
+                }
+                // Until the reader closes the connection for another place of the file.
+                for piece in body.chunks(speed / 100) {
+                    if stream.write_all(piece).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         });
         (address, asked)

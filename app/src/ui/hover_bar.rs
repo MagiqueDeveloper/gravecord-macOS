@@ -710,9 +710,8 @@ impl Root {
             && self
                 .current_dm()
                 .is_some_and(|dm| self.stores.is_system_dm(dm));
-        let can = |permission: u64| {
-            channel.is_some_and(|channel| self.can_in_channel(channel, permission))
-        };
+        // In a thread, too, whose permissions are its parent's.
+        let can = |permission: u64| self.can_in_chat(message.channel_id, permission) == Some(true);
         let channel_type = channel.map(|channel| match channel.kind {
             ChannelKind::Text => 0,
             ChannelKind::Voice => 2,
@@ -743,12 +742,7 @@ impl Root {
         // Module 707985 `disableReactionCreates` with the "Show emoji reactions" setting.
         let can_react = self.pref_on("chat_emoji_render_reactions", true)
             && !system_dm
-            && (private || can(ADD_REACTIONS)
-                || (channel.is_none() && self.current_guild().is_some_and(|guild| {
-                    guild.threads.iter().find(|thread| thread.id == message.channel_id)
-                        .and_then(|thread| guild.channels.iter().find(|c| c.id == thread.parent_id))
-                        .is_some_and(|parent| self.can_in_channel(parent, ADD_REACTIONS))
-                })));
+            && (private || can(ADD_REACTIONS));
         let can_edit = own && user_message;
         Caps {
             developer: self.pref_on("developer_mode", false),
@@ -839,6 +833,18 @@ pub(super) fn label_icon(button: Button, caps: Caps) -> (&'static str, &'static 
         Button::UnitConverter => ("Convert Units", "system_refresh"),
         Button::Husk => ("Husk", "msg_react"),
         Button::AddAttachments => ("Add Attachments", "attach"),
+    }
+}
+
+/// The name a button goes by in the bar: its element id, hover state and tooltip. The official buttons go by their
+/// icon; a plugin's button that borrows one of those icons has its own, or the two would share the state of a click and
+/// the later one would never get it.
+pub(super) fn key(button: Button, caps: Caps) -> &'static str {
+    match button {
+        Button::FindReply => "plugin_find_reply",
+        Button::UnitConverter => "plugin_unit_converter",
+        Button::Husk => "plugin_husk",
+        _ => label_icon(button, caps).1,
     }
 }
 
@@ -1124,6 +1130,20 @@ mod tests {
         assert_eq!(scroll_offset(56, layout.max_scroll), 85.);
         // When the window widens enough that everything fits, scroll resets to 0.
         assert_eq!(scroll_offset(56, 0.), 0.);
+    }
+
+    /// With every button of every plugin in the bar, no two answer to one name.
+    #[test]
+    fn no_two_buttons_share_a_name() {
+        use Button::*;
+        let all = [
+            CopyId, CopyLink, MarkUnread, Bookmark, Pin, Thread, AddReaction, Reply, Edit, Forward, Publish, Delete,
+            More, QuickMention, DownloadAll, Translate, DecryptInvisible, ClearHistory, HideMedia, HideMessage,
+            DecodeBase64, RepeatMessage, ViewRaw, FindReply, UnitConverter, Husk, AddAttachments,
+        ];
+        let names: std::collections::HashSet<_> =
+            all.iter().map(|button| key(*button, plain())).collect();
+        assert_eq!(names.len(), all.len());
     }
 
     #[test]

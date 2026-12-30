@@ -452,30 +452,23 @@ impl Root {
 
     /// The text channels the sidebar shows, in its order: collapsed categories keep only their open, mentioned,
     /// unread or thread-listing channels and the call (`forEachShownChannel` with `withCurrentVoiceChannel`, module
-    /// 310953).
+    /// 310953). Pinned and Suggested channels come first.
     fn navigable_channels(&self, guild: Id) -> Vec<Id> {
+        self.shown_channels(guild, false)
+    }
+
+    /// The channels of the list of `guild` in its order; `vocal` adds the voice and Stage channels it shows.
+    fn shown_channels(&self, guild: Id, vocal: bool) -> Vec<Id> {
         let Some(known) = self.stores.guild(guild) else {
             return Vec::new();
         };
-        let now = chrono::Utc::now();
-        known
-            .sidebar_rows()
+        self.sidebar_order(known, self.channel_sections(known).as_deref())
             .into_iter()
-            .filter(|row| row.kind != ChannelKind::Category)
-            .filter(|row| self.sidebar_can_view(known, row))
-            .filter(|row| self.view_as_role_shows(known, row))
-            .filter(|row| self.followed_sidebar_row(known, row))
-            .filter(|row| {
-                !self.hide_muted(guild)
-                    || self.sidebar_pinned(guild, row.id)
-                    || self.sidebar_channel_attention(known, row)
-                    || !self.stores.guild_settings.channel_muted(guild, row.id, now)
-                    || !self.sidebar_threads_in(known, row.id).is_empty()
-            })
-            .filter(|row| !self.sidebar_collapse_hides(known, row))
+            .map(|(_, row)| row)
             .filter(|row| {
                 row.kind == ChannelKind::Text
                     || row.is_forum()
+                    || (vocal && matches!(row.kind, ChannelKind::Voice | ChannelKind::Other(13)))
                     || self.channel == Some(row.id)
                     || self
                         .call
@@ -602,21 +595,7 @@ impl Root {
         if guild == HOME {
             return self.sidebar_dm_ids();
         }
-        let Some(known) = self.stores.guild(guild) else {
-            return Vec::new();
-        };
-        let shown = self.navigable_channels(guild);
-        known
-            .sidebar_rows()
-            .into_iter()
-            .filter(|row| self.sidebar_can_view(known, row))
-            .filter(|row| self.view_as_role_shows(known, row))
-            .filter(|row| {
-                shown.contains(&row.id)
-                    || matches!(row.kind, ChannelKind::Voice | ChannelKind::Other(13))
-            })
-            .map(|row| row.id)
-            .collect()
+        self.shown_channels(guild, true)
     }
 
     fn guild_muted(&self, guild: Id) -> bool {
@@ -743,12 +722,12 @@ impl Root {
             }
         } else if let Some(kind) = self.current_dm().map(|dm| dm.kind) {
             if kind == 3 {
-                self.group_members = !self.group_members;
+                self.group_members = self.toggled_beside_search(self.group_members, cx);
             } else {
-                self.show_dm_profile = !self.show_dm_profile;
+                self.show_dm_profile = self.toggled_beside_search(self.show_dm_profile, cx);
             }
         } else {
-            self.show_members = !self.show_members;
+            self.show_members = self.toggled_beside_search(self.show_members, cx);
         }
         self.sections_toggled();
         cx.notify();

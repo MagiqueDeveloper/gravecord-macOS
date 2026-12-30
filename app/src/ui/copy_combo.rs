@@ -243,7 +243,7 @@ impl Root {
             t
         } else {
             // `y5MwJy`: "Copy Username", delay 0ms (`993382.js`).
-            Tip::text(dc_intl::t("y5MwJy"), Side::Top)
+            Tip::body(Body::Legacy(dc_intl::t("y5MwJy").into()), Side::Top)
         };
         // `copyButton_hpQ_E_`: a 24px button around the 16px icon.
         let btn = div()

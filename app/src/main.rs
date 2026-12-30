@@ -1247,8 +1247,9 @@ fn run() -> Result<()> {
                                 ..Default::default()
                             }),
                             // No window and no flash when started to the tray; no focus theft when started by Windows.
-                            // Wayland has no hidden toplevel: on Linux a window started to the tray opens minimized.
-                            show: !hidden || cfg!(target_os = "linux"),
+                            // On Wayland `show: false` starts the toplevel unmapped until activated; X11 ignores it
+                            // and falls back to minimizing below.
+                            show: !hidden,
                             focus: !hidden && !flags.inactive,
                             // An unfocused window still scrolls under the pointer and plays what is on screen: its frames
                             // come at the monitor's rate, as a focused one's do, not at gpui's 30 Hz for background
@@ -1352,7 +1353,7 @@ fn run() -> Result<()> {
                 #[cfg(windows)]
                 ui::render_health::start(window.into(), cx);
                 if hidden && cfg!(target_os = "linux") {
-                    let _ = window.update(cx, |_, window, _| window.minimize_window());
+                    let _ = window.update(cx, |_, window, _| window.hide_window());
                 } else if hidden {
                     let _ = window.update(cx, |_, window, _| autostart::place_hidden(window, bounds));
                 } else if !flags.inactive {

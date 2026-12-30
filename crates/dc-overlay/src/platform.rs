@@ -27,7 +27,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
     DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -40,7 +40,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -821,6 +821,24 @@ pub fn set_click_through(window: isize, through: bool) {
     }
 }
 
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn D3DKMTSetProcessSchedulingPriorityClass(process: HANDLE, class: i32) -> i32;
+}
+
+/// `D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL` and `_ABOVE_NORMAL`.
+const GPU_NORMAL: i32 = 2;
+const GPU_ABOVE_NORMAL: i32 = 3;
+
+/// Puts this process's drawing ahead of the game's on the graphics card, or back beside it. A game that keeps the
+/// card full leaves a normal process waiting whole frames for the few triangles of the overlay. Returns whether
+/// Windows took it.
+pub fn draw_ahead(ahead: bool) -> bool {
+    let class = if ahead { GPU_ABOVE_NORMAL } else { GPU_NORMAL };
+    // SAFETY: a scheduling hint for the calling process, by its own pseudo handle.
+    unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class) >= 0 }
+}
+
 /// Hands the keyboard to a window: the overlay when it unlocks, the game when it locks again.
 pub fn focus(window: isize) {
     // SAFETY: plain call; Windows may refuse, which leaves the focus where it is.
@@ -852,6 +870,12 @@ mod tests {
         assert_ne!(unlocked & WS_EX_TOOLWINDOW as isize, 0);
         // Other styles of the window stay.
         assert_ne!(overlay_styles(0x0200_0000, true, false) & 0x0200_0000, 0);
+    }
+
+    #[test]
+    fn windows_lets_a_plain_process_draw_ahead() {
+        assert!(draw_ahead(true));
+        assert!(draw_ahead(false));
     }
 
     #[test]

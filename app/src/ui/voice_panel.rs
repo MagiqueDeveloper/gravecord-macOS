@@ -1037,7 +1037,8 @@ impl Root {
             .p(px(15.))
             .rounded(px(12.))
             .border_1()
-            .border_color(color("--border-subtle"))
+            // `.custom-theme-background .container_TP1WMf` (module 926641).
+            .border_color(color(super::settings::client_theme::menu_border()))
             .bg(color("--background-surface-higher"))
             .shadow(vec![super::shadow_high()])
             .occlude()

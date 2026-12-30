@@ -547,6 +547,16 @@ pub(in crate::ui) fn plain_switch_with(
 /// `radioIndicator_oJuRbG`: a 20px ring, 2px stroke, with a fill and an 8px dot that grow in and out (the
 /// `fillIn`, `dotIn`, `fillOut` and `dotOut` keyframes, in `motion::controls`).
 pub(crate) fn radio_dot(selected: bool) -> impl IntoElement {
+    radio_indicator(selected, 2., None)
+}
+
+/// The indicator of a row that is the hover group `row`: it takes its hover colours, chosen or not, from the pointer
+/// anywhere on the row, and its ring is 1px (a stroke of 2 in a 40 unit box drawn 20px wide, module 771871).
+pub(crate) fn row_radio_dot(selected: bool, row: SharedString) -> impl IntoElement {
+    radio_indicator(selected, 1., Some(row))
+}
+
+fn radio_indicator(selected: bool, line: f32, row: Option<SharedString>) -> impl IntoElement {
     use gpui::InteractiveElement as _;
     let ring_border = color("--radio-border-selected-default");
     let ring_background = color("--radio-background-selected-default");
@@ -556,16 +566,21 @@ pub(crate) fn radio_dot(selected: bool) -> impl IntoElement {
         .flex_none()
         .size(px(20.))
         .rounded_full()
-        .border_2()
+        .border(px(line))
         .border_color(color("--radio-border-default"))
         .bg(color("--radio-background-default"))
-        // `.radioGroupOption:not([data-selected]):hover .outerRadioBase` (311913), read on the indicator itself.
+        // `.radioGroupOption:not([data-selected]):hover .outerRadioBase` (311913), read on the row, or on the
+        // indicator itself when it has none.
         .when(!selected, |this| {
-            this.hover(|style| {
+            let hovered = |style: gpui::StyleRefinement| {
                 style
                     .bg(color("--radio-background-hover"))
                     .border_color(color("--radio-border-hover"))
-            })
+            };
+            match row.clone() {
+                Some(row) => this.group_hover(row, hovered),
+                None => this.hover(hovered),
+            }
         })
         .flex()
         .items_center()
@@ -582,13 +597,20 @@ pub(crate) fn radio_dot(selected: bool) -> impl IntoElement {
             div()
                 .id("radio-fill")
                 .absolute()
-                .left(px(-2.))
-                .top(px(-2.))
+                .left(px(-line))
+                .top(px(-line))
                 .size(px(20.))
                 .rounded_full()
-                .border_2()
+                .border(px(line))
                 .border_color(ring_border)
                 .bg(ring_background)
+                .when_some(row, |this, row| {
+                    this.group_hover(row, |style| {
+                        style
+                            .bg(color("--radio-background-selected-hover"))
+                            .border_color(color("--radio-border-selected-hover"))
+                    })
+                })
                 .style_transition(move |style, id, _, _| {
                     style.opacity = Some(motion::controls::radio_fill(id, selected).opacity);
                 })

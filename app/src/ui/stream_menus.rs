@@ -11,6 +11,7 @@
 
 use super::go_live::{self, Prefs, Tint};
 use super::motion::{PopKind, PopSide, Popout as _};
+use super::voice_view::{MENU_MAX_WIDTH, menu_slot};
 use super::{Root, color};
 use dc_media::screen::Resolution;
 use dc_tokens::Theme;
@@ -549,12 +550,12 @@ impl Root {
             })
             .collect();
         let height = 36. * rows.len() as f32 + 16.;
-        let Some((left, top)) = self.menu_at("call-end-group", WIDTH, height) else {
+        let Some((left, top)) = self.menu_at("call-end-group", MENU_MAX_WIDTH, height) else {
             return Vec::new();
         };
         vec![
             deferred(
-                div().absolute().left(px(left)).top(px(top)).child(
+                menu_slot(left, top).justify_center().child(
                     self.menu_panel(WIDTH, true)
                         .id("voice-watched-menu")
                         .popout("voice-watched-menu", PopKind::Fade, PopSide::Top)
@@ -803,12 +804,12 @@ impl Root {
             },
         ));
         let height = 36. * (rows.len() as f32 - 1.) + 17. + 16.;
-        let Some((left, top)) = self.menu_at("call-camera-group", 240., height) else {
+        let Some((left, top)) = self.menu_at("call-camera-group", MENU_MAX_WIDTH, height) else {
             return Vec::new();
         };
         vec![
             deferred(
-                div().absolute().left(px(left)).top(px(top)).child(
+                menu_slot(left, top).justify_center().child(
                     self.menu_panel(240., true)
                         .id("voice-camera-menu")
                         .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {

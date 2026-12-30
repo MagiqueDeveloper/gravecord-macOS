@@ -21,6 +21,8 @@ fn reads_own_failure(key: &str) -> bool {
         || key.starts_with("oauth-token:")
         || key.starts_with(super::activity_shelf::SHELF_PREFIX)
         || key == "content-inventory:feed"
+        // The results panel says so (`uvDZBZ`, module 926916), and only a search that ended lets the next one start.
+        || key == super::search::RESULTS_KEY
         // Server Profile shows `IJ` (module 989433) for a profile that would not load.
         || key.starts_with(super::server_settings::PROFILE_KEY)
 }
@@ -93,6 +95,7 @@ mod tests {
     fn the_server_profile_reads_its_own_failure() {
         assert!(reads_own_failure("guild-profile:1"));
         assert!(!reads_own_failure("guild-members-search:1"));
+        assert!(reads_own_failure(super::super::search::RESULTS_KEY));
     }
 
     #[test]

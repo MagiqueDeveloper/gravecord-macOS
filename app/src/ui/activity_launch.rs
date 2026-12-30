@@ -161,28 +161,24 @@ pub(crate) struct Activities {
     pub(super) bot_users: std::collections::HashMap<String, Option<Id>>,
     /// The call view painted the stage this frame.
     pub(super) stage_seen: bool,
-    /// The user collapsed the macOS stage while this activity is running.
-    pub(super) stage_minimized: bool,
     /// The whole seconds the panel last showed, so a tick repaints it.
     pub(super) shown_seconds: Option<u64>,
     /// A one-second repaint of the stage's quest progress is pending.
     pub(super) quest_refresh_armed: std::cell::Cell<bool>,
     /// The page is in the picture-in-picture window (the call view's stage is not on screen).
     pub(super) pip: bool,
-    /// Module 677793: whether the floating Activity PiP audio is muted.
-    pub(super) pip_muted: bool,
-    /// Module 677793: whether the floating Activity PiP overlay was minimized/hidden by the user.
-    pub(super) pip_hidden: bool,
+    /// The floating window is expanded (`pipModeTall_t1zeBE`).
+    pub(super) pip_tall: bool,
     /// User minimized an active inline text-channel Activity stage into PiP mode.
     pub(super) text_stage_minimized: bool,
-    /// Capture helper: forces the 40px Activity PiP hover toolbar visible for visual verification.
+    /// Capture helper: keeps the floating window's 40px header open.
     #[cfg(feature = "capture")]
     pub(super) pip_controls_pinned: bool,
 }
 
 impl Activities {
     pub(super) fn expanded_in(&self, channel: Option<Id>) -> bool {
-        !self.stage_minimized
+        !self.text_stage_minimized
             && self.running.as_ref().is_some_and(|running| channel == Some(running.channel))
     }
 
@@ -643,7 +639,6 @@ impl Root {
         if let Some(running) = &self.activities.running {
             if running.application_id == app {
                 self.activities.text_stage_minimized = false;
-                self.activities.pip_hidden = false;
                 cx.notify();
                 return;
             }
@@ -668,7 +663,6 @@ impl Root {
             participants: Vec::new(),
         };
         self.activities.text_stage_minimized = false;
-        self.activities.pip_hidden = false;
         self.activities.running = Some(Running {
             application_id: app.to_owned(),
             name: display_name,
@@ -750,7 +744,6 @@ impl Root {
         let session = self.launch_session();
         self.activities.awaiting = None;
         self.activities.text_stage_minimized = false;
-        self.activities.pip_hidden = false;
         self.activities.launching = Some(Launching {
             app: app.to_owned(),
             channel,
@@ -997,9 +990,7 @@ impl Root {
                     .map(|(card, _, _)| card.name)
                     .unwrap_or_default();
                 let app = instance.application_id.clone();
-                self.activities.stage_minimized = false;
                 self.activities.text_stage_minimized = false;
-                self.activities.pip_hidden = false;
                 self.vv.focus.activity();
                 self.activities.awaiting = None;
                 self.activities.running = Some(Running {
@@ -1480,10 +1471,10 @@ mod tests {
         assert!(!activities.expanded_in(Some(9)));
         assert!(activities.expanded_in(Some(55)));
 
-        activities.stage_minimized = true;
+        activities.text_stage_minimized = true;
         assert!(!activities.expanded_in(Some(55)));
         assert!(activities.running.is_some());
-        activities.stage_minimized = false;
+        activities.text_stage_minimized = false;
         assert!(activities.expanded_in(Some(55)));
 
         activities.running = None;

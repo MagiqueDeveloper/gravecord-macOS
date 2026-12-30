@@ -7,7 +7,7 @@
 //! (`with_side_rows`), so the messages look and behave as they do in the chat. Its composer is its own field with its own reply and files; Enter sends to the thread. A reply or an edit
 //! started on one of its messages goes to the thread (`Root::begin_reply`, `Root::begin_edit`, `menu_channel`).
 
-use super::{ListAlignment, ListState, Root, Row, color, editor_style, icon};
+use super::{ListAlignment, ListState, Root, Row, color, icon, message_box_style};
 use crate::editor::{Editor, EditorEvent};
 use dc_state::Id;
 use gpui::{AnyElement, Context, Entity, FontWeight, IntoElement, list, prelude::*, px};
@@ -473,7 +473,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> SideView {
         let composer = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::new(message_box_style(), cx);
             editor.set_spellcheck(true);
             editor.set_markdown_preview(true);
             editor.set_ellipsis_placeholder(true);
@@ -570,6 +570,16 @@ impl Root {
         })
     }
 
+    /// The composer that writes to `channel` in the window in use: an open view's, or the chat's.
+    pub(super) fn composer_for(&self, channel: Id, cx: &gpui::App) -> Entity<Editor> {
+        let in_popout = self.input_in_popout(cx);
+        let views = self.side_views().map(|side| (side.kind, side.channel));
+        reply_view(views, channel, in_popout)
+            .and_then(|kind| self.side_view(kind))
+            .map_or(&self.composer, |side| &side.composer)
+            .clone()
+    }
+
     /// Puts a mention of `user` at the caret of the composer that writes to `channel`: an open view's, or the chat's.
     pub(super) fn mention_in(
         &mut self,
@@ -578,12 +588,7 @@ impl Root {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let in_popout = self.input_in_popout(cx);
-        let views = self.side_views().map(|side| (side.kind, side.channel));
-        let composer = reply_view(views, channel, in_popout)
-            .and_then(|kind| self.side_view(kind))
-            .map_or(&self.composer, |side| &side.composer)
-            .clone();
+        let composer = self.composer_for(channel, cx);
         // The press began or stretched a text selection on the name.
         self.selection.borrow_mut().clear();
         composer.update(cx, |composer, cx| composer.insert(&format!("<@{user}> "), cx));
@@ -1377,7 +1382,7 @@ impl Root {
                                             .truncate()
                                             .text_size(px(crate::editor::FONT_SIZE))
                                             .line_height(px(crate::editor::LINE_HEIGHT))
-                                            .text_color(color("--channel-text-area-placeholder"))
+                                            .text_color(super::message_placeholder())
                                             .child(placeholder),
                                     )
                                 }),

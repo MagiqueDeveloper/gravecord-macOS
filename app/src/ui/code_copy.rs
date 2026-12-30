@@ -88,7 +88,7 @@ impl Root {
                 let bg_color: gpui::Hsla = shiki
                     .as_ref()
                     .map(|t| t.background)
-                    .unwrap_or_else(|| color("--background-code").into());
+                    .unwrap_or_else(|| super::settings::client_theme::code_fill().into());
                 let fg_color: gpui::Hsla = shiki
                     .as_ref()
                     .map(|t| t.foreground)

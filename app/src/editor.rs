@@ -235,6 +235,8 @@ pub enum StyleColor {
     Token(&'static str),
     Fixed(Hsla),
     LightToken { light: &'static str, dark: Hsla },
+    /// The hint of a message box, which some colour themes make fainter.
+    MessagePlaceholder,
 }
 
 impl StyleColor {
@@ -242,6 +244,7 @@ impl StyleColor {
         match self {
             Self::Token(name) => crate::ui::color(name).into(),
             Self::Fixed(colour) => colour,
+            Self::MessagePlaceholder => crate::ui::message_placeholder().into(),
             Self::LightToken { light, dark } => {
                 if crate::ui::theme() == dc_tokens::Theme::Light {
                     crate::ui::color(light).into()
@@ -2957,6 +2960,14 @@ mod blink_tests {
         assert_eq!(resolved_selection, light_selection);
         assert!(contrast_ratio(light_text, resolved_selection) >= 4.5);
         assert_eq!(white_selection, dark_selection);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+impl Editor {
+    /// The colour its hint is drawn in.
+    pub(crate) fn placeholder_color(&self) -> Hsla {
+        self.style.placeholder.resolve()
     }
 }
 

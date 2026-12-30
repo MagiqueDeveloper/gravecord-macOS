@@ -3,7 +3,7 @@
 //! deafened). Clicking it brings the window back; closing the window hides it there while "Minimize Discord to System
 //! Tray" is on and a tray shows the icon. A tray that starts later, or comes back, still gets the icon.
 //!
-//! Wayland lets no app unmap its own window, so hiding minimizes it. After Serein's `tray/linux.rs` and Yapfast's
+//! On Wayland hiding unmaps the xdg_toplevel (via `Window::hide_window`); on X11 it falls back to minimizing. After Serein's `tray/linux.rs` and Yapfast's
 //! `src/tray.rs` (ksni, blocking API on a thread of its own).
 
 use super::{Action, Icon, State};

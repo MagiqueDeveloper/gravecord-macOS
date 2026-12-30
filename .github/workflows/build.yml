@@ -1,11 +1,11 @@
 name: build
 
-# Builds the Windows and Linux packages from a commit on main, on GitHub's own runners, and records with a build
-# provenance attestation which commit and workflow each file came from.
+# Builds the Windows and Linux packages from a commit on main, or from a branch named package/... before it goes to main,
+# on GitHub's own runners, and records with a build provenance attestation which commit and workflow each file came from.
 #
-# What these files are: builds for checking and testing. They are UNSIGNED: this workflow has no release key and uses
-# no secret, so no installed copy takes one as an update, and it publishes nothing. The files on the Releases page are
-# not made here. A copy installed from here still updates itself to official releases.
+# These files are UNSIGNED: this workflow has no release key and uses no secret, so no installed copy takes one as an
+# update, and it publishes nothing. A release can be made from them: `cargo xtask package --sign` signs such a setup on
+# the maintainer's own machine. A copy installed from here still updates itself to official releases.
 #
 # Nothing is cached between runs: every run compiles everything from source.
 
@@ -17,14 +17,16 @@ on:
         type: choice
         options: [nightly, stable]
         default: nightly
+  push:
+    branches: ['package/**']
 
-run-name: Build ${{ inputs.channel }} packages
+run-name: Build ${{ inputs.channel || 'nightly' }} packages
 
 permissions:
   contents: read
 
 env:
-  CHANNEL: ${{ inputs.channel }}
+  CHANNEL: ${{ inputs.channel || 'nightly' }}
   CARGO_TERM_COLOR: never
   CARGO_NET_RETRY: 5
   # xtask itself. For the app it passes its own `-j 4`, one job per core of these runners, whatever this says.
@@ -56,6 +58,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           # A run started from a tag has no local main for xtask to look at.
           git show-ref --verify --quiet refs/heads/main || git branch main origin/main
+          # A package/... branch is what main becomes when its packages are published.
+          if [[ $GITHUB_REF == refs/heads/package/* ]]; then git branch --force main HEAD; fi
           git merge-base --is-ancestor HEAD main || { echo "::error::$GITHUB_SHA is not on main"; exit 1; }
           zed=$(sed -nE 's/^_zedcommit=([0-9a-f]+)[[:space:]]*$/\1/p' packaging/arch/PKGBUILD)
           # Accept both a bare release and a release with a host triple.
@@ -136,7 +140,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gravecord-windows-${{ inputs.channel }}-unsigned
+          name: gravecord-windows-${{ env.CHANNEL }}-unsigned
           path: packages/
           if-no-files-found: error
           compression-level: 0
@@ -222,7 +226,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gravecord-linux-${{ inputs.channel }}-unsigned
+          name: gravecord-linux-${{ env.CHANNEL }}-unsigned
           path: packages/
           if-no-files-found: error
           compression-level: 0

@@ -860,16 +860,6 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "it lists pinned group DMs in the friends sidebar's pinned sections, and the app has no friends sidebar yet",
     ),
     (
-        "SuperReactionTweaks",
-        "unlimitedSuperReactionPlaying",
-        "it lifts the cap on super reaction effects playing at once, and the app plays no super reaction effects yet",
-    ),
-    (
-        "SuperReactionTweaks",
-        "superReactionPlayingLimit",
-        "it caps the super reaction effects playing at once, and the app plays no super reaction effects yet",
-    ),
-    (
         "AlwaysAnimate",
         "statusEmojis",
         "the app draws every custom status emoji as a still picture (the pinned client's member list plays an \
@@ -947,6 +937,11 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "ChannelTabs",
         "animationQuestsActive",
         "no animated gradient is drawn on Quests tabs in this client",
+    ),
+    (
+        "ShowMeYourName",
+        "triggerNameRerender",
+        "the original flips it to have its names built again, and the app builds them again on every change of a setting",
     ),
 ];
 
@@ -11850,6 +11845,13 @@ pub(crate) const DEFS: &[Def] = &[
                 label: "Gradient Glow",
                 description: "Add a glow to animated user gradients.",
                 kind: Kind::Switch { default: true },
+            },
+            // The original keeps the effects out of servers.
+            Setting {
+                key: "effectsInServers",
+                label: "Effects in Servers",
+                description: "Show display name effects in server chats and member lists too, in place of the role color.",
+                kind: Kind::Switch { default: false },
             },
             Setting {
                 key: "nameSeparator",

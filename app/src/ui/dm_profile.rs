@@ -2528,6 +2528,7 @@ impl Root {
             .child(div().size_full().rounded_full().bg(palette.overlay));
         let avatar = div()
             .id("dm-profile-avatar")
+            .map(super::plugin_hooks::over_banner)
             .parity("dm-profile-avatar")
             .absolute()
             .left(px(left))
@@ -2638,7 +2639,11 @@ impl Root {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Option<f32> {
-        if viewport_width < 1132. || !self.show_dm_profile || self.dm_call_shown() {
+        if viewport_width < 1132.
+            || !self.show_dm_profile
+            || self.dm_call_shown()
+            || self.search_results_open()
+        {
             return None;
         }
         let channel = self.current_dm()?;
@@ -2921,12 +2926,15 @@ impl Root {
                             .rounded_t(px(6.))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(self.live_banner(user_id, 300., 105., cx)),
+                    .children(self.live_banner(user_id, 300., 105., cx))
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner("dm-profile-banner", user_id, self.guild, cx)),
             )
             .child(self.sidebar_avatar(user, &palette, left, top, cx))
             .children(self.sidebar_status_bubble(user, &palette, 105., window, cx));
         // `wrapper_xpwejc`: 8px from the top and the end, above the profile effect.
         let banner_buttons = div()
+            .map(super::plugin_hooks::over_banner)
             .absolute()
             .top(px(8.))
             .right(px(8.))
@@ -3177,11 +3185,14 @@ impl Root {
                             .rounded_t(px(6.))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(self.live_banner(user_id, 340., 120., cx)),
+                    .children(self.live_banner(user_id, 340., 120., cx))
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner("dm-profile-banner", user_id, self.guild, cx)),
             )
             .child(self.sidebar_avatar(user, &palette, 16., 72., cx))
             .children(self.sidebar_status_bubble(user, &palette, 120., window, cx));
         let banner_buttons = div()
+            .map(super::plugin_hooks::over_banner)
             .absolute()
             .top(px(8.))
             .right(px(8.))

@@ -548,6 +548,7 @@ impl Runtime {
                         &mut processes,
                         &mut seen_windowed,
                     );
+                    watch_fullscreen_game(&scan);
                     if updates
                         .send(crate::net::Update::Games(Box::new(scan)))
                         .is_err()
@@ -1014,6 +1015,20 @@ fn scan_with_inputs(
         foreground: snapshot.foreground,
         fills_screen: snapshot.fills_screen,
     }
+}
+
+/// Keeps a picture of the game in fullscreen: the share picker shows it once the game is minimized.
+fn watch_fullscreen_game(scan: &GameScan) {
+    let running: Vec<u32> = scan
+        .games
+        .iter()
+        .filter(|game| !game.is_launcher)
+        .map(|game| game.pid)
+        .collect();
+    let in_front = scan
+        .foreground
+        .filter(|pid| scan.fills_screen && running.contains(pid));
+    dc_media::screen::watch_fullscreen_game(&running, in_front);
 }
 
 fn scan_with(

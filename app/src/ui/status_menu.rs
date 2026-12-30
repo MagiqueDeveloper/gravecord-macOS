@@ -143,6 +143,8 @@ impl ClearAfter {
 pub(super) struct StatusPopout {
     /// Which submenu is open: the status list, or the durations of one of its statuses.
     pub submenu: Submenu,
+    /// How far down the window the pointer entered the row whose submenu is open.
+    pub entered_at: f32,
     /// Prompt shown in the empty status bubble (`useMemo` in module 645507).
     pub prompt: &'static str,
 }
@@ -151,6 +153,7 @@ impl Default for StatusPopout {
     fn default() -> Self {
         Self {
             submenu: Submenu::None,
+            entered_at: 0.,
             prompt: super::profile_editor::random_prompt(),
         }
     }
@@ -766,9 +769,10 @@ impl Root {
             )
             .child(div().flex_1().min_w(px(0.)).truncate().child(label.into()))
             .children(trailing)
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if *hovered && let Some(popout) = this.status_popout.as_mut() {
                     popout.submenu = hover;
+                    popout.entered_at = f32::from(window.mouse_position().y);
                     cx.notify();
                 }
             }))
@@ -878,7 +882,9 @@ impl Root {
                             .rounded_t(px(6.))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(live_banner),
+                    .children(live_banner)
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner("status-popout-banner", user.id, None, cx)),
             )
             .child(
                 div()
@@ -904,6 +910,7 @@ impl Root {
                                 ),
                                 div()
                                     .id("status-popout-avatar")
+                                    .map(super::plugin_hooks::over_banner)
                                     .group("status-popout-avatar")
                                     .relative()
                                     .size(px(80.))
@@ -1110,24 +1117,6 @@ impl Root {
                 Submenu::Statuses,
             ),
         ];
-        if super::plugin_hooks::status_presets_on() {
-            first_rows.push(self.popout_row(
-                "status-presets",
-                tinted_icon("pm_badge", 16., icon_default).into_any_element(),
-                "Presets",
-                Some(chevron()),
-                popout.submenu == Submenu::PluginStatusPresets,
-                &palette,
-                cx,
-                |this, _, cx| {
-                    if let Some(popout) = this.status_popout.as_mut() {
-                        popout.submenu = Submenu::PluginStatusPresets;
-                    }
-                    cx.notify();
-                },
-                Submenu::PluginStatusPresets,
-            ));
-        }
         // Module 680030: Badges needs `2026-08-badge-management` (module 643056) and the Orbs row
         // `2026-07-orbchievements` (module 362862).
         if self.badge_management() && !super::plugin_hooks::declutter::hides_account_badges() {
@@ -1180,6 +1169,27 @@ impl Root {
                         this.toggle_orb_wallet(cx);
                     },
                     Submenu::None,
+                ),
+            ]);
+        }
+        // Not in the pinned client: StatusPresets ends the group with the custom status and its presets.
+        if super::plugin_hooks::status_presets_on() {
+            let (label, emoji) = self.status_presets_row(cx);
+            first_rows.extend([
+                separator().into_any_element(),
+                self.popout_row(
+                    "status-presets",
+                    emoji,
+                    label,
+                    Some(chevron()),
+                    popout.submenu == Submenu::PluginStatusPresets,
+                    &palette,
+                    cx,
+                    |this, window, cx| {
+                        this.status_popout = None;
+                        this.open_custom_status(window, cx);
+                    },
+                    Submenu::PluginStatusPresets,
                 ),
             ]);
         }
@@ -1935,7 +1945,14 @@ impl Root {
                                 .size_full()
                                 .rounded_t(px(7.))
                                 .object_fit(gpui::ObjectFit::Cover)
-                        })),
+                        }))
+                        // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                        .children(self.view_icons_banner(
+                            "custom-status-banner",
+                            user.id,
+                            self.guild,
+                            cx,
+                        )),
                 )
                 .child(
                     div()
@@ -2350,7 +2367,7 @@ fn status_tint(status: &str) -> &'static str {
 /// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`):
 /// left 296, width 300; durations submenu sits 4px to its right (600) with a transparent hover bridge
 /// so it never overlaps the parent menu's right border.
-const STATUS_MENU_LEFT: f32 = 296.;
+pub(in crate::ui) const STATUS_MENU_LEFT: f32 = 296.;
 const STATUS_MENU_WIDTH: f32 = 300.;
 const DURATIONS_LEFT: f32 = STATUS_MENU_LEFT + STATUS_MENU_WIDTH + 4.;
 /// `scroller_M3qk4j`: 8px inside the 1px border.

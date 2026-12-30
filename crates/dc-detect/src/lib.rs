@@ -19,7 +19,7 @@ pub use matcher::{
 };
 pub use processes::{
     Process, ProcessList, WindowCandidate, build_pid_paths, foreground_fills_screen,
-    foreground_pid, is_current_process_elevated, is_process_elevated, is_system_helper_class,
-    is_windowed_process_candidate, main_window, process_age, running_processes, select_main_window,
-    steam_running_app_ids, window_pid, windowed_programs,
+    foreground_pid, is_console_class, is_current_process_elevated, is_process_elevated,
+    is_system_helper_class, is_windowed_process_candidate, main_window, process_age, running_processes, select_main_window,
+    steam_running_app_ids, window_pid, window_to_follow, windowed_programs,
 };

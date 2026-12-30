@@ -420,7 +420,9 @@ impl Root {
                 .items_center()
                 .gap(px(8.))
                 .p(px(12.))
-                .bg(color("--background-surface-high"))
+                .when_some(crate::ui::settings::client_theme::panel_fill(), |panel, fill| {
+                    panel.bg(fill)
+                })
                 .border_b_1()
                 .border_color(color("--border-subtle"))
                 .children(slots)

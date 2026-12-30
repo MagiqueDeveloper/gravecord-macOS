@@ -355,7 +355,9 @@ impl Root {
                 .relative()
                 .overflow_hidden()
                 .opacity(opacity)
-                .bg(color("--background-surface-high"))
+                .when_some(crate::ui::settings::client_theme::panel_fill(), |panel, fill| {
+                    panel.bg(fill)
+                })
                 .border_b_1()
                 .border_color(color("--border-muted"))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {

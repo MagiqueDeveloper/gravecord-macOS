@@ -989,6 +989,7 @@ impl Root {
             self.take_opening(channel);
         }
         self.stores.messages_loaded(&spec, &page);
+        self.message_logger_put_back(channel);
         // No jump sequence was counted, so the target is not scrolled to (module 730276).
         if spec.avoid_initial_scroll
             && let Some(window) = self.stores.windows.get_mut(&channel)
@@ -1711,7 +1712,9 @@ impl Root {
     /// whose thumb keeps 4px clear on every side and is at least 40px tall, on a track that stops 36px above the
     /// scroller's bottom (`::-webkit-scrollbar-track { margin-bottom: 36px }`), transparent unless the pointer is over
     /// the scroller (`:not(:hover)::-webkit-scrollbar-thumb { background: transparent }`) or dragging. The track is
-    /// not drawn (frames channel/hover-message and channel/hoverbar: the thumb alone, `--scrollbar-auto-thumb`).
+    /// not drawn (frames channel/hover-message and channel/hoverbar: the thumb alone, `--scrollbar-auto-thumb`), but a
+    /// colour theme gives it a colour that stays without the pointer
+    /// (`.custom-theme-background .customTheme_tqapBM.auto_tqapBM::-webkit-scrollbar-track`).
     /// Dragging the thumb or clicking the 16px gutter scrolls the list through `ListState::set_offset_from_scrollbar`.
     pub(super) fn chat_thumb(&self) -> impl IntoElement {
         thread_local! {
@@ -1838,19 +1841,23 @@ impl Root {
                     });
                 }
 
+                let bar = |(top, height): (f32, f32), token: &str| {
+                    let area = gpui::Bounds::new(
+                        gpui::point(bounds.right() - px(12.), bounds.top() + px(top)),
+                        gpui::size(px(8.), px(height)),
+                    );
+                    gpui::fill(area, color(token)).corner_radii(px(4.))
+                };
+                if super::settings::client_theme::active().is_some() {
+                    window.paint_quad(bar(track_span(viewport), "--background-mod-muted"));
+                }
                 if !inside && !dragging {
                     return;
                 }
-                let Some((top, height)) = span else {
+                let Some(span) = span else {
                     return;
                 };
-                let area = gpui::Bounds::new(
-                    gpui::point(bounds.right() - px(12.), bounds.top() + px(top)),
-                    gpui::size(px(8.), px(height)),
-                );
-                window.paint_quad(
-                    gpui::fill(area, color("--scrollbar-auto-thumb")).corner_radii(px(4.)),
-                );
+                window.paint_quad(bar(span, "--scrollbar-auto-thumb"));
             },
         )
         .absolute()
@@ -1875,6 +1882,11 @@ fn thumb_span(viewport: f32, max: f32, scrolled: f32) -> Option<(f32, f32)> {
     let (track, thumb) = thumb_metrics(viewport, max)?;
     let top = (track - thumb) * (scrolled / max).clamp(0., 1.);
     Some((top + 4., (thumb - 8.).max(0.)))
+}
+
+/// Where the track is painted, as [`thumb_span`] gives the thumb: all of it but its 4px border.
+fn track_span(viewport: f32) -> (f32, f32) {
+    (4., (viewport - 36. - 8.).max(0.))
 }
 
 /// Scroll offset for a thumb dragged so its outer top sits at `desired_top` along the track.

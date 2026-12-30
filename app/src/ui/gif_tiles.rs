@@ -156,6 +156,15 @@ pub(super) fn should_play(visible: bool, focused: bool, wanted: bool) -> bool {
     visible && focused && wanted
 }
 
+/// The pixels of the screen a box of `size` covers.
+fn box_pixels(size: (f32, f32), window: &Window) -> (u32, u32) {
+    let scale = window.scale_factor().max(1.);
+    (
+        (size.0 * scale).round() as u32,
+        (size.1 * scale).round() as u32,
+    )
+}
+
 /// Whether `bytes` is a picture with more than one frame: an animated WebP (`VP8X` with its animation flag), a GIF,
 /// an animated PNG (an `acTL` chunk before the first `IDAT`), or an AVIF sequence on macOS.
 pub(crate) fn animated(bytes: &[u8]) -> bool {
@@ -2053,6 +2062,22 @@ impl super::Root {
         self.gif_art_rounded(key, image, size, 5., window, cx)
     }
 
+    /// Keeps what `gif_art` of the same picture and size has decoded while it is too far from the view to be built.
+    pub(super) fn keep_gif_art(
+        &self,
+        key: &str,
+        image: &Arc<gpui::Image>,
+        size: (f32, f32),
+        window: &Window,
+    ) {
+        if animated(image.bytes()) {
+            let pixels = box_pixels(size, window);
+            self.gif_tiles
+                .borrow_mut()
+                .register(key, image, pixels, true, None, true);
+        }
+    }
+
     /// `gif_art` with the corner radius of the box it fills (an avatar's is half its side).
     pub(super) fn gif_art_rounded(
         &self,
@@ -2063,12 +2088,7 @@ impl super::Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let scale = window.scale_factor().max(1.);
-        let pixels = (
-            (size.0 * scale).round() as u32,
-            (size.1 * scale).round() as u32,
-        );
-        self.gif_art_pixels(key, image, pixels, radius, None, cx)
+        self.gif_art_pixels(key, image, box_pixels(size, window), radius, None, cx)
     }
 
     /// A tile that always wants to play: `pixels` is the box the frames are decoded to, `post` what is done to each

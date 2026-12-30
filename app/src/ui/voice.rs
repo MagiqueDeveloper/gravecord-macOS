@@ -885,6 +885,7 @@ impl Root {
                 } else {
                     self.speaking.remove(&user_id);
                 }
+                self.overlay.tally.1 = self.overlay.tally.1.saturating_add(1);
                 self.orbolay_speaking(user_id, speaking);
             }
             dc_voice::Event::Ping { ms } => {
@@ -1359,15 +1360,24 @@ impl Root {
         };
         let density = self.ui_density();
         let action_h = density.voice_action_button_height();
+        // `.buttonColor_9U6LUN` of a colour theme takes the place of the button's own fill, green and open included.
+        let wide_covers = |id: &'static str| {
+            super::settings::client_theme::wide_button_covers(8., id)
+                .into_iter()
+                .flatten()
+        };
         let wide_box = |id: &'static str| {
             div()
                 .id(id)
+                .group(id)
+                .relative()
                 .w_full()
                 .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--control-secondary-border-default"))
                 .bg(color("--control-secondary-background-default"))
+                .children(wide_covers(id))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1375,12 +1385,15 @@ impl Root {
         let wide_active_box = |id: &'static str| {
             div()
                 .id(id)
+                .group(id)
+                .relative()
                 .w_full()
                 .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(gpui::rgba(0x00854520))
                 .bg(gpui::rgba(0x00854520))
+                .children(wide_covers(id))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1646,7 +1659,10 @@ impl Root {
                             .w(px(16.))
                             .h(px(13.))
                             .rounded_tl(px(4.))
-                            .bg(color("--background-surface-high")),
+                            .when_some(super::settings::client_theme::panel_fill(), |cut, fill| {
+                                cut.bg(fill)
+                            })
+                            .children(super::settings::client_theme::panel_corner_cover(4.)),
                     )
                     .child(
                         div()
@@ -1706,7 +1722,9 @@ impl Root {
                 div()
                     .ml(px(-1.))
                     .p(px(12.))
-                    .bg(color("--background-surface-high"))
+                    .when_some(super::settings::client_theme::panel_fill(), |row, fill| {
+                        row.bg(fill)
+                    })
                     .border_b_1()
                     .border_color(color("--background-mod-subtle"))
                     .child(row)

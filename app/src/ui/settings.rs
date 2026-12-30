@@ -52,7 +52,7 @@ mod streamer_cover;
 mod tester;
 pub(in crate::ui) use actions::{CONSENT_KEY, CONSENT_ROUTE};
 pub(in crate::ui) use render::plain_switch_with;
-pub(crate) use render::radio_dot;
+pub(crate) use render::{radio_dot, row_radio_dot};
 mod high_contrast_tokens;
 mod swatches;
 mod system;
@@ -515,9 +515,9 @@ const ACCOUNT_KEYS: [&str; 4] = [
 /// heading (32px line + 20px padding = 52px below the heading's top).
 const ACCOUNT_SCROLL_MARGIN: f32 = 16. + 8. + 52.;
 
-/// The NEW badges on Account Status (subnav entry and Age Group row) go once the category has been in view
-/// (`account-status-darker-cozy` shows neither).
-static ACCOUNT_STATUS_SEEN: AtomicBool = AtomicBool::new(false);
+/// `TINY_BRONCO_SETTINGS` of module 554146: the content behind the NEW badges of Account Status, on its subnav entry and
+/// on the Age Group row (`getDismissibleBadges`, module 565133).
+const AGE_GROUP_BADGE: u16 = 820;
 
 /// `TINY_BRONCO_NOTICE` of module 554146: the age group notice over Account Status, gone once dismissed
 /// (`onDismiss` of `ACCOUNT_STANDING_CATEGORY`, module 158935).
@@ -560,17 +560,21 @@ impl Root {
         !self.stores.content_dismissed(HIGH_CONTRAST_BADGE)
     }
 
-    /// `markAsDismissed` of module 466448: leaving the sidebar item the badge sits on, or closing settings, dismisses
+    /// Only for an account the age group notice is for, until its content is dismissed.
+    fn account_status_badge(&self) -> bool {
+        self.stores.account.age_group_notice_eligible()
+            && !self.stores.content_dismissed(AGE_GROUP_BADGE)
+    }
+
+    /// `markAsDismissed` of module 466448: leaving the sidebar item a badge sits on, or closing settings, dismisses
     /// the content.
-    fn dismiss_high_contrast_badge_on_leave(&mut self) {
-        let on_page = self
-            .settings
-            .as_ref()
-            .is_some_and(|open| open.page == Page::Accessibility);
-        if !on_page || self.stores.content_dismissed(HIGH_CONTRAST_BADGE) {
-            return;
-        }
-        let patch = self.stores.dismiss_content(HIGH_CONTRAST_BADGE);
+    fn dismiss_new_badge_on_leave(&mut self) {
+        let content = match self.settings.as_ref().map(|open| open.page) {
+            Some(Page::Accessibility) if self.high_contrast_badge() => HIGH_CONTRAST_BADGE,
+            Some(Page::Account) if self.account_status_badge() => AGE_GROUP_BADGE,
+            _ => return,
+        };
+        let patch = self.stores.dismiss_content(content);
         if !patch.is_empty() && !crate::storage::settings_writes_blocked() {
             self.send_proto_patch(patch);
         }
@@ -1281,7 +1285,7 @@ impl Root {
     }
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_high_contrast_badge_on_leave();
+        self.dismiss_new_badge_on_leave();
         self.full_profile = None;
         self.profile_editor = None;
         self.profile = None;
@@ -1452,7 +1456,7 @@ impl Root {
     /// Closes settings. The layer's exit (opacity to 0, scale to 1.1) is drawn from a copy of its last frame by
     /// `motion::driver`.
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_high_contrast_badge_on_leave();
+        self.dismiss_new_badge_on_leave();
         self.typing_settings_left();
         self.settings = None;
         self.settings_extra.panel = None;
@@ -1476,8 +1480,8 @@ impl Root {
         if page != Page::Gravecord {
             self.settings_extra.memory.stop();
         }
-        if page != Page::Accessibility {
-            self.dismiss_high_contrast_badge_on_leave();
+        if self.settings.as_ref().is_some_and(|open| open.page != page) {
+            self.dismiss_new_badge_on_leave();
         }
         if page != Page::Appearance {
             self.typing_settings_left();
@@ -1793,11 +1797,11 @@ impl Root {
 
     /// The height of a page's category list: its rows, the 16px between them and 8px above and under.
     fn settings_subnav_height(&self, anchors: &[Anchor], window: &mut Window) -> f32 {
-        let seen = ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed);
+        let badge = self.account_status_badge();
         let rows: f32 = anchors
             .iter()
             .map(|anchor| {
-                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && !seen) as f32
+                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && badge) as f32
             })
             .sum();
         rows + 16. * anchors.len().saturating_sub(1) as f32 + 16.
@@ -1820,14 +1824,11 @@ impl Root {
         } else {
             usize::MAX
         };
-        if anchors.get(current).and_then(|anchor| anchor.key) == Some(ACCOUNT_KEYS[2]) {
-            ACCOUNT_STATUS_SEEN.store(true, Ordering::Relaxed);
-        }
-        let seen = ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed);
+        let badge = self.account_status_badge();
         let heights: Vec<f32> = anchors
             .iter()
             .map(|anchor| {
-                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && !seen) as f32
+                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && badge) as f32
             })
             .collect();
         let total = heights.iter().sum::<f32>() + 16. * heights.len().saturating_sub(1) as f32;
@@ -1908,7 +1909,7 @@ impl Root {
                         cx.notify();
                     }))
                     .child(div().min_w(px(0.)).child(dc_intl::tr(anchor.label)))
-                    .when(anchor.badge && !seen, |this| this.child(new_badge()))
+                    .when(anchor.badge && badge, |this| this.child(new_badge()))
                     .into_any_element()
             })
             .collect();
@@ -2138,8 +2139,11 @@ impl Root {
             t
         } else {
             // Module 276530 `eJ` + 206845: "Click to copy version" (`9Al4Qd`), 500ms delay.
-            super::tooltip::Tip::text(dc_intl::t("9Al4Qd"), super::tooltip::Side::Top)
-                .after(super::copy_combo::DEFAULT_DELAY_MS)
+            super::tooltip::Tip::body(
+                super::tooltip::Body::Legacy(dc_intl::t("9Al4Qd").into()),
+                super::tooltip::Side::Top,
+            )
+            .after(super::copy_combo::DEFAULT_DELAY_MS)
         };
         let version_row = div()
             .id(VERSION_KEY)
@@ -2850,7 +2854,7 @@ impl Root {
                     }))
                     .child(
                         Row::new(dc_intl::tr("Age Group"))
-                            .badge_if(notice_eligible && !ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed))
+                            .badge_if(self.account_status_badge())
                             .leading(tile(
                                 age_icon,
                                 "--background-mod-subtle",
@@ -4018,6 +4022,29 @@ mod gravecord_gpui_tests {
             near(fill.r, 37.) && near(fill.g, 172.) && near(fill.b, 232.) && (fill.a - 0.5).abs() < 0.01,
             "{fill:?}"
         );
+    }
+
+    /// Module 466448: the badge of Account Status goes for good once its page has been left.
+    #[gpui::test]
+    fn the_account_status_badge_is_dismissed_on_the_account(cx: &mut gpui::TestAppContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update(cx, |root, cx| {
+            let me = serde_json::json!({"user": {"id": "1", "username": "me"}, "user_settings_proto": ""});
+            root.stores.dispatch("READY", &me);
+            assert!(!root.account_status_badge(), "only an account the notice is for");
+            root.stores.account.age_gated_features = dc_state::Account::AGE_GATE_NOTICE;
+            root.stores.account.age_verification_status = Some(1);
+            assert!(root.account_status_badge());
+            root.open_settings_page("account", cx);
+            assert!(root.account_status_badge(), "it stays while the page is open");
+            root.settings_nav_clicked(Page::Plugins, "plugins");
+            assert!(!root.account_status_badge());
+            assert!(root.stores.content_dismissed(AGE_GROUP_BADGE));
+            root.close_settings(cx);
+        });
     }
 
     #[gpui::test]

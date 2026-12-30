@@ -369,7 +369,7 @@ struct Art {
 ///   shape layer (`ty: 4`) with a filled rectangle of `(sw, sh)` preserves its track-matte coverage.
 /// * Paths that share a fill are one compound path in lottie-web and separate fills in rasterlottie. See
 ///   `merge_group_paths`.
-fn for_rasterlottie(value: &mut serde_json::Value) {
+pub(super) fn for_rasterlottie(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::Object(map) => {

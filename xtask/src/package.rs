@@ -23,6 +23,10 @@
 //! folder: a signed setup that carries the exe as a patch against that version's (`dc_setup::payload`), a third of the
 //! size. The updater of an installed copy of exactly that build takes it instead of the whole setup.
 //!
+//! `--sign <gravecord-setup.exe>` builds nothing: it takes a setup made with `--unsigned` from this very commit (by
+//! `.github/workflows/build.yml`), and signs and writes it out as if it had been built here. `--sign-appimage <file>`
+//! writes the signed update manifest beside such an AppImage. Neither the key nor anything made with it goes anywhere.
+//!
 //! The release build uses the static C runtime, so neither exe imports VCRUNTIME140. It goes to its own target folder
 //! so the flag change never invalidates the normal release cache.
 
@@ -191,6 +195,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     let mut zip = false;
     let mut unsigned = false;
     let mut update_from = None;
+    let mut built = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match *arg {
@@ -205,15 +210,30 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
                 Some(folder) => update_from = Some(PathBuf::from(folder)),
                 None => bail!("--update-from takes a folder of gravecord-<version>.exe files"),
             },
+            "--sign" => match rest.next() {
+                Some(setup) => built = Some(PathBuf::from(setup)),
+                None => bail!("--sign takes an unsigned gravecord-setup.exe"),
+            },
+            "--sign-appimage" => match (rest.next(), rest.next()) {
+                (Some(image), None) => return sign_appimage(repo, Path::new(image)),
+                _ => bail!("cargo xtask package --sign-appimage <AppImage>"),
+            },
             "--check-update" => match (rest.next(), rest.next()) {
                 (Some(setup), None) => return check_update(repo, Path::new(setup)),
                 _ => bail!("cargo xtask package --check-update <setup>"),
             },
             other => bail!(
                 "unknown argument {other}: cargo xtask package [--check | --channel nightly | --allow-dirty | \
-                 --portable-zip | --unsigned | --update-from <folder> | --check-update <setup>]"
+                 --portable-zip | --unsigned | --update-from <folder> | --sign <setup> | --sign-appimage <file> | \
+                 --check-update <setup>]"
             ),
         }
+    }
+    if let Some(setup) = built {
+        if nightly || allow_dirty || unsigned {
+            bail!("--sign takes the version and the source from the setup itself");
+        }
+        return sign_built(repo, &setup, zip, update_from.as_deref());
     }
     run(
         repo,
@@ -748,23 +768,143 @@ pub fn run(
         entries: payload::collect(&app_exe, &assets)?,
         patch: None,
     };
+    let stub = std::fs::read(&stub_path)?;
+    write_package(
+        &dist,
+        &archive,
+        stub,
+        key.as_ref(),
+        update_from,
+        &app_exe,
+        &assets,
+        zip,
+    )
+}
+
+/// Whether a package made elsewhere is of this checkout: the version in `app/Cargo.toml`, or its nightly named after
+/// the time of the commit, as `.github/workflows/build.yml` names it.
+fn version_of_checkout(version: &str, base: &str, committed: u64) -> bool {
+    version == base || version == format!("{base}-nightly.{}", nightly_stamp(committed))
+}
+
+/// The time of the commit checked out in `repo`.
+fn commit_time(repo: &Path) -> Result<u64> {
+    let output = Command::new("git")
+        .args(["show", "-s", "--format=%ct", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .context("could not run git")?;
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .context("git gave no commit time")
+}
+
+/// `--sign <setup>`: signs an unsigned setup built elsewhere from the commit checked out here. That it was is for the
+/// caller to check first (`gh attestation verify --source-digest`); the version only rules out another build by mistake.
+fn sign_built(repo: &Path, setup: &Path, zip: bool, update_from: Option<&Path>) -> Result<()> {
+    let source = read_source(repo)?;
+    verdict(&source, false)?;
+    let loaded = payload::load(setup)?;
+    let archive = loaded.archive.context("the setup carries no payload")?;
+    if !version_of_checkout(&archive.version, &app_version(repo)?, commit_time(repo)?) {
+        bail!(
+            "the setup is version {}, not one of {}",
+            archive.version,
+            source.commit
+        );
+    }
+    let (key, _) = release_key(repo, Some(&keys_dir()?), false)?;
+    let nightly = archive.version.contains("-nightly.");
+    let dist = if nightly {
+        dist_dir(repo).join("nightly")
+    } else {
+        dist_dir(repo)
+    };
+    std::fs::create_dir_all(&dist)?;
+    println!("version: {}", archive.version);
+    println!("{}", commit_line(&source.commit, false));
+    // The portable folder and zip are written from files.
+    let unpacked = repo.join(TARGET_DIR).join("signed");
+    if unpacked.exists() {
+        std::fs::remove_dir_all(&unpacked)?;
+    }
+    for entry in &archive.entries {
+        let path = unpacked.join(&entry.path);
+        std::fs::create_dir_all(path.parent().expect("a file in the folder"))?;
+        std::fs::write(&path, &entry.data)?;
+    }
+    let (app_exe, assets) = (unpacked.join("gravecord.exe"), unpacked.join("app/assets"));
+    write_package(
+        &dist,
+        &archive,
+        loaded.stub,
+        key.as_ref(),
+        update_from,
+        &app_exe,
+        &assets,
+        zip,
+    )
+}
+
+/// `--sign-appimage <file>`: the signed update manifest of an AppImage built elsewhere, beside it.
+fn sign_appimage(repo: &Path, image: &Path) -> Result<()> {
+    let name = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("the AppImage has no name")?;
+    let version = name
+        .strip_prefix("gravecord-")
+        .and_then(|rest| rest.strip_suffix("-x86_64.AppImage"))
+        .with_context(|| format!("{name} is not an AppImage of gravecord"))?;
+    if !version_of_checkout(version, &app_version(repo)?, commit_time(repo)?) {
+        bail!("the AppImage is version {version}, not one of this commit");
+    }
+    let (key, _) = release_key(repo, Some(&keys_dir()?), false)?;
+    let key = key.context("no release key")?;
+    let channel = if version.contains("-nightly.") {
+        "nightly"
+    } else {
+        "stable"
+    };
+    let manifest =
+        crate::package_linux::signed_manifest(version, channel, name, &std::fs::read(image)?, &key);
+    let path = image.with_file_name(format!("{name}.manifest"));
+    std::fs::write(&path, manifest)?;
+    println!("manifest: {}", path.display());
+    Ok(())
+}
+
+/// Writes the setup, its small updates, the portable folder and the portable zip of a built app into `dist`.
+#[allow(clippy::too_many_arguments)]
+fn write_package(
+    dist: &Path,
+    archive: &Archive,
+    mut stub: Vec<u8>,
+    key: Option<&ed25519_dalek::SigningKey>,
+    update_from: Option<&Path>,
+    app_exe: &Path,
+    assets: &Path,
+    zip: bool,
+) -> Result<()> {
+    let version = &archive.version;
+    let nightly = version.contains("-nightly.");
     // The stub names no signature (checksum and security directory zero), so the manifest's hash is the plain one.
-    let mut stub = std::fs::read(&stub_path)?;
     dc_release::authenticode::clear(&mut stub);
-    let image = payload::append(&stub, &archive)?;
+    let image = payload::append(&stub, archive)?;
     let channel = if nightly { "nightly" } else { "stable" };
-    let image = match &key {
-        Some(key) => sign(&image, &version, channel, key, None)?,
+    let image = match key {
+        Some(key) => sign(&image, version, channel, key, None)?,
         None => image,
     };
     let setup = dist.join("gravecord-setup.exe");
-    if let Some(key) = &key {
+    if let Some(key) = key {
         // Installed 0.3.0 copies must accept it as an update before it replaces anything.
         let candidate = setup.with_extension("exe.check");
         std::fs::write(&candidate, &image)
             .with_context(|| format!("could not write {}", candidate.display()))?;
         let accepted =
-            crate::legacy_v0_3_0::check(&candidate, &version, key.verifying_key().as_bytes());
+            crate::legacy_v0_3_0::check(&candidate, version, key.verifying_key().as_bytes());
         let _ = std::fs::remove_file(&candidate);
         accepted.context("the setup would not pass the update check of installed 0.3.0 copies")?;
     }
@@ -774,13 +914,13 @@ pub fn run(
         "setup: {} ({:.1} MiB; app {:.1} MiB, stub {:.1} MiB)",
         setup.display(),
         image.len() as f64 / 1048576.0,
-        std::fs::metadata(&app_exe)?.len() as f64 / 1048576.0,
-        std::fs::metadata(&stub_path)?.len() as f64 / 1048576.0,
+        std::fs::metadata(app_exe)?.len() as f64 / 1048576.0,
+        stub.len() as f64 / 1048576.0,
     );
 
-    if let (Some(key), Some(folder)) = (&key, update_from) {
-        let bases = bases(folder, &version)?;
-        write_updates(&dist, &stub, &archive, channel, key, &bases)?;
+    if let (Some(key), Some(folder)) = (key, update_from) {
+        let bases = bases(folder, version)?;
+        write_updates(dist, &stub, archive, channel, key, &bases)?;
     }
 
     if key.is_none() {
@@ -792,7 +932,7 @@ pub fn run(
     }
 
     // The portable folder. The exe may be locked because it is running; the setup is written either way.
-    match refresh_portable(&dist, &app_exe, &assets)? {
+    match refresh_portable(dist, app_exe, assets)? {
         Portable::Refreshed => println!("portable: {}", dist.join("gravecord.exe").display()),
         Portable::Beside(next) => println!(
             "portable NOT refreshed: complete new build (exe and app\\assets) written to {}",
@@ -801,7 +941,7 @@ pub fn run(
     }
     if zip {
         let path = dist.join(PORTABLE_ZIP);
-        let data = portable_zip(&app_exe, &assets, &version)?;
+        let data = portable_zip(app_exe, assets, version)?;
         write_replacing(&path, &data)
             .with_context(|| format!("could not write {}", path.display()))?;
         println!(
@@ -892,6 +1032,26 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_built_elsewhere_must_be_of_this_commit() {
+        let at = 1_798_506_000;
+        assert_eq!(nightly_stamp(at), "202612290100");
+        assert!(version_of_checkout("0.7.2", "0.7.2", at));
+        assert!(version_of_checkout(
+            "0.7.2-nightly.202612290100",
+            "0.7.2",
+            at
+        ));
+        for other in [
+            "0.7.3",
+            "0.7.2-nightly.202612290101",
+            "0.7.20",
+            "0.7.2-beta",
+        ] {
+            assert!(!version_of_checkout(other, "0.7.2", at), "{other}");
+        }
+    }
+
+    #[test]
     fn the_commit_line_names_the_full_hash() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(commit_line(hash, false), format!("commit: {hash}"));
@@ -964,7 +1124,11 @@ mod tests {
         std::fs::write(&setup, &damaged).unwrap();
         assert!(crate::legacy_v0_3_0::check(&setup, "0.3.1", &public).is_err());
         let other = signing_key(&base.join("other-keys")).unwrap();
-        std::fs::write(&setup, sign(&image, "0.3.1", "stable", &other, None).unwrap()).unwrap();
+        std::fs::write(
+            &setup,
+            sign(&image, "0.3.1", "stable", &other, None).unwrap(),
+        )
+        .unwrap();
         assert!(crate::legacy_v0_3_0::check(&setup, "0.3.1", &public).is_err());
         // Unsigned: 0.3.0 refuses it and it carries no update manifest, but the installer still reads its payload.
         std::fs::write(&setup, &image).unwrap();

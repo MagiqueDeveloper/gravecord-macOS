@@ -12,7 +12,7 @@ use super::super::Root;
 use super::super::menu::{Action, ReactionOp};
 use crate::plugins::State;
 use dc_state::Id;
-use gpui::{ClickEvent, ClipboardItem, Context, Modifiers, MouseButton, Window};
+use gpui::{ClickEvent, ClipboardItem, Context, Modifiers, MouseButton, Styled as _, Window};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -506,8 +506,12 @@ fn current_settings() -> Option<Settings> {
     crate::plugins::with(Settings::read)
 }
 
-/// The window-wide listeners of the original (`keydown`, `keyup`, `mousedown`, `focusChanged`), on the app's root.
-pub(in crate::ui) fn follow<E: gpui::InteractiveElement>(element: E, window_active: bool) -> E {
+/// The window-wide listeners of the original (`keydown`, `keyup`, `mousedown`, `focusChanged`), on the root of a window
+/// that shows messages. `window_active`: that window or another one of these is in use.
+pub(in crate::ui) fn follow<E: gpui::InteractiveElement + gpui::ParentElement>(
+    element: E,
+    window_active: bool,
+) -> E {
     if !window_active {
         CLICKS.with(|clicks| clicks.borrow_mut().blurred());
     }
@@ -530,11 +534,24 @@ pub(in crate::ui) fn follow<E: gpui::InteractiveElement>(element: E, window_acti
             };
             CLICKS.with(|clicks| clicks.borrow_mut().key(key, false));
         })
-        .capture_any_mouse_down(|_: &gpui::MouseDownEvent, _, _| {
-            if let Some(settings) = current_settings() {
-                CLICKS.with(|clicks| clicks.borrow_mut().mouse_down(&settings, now_ms()));
-            }
-        })
+        // A listener of the window itself: the root's own hears no press on a layer that occludes it (a thread panel
+        // over the chat, the call window's chat).
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                |_, _, window, _| {
+                    window.on_mouse_event(|_: &gpui::MouseDownEvent, phase, _, _| {
+                        if phase == gpui::DispatchPhase::Capture
+                            && let Some(settings) = current_settings()
+                        {
+                            CLICKS.with(|clicks| clicks.borrow_mut().mouse_down(&settings, now_ms()));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
+        )
 }
 
 /// What the run of an action needs to know about the click.
@@ -569,7 +586,7 @@ impl Root {
             .current_user
             .as_ref()
             .is_some_and(|user| user.id == found.author.id);
-        let (dm, system_dm) = self.dm_kind();
+        let (dm, system_dm) = self.dm_kind(found.channel_id);
         let press = Press {
             own,
             dm,
@@ -662,21 +679,16 @@ impl Root {
         }
     }
 
+    /// The message a row shows: one of a thread beside the chat, of the popped-out call's chat, or of the chat.
     fn found_message(&self, message: Id) -> Option<dc_state::Message> {
-        self.channel
+        self.message_channel(message)
             .and_then(|channel| self.stores.messages.get(&channel))
             .and_then(|messages| messages.iter().find(|known| known.id == message))
             .cloned()
     }
 
-    /// `channel.isDM()` and `channel.isSystemDM()` of the open channel (a group DM is neither).
-    fn dm_kind(&self) -> (bool, bool) {
-        let Some(channel) = self.channel else {
-            return (false, false);
-        };
-        if self.guild.is_some() {
-            return (false, false);
-        }
+    /// `channel.isDM()` and `channel.isSystemDM()` of `channel` (a group DM is neither).
+    fn dm_kind(&self, channel: Id) -> (bool, bool) {
         let Some(private) = self
             .stores
             .private_channels
@@ -689,19 +701,14 @@ impl Root {
         (dm, dm && private.recipients.first() == Some(&SYSTEM_USER))
     }
 
-    /// The open guild channel, for its permissions; `None` in DMs (`PermissionStore.can` is false there).
-    fn guild_channel(&self) -> Option<dc_state::Channel> {
-        let channel = self.channel?;
-        self.guild?;
-        self.stores
-            .guild_channel(channel)
-            .map(|(_, known)| known.clone())
+    /// `PermissionStore.can(permission, channel)`: false in DMs, as the original's checks see them.
+    fn can_here(&self, channel: Id, permission: u64) -> bool {
+        self.can_in_chat(channel, permission) == Some(true)
     }
 
-    /// `PermissionStore.can(permission, channel)`: false in DMs, as the original's checks see them.
-    fn can_here(&self, permission: u64) -> bool {
-        self.guild_channel()
-            .is_some_and(|channel| self.can_in_channel(&channel, permission))
+    /// `canSend`: a DM, or a server's channel or thread the account may write in.
+    pub(in crate::ui) fn can_send_in(&self, channel: Id) -> bool {
+        self.stores.can_send_messages_to(channel)
     }
 
     /// `executeAction`.
@@ -717,7 +724,8 @@ impl Root {
             return;
         };
         // `executeDoubleClick`: a double click acts only where the account may write.
-        if context.double && !self.can_send_here() {
+        let channel = found.channel_id;
+        if context.double && !self.can_send_in(channel) {
             return;
         }
         let me = self.stores.current_user.as_ref().map(|user| user.id);
@@ -725,7 +733,7 @@ impl Root {
         let message = context.message;
         let link = || {
             let guild = self
-                .guild
+                .guild_of_channel(channel)
                 .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
             format!(
                 "https://discord.com/channels/{guild}/{}/{message}",
@@ -739,7 +747,7 @@ impl Root {
             ClickAction::None => {}
             ClickAction::Delete => {
                 // `canDelete`: your own message, or a channel where you manage messages.
-                if own || self.can_here(dc_state::permissions::MANAGE_MESSAGES) {
+                if own || self.can_here(channel, dc_state::permissions::MANAGE_MESSAGES) {
                     self.run_unconfirmed(Action::Delete, message, cx);
                 }
             }
@@ -763,7 +771,7 @@ impl Root {
                 }
             }
             ClickAction::Reply => {
-                if can_reply && self.can_send_here() {
+                if can_reply && self.can_send_in(channel) {
                     // `shouldMention`: Shift turns the mention off, unless Shift was the key the click wanted.
                     // NoReplyMention decides while it is on.
                     let shift = context.shift && context.key != Key::Shift;
@@ -788,14 +796,14 @@ impl Root {
                     return;
                 }
                 let quote = quote_text(&content);
-                self.composer
+                self.composer_for(channel, cx)
                     .update(cx, |composer, cx| composer.insert(&quote, cx));
                 if settings.quote_with_reply {
                     self.begin_reply_with(found, false, window, cx);
                 }
             }
             ClickAction::Pin => {
-                if !self.can_here(dc_state::permissions::MANAGE_MESSAGES) {
+                if !self.can_here(channel, dc_state::permissions::MANAGE_MESSAGES) {
                     self.put_app_toast("Cannot pin: Missing permissions".to_owned(), false, cx);
                     return;
                 }
@@ -825,8 +833,9 @@ impl Root {
         let Some(first) = emojis.next() else {
             return;
         };
-        let allowed = self.guild.is_none()
+        let allowed = self.guild_of_channel(found.channel_id).is_none()
             || self.can_here(
+                found.channel_id,
                 dc_state::permissions::ADD_REACTIONS | dc_state::permissions::READ_MESSAGE_HISTORY,
             );
         if !allowed {
@@ -1314,5 +1323,140 @@ mod tests {
         assert!(!clicks.held_for(true, Key::None, cmd));
         assert!(clicks.held_for(false, Key::Ctrl, ctrl));
         assert!(!clicks.held_for(false, Key::Ctrl, cmd));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::*;
+    use crate::net::request_channel;
+    use crate::ui::thread_side::SideKind;
+    use dc_state::{Guild, Message, Thread, User, permissions};
+    use gpui::{Entity, VisualTestContext};
+    use serde_json::json;
+
+    const ME: Id = 7;
+    const OTHER: Id = 8;
+    const GUILD: Id = 1_000;
+    const FORUM: Id = 1_001;
+    const TEXT: Id = 1_002;
+    const POST: Id = 2_000;
+    const THEIRS: Id = 5_000;
+
+    /// A forum whose members write in its posts only, one post in it, and a text channel.
+    fn root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, _| {
+            root.stores.current_user = Some(User {
+                id: ME,
+                username: "me".to_owned(),
+                ..User::default()
+            });
+            let allowed = permissions::VIEW_CHANNEL
+                | permissions::READ_MESSAGE_HISTORY
+                | permissions::SEND_MESSAGES_IN_THREADS
+                | permissions::MANAGE_MESSAGES;
+            let mut guild = Guild::from_value(&json!({
+                "id": GUILD.to_string(),
+                "name": "server",
+                "owner_id": OTHER.to_string(),
+                "channels": [
+                    {"id": FORUM.to_string(), "type": 15, "name": "help"},
+                    {"id": TEXT.to_string(), "type": 0, "name": "general"}
+                ],
+                "roles": [
+                    {"id": GUILD.to_string(), "name": "@everyone", "permissions": allowed.to_string()}
+                ]
+            }))
+            .unwrap();
+            guild.threads.push(Thread {
+                id: POST,
+                parent_id: FORUM,
+                name: "a post".to_owned(),
+                ..Thread::default()
+            });
+            root.stores.guilds = vec![guild];
+            let theirs = Message::from_value(&json!({
+                "id": THEIRS.to_string(),
+                "channel_id": POST.to_string(),
+                "content": "hello",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "author": {"id": OTHER.to_string(), "username": "someone"},
+                "attachments": [],
+                "embeds": [],
+                "mentions": [],
+                "mention_roles": []
+            }))
+            .unwrap();
+            root.stores.messages.insert(POST, vec![theirs]);
+            root.guild = Some(GUILD);
+        });
+        (root, cx)
+    }
+
+    /// Two presses on the message, each with its click.
+    fn double_click(root: &Entity<Root>, cx: &mut VisualTestContext) {
+        for count in 1..=2 {
+            let down = gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                click_count: count,
+                ..Default::default()
+            };
+            let up = gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                click_count: count,
+                ..Default::default()
+            };
+            let click = ClickEvent::Mouse(gpui::MouseClickEvent { down, up });
+            root.update_in(cx, |root, window, cx| {
+                let settings = current_settings().expect("on by default");
+                CLICKS.with(|clicks| clicks.borrow_mut().mouse_down(&settings, now_ms()));
+                root.message_clicked(THEIRS, &click, window, cx);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_double_click_in_a_post_beside_the_chat_replies_in_its_own_composer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.channel = Some(TEXT);
+            root.open_thread_side(POST, cx);
+        });
+        double_click(&root, cx);
+        root.read_with(cx, |root, _| {
+            assert!(root.replying.is_none(), "the chat's composer is left alone");
+            let side = root.side_view(SideKind::Thread).unwrap();
+            assert_eq!(side.draft.replying.as_ref().map(|message| message.id), Some(THEIRS));
+        });
+    }
+
+    #[gpui::test]
+    fn a_double_click_in_a_post_that_fills_the_chat_replies(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = root(cx);
+        root.update(cx, |root, _| root.channel = Some(POST));
+        double_click(&root, cx);
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.replying.as_ref().map(|message| message.id), Some(THEIRS));
+        });
+    }
+
+    #[gpui::test]
+    fn a_post_takes_its_permissions_from_the_forum(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = root(cx);
+        root.update(cx, |root, _| {
+            root.channel = Some(POST);
+            let message = root.stores.messages[&POST][0].clone();
+            assert!(
+                root.bar_caps(&message, false).can_delete,
+                "one who manages messages deletes those of others"
+            );
+            assert!(!root.can_send_in(FORUM), "no new post without Send Messages");
+            assert!(root.can_send_in(POST));
+        });
     }
 }

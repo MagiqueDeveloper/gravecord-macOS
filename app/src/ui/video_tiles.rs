@@ -318,6 +318,8 @@ pub(super) enum Shown {
     Cover(f32, f32),
     /// At a size this bookkeeping does not know: the picture is kept whole.
     Whole,
+    /// Whole too, in the game overlay: told apart so that hiding the overlay takes back its own notes only.
+    Overlay,
 }
 
 /// A view's note counts for this long; a source no view noted lately is converted whole. Longer than the 500 ms a
@@ -385,6 +387,14 @@ impl ShownSizes {
         }
     }
 
+    /// The game overlay is hidden: its last frame, which still holds the picture of `key`, no longer counts. A tile of
+    /// the main window keeps its notes and its picture moving.
+    pub fn overlay_hidden(&mut self, key: &Key) {
+        if let Some(notes) = self.notes.get_mut(key) {
+            notes.retain(|note| note.shown != Shown::Overlay);
+        }
+    }
+
     /// Whether a view drew any source within the last [`SHOWN_FRESH`].
     pub fn any_fresh(&self, now: std::time::Instant) -> bool {
         self.notes.keys().any(|key| self.fresh(key, now))
@@ -416,7 +426,7 @@ impl ShownSizes {
             let needed = match note.shown {
                 Shown::Contain(w, h) => (w / pw).min(h / ph),
                 Shown::Cover(w, h) => (w / pw).max(h / ph),
-                Shown::Whole => return None,
+                Shown::Whole | Shown::Overlay => return None,
             };
             scale = Some(scale.map_or(needed, |scale| scale.max(needed)));
         }
@@ -1117,6 +1127,28 @@ mod tests {
         assert!(sizes.fresh(&key, now + SHOWN_FRESH / 2));
         assert!(!sizes.fresh(&key, now + SHOWN_FRESH));
         assert!(!sizes.fresh(&(2, VideoSource::Camera), now));
+    }
+
+    #[test]
+    fn a_picture_put_into_the_hidden_overlays_last_frame_does_not_count_as_drawn() {
+        let now = std::time::Instant::now();
+        let key = (1, VideoSource::Camera);
+        let mut sizes = ShownSizes::default();
+        sizes.note(key, Shown::Overlay, now);
+        assert_eq!(sizes.fit(&key, 1920, 1080, now), None, "whole in the overlay");
+        sizes.overlay_hidden(&key);
+        // A conversion that was on its way when the overlay hid.
+        sizes.presented(&key, now);
+        assert!(!sizes.fresh(&key, now));
+
+        // The main window on another monitor shows it as well: its tile goes on.
+        sizes.note(key, Shown::Contain(320., 180.), now);
+        sizes.note(key, Shown::Overlay, now);
+        sizes.overlay_hidden(&key);
+        let later = now + std::time::Duration::from_secs(1);
+        sizes.presented(&key, later);
+        assert!(sizes.fresh(&key, later + std::time::Duration::from_millis(1500)));
+        assert_eq!(sizes.fit(&key, 1920, 1080, later), Some((320, 180)));
     }
 
     #[test]

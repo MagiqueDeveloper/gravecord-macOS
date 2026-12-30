@@ -113,6 +113,7 @@ impl Root {
                     .map(|time| time.with_timezone(&chrono::Utc));
             }
         }
+        self.data_revision += 1;
         let (is_dm, body) = channel_override_target(guild, channel, settings);
         let request = if is_dm {
             Request::DmSettings { body }

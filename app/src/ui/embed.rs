@@ -480,6 +480,35 @@ thread_local! {
     static EVENT_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Set while the text of a full embed is built.
+    static EMBED_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Text built while this lives is in a full embed (`embedFull_XyW1ZT`).
+struct EmbedText(bool);
+
+impl EmbedText {
+    fn enter() -> Self {
+        Self(EMBED_TEXT.replace(true))
+    }
+}
+
+impl Drop for EmbedText {
+    fn drop(&mut self) {
+        EMBED_TEXT.set(self.0);
+    }
+}
+
+/// The colour of a hidden spoiler in the text being built (`--__spoiler-background-color--hidden`).
+pub(super) fn spoiler_token() -> &'static str {
+    if EMBED_TEXT.get() {
+        super::settings::client_theme::embed_spoiler()
+    } else {
+        "--spoiler-hidden-background"
+    }
+}
+
 /// Whether the text being built is an event description's.
 pub(super) fn in_event_text() -> bool {
     EVENT_TEXT.get()
@@ -697,11 +726,14 @@ impl Root {
     ) -> AnyElement {
         let base = hsla("--text-default");
         let blocks = parse(text);
+        let bars = super::quote_bars(&blocks);
         div()
             .flex()
             .flex_col()
             .children(blocks.into_iter().enumerate().map(|(index, block)| {
                 let block_key = (key.0, key.1 + index as u32);
+                let quote_top = if index == 0 || !bars[index].0 { 0. } else { 4. };
+                let quote_bar = || super::quote_bar(super::theme_radius(4.), bars[index]);
                 match block {
                     Block::Paragraph(spans) => div()
                         .min_h(px(line))
@@ -783,17 +815,10 @@ impl Root {
                             .into_any_element()
                     }
                     Block::Quote(spans) => {
-                        let mt = if index == 0 { 0. } else { 4. };
                         div()
-                            .mt(px(mt))
+                            .mt(px(quote_top))
                             .flex()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(4.))
-                                    .rounded(px(crate::ui::theme_radius(4.)))
-                                    .bg(color("--spine-default")),
-                            )
+                            .child(quote_bar())
                             .child(
                                 div()
                                     .min_w(px(0.))
@@ -811,14 +836,39 @@ impl Root {
                             )
                             .into_any_element()
                     }
-                    Block::Code { language, text } => {
+                    Block::Code {
+                        language,
+                        text,
+                        quoted,
+                    } => {
                         let gap = if index == 0 { 2. } else { 6. };
                         let text = if crate::plugin_on!("Unindent") {
                             crate::plugins::outgoing_text::unindent(&text)
                         } else {
                             text
                         };
-                        self.code_block(block_key, gap, language.as_deref(), &text)
+                        if !quoted {
+                            return self.code_block(block_key, gap, language.as_deref(), &text);
+                        }
+                        div()
+                            .mt(px(quote_top))
+                            .flex()
+                            .child(quote_bar())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .max_w(gpui::relative(0.95))
+                                    .pl(px(10.))
+                                    .pr(px(4.))
+                                    .child(self.code_block(
+                                        block_key,
+                                        gap,
+                                        language.as_deref(),
+                                        &text,
+                                    )),
+                            )
+                            .into_any_element()
                     }
                 }
             }))
@@ -2154,6 +2204,7 @@ impl Root {
                     )
                 });
         }
+        let _text = EmbedText::enter();
         let visible = reason.is_none_or(|_| is_embed_revealed(message_id, index));
         let focused = super::motion::effective_focus(
             !super::voice_video::client_unfocused(cx),
@@ -2467,11 +2518,7 @@ impl Root {
                 .border_l_0()
                 .border_color(color("--border-subtle"))
                 // `.custom-theme-background .embedFull_XyW1ZT`: a colour theme gives it the translucent layer.
-                .bg(color(if crate::ui::settings::client_theme::active().is_some() {
-                    "--background-mod-subtle"
-                } else {
-                    "--background-surface-high"
-                }))
+                .bg(color(crate::ui::settings::client_theme::card_fill()))
                 .child(grid)
         };
         if hidden_spoiler {
@@ -2519,8 +2566,8 @@ impl Root {
     ) -> Option<AnyElement> {
         let time = embed.timestamp.map(|time| {
             super::timestamps::calendar_time(
-                time.with_timezone(&chrono::Local),
-                chrono::Local::now(),
+                dc_state::local_time::local(time),
+                dc_state::local_time::local_now(),
                 false,
             )
         });

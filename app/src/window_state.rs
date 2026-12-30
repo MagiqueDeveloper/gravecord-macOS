@@ -68,12 +68,34 @@ pub fn bounds(
     } else {
         Bounds::centered_at(default.center(), restore.size)
     };
+    let displays: Vec<_> = displays.iter().map(|display| display.bounds()).collect();
+    let restore = with_title_bar(restore, &displays);
     let bounds = match saved.bounds {
         WindowBounds::Windowed(_) => WindowBounds::Windowed(restore),
         WindowBounds::Maximized(_) => WindowBounds::Maximized(restore),
         WindowBounds::Fullscreen(_) => WindowBounds::Fullscreen(restore),
     };
     (bounds, display.map(|display| display.id()))
+}
+
+/// `window` moved down when its title bar is above every display it reaches into: nothing could drag it back then.
+fn with_title_bar(window: Bounds<Pixels>, displays: &[Bounds<Pixels>]) -> Bounds<Pixels> {
+    let title = window.origin.y;
+    let reached = || displays.iter().filter(|display| display.intersects(&window));
+    if reached().any(|display| (display.top()..display.bottom()).contains(&title)) {
+        return window;
+    }
+    let Some(top) = reached()
+        .map(|display| display.top())
+        .filter(|top| *top > title)
+        .min_by(|a, b| f32::from(*a).total_cmp(&f32::from(*b)))
+    else {
+        return window;
+    };
+    Bounds {
+        origin: point(window.origin.x, top),
+        ..window
+    }
 }
 
 /// Keeps the window's state as it changes, while the switch is on.
@@ -149,6 +171,22 @@ fn parse(value: &Value) -> Option<Saved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_bar_above_the_screen_comes_back() {
+        let area = |x: f32, y: f32, width: f32, height: f32| {
+            Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+        };
+        let screen = area(0., 0., 1920., 1080.);
+        let above = area(0., -1080., 1920., 1080.);
+        let lost = area(16., -48., 1280., 720.);
+        assert_eq!(with_title_bar(lost, &[screen]), area(16., 0., 1280., 720.));
+        // On the display above, that is an ordinary place.
+        assert_eq!(with_title_bar(lost, &[screen, above]), lost);
+        let kept = area(-200., 40., 1280., 720.);
+        assert_eq!(with_title_bar(kept, &[screen]), kept);
+        assert_eq!(with_title_bar(lost, &[]), lost);
+    }
 
     #[test]
     fn the_state_round_trips_and_nonsense_is_refused() {

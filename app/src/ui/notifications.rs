@@ -299,6 +299,7 @@ impl Root {
                         .iter()
                         .any(|known| known.id == parsed.channel_id && known.kind == 3),
                     me,
+                    hub_users: self.hub_message_users(&parsed),
                     ..LineContext::default()
                 },
             )
@@ -311,6 +312,7 @@ impl Root {
                     Part::Text(text) | Part::Name(text) | Part::Bold(text) | Part::Link(text) => {
                         text.clone()
                     }
+                    Part::Winner => String::new(),
                 })
                 .collect();
         }

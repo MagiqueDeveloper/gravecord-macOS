@@ -1220,6 +1220,7 @@ impl Root {
                 entry.flags = opt_in_flags(entry.flags, on);
             }
         }
+        self.data_revision += 1;
         if let Some(known) = self
             .stores
             .guilds

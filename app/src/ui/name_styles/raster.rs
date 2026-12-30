@@ -44,6 +44,41 @@ pub struct Spec {
     /// The fraction of a pixel the picture's origin sits left of where the name's box starts, in CSS px: the picture
     /// is placed on whole device pixels and the glyphs are drawn this much further right.
     pub shift_x: f32,
+    /// ShowMeYourName's moving gradient; `None` keeps Gradient and Glow still.
+    pub slide: Option<Slide>,
+}
+
+/// `smyn-native-gradient-animated`: the plugin ShowMeYourName slides the colours of the Gradient and Glow effects,
+/// which the official stylesheet holds still.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slide {
+    /// `--smyn-gradient-duration`, the seconds of one round.
+    pub seconds: f32,
+    /// `gradientGlow`: a blurred copy of a Gradient name behind it.
+    pub glow: bool,
+}
+
+/// `background-size: 100px auto`, and as far as `smyn-animation` moves it in one round.
+const SLIDE_WIDTH: f32 = 100.;
+/// `filter: blur(4px)` and the opacity of `smyn-native-gradient-glow-active`.
+const GLOW_SIGMA: f32 = 4.;
+const GLOW_OPACITY: f32 = 0.7;
+/// Two sigmas of the blur; what lies further out is too faint to see.
+const GLOW_ROOM: f32 = 8.;
+
+impl Spec {
+    /// The slide of this name, which only the two gradient effects take.
+    fn sliding(&self) -> Option<Slide> {
+        self.slide.filter(|_| slides(self.effect))
+    }
+
+    fn glows(&self) -> bool {
+        self.effect == Effect::Gradient && self.sliding().is_some_and(|slide| slide.glow)
+    }
+}
+
+fn slides(effect: Effect) -> bool {
+    matches!(effect, Effect::Gradient | Effect::Glow)
 }
 
 /// Where the image sits, in CSS px from the top left of the name's line box.
@@ -62,17 +97,22 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
-/// Length of one animation iteration in seconds: 4s for everything but the Prism's 2s scroll.
-pub fn cycle(effect: Effect) -> f32 {
-    if effect == Effect::Prism { 2. } else { 4. }
+/// Length of one animation iteration in seconds: 4s for everything but the Prism's 2s scroll and the plugin's `slide`.
+pub fn cycle(effect: Effect, slide: Option<Slide>) -> f32 {
+    match (effect, slide) {
+        (Effect::Prism, _) => 2.,
+        (Effect::Gradient | Effect::Glow, Some(slide)) => slide.seconds,
+        _ => 4.,
+    }
 }
 
-/// Whether the effect has anything to animate (Gradient and Glow hold still; Solid has no image).
-pub fn animates(effect: Effect) -> bool {
-    matches!(
-        effect,
-        Effect::Neon | Effect::Toon | Effect::Pop | Effect::Prism | Effect::Gummy
-    )
+/// Whether the effect has anything to animate (Gradient and Glow hold still without a `slide`; Solid has no image).
+pub fn animates(effect: Effect, slide: Option<Slide>) -> bool {
+    match effect {
+        Effect::Neon | Effect::Toon | Effect::Pop | Effect::Prism | Effect::Gummy => true,
+        Effect::Gradient | Effect::Glow => slide.is_some(),
+        Effect::Solid => false,
+    }
 }
 
 /// Whether the effect is drawn here (Solid is plain coloured text).
@@ -136,6 +176,12 @@ pub fn geometry(spec: &Spec) -> Geometry {
                 height: lh + 2. * headroom,
             }
         }
+        Effect::Gradient if spec.glows() => Geometry {
+            left: -GLOW_ROOM,
+            top: -GLOW_ROOM,
+            width: w + 2. * GLOW_ROOM,
+            height: lh + 2. * GLOW_ROOM,
+        },
         _ => Geometry {
             left: 0.,
             top: 0.,
@@ -529,9 +575,37 @@ pub fn render(spec: &Spec, time: Option<f32>) -> Option<Frame> {
         Effect::Solid => return None,
         Effect::Gradient | Effect::Glow => {
             let path = outlines(spec, 0.)?;
-            let (start, end) = corner_line(0., 0., spec.width, spec.line_height, true);
-            let list = dc_state::display_name_styles::gradient_stops(&spec.colors);
-            let paint = gradient(start, end, &list, SpreadMode::Pad);
+            let mut list = dc_state::display_name_styles::gradient_stops(&spec.colors);
+            let sliding = spec.sliding().filter(|_| animated);
+            let paint = if let Some(slide) = sliding {
+                // `linear-gradient(to right, <stops>, <main colour> 100%)`, repeated and moved to the right.
+                if spec.colors.len() > 1 {
+                    list.push((spec.palette.main, 1.));
+                }
+                let offset = SLIDE_WIDTH * ((t / slide.seconds) % 1.);
+                let start = Point::from_xy(offset, 0.);
+                let end = Point::from_xy(offset + SLIDE_WIDTH, 0.);
+                gradient(start, end, &list, SpreadMode::Repeat)
+            } else {
+                let (start, end) = corner_line(0., 0., spec.width, spec.line_height, true);
+                gradient(start, end, &list, SpreadMode::Pad)
+            };
+            if sliding.is_some() && spec.glows() {
+                let mut copy = pixmap(spec)?;
+                copy.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                blur(&mut copy, GLOW_SIGMA * spec.scale);
+                target.draw_pixmap(
+                    0,
+                    0,
+                    copy.as_ref(),
+                    &PixmapPaint {
+                        opacity: GLOW_OPACITY,
+                        ..PixmapPaint::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
             target.stroke_path(&path, &paint, &stroke(TEXT_BODY), transform, None);
             target.fill_path(&path, &paint, FillRule::Winding, transform, None);
         }
@@ -831,6 +905,7 @@ mod tests {
                 zero_width: 12.,
                 scale: 4.,
                 shift_x: 0.,
+                slide: None,
             };
             let frame = render(&spec, None).expect("the name draws");
             assert!(frame.bgra.chunks(4).any(|pixel| pixel[3] > 200));
@@ -876,6 +951,7 @@ mod tests {
             zero_width: 12.,
             scale: 1.,
             shift_x: 0.,
+            slide: None,
         };
         // pt-profile-art: the neon span measured 66.81 x 36.78 around a 54.03 x 24 name.
         let neon = geometry(&spec);
@@ -886,6 +962,113 @@ mod tests {
         });
         // pt-member-game: margins of -2.4px at 20px.
         assert!((toon.left + 2.4).abs() < 1e-3);
+    }
+
+    /// ShowMeYourName: the two gradient effects move, a Gradient name gets room for its glow, and the others keep
+    /// their own clock.
+    #[test]
+    fn a_slide_moves_the_two_gradient_effects_alone() {
+        let slide = Some(Slide {
+            seconds: 1.5,
+            glow: true,
+        });
+        for effect in [Effect::Gradient, Effect::Glow] {
+            assert!(!animates(effect, None), "the official stylesheet holds them still");
+            assert!(animates(effect, slide));
+            assert_eq!(cycle(effect, slide), 1.5);
+        }
+        assert!(animates(Effect::Prism, None));
+        assert_eq!(cycle(Effect::Prism, slide), 2.);
+        assert_eq!(cycle(Effect::Neon, slide), 4.);
+        assert!(!animates(Effect::Solid, slide));
+        let spec = |effect, slide| Spec {
+            font: Arc::new(Vec::new()),
+            size: 16.,
+            glyphs: Vec::new(),
+            width: 50.,
+            line_height: 20.,
+            ascent: 15.,
+            descent: 4.,
+            effect,
+            palette: Palette::of(Rgb(255, 0, 0)),
+            colors: vec![Rgb(255, 0, 0), Rgb(0, 0, 255)],
+            name_len: 4,
+            zero_width: 9.,
+            scale: 1.,
+            shift_x: 0.,
+            slide,
+        };
+        assert_eq!(geometry(&spec(Effect::Gradient, None)).width, 50.);
+        assert_eq!(geometry(&spec(Effect::Gradient, slide)).width, 66.);
+        assert_eq!(geometry(&spec(Effect::Glow, slide)).width, 50.);
+        let still = Some(Slide {
+            seconds: 1.5,
+            glow: false,
+        });
+        assert_eq!(geometry(&spec(Effect::Gradient, still)).width, 50.);
+    }
+
+    /// The colours of a sliding name: they repeat every 100px, move to the right and come back after one round.
+    #[test]
+    fn a_sliding_gradient_repeats_and_returns() {
+        let Some(data) = ["C:/Windows/Fonts/arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+            .iter()
+            .find_map(|path| std::fs::read(path).ok())
+        else {
+            return;
+        };
+        let (glyphs, width, ascent, descent) = lay_out(&data, "MMMMMMMMMMMM", 20., 0.);
+        let spec = |glow| Spec {
+            font: Arc::new(data.clone()),
+            size: 20.,
+            glyphs: glyphs.clone(),
+            width,
+            line_height: 24.,
+            ascent,
+            descent,
+            effect: Effect::Gradient,
+            palette: Palette::of(Rgb(255, 0, 0)),
+            colors: vec![Rgb(255, 0, 0), Rgb(0, 0, 255)],
+            name_len: 12,
+            zero_width: 12.,
+            scale: 1.,
+            shift_x: 0.,
+            slide: Some(Slide { seconds: 2., glow }),
+        };
+        let plain = spec(false);
+        let at = |spec: &Spec, time| render(spec, Some(time)).expect("the name draws");
+        let first = at(&plain, 0.);
+        assert_eq!(first.bgra, at(&plain, 2.).bgra);
+        assert_ne!(first.bgra, at(&plain, 1.).bgra);
+        // Red at the start of the picture's round, blue near 90px; half a round later they have moved 50px.
+        let blue_share = |frame: &Frame, from: u32, to: u32| {
+            let (mut blue, mut red) = (0u64, 0u64);
+            for y in 0..frame.height {
+                for x in from..to {
+                    let at = ((y * frame.width + x) * 4) as usize;
+                    if frame.bgra[at + 3] > 200 {
+                        blue += u64::from(frame.bgra[at]);
+                        red += u64::from(frame.bgra[at + 2]);
+                    }
+                }
+            }
+            blue as f32 / (blue + red).max(1) as f32
+        };
+        assert!(blue_share(&first, 0, 20) < 0.3);
+        assert!(blue_share(&first, 75, 95) > 0.7);
+        assert!(blue_share(&first, 100, 120) < 0.3, "the next round starts again");
+        let half = at(&plain, 1.);
+        assert!(blue_share(&half, 25, 45) > 0.7);
+        assert!(blue_share(&half, 50, 70) < 0.3);
+        // The glow fills room around the letters, and only while the name moves.
+        let glowing = spec(true);
+        let faint = |frame: &Frame| {
+            frame.bgra[..(frame.width * 5 * 4) as usize]
+                .chunks(4)
+                .any(|pixel| pixel[3] > 0)
+        };
+        assert!(faint(&at(&glowing, 0.)));
+        assert!(!faint(&render(&glowing, None).expect("the resting name draws")));
     }
 
     #[test]

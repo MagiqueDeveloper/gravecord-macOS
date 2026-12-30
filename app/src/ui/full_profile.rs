@@ -1012,6 +1012,7 @@ impl Root {
         let Some(url) = url else {
             return avatar.into_any_element();
         };
+        let user = user.id;
         div()
             .id("full-profile-avatar-button")
             .cursor_pointer()
@@ -1019,6 +1020,11 @@ impl Root {
             .child(avatar)
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
+                // Not in the pinned client: ViewIcons' format and size (`plugin_hooks/view_icons.rs`).
+                if super::plugin_hooks::view_icons_on() {
+                    this.view_icons_open_modal_avatar(user, guild, cx);
+                    return;
+                }
                 let size = window.viewport_size();
                 let side = (0.7 * f32::from(size.width).min(f32::from(size.height))).round() as u32;
                 let side = side.min(1024);
@@ -1919,6 +1925,7 @@ impl Root {
             .shadow(vec![super::shadow_low_in(is_light)]);
 
         div()
+            .map(super::plugin_hooks::over_banner)
             .when_some(shell.parity, |d, parity| d.parity(parity))
             .when(editable, |d| d.group(group))
             .absolute()
@@ -3331,7 +3338,7 @@ impl Root {
             .flatten()
             .filter_map(super::dm_profile::mutual_user)
             .collect();
-        let mut servers: Vec<(Id, Option<String>)> = body
+        let servers: Vec<(Id, Option<String>)> = body
             .and_then(|body| body["mutual_guilds"].as_array())
             .into_iter()
             .flatten()
@@ -3342,14 +3349,6 @@ impl Root {
                 ))
             })
             .collect();
-        // Module 913453: mutual servers in the order of the server list (`getFlattenedGuildIds`), unknown ones last.
-        servers.sort_by_key(|(guild, _)| {
-            self.stores
-                .guilds
-                .iter()
-                .position(|known| known.id == *guild)
-                .unwrap_or(usize::MAX)
-        });
         let (friend_count, server_count) = mutual_counts(body);
         let display_name = self
             .smyn_first_name(
@@ -3456,7 +3455,9 @@ impl Root {
                             .rounded_t(px(banner_radius))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(self.live_banner_in(id, open_guild, geo.card_width, 140., cx)),
+                    .children(self.live_banner_in(id, open_guild, geo.card_width, 140., cx))
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner("full-profile-banner", id, open_guild, cx)),
             )
             .when(!radii.avatar.is_some_and(|r| r <= 0.5), |d| {
                 d.child(
@@ -3472,6 +3473,7 @@ impl Root {
             })
             .child(
                 div()
+                    .map(super::plugin_hooks::over_banner)
                     .absolute()
                     .left(px(32.))
                     .top(px(80.))

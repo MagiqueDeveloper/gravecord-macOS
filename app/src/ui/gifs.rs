@@ -20,6 +20,8 @@ const SEARCH_PREFIX: &str = "gifs:search:";
 /// The Favorites tile's picture when nothing is favourited yet (the capture's `categoryFadeBlurple` tile).
 const FAVORITES_PICTURE: &str = "https://media.giphy.com/media/1TOSaJsWtnhe0/giphy.gif";
 const GAP: f32 = 12.;
+/// How high a tile of the front page is.
+const CATEGORY_HEIGHT: f32 = 110.;
 /// `GIF_PICKER_QUERY` asks for 50 results.
 const SEARCH_LIMIT: u32 = 50;
 /// `debounce(y, 250)` of module 497685: a search goes out once the typing has rested this long.
@@ -424,6 +426,23 @@ fn request_order(tiles: &[Option<(f32, f32)>], scroll_top: f32, view: f32) -> Ve
 pub(crate) fn tile_near_view(top: f32, height: f32, scroll_top: f32, view: f32) -> bool {
     let view = if view > 0. { view } else { 400. };
     top + height >= scroll_top - LOAD_AHEAD * view && top <= scroll_top + (1. + LOAD_AHEAD) * view
+}
+
+/// The rows from `first` to `count` of a grid of tiles `CATEGORY_HEIGHT` high that are in its view or near it
+/// ([`tile_near_view`]).
+fn rows_near_view(
+    first: usize,
+    count: usize,
+    scroll_top: f32,
+    view: f32,
+) -> std::ops::Range<usize> {
+    let near = |row: &usize| {
+        let top = *row as f32 * (CATEGORY_HEIGHT + GAP);
+        tile_near_view(top, CATEGORY_HEIGHT, scroll_top, view)
+    };
+    let start = (first..count).find(near).unwrap_or(first);
+    let end = (first..count).rfind(near).map_or(first, |row| row + 1);
+    start..end
 }
 
 pub(crate) fn masonry(gifs: &[Gif], count: usize, width: f32) -> Vec<(usize, f32, f32)> {
@@ -1327,19 +1346,19 @@ impl Root {
         }
         let group = SharedString::from(format!("{id}-group"));
         div()
+            .debug_selector(|| id.clone())
             .id(SharedString::from(id))
             .group(group.clone())
             .relative()
             .w(px(tile_width))
-            .h(px(110.))
+            .h(px(CATEGORY_HEIGHT))
             .rounded(px(5.))
             .overflow_hidden()
             .cursor_pointer()
             .bg(color("--background-mod-subtle"))
-            .children(
-                picture
-                    .map(|(key, image)| self.gif_art(&key, image, (tile_width, 110.), window, cx)),
-            )
+            .children(picture.map(|(key, image)| {
+                self.gif_art(&key, image, (tile_width, CATEGORY_HEIGHT), window, cx)
+            }))
             .child(
                 div()
                     .absolute()
@@ -1392,11 +1411,7 @@ impl Root {
         let prefix = config.id_prefix;
         let target = config.target;
         let fetched = self.fetched.contains_key(TRENDING_KEY);
-        let body = self
-            .fetched
-            .get(TRENDING_KEY)
-            .cloned()
-            .unwrap_or(Value::Null);
+        let body = self.fetched.get(TRENDING_KEY).unwrap_or(&Value::Null);
         let categories: Vec<(String, String)> = body["categories"]
             .as_array()
             .into_iter()
@@ -1551,7 +1566,7 @@ impl Root {
                 -f32::from(categories_scroll.offset().y),
                 f32::from(categories_scroll.bounds().size.height),
             );
-            let row_stride = 110. + GAP;
+            let row_stride = CATEGORY_HEIGHT + GAP;
             let missing: Vec<Option<(f32, f32)>> = categories
                 .iter()
                 .enumerate()
@@ -1559,7 +1574,7 @@ impl Root {
                     let key = format!("gif-category:{name}");
                     (!self.images.contains_key(&key) && !is_webm_url(src)).then(|| {
                         let row = (leading + index) / columns;
-                        (row as f32 * row_stride, 110.)
+                        (row as f32 * row_stride, CATEGORY_HEIGHT)
                     })
                 })
                 .collect();
@@ -1567,15 +1582,40 @@ impl Root {
                 let (name, src) = &categories[index];
                 self.want_image(format!("gif-category:{name}"), runtime_gif_url(src), cx);
             }
-            for (name, _) in categories {
+            // Only the rows near the view are built; the others keep their room.
+            let row_count = (leading + categories.len()).div_ceil(columns);
+            let first_row = leading.div_ceil(columns);
+            let rows = rows_near_view(first_row, row_count, scroll_top, view_height);
+            let room = |rows: usize| {
+                (rows > 0).then(|| {
+                    div()
+                        .w_full()
+                        .h(px(rows as f32 * row_stride - GAP))
+                        .into_any_element()
+                })
+            };
+            for (index, (name, _)) in categories.into_iter().enumerate() {
+                let picture = self
+                    .images
+                    .get(&format!("gif-category:{name}"))
+                    .map(|image| (format!("gif-category:{name}"), image.clone()));
+                let row = (leading + index) / columns;
+                if row >= first_row && !rows.contains(&row) {
+                    if let Some((key, image)) = &picture {
+                        self.note_gif_shown(target, key);
+                        self.keep_gif_art(key, image, (tile_width, CATEGORY_HEIGHT), window);
+                    }
+                    continue;
+                }
+                if row == rows.start && (leading + index).is_multiple_of(columns) {
+                    tiles.extend(room(rows.start - first_row));
+                }
                 let query = name.clone();
                 tiles.push(
                     self.gif_tile(
                         (target, tile_width),
                         (format!("{prefix}-category-{name}"), name.clone()),
-                        self.images
-                            .get(&format!("gif-category:{name}"))
-                            .map(|image| (format!("gif-category:{name}"), image.clone())),
+                        picture,
                         (false, false),
                         window,
                         cx,
@@ -1590,6 +1630,7 @@ impl Root {
                     .into_any_element(),
                 );
             }
+            tiles.extend(room(row_count - rows.end));
         }
         div()
             .relative()
@@ -1786,25 +1827,26 @@ impl Root {
         }
         let light = super::theme() == dc_tokens::Theme::Light;
         let show_star = config.show_favorite_star;
+        // Only the tiles near the view are built. The others keep their place, their picture and its first frame.
         let tiles: Vec<AnyElement> = list
             .iter()
             .zip(placed)
-            .map(|(gif, (column, top, height))| {
-                let shown = runtime_gif_url(&gif.picture);
+            .filter_map(|(gif, (column, top, height))| {
                 let image_key = format!("gif:{}", gif.id);
                 let picture = self.images.get(&image_key).cloned();
                 if picture.is_some() {
                     self.note_gif_shown(target, &image_key);
                 }
-                let art = picture.map(|image| {
-                    self.gif_art(
-                        &format!("gif-result:{}", gif.id),
-                        image,
-                        (tile_width, height),
-                        window,
-                        cx,
-                    )
-                });
+                let art_key = format!("gif-result:{}", gif.id);
+                if !tile_near_view(top, height, scroll_top, view_height) {
+                    if let Some(image) = picture {
+                        self.keep_gif_art(&art_key, &image, (tile_width, height), window);
+                    }
+                    return None;
+                }
+                let art = picture
+                    .map(|image| self.gif_art(&art_key, image, (tile_width, height), window, cx));
+                let shown = runtime_gif_url(&gif.picture);
                 let video = is_video_picture(&shown).then(|| {
                     self.picker_inline_video(
                         &gif.id,
@@ -1827,8 +1869,9 @@ impl Root {
                 let query = query.clone();
                 let favorite = show_star && favorites.iter().any(|known| known.url == gif.url);
                 let group = SharedString::from(format!("{prefix}-group-{}", gif.id));
-                div()
+                let tile = div()
                     .id(SharedString::from(format!("{prefix}-{}", gif.id)))
+                    .debug_selector(|| format!("{prefix}-{}", gif.id))
                     .group(group.clone())
                     .absolute()
                     .left(px(column as f32 * (tile_width + GAP)))
@@ -1965,8 +2008,8 @@ impl Root {
                                 cx.stop_propagation();
                             }),
                         )
-                    })
-                    .into_any_element()
+                    });
+                Some(tile.into_any_element())
             })
             .collect();
         div()
@@ -2467,6 +2510,111 @@ impl Root {
     }
 }
 
+/// The open picker's lists.
+#[cfg(all(test, feature = "capture"))]
+mod list_tests {
+    use super::*;
+    use gpui::VisualTestContext;
+
+    /// The GIF tab with 60 categories and 50 trending results, showing `view`.
+    fn with_picker(
+        view: GifView,
+        test: impl FnOnce(&gpui::Entity<Root>, &mut VisualTestContext) + Send + 'static,
+    ) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                cx.simulate_resize(gpui::size(px(1280.), px(720.)));
+                root.update_in(cx, |root, window, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "me"},
+                            "guilds": [],
+                            "private_channels": [
+                                {"id": "41", "type": 1, "recipients": [{"id": "4", "username": "a"}]}
+                            ]
+                        }),
+                    );
+                    root.ready = true;
+                    root.select_home(Some(41));
+                    let category = |at: usize| {
+                        json!({"name": format!("c{at}"), "src": format!("https://media.tenor.com/c{at}/a.gif")})
+                    };
+                    let result = |at: usize| {
+                        json!({
+                            "id": format!("r{at}"), "url": format!("https://tenor.com/view/r{at}"),
+                            "src": format!("https://media.tenor.com/r{at}/a.gif"),
+                            // The last one is the tallest, so that nothing ends below it.
+                            "width": 200, "height": if at == 49 { 600 } else { 100 + at % 3 * 50 },
+                        })
+                    };
+                    let results: Vec<Value> = (0..50).map(result).collect();
+                    let categories: Vec<Value> = (0..60).map(category).collect();
+                    root.fetched.insert(
+                        TRENDING_KEY.into(),
+                        json!({"categories": categories, "gifs": [results[0]]}),
+                    );
+                    root.fetched.insert(TRENDING_GIFS_KEY.into(), json!(results));
+                    let at = gpui::point(px(750.), px(620.));
+                    root.open_picker_tab(super::super::picker::Tab::Gifs, at, window, cx);
+                    root.show_gif_view_for(GifPickerTarget::SendToChat, view, cx);
+                });
+                cx.run_until_parked();
+                test(&root, cx);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Scrolls to the end and tells where the tile `last` is, which has to be the last thing there.
+    fn scroll_to(
+        root: &gpui::Entity<Root>,
+        scroll: &gpui::ScrollHandle,
+        last: &'static str,
+        cx: &mut VisualTestContext,
+    ) {
+        assert!(cx.debug_bounds(last).is_none(), "far from the view");
+        scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let tile = cx.debug_bounds(last).expect("in view");
+        assert!((tile.bottom() - (scroll.bounds().bottom() - px(12.))).abs() < px(1.), "{tile:?}");
+    }
+
+    #[test]
+    fn only_results_near_the_view_are_built() {
+        with_picker(GifView::Trending, |root, cx| {
+            let scroll = root
+                .read_with(cx, |root, _| root.gifs.as_ref().unwrap().results_scroll.clone());
+            assert!(cx.debug_bounds("gif-r0").is_some());
+            assert!(scroll.max_offset().y > scroll.bounds().size.height * 4.);
+            scroll_to(root, &scroll, "gif-r49", cx);
+            assert!(cx.debug_bounds("gif-r0").is_none());
+        });
+    }
+
+    #[test]
+    fn only_categories_near_the_view_are_built() {
+        with_picker(GifView::Categories, |root, cx| {
+            let scroll = root.read_with(cx, |root, _| {
+                root.gifs.as_ref().unwrap().categories_scroll.clone()
+            });
+            assert!(cx.debug_bounds("gif-category-c0").is_some());
+            // 60 categories after Favorites and Trending, two to a row.
+            let height = 31. * (CATEGORY_HEIGHT + GAP) - GAP + 24.;
+            assert_eq!(scroll.max_offset().y, px(height) - scroll.bounds().size.height);
+            scroll_to(root, &scroll, "gif-category-c59", cx);
+            assert!(cx.debug_bounds("gif-category-c0").is_none());
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2598,6 +2746,16 @@ mod tests {
         assert_eq!(placed[2].0, 0);
         assert!((placed[0].2 - 133.).abs() < 0.1);
         assert!((placed[2].1 - 145.).abs() < 0.1);
+    }
+
+    #[test]
+    fn only_rows_near_the_view_are_built() {
+        // A view of three rows of 122: one view above it and one below.
+        assert_eq!(rows_near_view(1, 40, 0., 366.), 1..7);
+        assert_eq!(rows_near_view(1, 40, 1220., 366.), 7..17);
+        assert_eq!(rows_near_view(1, 12, 1220., 366.), 7..12);
+        // None of them: the rows before the first one fill the view.
+        assert_eq!(rows_near_view(20, 40, 0., 366.), 20..20);
     }
 
     #[test]

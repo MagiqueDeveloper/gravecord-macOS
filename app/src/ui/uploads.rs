@@ -614,6 +614,9 @@ impl Root {
                                 updated |= apply(std::slice::from_mut(file));
                             }
                         }
+                        for file in root.form_files_mut() {
+                            updated |= apply(std::slice::from_mut(file));
+                        }
                         if updated {
                             cx.notify();
                         }

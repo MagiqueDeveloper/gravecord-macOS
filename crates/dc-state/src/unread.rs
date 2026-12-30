@@ -1,6 +1,9 @@
 //! ReadStateStore mention importance and GuildReadStateStore counters (218461/458294/543465).
 use crate::read_state::Importance;
-use crate::{Channel, ChannelKind, Guild, Id, Stores, guild_settings, notifications, permissions};
+use crate::{
+    Channel, ChannelKind, Guild, Id, Stores, channel_sections, guild_settings, notifications,
+    permissions,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -74,7 +77,7 @@ pub(crate) fn all_unreads(stores: &Stores, guild: &Guild, channel: &Channel) -> 
 }
 
 /// 395504 `WW`: opt-in is on for the guild, and the guild is a community (or the account is staff).
-fn opt_in_enabled(stores: &Stores, guild: &Guild) -> bool {
+pub fn opt_in_enabled(stores: &Stores, guild: &Guild) -> bool {
     stores
         .guild_settings
         .guilds
@@ -88,7 +91,7 @@ fn opt_in_enabled(stores: &Stores, guild: &Guild) -> bool {
 }
 
 /// 543465 `isChannelRecordOrParentOptedIn`.
-fn opted_in(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
+pub fn opted_in(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
     let settings = stores.guild_settings.guilds.get(&guild.id);
     [Some(channel.id), channel.parent_id]
         .into_iter()
@@ -100,12 +103,23 @@ fn opted_in(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
         })
 }
 
+/// 543465 `isFavorite`: pinned to the top of the server's channel list (`FAVORITED`).
+pub(crate) fn pinned(stores: &Stores, guild: Id, channel: Id) -> bool {
+    stores.guild_settings.channel(guild, channel).flags & 2048 != 0
+}
+
 const DAY_MS: i64 = 86_400_000;
 
 /// 218461 `getGuildChannelUnreadState`, first clause: with opt-in on, a channel whose newest message is over seven
 /// days old, or that is not opted in, not visited and read within three days and has no mention, counts for nothing.
-/// `getGuildRecentsDismissedAt` lives in the app and is not known here: it is taken as never dismissed.
-fn opt_in_zeroes(stores: &Stores, guild: &Guild, channel: &Channel, now_ms: i64) -> bool {
+/// `dismissed_ms` is `getGuildRecentsDismissedAt`.
+fn opt_in_zeroes(
+    stores: &Stores,
+    guild: &Guild,
+    channel: &Channel,
+    dismissed_ms: u64,
+    now_ms: i64,
+) -> bool {
     let timestamp = |id: Id| crate::read_state::snowflake_ms(id) as i64;
     let latest = stores
         .read_states
@@ -115,18 +129,34 @@ fn opt_in_zeroes(stores: &Stores, guild: &Guild, channel: &Channel, now_ms: i64)
     if latest < now_ms - 7 * DAY_MS {
         return true;
     }
-    let recently_visited = latest > 0
-        && stores
-            .read_states
-            .states
-            .get(&channel.id)
-            .is_some_and(|state| state.acked != 0 && timestamp(state.acked) > now_ms - 3 * DAY_MS);
     !opted_in(stores, guild, channel)
-        && !recently_visited
+        && !channel_sections::recently_visited(
+            stores,
+            channel.id,
+            dismissed_ms,
+            now_ms.max(0) as u64,
+        )
         && stores.read_states.mentions(channel.id) == 0
 }
 
-fn allowed_age(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
+/// Whether the row of `channel` reads unread. A channel the account does not follow counts only while `canBeUnread`
+/// (module 218461) lets it, as [`opt_in_zeroes`] has it.
+pub fn row_unread(stores: &Stores, guild: &Guild, channel: &Channel, now: DateTime<Utc>) -> bool {
+    stores
+        .read_states
+        .is_unread(channel.id, guild.joined_snowflake())
+        && (!opt_in_enabled(stores, guild)
+            || opted_in(stores, guild, channel)
+            || !opt_in_zeroes(
+                stores,
+                guild,
+                channel,
+                stores.guild_recents_dismissed_at(guild.id),
+                now.timestamp_millis(),
+            ))
+}
+
+pub(crate) fn allowed_age(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
     stores.account.nsfw_allowed || (!channel.nsfw && !matches!(guild.nsfw_level, 1 | 3))
 }
 
@@ -343,6 +373,11 @@ pub fn guild_counts_uncached(stores: &Stores, guild: &Guild, now: DateTime<Utc>)
     };
     let now_ms = now.timestamp_millis();
     let opt_in = opt_in_enabled(stores, guild);
+    let dismissed_ms = if opt_in {
+        stores.guild_recents_dismissed_at(guild.id)
+    } else {
+        0
+    };
     let joined = guild.joined_snowflake();
     let rights = permissions::Rights::of(guild, me);
     for channel in &guild.channels {
@@ -357,7 +392,7 @@ pub fn guild_counts_uncached(stores: &Stores, guild: &Guild, now: DateTime<Utc>)
         }
         let mentions = stores.read_states.mentions(channel.id);
         // getGuildChannelUnreadState: everything is zero, so nothing is added or marked.
-        if opt_in && opt_in_zeroes(stores, guild, channel, now_ms) {
+        if opt_in && opt_in_zeroes(stores, guild, channel, dismissed_ms, now_ms) {
             continue;
         }
         if mentions == 0

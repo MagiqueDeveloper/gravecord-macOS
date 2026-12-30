@@ -293,6 +293,12 @@ impl Root {
         self.pref_changed(key, on, 0);
     }
 
+    /// Picks one option of a radio preference from outside the settings pages, the way its row does.
+    pub(in crate::ui) fn choose_pref(&mut self, key: &'static str, index: usize) {
+        self.setting_choices.insert(key, Choice::Index(index));
+        self.pref_changed(key, false, index);
+    }
+
     /// A generated row of one of these preferences changed (`setting_choices` already holds the new value). True when
     /// the key is one of them.
     pub(super) fn pref_changed(&mut self, key: &'static str, on: bool, index: usize) -> bool {

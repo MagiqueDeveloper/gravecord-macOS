@@ -168,8 +168,6 @@ pub fn presentation(message: &Message) -> Presentation {
         NITRO_NOTIFICATION | PREMIUM_REFERRAL | GIFTING_PROMPT | PREMIUM_GROUP_INVITE => {
             Presentation::System
         }
-        // Handlers that need data the model does not carry (guild space data, lobby application) return `null` without it.
-        GUILD_SPACE_MESSAGE => Presentation::Nothing,
         RECIPIENT_ADD
         | RECIPIENT_REMOVE
         | CALL
@@ -193,6 +191,7 @@ pub fn presentation(message: &Message) -> Presentation {
         | IN_GAME_MESSAGE_NUX
         | GUILD_JOIN_REQUEST_ACCEPT_NOTIFICATION..=GUILD_JOIN_REQUEST_WITHDRAWN_NOTIFICATION
         | VOICE_SESSION
+        | GUILD_SPACE_MESSAGE
         | FRIEND_REQUEST_ACCEPTED => {
             // Four types have their own line in the app; the others draw when their handler has what it needs.
             let own = matches!(
@@ -223,6 +222,125 @@ pub struct RoleSubscription {
     pub tier_name: String,
     pub total_months: u64,
     pub renewal: bool,
+}
+
+/// `guild_space_data`: what a Server Hub message is about (module 115115, in the order its handler looks).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GuildSpaceData {
+    /// `whiteboard_busy`.
+    Whiteboard { users: Vec<Id>, connected: u64 },
+    /// `leaderboard` (module 518782 `Nu`).
+    Leaderboard {
+        event: LeaderboardEvent,
+        stat: LeaderboardStat,
+        user: Id,
+        previous: Option<Id>,
+        value: u64,
+        /// The game time in milliseconds.
+        time: u64,
+    },
+    /// `music` (module 825476 `x`).
+    Music {
+        event: MusicEvent,
+        track: Option<String>,
+        artist: Option<String>,
+        user: Option<Id>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderboardEvent {
+    Ended,
+    Started,
+    LeaderChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderboardStat {
+    Hours,
+    Days,
+    UniqueGames,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MusicEvent {
+    Song,
+    Artist,
+    Listener,
+}
+
+impl GuildSpaceData {
+    fn from_value(value: &Value) -> Option<Self> {
+        // The 64-bit values may come as strings.
+        let number = |value: &Value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str()?.parse::<f64>().ok())
+                .map(|number| number.max(0.) as u64)
+        };
+        let board = &value["whiteboard_busy"];
+        if board.is_object() {
+            return Some(Self::Whiteboard {
+                users: board["sampled_user_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(id)
+                    .collect(),
+                connected: number(&board["connected_user_count"]).unwrap_or(0),
+            });
+        }
+        let leader = &value["leaderboard"];
+        if leader.is_object() {
+            let event = match leader["event"].as_u64()? {
+                1 => LeaderboardEvent::Ended,
+                2 => LeaderboardEvent::Started,
+                3 => LeaderboardEvent::LeaderChanged,
+                _ => return None,
+            };
+            let stat = match leader["stat"].as_u64()? {
+                1 => LeaderboardStat::Hours,
+                2 => LeaderboardStat::Days,
+                3 => LeaderboardStat::UniqueGames,
+                _ => return None,
+            };
+            let score = number(&leader["value"])?;
+            return Some(Self::Leaderboard {
+                event,
+                stat,
+                user: id(&leader["user_id"])?,
+                previous: id(&leader["secondary_user_id"]),
+                value: score,
+                time: number(&leader["secondary_value"])
+                    .filter(|time| *time > 0)
+                    .unwrap_or(score),
+            });
+        }
+        let music = &value["music"];
+        let named = |value: &Value| text(value).filter(|name| !name.is_empty());
+        Some(Self::Music {
+            event: match music["event"].as_u64()? {
+                1 => MusicEvent::Song,
+                2 => MusicEvent::Artist,
+                3 => MusicEvent::Listener,
+                _ => return None,
+            },
+            track: named(&music["track_title"]),
+            artist: named(&music["artist_name"]),
+            user: id(&music["user_id"]),
+        })
+    }
+
+    /// The people the line names, to be looked up (and asked for) by the caller of [`system_line`].
+    pub fn users(&self) -> Vec<Id> {
+        match self {
+            Self::Whiteboard { users, .. } => users.clone(),
+            Self::Leaderboard { user, previous, .. } => {
+                std::iter::once(*user).chain(*previous).collect()
+            }
+            Self::Music { user, .. } => user.iter().copied().collect(),
+        }
+    }
 }
 
 /// Ordinary chat messages share an empty view. Snapshots of richer
@@ -291,6 +409,8 @@ pub struct MessageFields {
     pub soundboard_sounds: Vec<MessageSound>,
     /// `gift_info`: gift soundboard effect and emoji confetti attached to a custom gift message (module 383233).
     pub gift_info: Option<MessageGiftInfo>,
+    /// `guild_space_data`: what a Server Hub message is about.
+    pub guild_space: Option<GuildSpaceData>,
 }
 
 /// Application command types (`kc` in module 155718).
@@ -812,6 +932,7 @@ impl MessageExtra {
             components: super::components::parse(&value["components"]),
             soundboard_sounds: MessageSound::list(&value["soundboard_sounds"]),
             gift_info: MessageGiftInfo::from_value(&value["gift_info"]),
+            guild_space: GuildSpaceData::from_value(&value["guild_space_data"]),
         };
         Self((fields != *NO_FIELDS).then(|| Arc::new(fields)))
     }
@@ -857,6 +978,12 @@ pub enum LineIcon {
     GameController,
     /// `PollsIcon` xs.
     Polls,
+    /// `TrophyIcon` sm.
+    Trophy,
+    /// `MusicIcon` xs.
+    Music,
+    /// `PaintbrushThinIcon` xs.
+    Paintbrush,
 }
 
 /// A piece of a system line.
@@ -871,6 +998,8 @@ pub enum Part {
     Bold(String),
     /// `Anchor`: a link in the content colour.
     Link(String),
+    /// The trophy after the winner's name in a finished leaderboard week (module 125858, 16px).
+    Winner,
 }
 
 /// The trailing control of a line, drawn by the view: `T.A.Action` "Join the call" (`oa9mvZ`) after an active call's
@@ -879,6 +1008,8 @@ pub enum Part {
 pub enum LineAction {
     JoinCall,
     EditGroup,
+    /// The Server Hub, with the link's text.
+    ServerHub(&'static str),
 }
 
 /// A system message's line.
@@ -897,6 +1028,8 @@ pub struct LineContext {
     pub in_group_dm: bool,
     pub in_forum_post: bool,
     pub me: Id,
+    /// The people a Server Hub message names, as far as they are known ([`GuildSpaceData::users`]).
+    pub hub_users: Vec<User>,
 }
 
 /// `moment.duration(...).humanize()` in the interface locale.
@@ -950,6 +1083,148 @@ fn trim_end(mut parts: Vec<Part>) -> Vec<Part> {
         }
     }
     parts
+}
+
+/// The three Server Hub lines of module 115115 (`eb`, `ej`, `eR`).
+fn hub_line(data: &GuildSpaceData, users: &[User]) -> Line {
+    let known = |id: Option<Id>| id.and_then(|id| users.iter().find(|user| user.id == id));
+    // Somebody not loaded yet has the catalog's word for an unknown user.
+    let name = |user: Option<&User>| {
+        user.map_or_else(
+            || dc_intl::t("sKdZ6U").to_owned(),
+            |user| user.display_name().to_owned(),
+        )
+    };
+    fn hook(user: Option<&User>) -> Hook<'_> {
+        user.map_or(Hook::Name, Hook::User)
+    }
+    match data {
+        GuildSpaceData::Whiteboard {
+            users: sampled,
+            connected,
+        } => {
+            let shown: Vec<&User> = sampled
+                .iter()
+                .filter_map(|id| known(Some(*id)))
+                .take(2)
+                .collect();
+            let more = connected.saturating_sub(shown.len() as u64);
+            let parts = match shown.first() {
+                Some(first) if more > 0 => {
+                    let second = shown.get(1).copied();
+                    keyed(
+                        "fcmI49",
+                        &[
+                            ("displayCount", (shown.len() as u64).into()),
+                            ("username", first.display_name().into()),
+                            ("username2", name(second).into()),
+                            ("additionalCount", more.into()),
+                        ],
+                        &[
+                            ("usernameHook", Hook::User(first)),
+                            ("username2Hook", hook(second)),
+                        ],
+                    )
+                }
+                _ => vec![Part::Text(dc_intl::t("Sxxqdx").to_owned())],
+            };
+            Line {
+                icon: LineIcon::Paintbrush,
+                parts,
+                action: Some(LineAction::ServerHub(dc_intl::t("RzWDqY"))),
+            }
+        }
+        GuildSpaceData::Leaderboard {
+            event,
+            stat,
+            user,
+            previous,
+            value,
+            time,
+        } => {
+            use LeaderboardEvent as Event;
+            use LeaderboardStat as Stat;
+            // Module 523154 `Sx`.
+            let key = match (event, stat) {
+                (Event::Ended, Stat::Hours) => "unVTUQ",
+                (Event::Ended, Stat::Days) => "/JyaTi",
+                (Event::Ended, Stat::UniqueGames) => "5D7LjH",
+                (Event::Started, Stat::Hours) => "ptD18B",
+                (Event::Started, Stat::Days) => "2IbyWO",
+                (Event::Started, Stat::UniqueGames) => "Y6K3qc",
+                (Event::LeaderChanged, Stat::Hours) => "8MO3bp",
+                (Event::LeaderChanged, Stat::Days) => "+aHNgn",
+                (Event::LeaderChanged, Stat::UniqueGames) => "CHYFwK",
+            };
+            let minutes = time / 60_000;
+            let game_time = match minutes / 60 {
+                0 => dc_intl::format("5AjG8l", &[("minutes", minutes.into())]),
+                hours => dc_intl::format(
+                    "Sa+h68",
+                    &[("hours", hours.into()), ("minutes", (minutes % 60).into())],
+                ),
+            };
+            let leader = known(Some(*user));
+            let before = known(*previous);
+            let mut parts = keyed(
+                key,
+                &[
+                    ("username", name(leader).into()),
+                    ("previousUsername", name(before).into()),
+                    ("value", (*value).into()),
+                    ("gameTime", game_time.into()),
+                ],
+                &[
+                    ("usernameHook", hook(leader)),
+                    ("previousUsernameHook", hook(before)),
+                ],
+            );
+            if *event == Event::Ended
+                && let Some(at) = parts
+                    .iter()
+                    .position(|part| matches!(part, Part::User(_) | Part::Name(_)))
+            {
+                parts.insert(at + 1, Part::Winner);
+            }
+            Line {
+                icon: LineIcon::Trophy,
+                parts,
+                action: Some(LineAction::ServerHub(dc_intl::t("O1h3uU"))),
+            }
+        }
+        GuildSpaceData::Music {
+            event,
+            track,
+            artist,
+            user,
+        } => {
+            let listener = known(*user);
+            // Module 72216 `O`: without the name the line says only what changed.
+            let parts = match event {
+                MusicEvent::Song => match track {
+                    Some(track) => keyed("vqPR3w", &[("trackTitle", track.into())], &[]),
+                    None => vec![Part::Text(dc_intl::t("Cf11AE").to_owned())],
+                },
+                MusicEvent::Artist => match artist {
+                    Some(artist) => keyed("ZbrKrk", &[("artistName", artist.into())], &[]),
+                    None => vec![Part::Text(dc_intl::t("ygm9YB").to_owned())],
+                },
+                MusicEvent::Listener => match listener {
+                    Some(user) => keyed(
+                        "k41/aX",
+                        &[("username", user.display_name().into())],
+                        &[("usernameHook", Hook::User(user))],
+                    ),
+                    None => vec![Part::Text(dc_intl::t("OlxQF3").to_owned())],
+                },
+            };
+            Line {
+                icon: LineIcon::Music,
+                parts,
+                action: Some(LineAction::ServerHub(dc_intl::t("RzWDqY"))),
+            }
+        }
+    }
 }
 
 /// The strings table's entry for a type, with the message's own data filled in. `None` when the official handler
@@ -1272,6 +1547,7 @@ pub fn system_line(message: &Message, context: &LineContext) -> Option<Line> {
             vec![Part::Text(dc_intl::t("BMlbE7").to_owned())],
         ),
         // `s9` without the session's length.
+        GUILD_SPACE_MESSAGE => hub_line(message.extra.guild_space.as_ref()?, &context.hub_users),
         VOICE_SESSION => line(
             LineIcon::Voice,
             by_author("eX6e/3", Vec::new(), &[("channelHook", Hook::Link)]),
@@ -1478,6 +1754,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn server_hub_messages_say_who_leads_the_week() {
+        let user = |id: Id, name: &str| User {
+            id,
+            username: name.into(),
+            ..User::default()
+        };
+        let context = LineContext {
+            hub_users: vec![user(7, "ada"), user(8, "bob")],
+            ..LineContext::default()
+        };
+        let said = |data: Value, context: &LineContext| {
+            let mut shown = message(GUILD_SPACE_MESSAGE);
+            shown.extra = MessageExtra::from_value(&serde_json::json!({"guild_space_data": data}));
+            let line = system_line(&shown, context)?;
+            assert_eq!(presentation(&shown), Presentation::System);
+            let words: String = line
+                .parts
+                .iter()
+                .map(|part| match part {
+                    Part::User(user) => format!("[{}]", user.username),
+                    Part::Winner => " *".to_owned(),
+                    Part::Text(text) | Part::Name(text) | Part::Bold(text) | Part::Link(text) => {
+                        text.clone()
+                    }
+                })
+                .collect();
+            Some((line.icon, words, line.action))
+        };
+        let board = |event: u64, stat: u64| {
+            serde_json::json!({"leaderboard": {
+                "event": event, "stat": stat, "user_id": "7", "secondary_user_id": "8",
+                "value": 8, "secondary_value": "63900000"
+            }})
+        };
+        let see = Some(LineAction::ServerHub("See the leaderboard"));
+        assert_eq!(
+            said(board(3, 3), &context),
+            Some((
+                LineIcon::Trophy,
+                "[ada] took 1st Place from [bob] on the leaderboard with 8 unique games and 17h 45m of game time."
+                    .to_owned(),
+                see
+            ))
+        );
+        assert_eq!(
+            said(board(1, 1), &context).unwrap().1,
+            "[ada] * won this week\u{2019}s competition with 17h 45m of game time."
+        );
+        assert_eq!(
+            said(board(2, 1), &LineContext::default()).unwrap().1,
+            "A new leaderboard begins! Who will be this week\u{2019}s winner with the most game time? So far \
+             unknown-user is in the lead."
+        );
+        assert_eq!(said(board(0, 1), &context), None);
+        let whiteboard = |count: u64| {
+            serde_json::json!({"whiteboard_busy": {
+                "sampled_user_ids": ["7", "8"], "connected_user_count": count
+            }})
+        };
+        assert_eq!(
+            said(whiteboard(5), &context).unwrap().1,
+            "[ada], [bob], and 3 others are using the whiteboard."
+        );
+        assert_eq!(
+            said(whiteboard(2), &context).unwrap().1,
+            "The whiteboard is active."
+        );
+        assert_eq!(
+            said(
+                serde_json::json!({"music": {"event": 3, "user_id": "8"}}),
+                &context
+            )
+            .unwrap()
+            .1,
+            "[bob] is the new top listener!"
+        );
+        assert_eq!(
+            said(serde_json::json!({"music": {"event": 1}}), &context)
+                .unwrap()
+                .1,
+            "There\u{2019}s a new top song in Popular Music."
+        );
+        // Without the data the official handler draws nothing.
+        let empty = message(GUILD_SPACE_MESSAGE);
+        assert_eq!(presentation(&empty), Presentation::Nothing);
     }
 
     #[test]

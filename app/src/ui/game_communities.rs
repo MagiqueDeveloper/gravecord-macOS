@@ -638,6 +638,8 @@ impl Root {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -646,6 +648,8 @@ impl Root {
                     )
                     .child(
                         div()
+                            .ml(px(8.))
+                            .flex_none()
                             .size(px(20.))
                             .rounded(px(4.))
                             .border_1()

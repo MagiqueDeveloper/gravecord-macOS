@@ -4317,6 +4317,14 @@ impl Capture {
         }
     }
 
+    /// The shared window (`None` for a display).
+    pub(crate) fn window(&self) -> Option<(u64, super::gdi::WindowIdentity)> {
+        match self.source {
+            TrackedSource::Window { handle, identity } => Some((handle, identity)),
+            TrackedSource::Display { .. } => None,
+        }
+    }
+
     /// Why the duplication of the window's monitor ended by itself, once it did.
     pub(crate) fn exclusive_ended(&self) -> Option<exclusive::Why> {
         match &self.backend {

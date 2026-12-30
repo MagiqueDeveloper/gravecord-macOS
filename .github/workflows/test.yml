@@ -1,0 +1,97 @@
+name: test
+
+# Runs the tests and the lints of a branch named gate/... on GitHub's own runners. It has no secret and publishes nothing.
+
+on:
+  push:
+    branches: ['gate/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: 5
+  CARGO_BUILD_JOBS: 4
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tests
+            run: cargo test --locked --no-fail-fast -p gravecord -p dc-detect -p dc-hotkey -p dc-overlay -p dc-state -p dc-voice --features gravecord/capture
+          - name: tests of the window backend
+            run: cargo test --locked -p gpui_windows --lib -- --include-ignored
+          - name: clippy with capture
+            run: cargo clippy --locked --no-deps --all-targets -p gravecord -p dc-detect -p dc-hotkey -p dc-media -p dc-overlay -p dc-state -p dc-voice --features gravecord/capture -- -D warnings
+          - name: clippy of the release app
+            run: cargo clippy --locked --no-deps -p gravecord -- -D warnings
+    # The same image and tools as in build.yml.
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      NASM_VERSION: '3.01'
+      NASM_SHA256: e0ba5157007abc7b1a65118a96657a961ddf55f7e3f632ee035366dfce039ca4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned versions
+        id: source
+        shell: bash
+        run: |
+          zed=$(sed -n 's/^_zedcommit=//p' packaging/arch/PKGBUILD)
+          rust=$(sed -nE 's/^channel = "([0-9.]+)(-[^"]+)?"[[:space:]]*$/\1/p' rust-toolchain.toml)
+          [[ $zed =~ ^[0-9a-f]{40}$ && $rust =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "zed=$zed" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zed-industries/zed
+          ref: ${{ steps.source.outputs.zed }}
+          path: vendor/zed
+          persist-credentials: false
+
+      - name: Apply the gpui patch
+        shell: bash
+        run: git -C vendor/zed apply ../../patches/gpui.patch
+
+      # BoringSSL, rav1d and openh264 assemble with NASM, which the image does not have.
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $name = "nasm-${env:NASM_VERSION}"
+          $zip = "${env:RUNNER_TEMP}\nasm.zip"
+          curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --output $zip `
+            "https://www.nasm.us/pub/nasm/releasebuilds/${env:NASM_VERSION}/win64/$name-win64.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:NASM_SHA256) { throw "nasm.zip is $hash, not the pinned file" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          & "${env:RUNNER_TEMP}\$name\nasm.exe" -v
+          "${env:RUNNER_TEMP}\$name" >> $env:GITHUB_PATH
+
+      # rust-toolchain.toml names the host too, which this image's rustup does not install; RUSTUP_TOOLCHAIN picks the
+      # same release by its number.
+      - name: Install Rust and download the crates
+        shell: pwsh
+        env:
+          RUST: ${{ steps.source.outputs.rust }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          "RUSTUP_TOOLCHAIN=$env:RUST" >> $env:GITHUB_ENV
+          $env:RUSTUP_TOOLCHAIN = $env:RUST
+          rustup toolchain install $env:RUST --profile minimal --component clippy
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+
+      - name: ${{ matrix.name }}
+        shell: pwsh
+        run: ${{ matrix.run }}

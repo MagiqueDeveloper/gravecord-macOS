@@ -13,14 +13,16 @@ mod sheet;
 #[cfg(feature = "capture")]
 pub(in crate::ui) use sheet::layer as sheet_layer;
 
-use super::color;
+use super::{color, role_gradient};
+pub(in crate::ui) use raster::Slide;
 use crate::parity::Parity;
+use dc_state::RoleColors;
 use dc_state::display_name_styles::{
     DisplayNameStyles, Effect, Font as NameFont, FontFace, Palette, Rgb, adjusted_colors,
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Corners, Element, ElementId, EntityId, Font,
-    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     IntoElement, LayoutId, ParentElement as _, Pixels, RenderImage, ShapedLine, SharedString, Size,
     Style, Styled as _, TextAlign, TextOverflow, TextRun, Window, WindowTextSystem, point, px,
     size,
@@ -60,8 +62,13 @@ pub(in crate::ui) enum Display {
     Animated,
     /// `ANIMATED` with `loop: false` (16371): one cycle, then the resting effect frame.
     AnimatedOnce,
-    /// `PLAIN`, `ANIMATED` while the pointer is on the name.
-    FontOnHover,
+}
+
+impl Display {
+    /// `effectDisplayType: moves ? ANIMATED : rest` with `loop: true`.
+    pub(in crate::ui) fn moving(moves: bool, rest: Self) -> Self {
+        if moves { Self::Animated } else { rest }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -494,6 +501,7 @@ fn clusters(text: &str) -> Vec<&str> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Cluster {
     text: SharedString,
     x: Pixels,
@@ -515,6 +523,35 @@ struct Plan {
     font_id: gpui::FontId,
 }
 
+impl Plan {
+    /// The name as `fitted` leaves it: the clusters drawn whole, the start of the next one, then the ellipsis.
+    fn cut(&self, fitted: &Fit, ellipsis: Pixels) -> Self {
+        let mut clusters = self.clusters[..fitted.whole].to_vec();
+        if let Some((len, width)) = fitted.part {
+            let cluster = &self.clusters[fitted.whole];
+            clusters.push(Cluster {
+                text: SharedString::from(cluster.text[..len].to_owned()),
+                x: cluster.x,
+                advance: width,
+            });
+        }
+        let x = clusters
+            .last()
+            .map_or(px(0.), |last| last.x + last.advance);
+        clusters.push(Cluster {
+            text: "\u{2026}".into(),
+            x,
+            advance: ellipsis,
+        });
+        Self {
+            clusters,
+            width: x + ellipsis,
+            font: self.font.clone(),
+            ..*self
+        }
+    }
+}
+
 fn shape(text: &str, font: &Font, font_size: Pixels, color: Hsla, window: &Window) -> ShapedLine {
     shape_in(window.text_system(), text, font, font_size, color)
 }
@@ -529,16 +566,20 @@ fn shape_in(
     text_system.shape_line(
         SharedString::from(text.to_owned()),
         font_size,
-        &[TextRun {
-            len: text.len(),
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }],
+        &[text_run(text, font, color)],
         None,
     )
+}
+
+fn text_run(text: &str, font: &Font, color: Hsla) -> TextRun {
+    TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
 }
 
 /// Whether two font ids name the same face. The text system can hand a run of the name's face back under another id
@@ -951,6 +992,9 @@ fn fingerprint(spec: &raster::Spec, text: &str, family: &str) -> u64 {
         value.to_bits().hash(&mut hasher);
     }
     spec.effect.hash(&mut hasher);
+    spec.slide
+        .map(|slide| (slide.seconds.to_bits(), slide.glow))
+        .hash(&mut hasher);
     for rgb in &spec.colors {
         (rgb.0, rgb.1, rgb.2).hash(&mut hasher);
     }
@@ -1026,7 +1070,7 @@ fn image(
             if let Some(at) = held {
                 raster::render(&spec, Some(at)).into_iter().collect()
             } else if animated {
-                let cycle = raster::cycle(spec.effect);
+                let cycle = raster::cycle(spec.effect, spec.slide);
                 let count = (cycle * FRAMES_PER_SECOND).round() as usize;
                 (0..count)
                     .filter_map(|at| raster::render(&spec, Some(at as f32 / FRAMES_PER_SECOND)))
@@ -1070,6 +1114,8 @@ pub(in crate::ui) struct StyledName {
     display: Display,
     opacity: f32,
     light: bool,
+    gradient: Option<(RoleColors, bool)>,
+    slide: Option<raster::Slide>,
 }
 
 /// `text` drawn with `styles`. `key` tells names apart for the hover animation.
@@ -1086,6 +1132,8 @@ pub(in crate::ui) fn name(
         display,
         opacity: 1.,
         light: false,
+        gradient: None,
+        slide: None,
     }
 }
 
@@ -1113,6 +1161,19 @@ impl StyledName {
         self.opacity = opacity;
         self
     }
+
+    /// The name's role gradient (315934, 463930: the font's class and the gradient's sit on the same element). It
+    /// colours the name while no effect shows, and slides while it `moves`.
+    pub(in crate::ui) fn role_gradient(mut self, gradient: Option<(RoleColors, bool)>) -> Self {
+        self.gradient = gradient;
+        self
+    }
+
+    /// Not in the pinned client: ShowMeYourName moves the Gradient and Glow effects too.
+    pub(in crate::ui) fn slide(mut self, slide: Option<Slide>) -> Self {
+        self.slide = slide;
+        self
+    }
 }
 
 impl IntoElement for StyledName {
@@ -1127,11 +1188,17 @@ impl IntoElement for StyledName {
                 display: self.display,
                 opacity: self.opacity,
                 light: self.light,
-                owner_view: super::motion::current_view(),
+                gradient: self.gradient,
+                slide: self.slide,
                 plan: Rc::default(),
             }
             .into_any_element(),
-            _ => self.text.into_any_element(),
+            _ => match self.gradient {
+                Some((colors, moves)) => role_gradient::name(self.text, colors)
+                    .animate(moves)
+                    .into_any_element(),
+                None => self.text.into_any_element(),
+            },
         }
     }
 }
@@ -1143,33 +1210,28 @@ struct NameText {
     display: Display,
     opacity: f32,
     light: bool,
-    owner_view: Option<EntityId>,
+    gradient: Option<(RoleColors, bool)>,
+    slide: Option<raster::Slide>,
     plan: Rc<RefCell<Option<Plan>>>,
 }
 
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
 
 thread_local! {
-    static ANIMATED_VIEWS: RefCell<HashSet<Option<EntityId>>> = RefCell::new(HashSet::new());
+    static ANIMATED_VIEWS: RefCell<HashSet<EntityId>> = RefCell::new(HashSet::new());
     static TICK_ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn wake_animated_views(cx: &mut App) {
     TICK_ARMED.set(false);
-    let views: Vec<Option<EntityId>> =
-        ANIMATED_VIEWS.with(|views| views.borrow_mut().drain().collect());
-    if views.is_empty() {
-        return;
+    let views: Vec<EntityId> = ANIMATED_VIEWS.with(|views| views.borrow_mut().drain().collect());
+    if !views.is_empty() {
+        super::regions::wake_views(cx, &views);
     }
-    if views.contains(&None) {
-        super::regions::notify_root(cx);
-        return;
-    }
-    let ids: Vec<EntityId> = views.into_iter().flatten().collect();
-    super::regions::wake_views(cx, &ids);
 }
 
-fn schedule_name_style_tick(owner: Option<EntityId>, cx: &mut App) {
+/// Redraws the view `owner` at the next tick of the moving names' clock.
+pub(super) fn schedule_name_style_tick(owner: EntityId, cx: &mut App) {
     ANIMATED_VIEWS.with(|views| {
         views.borrow_mut().insert(owner);
     });
@@ -1217,11 +1279,11 @@ enum Shown {
 }
 
 impl NameText {
-    fn shown(&self, hovered: bool) -> Shown {
-        self.shown_with(hovered, REDUCED_MOTION.load(Ordering::Relaxed))
+    fn shown(&self) -> Shown {
+        self.shown_with(REDUCED_MOTION.load(Ordering::Relaxed))
     }
 
-    fn shown_with(&self, hovered: bool, reduced: bool) -> Shown {
+    fn shown_with(&self, reduced: bool) -> Shown {
         let animated = if reduced {
             Shown::Resting
         } else {
@@ -1238,8 +1300,6 @@ impl NameText {
                     Shown::AnimatedOnce
                 }
             }
-            Display::FontOnHover if hovered => animated,
-            Display::FontOnHover => Shown::Plain,
         }
     }
 }
@@ -1266,7 +1326,7 @@ fn hsla_of(rgb: Rgb, alpha: f32) -> Hsla {
 
 impl Element for NameText {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1340,12 +1400,11 @@ impl Element for NameText {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _: Bounds<Pixels>,
         _: &mut (),
-        window: &mut Window,
+        _: &mut Window,
         _: &mut App,
-    ) -> Hitbox {
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    ) {
     }
 
     fn paint(
@@ -1354,7 +1413,7 @@ impl Element for NameText {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        hitbox: &mut Hitbox,
+        _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1365,10 +1424,9 @@ impl Element for NameText {
         let inherited = window.text_style();
         let rem = window.rem_size();
         let line_height = inherited.line_height_in_pixels(rem);
-        let hovered = hitbox.is_hovered(window);
-        let shown = self.shown(hovered);
+        let shown = self.shown();
         let effect = self.styles.effect();
-        let cycle = raster::cycle(effect);
+        let cycle = raster::cycle(effect, self.slide);
         let now = Instant::now();
         let active_state = active_animations().lock().ok().and_then(|mut active| {
             let next = next_animation_state(active.get(&self.key).copied(), shown, cycle, now);
@@ -1427,8 +1485,9 @@ impl Element for NameText {
                 part: None,
             }
         };
-        let visible = &plan.clusters[..fitted.whole];
-        let truncated = overflow && fitted.whole < plan.clusters.len();
+        let cut = (overflow && fitted.whole < plan.clusters.len())
+            .then(|| plan.cut(&fitted, ellipsis_width));
+        let plan = cut.as_ref().unwrap_or(plan);
 
         // Plain text colour: the parent's, as opaque as `boldFontOpacity` says for the two bold fonts.
         let mut text_color = inherited.color;
@@ -1439,7 +1498,7 @@ impl Element for NameText {
             text_color = hsla_of(main, 1.);
         }
 
-        let raster_effect = effect_shown && raster::needs_image(effect) && !truncated;
+        let raster_effect = effect_shown && raster::needs_image(effect);
         let mut drawn = false;
         if raster_effect
             && let (Some(face), Some(palette)) = (face.as_ref(), palette)
@@ -1463,14 +1522,14 @@ impl Element for NameText {
                 && !super::voice_video::is_fake_unfocused();
             let wants_animation = should_animate_window(
                 shown,
-                raster::animates(effect),
+                raster::animates(effect, self.slide),
                 window.is_window_active() && !super::voice_video::is_fake_unfocused(),
                 visible,
                 always,
                 frozen_time().is_some(),
             );
             let held = frozen_time().filter(|&seconds| {
-                raster::animates(effect)
+                raster::animates(effect, self.slide)
                     && (shown == Shown::Animated
                         || (shown == Shown::AnimatedOnce && seconds < cycle))
             });
@@ -1532,7 +1591,7 @@ impl Element for NameText {
                     if cfg!(feature = "capture") {
                         window.request_animation_frame();
                     } else {
-                        schedule_name_style_tick(self.owner_view, cx);
+                        schedule_name_style_tick(window.current_view(), cx);
                     }
                 }
             }
@@ -1543,51 +1602,42 @@ impl Element for NameText {
         }
         evict_idle(window, cx);
 
+        let gradient = self
+            .gradient
+            .filter(|_| shown == Shown::Plain)
+            .map(|(colors, moves)| {
+                (
+                    colors,
+                    role_gradient::offset(moves, window.current_view(), window, cx),
+                )
+            });
         // Plain text: the font's face, one cluster at a time so the letter-spacing applies.
-        for cluster in visible {
-            let line = shape(
+        for cluster in &plan.clusters {
+            let mut line = shape(
                 &cluster.text,
                 &plan.font,
                 plan.font_size,
                 text_color,
                 window,
             );
+            if let Some((colors, offset)) = &gradient {
+                let runs = role_gradient::runs_for(
+                    &cluster.text,
+                    &line,
+                    &text_run(&cluster.text, &plan.font, text_color),
+                    colors,
+                    offset - f32::from(cluster.x),
+                );
+                line = window.text_system().shape_line(
+                    cluster.text.clone(),
+                    plan.font_size,
+                    &runs,
+                    None,
+                );
+            }
             let lift = baseline_shift(plan, &line, line_height);
             let _ = line.paint(
                 point(bounds.origin.x + cluster.x, bounds.origin.y + lift),
-                line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-        if truncated {
-            let mut x = visible.last().map_or(px(0.), |last| last.x + last.advance);
-            if let Some((len, width)) = fitted.part {
-                let cluster = &plan.clusters[fitted.whole];
-                let line = shape(
-                    &cluster.text[..len],
-                    &plan.font,
-                    plan.font_size,
-                    text_color,
-                    window,
-                );
-                let lift = baseline_shift(plan, &line, line_height);
-                let _ = line.paint(
-                    point(bounds.origin.x + cluster.x, bounds.origin.y + lift),
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-                x = cluster.x + width;
-            }
-            let line = shape("\u{2026}", &plan.font, plan.font_size, text_color, window);
-            let lift = baseline_shift(plan, &line, line_height);
-            let _ = line.paint(
-                point(bounds.origin.x + x, bounds.origin.y + lift),
                 line_height,
                 TextAlign::Left,
                 None,
@@ -1635,6 +1685,7 @@ impl NameText {
             zero_width: f32::from(zero),
             scale: window.scale_factor(),
             shift_x: 0.,
+            slide: self.slide,
         };
         Some((spec, left_out))
     }
@@ -2003,6 +2054,7 @@ mod tests {
             zero_width: 9.,
             scale: 1.,
             shift_x: 0.,
+            slide: None,
         };
         let partial = spec(vec![glyph(1, 10.), glyph(2, 40.)]);
         let whole = spec(vec![glyph(3, 0.), glyph(1, 10.), glyph(2, 40.)]);
@@ -2023,6 +2075,42 @@ mod tests {
         assert!(clusters("").is_empty());
     }
 
+    /// A name cut with an ellipsis is planned as what is drawn, so its effect's picture is made of the same letters.
+    #[test]
+    fn a_cut_name_ends_in_the_ellipsis_that_the_picture_draws_too() {
+        let font = name_font();
+        let plan = plan_of(&["a", "b", "cd"], font.clone(), gpui::FontId(0));
+        let letters = |plan: &Plan| {
+            plan.clusters
+                .iter()
+                .map(|cluster| (cluster.text.to_string(), f32::from(cluster.x)))
+                .collect::<Vec<_>>()
+        };
+        let whole = plan.cut(&Fit { whole: 1, part: None }, px(6.));
+        assert_eq!(
+            letters(&whole),
+            [("a".to_owned(), 0.), ("\u{2026}".to_owned(), 10.)]
+        );
+        assert_eq!(whole.width, px(16.));
+        let part = plan.cut(
+            &Fit {
+                whole: 2,
+                part: Some((1, px(4.))),
+            },
+            px(6.),
+        );
+        assert_eq!(
+            letters(&part),
+            [
+                ("a".to_owned(), 0.),
+                ("b".to_owned(), 10.),
+                ("c".to_owned(), 20.),
+                ("\u{2026}".to_owned(), 24.)
+            ]
+        );
+        assert_eq!(part.width, px(30.));
+    }
+
     #[test]
     fn modes_follow_the_places() {
         let name = |display| NameText {
@@ -2032,34 +2120,21 @@ mod tests {
             display,
             opacity: 1.,
             light: false,
-            owner_view: None,
+            gradient: None,
+            slide: None,
             plan: Rc::default(),
         };
-        assert_eq!(name(Display::Font).shown_with(true, false), Shown::Plain);
+        assert_eq!(name(Display::Font).shown_with(false), Shown::Plain);
+        assert_eq!(name(Display::Static).shown_with(false), Shown::Resting);
+        assert_eq!(name(Display::Animated).shown_with(false), Shown::Animated);
+        assert_eq!(name(Display::Animated).shown_with(true), Shown::Resting);
         assert_eq!(
-            name(Display::Static).shown_with(true, false),
-            Shown::Resting
-        );
-        assert_eq!(
-            name(Display::FontOnHover).shown_with(false, false),
-            Shown::Plain
-        );
-        assert_eq!(
-            name(Display::FontOnHover).shown_with(true, false),
-            Shown::Animated
-        );
-        assert_eq!(
-            name(Display::Animated).shown_with(false, false),
-            Shown::Animated
-        );
-        assert_eq!(
-            name(Display::AnimatedOnce).shown_with(false, false),
+            name(Display::AnimatedOnce).shown_with(false),
             Shown::AnimatedOnce
         );
-        assert_eq!(
-            name(Display::AnimatedOnce).shown_with(false, true),
-            Shown::Resting
-        );
+        assert_eq!(name(Display::AnimatedOnce).shown_with(true), Shown::Resting);
+        assert_eq!(Display::moving(true, Display::Font), Display::Animated);
+        assert_eq!(Display::moving(false, Display::Static), Display::Static);
     }
 
     #[test]
@@ -2120,13 +2195,14 @@ mod tests {
             display: Display::Animated,
             opacity: 1.,
             light: false,
-            owner_view: None,
+            gradient: None,
+            slide: None,
             plan: Rc::default(),
         };
         let t0 = Instant::now();
 
-        // Pointer enters the DM row over the avatar (`hitbox_hovered == false`), yet `Display::Animated` starts at 0.
-        let shown = name.shown_with(false, false);
+        // Pointer enters the DM row over the avatar: `Display::Animated` starts at 0.
+        let shown = name.shown_with(false);
         assert_eq!(shown, Shown::Animated);
         let mut state = next_animation_state(None, shown, cycle, t0).expect("Animated tracks");
         assert_eq!(
@@ -2134,9 +2210,9 @@ mod tests {
             Some(FramePick::Frame(0))
         );
 
-        // Pointer slides onto the text hitbox 500ms later (`hitbox_hovered == true`): animation continues smoothly.
+        // 500ms later the pointer is on the text, still inside the row: the animation continues.
         let t1 = t0 + Duration::from_millis(500);
-        let shown_on_text = name.shown_with(true, false);
+        let shown_on_text = name.shown_with(false);
         state = next_animation_state(Some(state), shown_on_text, cycle, t1).expect("continues");
         assert_eq!(
             advance_animation(&mut state, cycle, Some(count), t1),

@@ -21,15 +21,18 @@
 //! hidden`, so the scrollers here (chat, channel, DM and member lists, settings pages, popouts) scroll vertically only:
 //! the steps carry no horizontal part (a vertical gpui scroller would turn it into a vertical one) and the cursors are
 //! the vertical set.
+//!
+//! On a link, or a row whose middle click opens a tab, the browser never autoscrolls. Here a press that is held
+//! ([`HOLD`]) or dragged past the radius does, until the release; a quick click still opens the link or the tab.
 
 use gpui::{
     CursorStyle, DispatchPhase, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, PlatformInput, Point,
-    ScrollDelta, ScrollEvent, ScrollSource, Styled, TouchPhase, point, px,
+    App, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, PlatformInput, Point,
+    ScrollDelta, ScrollEvent, ScrollSource, Styled, TouchPhase, Window, point, px,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// `kNoMiddleClickAutoscrollRadius`.
 const RADIUS: f32 = 15.;
@@ -41,6 +44,8 @@ const MULTIPLIER: f32 = 0.000_008;
 const CURVE_PER_MS: f32 = 5.;
 /// The longest step one frame scrolls for, so a stalled frame does not jump.
 const LONGEST_STEP_MS: f32 = 50.;
+/// How long a middle press rests on a link or a tab row before it autoscrolls.
+const HOLD: Duration = Duration::from_millis(350);
 
 /// The axes the scroller under the press scrolls on (Blink's `vertical_autoscroll_layout_box_` and
 /// `horizontal_autoscroll_layout_box_`).
@@ -71,10 +76,70 @@ pub(super) struct Autoscroll {
     cursor: CursorStyle,
 }
 
+impl Autoscroll {
+    fn at(origin: Point<Pixels>) -> Self {
+        Self {
+            origin,
+            pointer: origin,
+            axes: SCROLLER_AXES,
+            holding: false,
+            toggled: false,
+            last: Instant::now(),
+            sending: false,
+            cursor: cursor(point(0., 0.), SCROLLER_AXES),
+        }
+    }
+}
+
 pub(super) type Shared = Rc<RefCell<Option<Autoscroll>>>;
 
 thread_local! {
     static KEY_INTERCEPTOR: RefCell<Option<gpui::Subscription>> = const { RefCell::new(None) };
+    /// The middle press that is down on something with a middle click of its own, with its number.
+    static ARMED: Cell<Option<(u64, Point<Pixels>)>> = const { Cell::new(None) };
+    static PRESSES: Cell<u64> = const { Cell::new(0) };
+    /// The last middle press became an autoscroll.
+    static TAKEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lets the middle press at `origin`, on something with a middle click of its own, turn into an autoscroll once it is
+/// held or dragged.
+pub(super) fn arm(state: &Shared, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let press = PRESSES.get() + 1;
+    PRESSES.set(press);
+    TAKEN.set(false);
+    ARMED.set(Some((press, origin)));
+    let state = state.clone();
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(HOLD).await;
+            cx.update(|window, _| {
+                if ARMED.get().is_some_and(|(armed, _)| armed == press) {
+                    take_press(&state, window.mouse_position(), window);
+                }
+            })
+            .ok();
+        })
+        .detach();
+}
+
+/// Whether the last middle press became an autoscroll, so its release is no click.
+pub(super) fn press_taken() -> bool {
+    TAKEN.get()
+}
+
+fn take_press(state: &Shared, pointer: Point<Pixels>, window: &mut Window) {
+    let Some((_, origin)) = ARMED.take() else {
+        return;
+    };
+    TAKEN.set(true);
+    crate::inline::forget_middle_press();
+    *state.borrow_mut() = Some(Autoscroll {
+        pointer,
+        holding: true,
+        ..Autoscroll::at(origin)
+    });
+    window.refresh();
 }
 
 /// Blink's velocity on one axis for a pointer `distance` px from the press point (`kMultiplier` is negative: a
@@ -226,25 +291,20 @@ fn listener(state: Shared) -> impl IntoElement {
                 // Start on bubble, after tabs, links and other middle-click actions have
                 // had the chance to consume the press.
                 if phase == DispatchPhase::Capture {
+                    ARMED.set(None);
                     if down.borrow_mut().take().is_some() {
                         cx.stop_propagation();
                         window.refresh();
                     }
                     return;
                 }
-                if event.button == MouseButton::Middle
-                    && !crate::inline::middle_press_on_link(event.position)
-                {
-                    *down.borrow_mut() = Some(Autoscroll {
-                        origin: event.position,
-                        pointer: event.position,
-                        axes: SCROLLER_AXES,
-                        holding: false,
-                        toggled: false,
-                        last: Instant::now(),
-                        sending: false,
-                        cursor: cursor(point(0., 0.), SCROLLER_AXES),
-                    });
+                if event.button != MouseButton::Middle {
+                    return;
+                }
+                if crate::inline::middle_press_on_link(event.position) {
+                    arm(&down, event.position, window, cx);
+                } else {
+                    *down.borrow_mut() = Some(Autoscroll::at(event.position));
                     window.refresh();
                 }
             });
@@ -253,6 +313,7 @@ fn listener(state: Shared) -> impl IntoElement {
                 if phase != DispatchPhase::Capture || event.button != MouseButton::Middle {
                     return;
                 }
+                ARMED.set(None);
                 let mut state = up.borrow_mut();
                 let Some(auto) = state.as_mut() else {
                     return;
@@ -265,9 +326,17 @@ fn listener(state: Shared) -> impl IntoElement {
                 }
             });
             let moved = state.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 if phase != DispatchPhase::Capture {
                     return;
+                }
+                if let Some((_, origin)) = ARMED.get() {
+                    let away = event.position - origin;
+                    if event.pressed_button != Some(MouseButton::Middle) {
+                        ARMED.set(None);
+                    } else if away.x.abs() > px(RADIUS) || away.y.abs() > px(RADIUS) {
+                        take_press(&moved, event.position, window);
+                    }
                 }
                 if let Some(auto) = moved.borrow_mut().as_mut() {
                     if auto.sending {
@@ -435,6 +504,104 @@ mod tests {
                 assert_eq!(closed.get(), 1);
             })
             .unwrap();
+    }
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn a_middle_press_held_or_dragged_on_a_tab_row_scrolls_and_a_quick_one_clicks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, StatefulInteractiveElement as _, div, size};
+        struct Probe(Shared, Rc<Cell<usize>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (state, opened) = (self.0.clone(), self.1.clone());
+                div()
+                    .size_full()
+                    .child(layer(self.0.clone(), (300., 200.)))
+                    .child(
+                        div()
+                            .id("row")
+                            .size_full()
+                            .on_mouse_down(MouseButton::Middle, move |event, window, cx| {
+                                cx.stop_propagation();
+                                arm(&state, event.position, window, cx);
+                            })
+                            .on_aux_click(move |_, _, _| {
+                                if !press_taken() {
+                                    opened.set(opened.get() + 1);
+                                }
+                            }),
+                    )
+            }
+        }
+        let state = Shared::default();
+        let opened = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(300.), px(200.)), |_, _| {
+            Probe(state.clone(), opened.clone())
+        });
+        cx.run_until_parked();
+        let send = |cx: &mut gpui::TestAppContext, event: PlatformInput| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap();
+        };
+        let at = |y: f32| point(px(24.), px(y));
+        let down = |y| {
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Middle,
+                position: at(y),
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            })
+        };
+        let up = |y| {
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Middle,
+                position: at(y),
+                modifiers: Default::default(),
+                click_count: 1,
+            })
+        };
+        let drag = |y| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: at(y),
+                pressed_button: Some(MouseButton::Middle),
+                modifiers: Default::default(),
+            })
+        };
+        window
+            .update(cx, |_, window, cx| window.simulate_mouse_move(at(50.), cx))
+            .unwrap();
+
+        send(cx, down(50.));
+        send(cx, drag(55.));
+        assert!(!active(&state));
+        send(cx, up(55.));
+        assert_eq!(opened.get(), 1);
+        cx.executor().advance_clock(HOLD * 2);
+        cx.run_until_parked();
+        assert!(!active(&state), "a released press starts nothing later");
+
+        send(cx, down(50.));
+        send(cx, drag(90.));
+        assert!(active(&state));
+        send(cx, up(90.));
+        assert!(!active(&state));
+
+        send(cx, down(50.));
+        cx.executor().advance_clock(HOLD * 2);
+        assert!(active(&state));
+        send(cx, up(50.));
+        assert!(!active(&state));
+        assert_eq!(opened.get(), 1);
+
+        send(cx, down(50.));
+        send(cx, up(50.));
+        assert_eq!(opened.get(), 2);
     }
 
     const BOTH: Axes = Axes {

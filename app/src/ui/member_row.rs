@@ -6,7 +6,7 @@
 use super::tooltip::{Body, Side, Tip};
 use super::{
     Root, color, icon, member_avatars, message_header, name_styles, plugin_hooks, presence,
-    role_gradient, theme_interactions, theme_radii,
+    theme_interactions, theme_radii,
 };
 use crate::parity::Parity;
 use chrono::Datelike;
@@ -144,34 +144,32 @@ impl Root {
         let styles = allow_styles
             .then(|| self.name_styles(user, self.guild))
             .flatten();
-        let gradient = self.role_gradient_of(user).filter(|_| {
-            allow_styles
-                && styles.is_none()
-                && self
-                    .irc_color_for(user.id, self.role_color_of(user.id), true)
-                    .is_none()
-        });
+        let gradient = allow_styles
+            .then(|| self.name_gradient_of(user, true))
+            .flatten();
         let label = name.clone();
-        let styled = match gradient {
-            // 463930: the gradient slides while the pointer is on the row.
-            Some(colors) => role_gradient::name(name, colors)
-                .animate(animate_name)
-                .into_any_element(),
-            None => name_styles::name(
-                format!("member-{}", user.id),
-                name,
-                styles.as_ref(),
-                // 110574: without a guild (a group DM's list) the full effect shows, animated under the row's pointer.
-                if !allow_styles || self.guild.is_some() {
-                    name_styles::Display::Font
-                } else if animate_name {
-                    name_styles::Display::Animated
-                } else {
-                    name_styles::Display::Static
-                },
-            )
-            .into_any_element(),
-        };
+        let name_slide = plugin_hooks::show_me_your_name::place_slide(
+            plugin_hooks::show_me_your_name::Place::MemberList,
+            &name,
+        );
+        let styled = name_styles::name(
+            format!("member-{}", user.id),
+            name,
+            styles.as_ref(),
+            // 110574: without a guild (a group DM's list) the full effect shows, animated under the row's pointer.
+            if !allow_styles
+                || (self.guild.is_some()
+                    && !plugin_hooks::show_me_your_name::effects_in_member_list())
+            {
+                name_styles::Display::Font
+            } else {
+                name_styles::Display::moving(animate_name, name_styles::Display::Static)
+            },
+        )
+        // 463930: the gradient slides while the pointer is on the row.
+        .role_gradient(gradient.map(|colors| (colors, animate_name)))
+        .slide(name_slide)
+        .into_any_element();
         let item = plugin_hooks::dragify::wrap_user_drag(
             div().id(SharedString::from(format!("member-item-{member_user}"))),
             member_user,

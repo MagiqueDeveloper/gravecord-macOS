@@ -500,9 +500,7 @@ impl Root {
         let Some(settings) = self.stores.guild_settings.guilds.get(&guild.id) else {
             return true;
         };
-        if settings.flags & OPT_IN_GUILD == 0
-            || !guild.features.iter().any(|feature| feature == "COMMUNITY")
-        {
+        if !dc_state::unread::opt_in_enabled(&self.stores, guild) {
             return true;
         }
         if channel.kind == ChannelKind::Category {
@@ -522,15 +520,33 @@ impl Root {
                     )
             } else {
                 children.iter().any(|child| {
-                    self.sidebar_can_view(guild, child) && self.followed_sidebar_row(guild, child)
+                    self.sidebar_can_view(guild, child)
+                        && self.followed_in_category(guild, settings, child)
                 })
             };
         }
-        if self.has_guild_guide() && channel.flags & 128 != 0 {
+        self.sidebar_pinned(guild.id, channel.id)
+            || self.followed_in_category(guild, settings, channel)
+    }
+
+    /// `eA.computeState` of module 791513 past level 2: in a server with opt-in channels a category lists the followed
+    /// ones. The others show in the sections of `sidebar_sections`, but for two: an open channel of the server guide,
+    /// and the channel of the call when it cannot be viewed.
+    fn followed_in_category(
+        &self,
+        guild: &Guild,
+        settings: &dc_state::guild_settings::GuildSettings,
+        channel: &Channel,
+    ) -> bool {
+        if channel.flags & 128 != 0 && self.guild_has_guide(guild) {
             return self.channel == Some(channel.id);
         }
-        // Keep selected/mentioned channels reachable until their separate Suggested section is rendered.
-        follows_channel(settings, channel) || self.sidebar_channel_attention(guild, channel)
+        follows_channel(settings, channel)
+            || (self
+                .call
+                .as_ref()
+                .is_some_and(|call| call.channel == channel.id)
+                && !sidebar_channel_visible(guild, channel, self.stores.me(), None))
     }
 
     pub(super) fn has_channel_browser(&self) -> bool {
@@ -862,6 +878,7 @@ impl Root {
                 })
                 .flags = flags;
         }
+        self.data_revision += 1;
         let overrides: serde_json::Map<String, serde_json::Value> = changes
             .into_iter()
             .map(|(id, flags)| (id.to_string(), json!({"flags":flags})))

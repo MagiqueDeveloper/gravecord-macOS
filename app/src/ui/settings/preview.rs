@@ -390,6 +390,7 @@ impl Root {
         };
         let pill = |glyph: &'static str, count: &'static str, me: bool| {
             let image = self.images.get(&format!("emoji:{glyph}")).cloned();
+            let themed = super::client_theme::reaction_look(me);
             div()
                 .h(px(30.))
                 .px(px(6.))
@@ -398,11 +399,12 @@ impl Root {
                 .flex_none()
                 .items_center()
                 .border_1()
-                .when(me, |this| {
+                .when_some(themed, |this, (fill, border)| this.bg(fill).border_color(border))
+                .when(me && themed.is_none(), |this| {
                     this.bg(color("--reaction-background-reacted-default"))
                         .border_color(color("--reaction-border-reacted-default"))
                 })
-                .when(!me, |this| {
+                .when(!me && themed.is_none(), |this| {
                     this.bg(color("--reaction-background-default"))
                         // `17256`: `.high-contrast-mode .reaction_MmKct8 { border-color: var(--border-subtle) }`.
                         .border_color(if super::client_theme::high_contrast_enabled() {
@@ -426,7 +428,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(600.))
                         .text_color(if me {
-                            color("--reaction-text-reacted-default")
+                            super::client_theme::own_reaction_count()
                         } else {
                             color("--text-subtle")
                         })
@@ -458,7 +460,7 @@ impl Root {
             user.tag
                 .as_ref()
                 .filter(|_| !crate::ui::plugin_hooks::declutter::hides_clan_tag())
-                .map(|tag| self.author_tag_chip(tag))
+                .map(|tag| self.author_tag_chip(tag, 14.))
         };
         let first_top = PADDING + 2.;
         let content = if compact {

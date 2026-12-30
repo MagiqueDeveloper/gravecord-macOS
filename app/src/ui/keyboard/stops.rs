@@ -511,8 +511,10 @@ impl Root {
                 .focused(cx)
                 .is_some_and(|handle| crate::editor::is_field(&handle));
             if !typing {
-                // The primary button when the dialog has one (Enter confirms), else the first control.
-                match crate::ui::modal::dialog_primary() {
+                // The primary button when the dialog has one (Enter confirms), else the first control. The buttons of
+                // a bot's form do not ask for the focus (`autoFocus: false`, module 121338).
+                let form = self.interaction_ui.form.is_some();
+                match crate::ui::modal::dialog_primary().filter(|_| !form) {
                     Some(primary) => window.focus(&primary, cx),
                     None => window.focus_next(cx),
                 }

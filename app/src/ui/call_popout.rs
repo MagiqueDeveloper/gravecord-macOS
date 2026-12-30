@@ -203,6 +203,10 @@ impl Render for Popout {
                 .size_0(),
             )
             .child(super::menu_slider::drag_listener(self.root.clone()))
+            // Its chat's rows take MessageClickActions' clicks as the main window's do.
+            .when(!crate::plugins::bypassed(), |root| {
+                super::plugin_hooks::follow_message_clicks(root, true)
+            })
             .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && window.is_fullscreen() && !event.is_held {
                     // Full Screen here is the element fullscreen of this window's document (module 540462,

@@ -75,6 +75,13 @@ pub struct WindowCandidate {
     pub owned: bool,
     pub tool_window: bool,
     pub system_helper_class: bool,
+    /// A console of the process (its log): it stands for the process only when there is no other window.
+    pub console: bool,
+}
+
+/// The class of the window Windows gives a console program, or a program that opened a console for its log.
+pub fn is_console_class(class: &str) -> bool {
+    class == "ConsoleWindowClass"
 }
 
 /// Window classes created by Windows infrastructure (IME, GDI+, OLE) rather than an application's own surface.
@@ -113,6 +120,7 @@ pub fn is_windowed_process_candidate(candidate: &WindowCandidate) -> bool {
 /// Picks the best top-level window for a known game `pid` from `candidates`.
 /// Prefers visible uncloaked windows (titled and largest first), then minimized or DWM-cloaked titled windows,
 /// then hidden (`SW_HIDE`) titled non-helper windows so an Alt-Tabbed exclusive-fullscreen game stays resolvable.
+/// A console comes last: a minimized game with an open log window is still the game.
 pub fn select_main_window(pid: u32, candidates: &[WindowCandidate]) -> Option<u64> {
     if pid == 0 {
         return None;
@@ -125,6 +133,11 @@ pub fn select_main_window(pid: u32, candidates: &[WindowCandidate]) -> Option<u6
             || candidate.system_helper_class
         {
             return None;
+        }
+        if candidate.console {
+            return candidate
+                .visible
+                .then_some((0, candidate.title_non_empty, candidate.area));
         }
         if candidate.visible && !candidate.cloaked && !candidate.iconic {
             if candidate.area >= 64 * 64 {
@@ -242,6 +255,16 @@ pub fn foreground_fills_screen() -> bool {
 /// the official client's visible game), as a handle value. `None` when the process has no such window.
 pub fn main_window(pid: u32) -> Option<u64> {
     native::main_window(pid)
+}
+
+/// The window a share of `pid` that shows `shared` goes on with: the same one while it is open (minimized too), else
+/// the process's main window. A process can have a second window, such as a log.
+pub fn window_to_follow(pid: u32, shared: Option<u64>) -> Option<u64> {
+    // Quartz looks up the exact live window, including minimized windows and other Spaces.
+    let shared = shared.filter(|hwnd| native::window_pid(*hwnd) == Some(pid));
+    #[cfg(not(target_os = "macos"))]
+    let shared = shared.filter(|hwnd| native::window_shown(*hwnd));
+    shared.or_else(|| native::main_window(pid))
 }
 
 /// The process id that owns `hwnd`, when readable.
@@ -717,6 +740,7 @@ mod native {
                 owned,
                 tool_window,
                 system_helper_class: super::is_system_helper_class(&class),
+                console: super::is_console_class(&class),
             })
         }
     }
@@ -752,6 +776,11 @@ mod native {
             EnumWindows(Some(each_candidate), &mut search as *mut Search as isize);
         }
         super::select_main_window(pid, &search.candidates)
+    }
+
+    pub fn window_shown(hwnd: u64) -> bool {
+        // SAFETY: read-only query; a stale handle answers no.
+        unsafe { IsWindowVisible(hwnd as usize as *mut core::ffi::c_void) != 0 }
     }
 
     pub fn window_pid(hwnd: u64) -> Option<u32> {
@@ -1070,6 +1099,10 @@ mod native {
         None
     }
 
+    pub fn window_shown(_hwnd: u64) -> bool {
+        false
+    }
+
     /// `/proc/<pid>` is made when the process starts.
     pub fn process_age(pid: u32) -> Option<std::time::Duration> {
         std::fs::metadata(format!("/proc/{pid}"))
@@ -1135,6 +1168,10 @@ mod native {
 
     pub fn window_pid(_hwnd: u64) -> Option<u32> {
         None
+    }
+
+    pub fn window_shown(_hwnd: u64) -> bool {
+        false
     }
 
     pub fn process_age(_pid: u32) -> Option<std::time::Duration> {
@@ -1338,6 +1375,7 @@ mod tests {
             owned: false,
             tool_window: false,
             system_helper_class: false,
+            console: false,
         };
         // Minimized titled window counts as windowed and resolves.
         let iconic = WindowCandidate {
@@ -1384,5 +1422,38 @@ mod tests {
             select_main_window(6328, &[hidden_game, visible_big]),
             Some(0x3333)
         );
+    }
+
+    #[test]
+    fn a_console_never_stands_for_a_game_that_has_a_window() {
+        let console = WindowCandidate {
+            hwnd: 0x10,
+            pid: 7,
+            title_non_empty: true,
+            area: 1100 * 600,
+            visible: true,
+            iconic: false,
+            cloaked: false,
+            owned: false,
+            tool_window: false,
+            system_helper_class: false,
+            console: is_console_class("ConsoleWindowClass"),
+        };
+        let game = WindowCandidate {
+            hwnd: 0x20,
+            area: 1,
+            iconic: true,
+            console: is_console_class("SDL_app"),
+            ..console.clone()
+        };
+        let hidden = WindowCandidate {
+            visible: false,
+            iconic: false,
+            ..game.clone()
+        };
+        for game in [game, hidden] {
+            assert_eq!(select_main_window(7, &[console.clone(), game]), Some(0x20));
+        }
+        assert_eq!(select_main_window(7, &[console]), Some(0x10));
     }
 }

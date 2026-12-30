@@ -638,6 +638,14 @@ impl Root {
         cx.notify();
     }
 
+    /// The address and size of the picture `open_plain_picture` shows.
+    #[cfg(all(test, feature = "capture"))]
+    pub(super) fn lightbox_plain(&self) -> Option<(String, u32, u32)> {
+        let open = self.lightbox.as_ref().filter(|open| open.plain)?;
+        let item = open.items.get(open.index)?;
+        Some((item.proxy.clone(), item.width, item.height))
+    }
+
     /// Module 914905 (`ChannelAttachmentUpload` with `shouldHideMediaOptions: true`): opens an
     /// already-decoded local pending upload preview in the plain media viewer without requiring
     /// a sent message or remote URL.

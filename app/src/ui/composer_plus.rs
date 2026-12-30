@@ -177,6 +177,14 @@ impl Root {
         ))
     }
 
+    /// Whether the account has all of `permission` in a server's channel or thread (whose parent then decides), as
+    /// `PermissionStore.can` answers for either; `None` in a DM.
+    pub(super) fn can_in_chat(&self, channel: Id, permission: u64) -> Option<bool> {
+        let guild = self.guild_of_channel(channel)?;
+        let input = self.chat_input_for(guild, channel)?;
+        Some(input.permissions & permission == permission)
+    }
+
     /// The open guild channel's or thread's text area (module 989161 `nS`); `None` in a DM, where it is never
     /// disabled.
     pub(super) fn chat_input(&self) -> Option<permissions::ChatInput> {

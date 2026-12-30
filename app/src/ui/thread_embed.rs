@@ -338,7 +338,7 @@ impl Root {
                     .font_weight(FontWeight(500.))
                     .text_color(self.guild_author_color(latest.author.id, "--text-strong"))
                     .child(
-                        self.author_name(format!("thread-latest-{}", latest.id), &latest.author),
+                        self.author_name(format!("thread-latest-{}", latest.id), &latest.author, false),
                     ),
             )
             .child(

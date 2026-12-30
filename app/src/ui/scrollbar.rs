@@ -8,46 +8,136 @@
 use super::{color, smooth_scroll};
 use gpui::{
     Bounds, DispatchPhase, Hitbox, HitboxBehavior, IntoElement, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Styled, TouchRegion,
-    Window, canvas, fill, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ScrollHandle, Styled,
+    TouchRegion, Window, canvas, fill, point, px, size,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// How long after its last turn the wheel stays with the box it moved (Chromium's wheel scroll latching).
+/// How long after its last notch the wheel stays with what it moved (`kDefaultMouseWheelLatchingTransaction`).
 const WHEEL_LATCH: Duration = Duration::from_millis(500);
 
+/// A notch further than this from where the turn began begins another one (`kWheelLatchingSlopRegion`).
+const WHEEL_SLOP: f64 = 10.;
+
+/// One turn of the wheel, notch after notch. What it moved first has it to the end, also once the pointer has left
+/// that or it has nothing more to show, as in Chromium (`mouse_wheel_phase_handler.cc`).
+#[derive(Clone, Copy)]
+struct WheelTurn {
+    /// The box that has it; `None` for the chat or whatever else scrolls.
+    owner: Option<u64>,
+    /// Its last notch.
+    at: Instant,
+    /// Where it began.
+    from: Point<Pixels>,
+}
+
 thread_local! {
-    /// The box the wheel moved last, and when it turned over it.
-    static WHEEL_BOX: Cell<Option<(u64, Instant)>> = const { Cell::new(None) };
+    static WHEEL_TURN: Cell<Option<WheelTurn>> = const { Cell::new(None) };
+}
+
+fn wheel_turn() -> Option<WheelTurn> {
+    WHEEL_TURN
+        .get()
+        .filter(|turn| turn.at.elapsed() < WHEEL_LATCH)
+}
+
+fn begin_wheel_turn(owner: Option<u64>, from: Point<Pixels>) {
+    WHEEL_TURN.set(Some(WheelTurn {
+        owner,
+        at: Instant::now(),
+        from,
+    }));
+}
+
+/// The wheel turned another notch at `position`: the turn goes on, or another one begins there.
+pub(in crate::ui) fn wheel_turned(position: Point<Pixels>) {
+    WHEEL_TURN.set(
+        wheel_turn()
+            .filter(|turn| (position - turn.from).magnitude() <= WHEEL_SLOP)
+            .map(|turn| WheelTurn {
+                at: Instant::now(),
+                ..turn
+            }),
+    );
+}
+
+/// The wheel scrolled at `position`. A turn no box has taken by now is that of what lies there.
+pub(in crate::ui) fn wheel_scrolled(position: Point<Pixels>) {
+    if wheel_turn().is_none() {
+        begin_wheel_turn(None, position);
+    }
 }
 
 /// Whether a box `furthest` high beyond its view, at `offset` (0 at the top, negative below), can follow a wheel turn.
-fn follows(offset: f32, furthest: f32, delta: f32) -> bool {
-    (delta < 0. && offset > -furthest + 0.5) || (delta > 0. && offset < -0.5)
+fn follows(offset: Pixels, furthest: Pixels, delta: Pixels) -> bool {
+    (delta < px(0.) && offset > px(0.5) - furthest) || (delta > px(0.) && offset < px(-0.5))
 }
 
-/// For `on_scroll` of the element around a scrolling box in the chat: a turn that moves the box does not move the chat
-/// too, and neither does the rest of that turn once the box is at its end. `id` names the box.
-pub(in crate::ui) fn keep_wheel(
-    id: u64,
-    scroll: ScrollHandle,
-) -> impl Fn(&gpui::ScrollEvent, &mut Window, &mut gpui::App) + 'static {
-    move |event, window, cx| {
-        let delta = f32::from(event.delta.pixel_delta(window.line_height()).y);
-        let furthest = f32::from(scroll.max_offset().y);
-        // The box inside has taken the turn already, past its ends too.
-        let before = (f32::from(scroll.offset().y) - delta).clamp(-furthest, 0.);
-        let now = Instant::now();
-        let latched = WHEEL_BOX
-            .get()
-            .is_some_and(|(last, at)| last == id && now.duration_since(at) < WHEEL_LATCH);
-        if follows(before, furthest, delta) || (latched && delta != 0.) {
-            WHEEL_BOX.set(Some((id, now)));
-            cx.stop_propagation();
-        }
-    }
+/// Keeps the wheel with a scrolling box inside the chat: a turn that began on the box moves the box and never the
+/// chat, and one that began on the chat does not move the box. `id` names the box. Goes behind the box, in the same
+/// place.
+pub(in crate::ui) fn keep_wheel(id: u64, scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let view = window.current_view();
+            // Where the box was before the event.
+            let before = Cell::new(point(px(0.), px(0.)));
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height()).y;
+                // A notch scrolls nothing itself: the steps `smooth_scroll` makes of it do.
+                if delta == px(0.) || event.modifiers.control || !event.delta.precise() {
+                    return;
+                }
+                let over = hitbox.should_handle_scroll(window);
+                let turn = wheel_turn();
+                let mine = |turn: &WheelTurn| turn.owner == Some(id);
+                let furthest = scroll.max_offset().y;
+                match phase {
+                    DispatchPhase::Capture => {
+                        before.set(scroll.offset());
+                        let Some(mut turn) = turn else {
+                            if over && follows(scroll.offset().y, furthest, delta) {
+                                begin_wheel_turn(Some(id), event.position);
+                            }
+                            return;
+                        };
+                        if !smooth_scroll::gliding() {
+                            turn.at = Instant::now();
+                        }
+                        if turn.owner.is_none() || mine(&turn) {
+                            WHEEL_TURN.set(Some(turn));
+                        }
+                        if mine(&turn) && !over {
+                            let mut offset = scroll.offset();
+                            offset.y = (offset.y + delta).max(-furthest).min(px(0.));
+                            if offset != scroll.offset() {
+                                scroll.set_offset(offset);
+                                cx.notify(view);
+                            }
+                            cx.stop_propagation();
+                        }
+                    }
+                    // The box has moved by now, past its ends too, and what is around it has not.
+                    DispatchPhase::Bubble if over => match turn {
+                        Some(turn) if mine(&turn) => cx.stop_propagation(),
+                        Some(turn) if turn.owner.is_none() => scroll.set_offset(before.get()),
+                        // Nobody took it, or a box that is gone since.
+                        _ if follows(before.get().y, furthest, delta) => {
+                            begin_wheel_turn(Some(id), event.position);
+                            cx.stop_propagation();
+                        }
+                        _ => begin_wheel_turn(None, event.position),
+                    },
+                    DispatchPhase::Bubble => {}
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// Visual geometry of a vertical scrollbar, read from `auto_tqapBM` / `thin_tqapBM`.

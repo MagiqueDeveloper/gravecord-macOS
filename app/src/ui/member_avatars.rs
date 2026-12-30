@@ -783,7 +783,8 @@ fn mask_decoration_frame(mut frame: RgbaImage, spec: Spec) -> RgbaImage {
 }
 
 /// Official Discord decoration animation rule (module 338932 `T`) plus `AlwaysAnimate::Icons`.
-/// With `AlwaysAnimate::Icons` enabled, decorations keep animating while the window is visible (pausing only when hidden).
+/// With `AlwaysAnimate::Icons` enabled, decorations keep animating while the window is visible (pausing only when hidden
+/// or with reduced motion, as the avatars do).
 pub(super) fn should_animate_decoration(
     focused: bool,
     visible: bool,
@@ -793,7 +794,7 @@ pub(super) fn should_animate_decoration(
     always_animate: bool,
 ) -> bool {
     super::motion::effective_focus(focused, visible, always_animate)
-        && (hovered || always_animate || (!reduced_motion && !only_animate_on_hover))
+        && (hovered || (!reduced_motion && (always_animate || !only_animate_on_hover)))
 }
 
 pub(super) fn decoration_static_key(decoration: &AvatarDecoration) -> String {
@@ -1033,7 +1034,7 @@ impl Root {
         }
     }
 
-    fn live_image_in(
+    pub(super) fn live_image_in(
         &self,
         user: &User,
         guild: Option<Id>,
@@ -2486,7 +2487,7 @@ mod tests {
         ));
         // Visible & unfocused: plays only when AlwaysAnimate::Icons is enabled.
         assert!(should_animate_decoration(
-            false, true, false, true, true, true
+            false, true, false, false, true, true
         ));
         assert!(!should_animate_decoration(
             false, true, true, false, false, false
@@ -2505,6 +2506,10 @@ mod tests {
             true, true, false, true, false, false
         ));
         assert!(should_animate_decoration(
+            true, true, false, false, true, true
+        ));
+        // Reduced motion stops what the plugin keeps moving.
+        assert!(!should_animate_decoration(
             true, true, false, true, true, true
         ));
     }

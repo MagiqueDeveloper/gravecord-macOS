@@ -181,7 +181,21 @@ impl Root {
                                 tile_scope: "dm-welcome",
                             },
                             cx,
-                        ))
+                        )
+                        // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                        .when(super::plugin_hooks::view_icons_on(), |avatar| {
+                            let user = user.id;
+                            avatar.child(
+                                div()
+                                    .id("dm-welcome-avatar")
+                                    .absolute()
+                                    .inset_0()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.view_icons_open_avatar(user, true, cx);
+                                    })),
+                            )
+                        }))
                         .child(
                             div()
                                 .mt(px(8.))
@@ -876,7 +890,7 @@ impl Root {
                 .children(tag.map(|tag| {
                     div()
                         .ml(px(4.))
-                        .child(self.app_tag_chip(tag, message.id, cx))
+                        .child(self.app_tag_chip(tag, message.id, Some(cx)))
                 }));
             // Keep punctuation with the name, e.g. "Welcome, Ada.".
             if let Some((suffix, None)) = runs.peek_mut() {

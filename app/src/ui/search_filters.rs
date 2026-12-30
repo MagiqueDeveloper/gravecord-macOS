@@ -3,27 +3,28 @@
 //! `design/dom/modals/search-filters*.json`. Apply puts the filters in the search field and runs the search.
 //!
 //! A click opens the date picker (582306). Typing a date in either supported format also works.
-//! From, In and Mentions list matching people and channels of the server as the field is typed in, and stay empty
-//! ("No items to show") until then, as the official one does.
+//! From, In and Mentions list what the search box suggests after the same filter (`search/suggest.rs`), the chosen
+//! ones first.
 
+use super::search::suggest::{Found, Mode, Place, What};
+use super::search::tokens::{self, AUTHOR_TYPES, Answer, Filter, HAS, Kind};
 use super::{Root, color, editor_style, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
 use crate::ui::motion::Transitions as _;
-use chrono::{Datelike, Duration, Local, Months, NaiveDate, TimeZone};
+use chrono::{Datelike, Duration, Local, Months, NaiveDate};
 use dc_state::Id;
+use std::cell::RefCell;
+
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, ScrollHandle, SharedString, Subscription,
     Window, deferred, div, prelude::*, px,
 };
 
-/// The `has:` values in the order of the dropdown (module 224467 `ea`).
-pub(crate) const HAS: [&str; 9] = [
-    "image", "video", "link", "file", "embed", "sound", "poll", "sticker", "forward",
-];
-pub(crate) const AUTHOR_TYPES: [&str; 3] = ["user", "bot", "webhook"];
 /// Search accepts at most four date filters (module 561965 `N`).
 const MAX_DATES: usize = 4;
+/// The longest text of the search box (`dY` of module 121806).
+const MAX_TEXT: usize = 512;
 /// Every select keeps its own probe so the list finds its field on the frame it opens.
 fn probe_key(field: Field) -> SharedString {
     SharedString::from(format!("search-filters-probe-{field:?}"))
@@ -47,11 +48,11 @@ impl DateKind {
         }
     }
 
-    pub(crate) fn key(self) -> &'static str {
+    fn filter(self) -> Filter {
         match self {
-            Self::Before => "before",
-            Self::After => "after",
-            Self::During => "during",
+            Self::Before => Filter::Before,
+            Self::After => Filter::After,
+            Self::During => Filter::On,
         }
     }
 }
@@ -69,6 +70,24 @@ pub(crate) enum Field {
     Calendar(usize),
 }
 
+impl Field {
+    /// The search filter a field with several values is for.
+    fn filter(self) -> Option<Filter> {
+        match self {
+            Self::From => Some(Filter::From),
+            Self::In => Some(Filter::In),
+            Self::Has => Some(Filter::Has),
+            Self::Mentions => Some(Filter::Mentions),
+            Self::AuthorType => Some(Filter::AuthorType),
+            Self::Pinned | Self::DateKind(_) | Self::Calendar(_) => None,
+        }
+    }
+
+    fn multiple(self) -> bool {
+        self.filter().is_some()
+    }
+}
+
 pub(crate) struct DateFilter {
     pub kind: DateKind,
     pub date: NaiveDate,
@@ -77,16 +96,35 @@ pub(crate) struct DateFilter {
     _events: Subscription,
 }
 
+/// The values of the filters (`prefilledSearchFilters`). A `has:` or author type is kept as it is sent.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(crate) struct Chosen {
+    pub from: Vec<Id>,
+    pub mentions: Vec<Id>,
+    pub channels: Vec<Id>,
+    pub has: Vec<String>,
+    pub dates: Vec<(DateKind, NaiveDate)>,
+    pub authors: Vec<String>,
+    pub pinned: Option<bool>,
+}
+
+/// What a list was made for, and what it found.
+type Listed = (Field, String, Vec<Found>);
+
 pub(crate) struct SearchFilters {
     pub from: Vec<Id>,
     pub channels: Vec<Id>,
-    pub has: Vec<&'static str>,
+    pub has: Vec<String>,
     pub mentions: Vec<Id>,
-    pub authors: Vec<&'static str>,
+    pub authors: Vec<String>,
     pub pinned: Option<bool>,
     pub dates: Vec<DateFilter>,
-    /// The words of the search field outside operators: they stay in the query.
+    /// The filters the dialog opened with: Apply waits for a change.
+    opened_with: Chosen,
+    /// The text of the search field outside the filters, which stays in the query.
     pub rest: String,
+    /// The people or channels found last, kept while the field's text stays.
+    listed: RefCell<Option<Listed>>,
     pub open: Option<Field>,
     pub from_text: Entity<Editor>,
     pub in_text: Entity<Editor>,
@@ -95,44 +133,80 @@ pub(crate) struct SearchFilters {
     _events: Vec<Subscription>,
 }
 
-/// What the dialog has chosen, as names, for [`filter_query`].
-pub(crate) struct Selection<'a> {
-    pub from: &'a [String],
-    pub mentions: &'a [String],
-    pub channels: &'a [String],
-    pub has: &'a [&'static str],
-    pub dates: &'a [(DateKind, NaiveDate)],
-    pub authors: &'a [&'static str],
-    pub pinned: Option<bool>,
+/// The filters of `text` (`vj` of module 121806), and the plain text around them (`Pp` of module 822382).
+fn chosen_in(text: &str, tokens: &[tokens::Token]) -> (Chosen, String) {
+    fn once<T: PartialEq>(list: &mut Vec<T>, value: T) {
+        if !list.contains(&value) {
+            list.push(value);
+        }
+    }
+    let mut chosen = Chosen::default();
+    let mut rest = Vec::new();
+    for token in tokens {
+        let (filter, answer) = match &token.kind {
+            Kind::Text => {
+                let part = text[token.range.clone()].trim();
+                rest.extend((!part.is_empty()).then_some(part));
+                continue;
+            }
+            Kind::Filter(_) => continue,
+            Kind::Answer(filter, answer) => (*filter, answer),
+        };
+        match (filter, answer) {
+            (Filter::From, Answer::User(id)) => once(&mut chosen.from, *id),
+            (Filter::Mentions, Answer::User(id)) => once(&mut chosen.mentions, *id),
+            (_, Answer::Channels(ids)) => {
+                ids.iter().for_each(|id| once(&mut chosen.channels, *id));
+            }
+            (Filter::Has, Answer::Word(word)) => once(&mut chosen.has, word.clone()),
+            (_, Answer::Word(word)) => once(&mut chosen.authors, word.clone()),
+            // Of several, `true` counts.
+            (_, Answer::Pinned(pinned)) => {
+                chosen.pinned = Some(*pinned || chosen.pinned == Some(true));
+            }
+            (filter, Answer::Days(start, end)) => {
+                let date = match filter {
+                    Filter::Before => end.map(|day| (DateKind::Before, day)),
+                    Filter::After => start.map(|day| (DateKind::After, day - Duration::days(1))),
+                    _ => start.map(|day| (DateKind::During, day)),
+                };
+                chosen.dates.extend(date);
+            }
+            _ => {}
+        }
+    }
+    chosen.dates.truncate(MAX_DATES);
+    (chosen, rest.join(" "))
 }
 
 /// The query of the filters in the official order (module 561965 `eA`): from, mentions, in, has, dates, author type,
-/// pinned. The official text has a space after each colon; this one has none, which the search field reads as well.
-pub(crate) fn filter_query(selection: &Selection) -> String {
+/// pinned. `person` and `channel` say how an answer is written.
+fn filter_query(
+    chosen: &Chosen,
+    person: impl Fn(Id) -> Option<String>,
+    channel: impl Fn(Id) -> Option<String>,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
-    parts.extend(selection.from.iter().map(|name| format!("from:{name}")));
-    parts.extend(
-        selection
-            .mentions
-            .iter()
-            .map(|name| format!("mentions:{name}")),
-    );
-    parts.extend(selection.channels.iter().map(|name| format!("in:{name}")));
-    parts.extend(selection.has.iter().map(|has| format!("has:{has}")));
-    parts.extend(
-        selection
-            .dates
-            .iter()
-            .map(|(kind, date)| format!("{}:{}", kind.key(), date.format("%Y-%m-%d"))),
-    );
-    parts.extend(
-        selection
-            .authors
-            .iter()
-            .map(|author| format!("authorType:{author}")),
-    );
-    if let Some(pinned) = selection.pinned {
-        parts.push(format!("pinned:{pinned}"));
+    let mut add = |filter: Filter, answer: &str| parts.push(format!("{}: {answer}", filter.key()));
+    for (filter, people) in [(Filter::From, &chosen.from), (Filter::Mentions, &chosen.mentions)] {
+        for name in people.iter().filter_map(|id| person(*id)) {
+            add(filter, &name);
+        }
+    }
+    for name in chosen.channels.iter().filter_map(|id| channel(*id)) {
+        add(Filter::In, &tokens::quote(&name));
+    }
+    for word in &chosen.has {
+        add(Filter::Has, &tokens::written_as(word, &HAS));
+    }
+    for (kind, date) in &chosen.dates {
+        add(kind.filter(), &date.format("%Y-%m-%d").to_string());
+    }
+    for word in &chosen.authors {
+        add(Filter::AuthorType, &tokens::written_as(word, &AUTHOR_TYPES));
+    }
+    if let Some(pinned) = chosen.pinned {
+        add(Filter::Pinned, if pinned { "true" } else { "false" });
     }
     parts.join(" ")
 }
@@ -141,26 +215,6 @@ pub(crate) fn filter_query(selection: &Selection) -> String {
 pub(crate) fn snowflake(millis: i64) -> u64 {
     const DISCORD_EPOCH: i64 = 1_420_070_400_000;
     ((millis - DISCORD_EPOCH).max(0) as u64) << 22
-}
-
-/// `min_id` and `max_id` of a date filter (module 224467 `j`): the day runs from its start to the next day's start;
-/// `before` keeps the start as its end, `after` the end as its start.
-pub(crate) fn date_bounds<Tz: TimeZone>(
-    zone: &Tz,
-    kind: DateKind,
-    date: NaiveDate,
-) -> (Option<u64>, Option<u64>) {
-    let at = |day: NaiveDate| {
-        day.and_hms_opt(0, 0, 0)
-            .and_then(|time| zone.from_local_datetime(&time).earliest())
-            .map(|time| snowflake(time.timestamp_millis()))
-    };
-    let (start, end) = (at(date), at(date + Duration::days(1)));
-    match kind {
-        DateKind::Before => (None, start),
-        DateKind::After => (end, None),
-        DateKind::During => (start, end),
-    }
 }
 
 /// `Nov 9, 2026` (the picker's format) or `2026-11-09`.
@@ -182,11 +236,11 @@ fn first_day(date: NaiveDate) -> NaiveDate {
     date.with_day(1).unwrap_or(date)
 }
 
-fn calendar_month(date: NaiveDate, today: NaiveDate) -> NaiveDate {
+pub(super) fn calendar_month(date: NaiveDate, today: NaiveDate) -> NaiveDate {
     first_day(date.clamp(SEARCH_START, today.max(SEARCH_START)))
 }
 
-const SEARCH_START: NaiveDate = NaiveDate::from_ymd_opt(2015, 5, 15).unwrap();
+pub(super) const SEARCH_START: NaiveDate = NaiveDate::from_ymd_opt(2015, 5, 15).unwrap();
 
 fn picker_position(
     left: f32,
@@ -218,6 +272,42 @@ impl SearchFilters {
             .all(|row| parse_date(row.text.read(cx).text()).is_some())
     }
 
+    /// People or channels may have come that the list does not name yet.
+    pub(super) fn outdate(&self) {
+        self.listed.replace(None);
+    }
+
+    fn chosen(&self) -> Chosen {
+        Chosen {
+            from: self.from.clone(),
+            mentions: self.mentions.clone(),
+            channels: self.channels.clone(),
+            has: self.has.clone(),
+            dates: self.dates.iter().map(|row| (row.kind, row.date)).collect(),
+            authors: self.authors.clone(),
+            pinned: self.pinned,
+        }
+    }
+
+    /// `eP` of module 561965: whether anything differs from what the dialog opened with. Dates count in any order.
+    fn changed(&self) -> bool {
+        let sorted = |mut chosen: Chosen| {
+            chosen.dates.sort_by_key(|(kind, date)| (*kind as u8, *date));
+            chosen
+        };
+        sorted(self.chosen()) != sorted(self.opened_with.clone())
+    }
+
+    /// The editor of a field that takes text.
+    fn text_of(&self, field: Field) -> Option<&Entity<Editor>> {
+        match field {
+            Field::From => Some(&self.from_text),
+            Field::In => Some(&self.in_text),
+            Field::Mentions => Some(&self.mentions_text),
+            _ => None,
+        }
+    }
+
     /// How many filters are chosen: the number in Clear Filters (n).
     pub(crate) fn count(&self) -> usize {
         self.from.len()
@@ -230,92 +320,16 @@ impl SearchFilters {
     }
 }
 
-/// The people the typed text finds: by user name or display name, the first twenty.
-fn matching_users(root: &Root, text: &str, chosen: &[Id]) -> Vec<(Id, String, String)> {
-    let needle = text.trim().to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let mut found: Vec<(Id, String, String)> = root
-        .stores
-        .users
-        .values()
-        .chain(
-            root.stores
-                .current_user
-                .iter()
-                .filter(|me| !root.stores.users.contains_key(&me.id)),
-        )
-        .filter(|user| {
-            root.search_all_dms()
-                || root.current_dm().is_none_or(|dm| {
-                    dm.recipients.contains(&user.id)
-                        || root
-                            .stores
-                            .current_user
-                            .as_ref()
-                            .is_some_and(|me| me.id == user.id)
-                })
-        })
-        .filter(|user| !chosen.contains(&user.id))
-        .filter(|user| {
-            user.username.to_lowercase().starts_with(&needle)
-                || user.display_name().to_lowercase().starts_with(&needle)
-        })
-        .map(|user| {
-            (
-                user.id,
-                user.display_name().to_owned(),
-                user.username.clone(),
-            )
-        })
-        .collect();
-    found.sort_by_key(|entry| entry.1.to_lowercase());
-    found.truncate(20);
-    found
-}
-
-fn matching_channels(root: &Root, text: &str, chosen: &[Id]) -> Vec<(Id, String)> {
-    let needle = text.trim().trim_start_matches('#').to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let Some(guild) = root.current_guild() else {
-        return root
-            .stores
-            .private_channels
-            .iter()
-            .filter(|dm| {
-                (root.search_all_dms() || Some(dm.id) == root.channel) && !chosen.contains(&dm.id)
-            })
-            .map(|dm| (dm.id, root.private_channel_name(dm)))
-            .filter(|(_, name)| name.to_lowercase().starts_with(&needle))
-            .take(20)
-            .collect();
-    };
-    let mut found: Vec<(Id, String)> = guild
-        .channels
-        .iter()
-        .filter(|channel| !chosen.contains(&channel.id))
-        .filter(|channel| channel.name.to_lowercase().starts_with(&needle))
-        .map(|channel| (channel.id, channel.name.clone()))
-        .collect();
-    found.truncate(20);
-    found
-}
-
 impl Root {
     /// Opens the dialog from the popout's More filters or the results panel's Filters.
     pub(super) fn open_search_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
-        let (existing, rest) = self
+        let text = self
             .search
             .as_ref()
-            .map(|search| {
-                let text = search.field.read(cx).text().to_owned();
-                super::search::operators(&text)
-            })
+            .map(|search| search.field.read(cx).text().to_owned())
             .unwrap_or_default();
+        window.focus(&self.focus, cx);
+        let (chosen, rest) = chosen_in(&text, &self.scan_search(&text));
         let field = |placeholder: String, cx: &mut Context<Self>| {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::search(editor_style(), cx);
@@ -323,7 +337,16 @@ impl Root {
                 editor.set_placeholder(placeholder);
                 editor
             });
-            let events = cx.subscribe(&editor, |_, _, _: &EditorEvent, cx| cx.notify());
+            let events = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
+                if matches!(event, EditorEvent::Edited) {
+                    let typed = editor.read(cx).text().to_owned();
+                    if this.search_filters.as_ref().is_some_and(|filters| filters.in_text != editor) {
+                        this.schedule_search_members(&typed, cx);
+                    }
+                    this.request_filter_pictures(cx);
+                }
+                cx.notify();
+            });
             (editor, events)
         };
         let me = self
@@ -331,135 +354,74 @@ impl Root {
             .current_user
             .as_ref()
             .map(|user| user.username.clone())
-            .unwrap_or_else(|| "user".to_owned());
+            .unwrap_or_else(|| dc_intl::t("cqpybK").to_owned());
         let channel = self
-            .current_channel_name()
+            .channel
+            .and_then(|id| self.search_channel_name(id))
             .unwrap_or_else(|| "general".to_owned());
         let (from_text, a) = field(dc_intl::format("V4WMj/", &[("username", me.clone().into())]), cx);
         let (in_text, b) = field(dc_intl::format("K4l507", &[("channelName", channel.into())]), cx);
-        let (mentions_text, c) = field(dc_intl::format("V4WMj/", &[("username", me.into())]), cx);
-        let mut filters = SearchFilters {
-            from: Vec::new(),
-            channels: Vec::new(),
-            has: Vec::new(),
-            mentions: Vec::new(),
-            authors: Vec::new(),
-            pinned: None,
+        let (mentions_text, c) = field(dc_intl::format("zka3aJ", &[("username", me.into())]), cx);
+        self.search_filters = Some(SearchFilters {
+            from: chosen.from.clone(),
+            channels: chosen.channels.clone(),
+            has: chosen.has.clone(),
+            mentions: chosen.mentions.clone(),
+            authors: chosen.authors.clone(),
+            pinned: chosen.pinned,
             dates: Vec::new(),
             rest,
+            listed: RefCell::new(None),
             open: None,
             from_text,
             in_text,
             mentions_text,
             scroll: ScrollHandle::new(),
             _events: vec![a, b, c],
-        };
-        let mut dates = Vec::new();
-        for (key, value) in existing {
-            match key {
-                "from" => filters.from.extend(self.search_user_id(&value)),
-                "mentions" => filters.mentions.extend(self.search_user_id(&value)),
-                "in" => filters.channels.extend(self.search_channel_id(&value)),
-                "has" => filters
-                    .has
-                    .extend(HAS.into_iter().find(|known| *known == value)),
-                "author_type" => filters
-                    .authors
-                    .extend(AUTHOR_TYPES.into_iter().find(|known| *known == value)),
-                "pinned" => filters.pinned = value.parse().ok(),
-                "before" | "after" | "during" => {
-                    if let Some(date) = parse_date(&value)
-                        && let Some(kind) = DateKind::ALL.into_iter().find(|kind| kind.key() == key)
-                    {
-                        dates.push((kind, date));
-                    }
-                }
-                _ => {
-                    filters.rest = format!("{} {key}:{value}", filters.rest).trim().to_owned();
-                }
-            }
-        }
-        self.search_filters = Some(filters);
-        for (kind, date) in dates {
+            opened_with: chosen.clone(),
+        });
+        for (kind, date) in chosen.dates {
             self.push_date_filter(kind, date, cx);
         }
+        self.request_filter_pictures(cx);
         if let Some(search) = self.search.as_mut() {
             search.focused = false;
         }
         cx.notify();
     }
 
-    fn current_channel_name(&self) -> Option<String> {
-        let guild = self.current_guild()?;
-        let id = self.channel?;
-        guild
-            .channels
-            .iter()
-            .find(|channel| channel.id == id)
-            .map(|channel| channel.name.clone())
-    }
-
-    fn filter_user_name(&self, id: Id) -> String {
-        self.stores
-            .users
-            .get(&id)
-            .or_else(|| self.stores.current_user.as_ref().filter(|me| me.id == id))
-            .map(|user| user.username.clone())
-            .unwrap_or_else(|| id.to_string())
-    }
-
-    fn channel_name(&self, id: Id) -> String {
-        self.current_guild()
-            .and_then(|guild| guild.channels.iter().find(|channel| channel.id == id))
-            .map(|channel| channel.name.clone())
-            .unwrap_or_else(|| id.to_string())
+    /// The pictures of the chosen people and conversations, and of the open list.
+    fn request_filter_pictures(&mut self, cx: &mut Context<Self>) {
+        let Some(filters) = self.search_filters.as_ref() else {
+            return;
+        };
+        let people = filters.from.iter().chain(&filters.mentions);
+        let mut found: Vec<What> = people.map(|id| What::User(*id)).collect();
+        found.extend(filters.channels.iter().map(|id| What::Channel(*id)));
+        if let Some(field) = filters.open.filter(|field| filters.text_of(*field).is_some()) {
+            found.extend(self.filter_options(field, cx).iter().map(|option| option.what));
+        }
+        self.request_found_pictures(found.into_iter());
     }
 
     /// The query Apply Filters puts in the search field.
-    fn filters_query(&self, filters: &SearchFilters) -> String {
-        let from: Vec<String> = filters
-            .from
-            .iter()
-            .map(|id| self.filter_user_name(*id))
-            .collect();
-        let mentions: Vec<String> = filters
-            .mentions
-            .iter()
-            .map(|id| self.filter_user_name(*id))
-            .collect();
-        let channels: Vec<String> = filters
-            .channels
-            .iter()
-            .map(|id| self.channel_name(*id))
-            .collect();
-        let dates: Vec<(DateKind, NaiveDate)> = filters
-            .dates
-            .iter()
-            .map(|filter| (filter.kind, filter.date))
-            .collect();
-        filter_query(&Selection {
-            from: &from,
-            mentions: &mentions,
-            channels: &channels,
-            has: &filters.has,
-            dates: &dates,
-            authors: &filters.authors,
-            pinned: filters.pinned,
-        })
+    fn filters_query(&self, chosen: &Chosen) -> String {
+        filter_query(
+            chosen,
+            |id| self.search_person(id).map(dc_state::User::user_tag),
+            |id| self.search_channel_name(id),
+        )
     }
 
     fn apply_search_filters(&mut self, cx: &mut Context<Self>) {
-        if self
-            .search_filters
-            .as_ref()
-            .is_some_and(|filters| !filters.dates_valid(cx))
-        {
+        let applies = |filters: &SearchFilters| filters.changed() && filters.dates_valid(cx);
+        if !self.search_filters.as_ref().is_some_and(applies) {
             return;
         }
         let Some(filters) = self.search_filters.take() else {
             return;
         };
-        let query = format!("{} {}", self.filters_query(&filters), filters.rest)
+        let query = format!("{} {}", self.filters_query(&filters.chosen()), filters.rest)
             .trim()
             .to_owned();
         if query.is_empty() {
@@ -476,79 +438,54 @@ impl Root {
         cx.notify();
     }
 
+    /// `validateFilter` of module 121806: whether the query keeps within the search box with this filter added.
+    fn filter_fits(&self, filters: &SearchFilters, filter: Filter, answer: &str) -> bool {
+        let length = |text: &str| text.encode_utf16().count();
+        let (query, rest) = (self.filters_query(&filters.chosen()), &filters.rest);
+        let spaces = usize::from(!query.is_empty()) + usize::from(!rest.is_empty());
+        let added = length(filter.key()) + 2 + length(answer);
+        length(&query) + length(rest) + spaces + added <= MAX_TEXT
+    }
+
     fn pick_filter(&mut self, field: Field, index: usize, cx: &mut Context<Self>) {
-        let options = self.filter_options(field, cx);
-        let Some(option) = options.get(index) else {
+        let Some(option) = self.filter_options(field, cx).into_iter().nth(index) else {
             return;
         };
-        let (id, label) = (option.id, option.label.clone());
+        if let (Some(filter), Some(filters)) = (field.filter(), self.search_filters.as_ref())
+            && !option.checked
+            && !self.filter_fits(filters, filter, &option.label)
+        {
+            return;
+        }
         let Some(filters) = self.search_filters.as_mut() else {
             return;
         };
-        let toggle = |list: &mut Vec<Id>| {
-            if let Some(position) = list.iter().position(|known| *known == id) {
+        fn toggle<T: PartialEq>(list: &mut Vec<T>, value: T) {
+            if let Some(position) = list.iter().position(|known| *known == value) {
                 list.remove(position);
             } else {
-                list.push(id);
-            }
-        };
-        match field {
-            Field::From => {
-                toggle(&mut filters.from);
-                filters
-                    .from_text
-                    .update(cx, |editor, _| editor.set_text(""));
-            }
-            Field::Mentions => {
-                toggle(&mut filters.mentions);
-                filters
-                    .mentions_text
-                    .update(cx, |editor, _| editor.set_text(""));
-            }
-            Field::In => {
-                toggle(&mut filters.channels);
-                filters.in_text.update(cx, |editor, _| editor.set_text(""));
-            }
-            Field::Has => {
-                if let Some(known) = HAS.iter().find(|known| **known == label) {
-                    if let Some(position) = filters.has.iter().position(|has| has == known) {
-                        filters.has.remove(position);
-                    } else {
-                        filters.has.push(known);
-                    }
-                }
-            }
-            Field::AuthorType => {
-                if let Some(known) = AUTHOR_TYPES.iter().find(|known| **known == label) {
-                    if let Some(position) = filters.authors.iter().position(|a| a == known) {
-                        filters.authors.remove(position);
-                    } else {
-                        filters.authors.push(known);
-                    }
-                }
-                filters.open = Some(Field::AuthorType);
-            }
-            Field::Pinned => {
-                filters.pinned = Some(label == "true");
-                filters.open = None;
-            }
-            Field::Calendar(_) => return,
-            Field::DateKind(at) => {
-                if let Some(filter) = filters.dates.get_mut(at) {
-                    filter.kind = DateKind::ALL
-                        .into_iter()
-                        .find(|kind| kind.label() == label)
-                        .unwrap_or(filter.kind);
-                }
-                filters.open = None;
+                list.push(value);
             }
         }
         // The multiple selects stay open, the single ones close.
-        if matches!(
-            field,
-            Field::From | Field::Mentions | Field::In | Field::Has
-        ) {
-            filters.open = Some(field);
+        filters.open = field.multiple().then_some(field);
+        match (field, option.what) {
+            (Field::From, What::User(id)) => toggle(&mut filters.from, id),
+            (Field::Mentions, What::User(id)) => toggle(&mut filters.mentions, id),
+            (Field::In, What::Channel(id)) => toggle(&mut filters.channels, id),
+            (Field::Has, _) => toggle(&mut filters.has, option.sent),
+            (Field::AuthorType, _) => toggle(&mut filters.authors, option.sent),
+            (Field::Pinned, _) => filters.pinned = Some(option.sent == "true"),
+            (Field::DateKind(at), _) => {
+                if let (Some(filter), Some(kind)) = (filters.dates.get_mut(at), DateKind::ALL.get(index)) {
+                    filter.kind = *kind;
+                }
+            }
+            _ => {}
+        }
+        if let Some(editor) = filters.text_of(field).cloned() {
+            editor.update(cx, |editor, _| editor.set_text(""));
+            self.request_filter_pictures(cx);
         }
         cx.notify();
     }
@@ -621,90 +558,120 @@ impl Root {
         }
     }
 
+    /// What the box would suggest for the text of a field, looked up once for each text.
+    fn filter_found(&self, filters: &SearchFilters, field: Field, cx: &Context<Self>) -> Vec<Found> {
+        let (Some(filter), Some(editor)) = (field.filter(), filters.text_of(field)) else {
+            return Vec::new();
+        };
+        let text = editor.read(cx).text();
+        if let Some((of, typed, found)) = &*filters.listed.borrow()
+            && *of == field
+            && typed == text
+        {
+            return found.clone();
+        }
+        let groups = self.search_suggestions(Mode::Filter(filter), text, &[]);
+        let found: Vec<Found> = groups.into_iter().flat_map(|group| group.found).collect();
+        filters.listed.replace(Some((field, text.to_owned(), found.clone())));
+        found
+    }
+
+    fn person_option(&self, id: Id) -> Option<FilterOption> {
+        let user = self.search_person(id)?;
+        Some(FilterOption {
+            label: self.guild_display_name(user),
+            trailing: Some(user.username.clone()),
+            ..FilterOption::of(What::User(id))
+        })
+    }
+
+    fn channel_option(&self, id: Id) -> Option<FilterOption> {
+        Some(FilterOption {
+            label: self.search_channel_name(id)?,
+            ..FilterOption::of(What::Channel(id))
+        })
+    }
+
     /// The rows of the open field's list.
     fn filter_options(&self, field: Field, cx: &Context<Self>) -> Vec<FilterOption> {
         let Some(filters) = self.search_filters.as_ref() else {
             return Vec::new();
         };
-        match field {
-            Field::From => matching_users(self, filters.from_text.read(cx).text(), &filters.from)
-                .into_iter()
-                .map(|(id, name, tag)| FilterOption::user(id, name, tag))
-                .collect(),
-            Field::Mentions => matching_users(
-                self,
-                filters.mentions_text.read(cx).text(),
-                &filters.mentions,
-            )
-            .into_iter()
-            .map(|(id, name, tag)| FilterOption::user(id, name, tag))
-            .collect(),
-            Field::In => {
-                matching_channels(self, filters.in_text.read(cx).text(), &filters.channels)
-                    .into_iter()
-                    .map(|(id, name)| FilterOption {
-                        id,
-                        label: name,
-                        trailing: None,
-                        icon: Some("channel_type_text"),
-                        checked: false,
-                    })
-                    .collect()
+        // The people or channels found, and the chosen ones they lack before them.
+        let listed = |chosen: &[Id]| {
+            let found = self.filter_found(filters, field, cx);
+            let id_of = |found: &Found| match found.what {
+                What::User(id) | What::Channel(id) => Some(id),
+                What::Word => None,
+            };
+            let mut ids: Vec<Id> = found.iter().filter_map(id_of).collect();
+            for id in chosen {
+                if !ids.contains(id) {
+                    ids.insert(0, *id);
+                }
             }
-            Field::Has => {
-                // The chosen types come first, as the official list orders them.
-                let mut rows: Vec<FilterOption> = HAS
-                    .iter()
-                    .enumerate()
-                    .map(|(index, has)| FilterOption {
-                        id: index as Id,
-                        label: (*has).to_owned(),
-                        trailing: None,
-                        icon: Some(has_icon(has)),
-                        checked: filters.has.contains(has),
+            ids.into_iter()
+                .filter_map(|id| {
+                    let option = match field {
+                        Field::In => self.channel_option(id),
+                        _ => self.person_option(id),
+                    };
+                    Some(FilterOption {
+                        checked: chosen.contains(&id),
+                        ..option?
                     })
-                    .collect();
-                rows.sort_by_key(|row| !row.checked);
-                rows
-            }
-            Field::AuthorType => {
-                let mut rows: Vec<FilterOption> = AUTHOR_TYPES
-                    .iter()
-                    .enumerate()
-                    .map(|(index, author)| FilterOption {
-                        id: index as Id,
-                        label: (*author).to_owned(),
-                        trailing: None,
-                        icon: Some(author_icon(author)),
-                        checked: filters.authors.contains(author),
-                    })
-                    .collect();
-                rows.sort_by_key(|row| !row.checked);
-                rows
-            }
-            Field::Pinned => ["true", "false"]
+                })
+                .collect()
+        };
+        // The chosen words come first.
+        let words = |chosen: &[String], list: &[tokens::Word], icon: fn(&str) -> &'static str| {
+            let others = list
                 .iter()
-                .enumerate()
-                .map(|(index, text)| FilterOption {
-                    id: index as Id,
-                    label: (*text).to_owned(),
-                    trailing: None,
-                    icon: None,
-                    checked: filters.pinned == Some(*text == "true"),
+                .map(|word| word.0.to_owned())
+                .filter(|word| !chosen.contains(word));
+            let all = chosen.iter().cloned().chain(others);
+            all.map(|sent| FilterOption {
+                label: tokens::written_as(&sent, list),
+                icon: Some(icon(&sent)),
+                checked: chosen.contains(&sent),
+                sent,
+                ..FilterOption::of(What::Word)
+            })
+            .collect()
+        };
+        match field {
+            Field::From => listed(&filters.from),
+            Field::Mentions => listed(&filters.mentions),
+            Field::In => listed(&filters.channels),
+            Field::Has => words(&filters.has, &HAS, has_icon),
+            Field::AuthorType => words(&filters.authors, &AUTHOR_TYPES, author_icon),
+            Field::Pinned => [true, false]
+                .into_iter()
+                .map(|pinned| FilterOption {
+                    label: pinned.to_string(),
+                    sent: pinned.to_string(),
+                    checked: filters.pinned == Some(pinned),
+                    ..FilterOption::of(What::Word)
                 })
                 .collect(),
             Field::Calendar(_) => Vec::new(),
             Field::DateKind(at) => DateKind::ALL
                 .iter()
-                .enumerate()
-                .map(|(index, kind)| FilterOption {
-                    id: index as Id,
+                .map(|kind| FilterOption {
                     label: kind.label().to_owned(),
-                    trailing: None,
-                    icon: None,
                     checked: filters.dates.get(at).is_some_and(|f| f.kind == *kind),
+                    ..FilterOption::of(What::Word)
                 })
                 .collect(),
+        }
+    }
+
+    /// The symbol or the picture before an option.
+    fn option_mark(&self, option: &FilterOption, size: f32, tint: &'static str) -> Option<AnyElement> {
+        match option.what {
+            What::User(id) => Some(self.search_avatar(self.search_person(id)?, size)),
+            What::Channel(id) => self.search_channel_mark(id, size, tint),
+            What::Word => Some(icon(option.icon?, size, tint).into_any_element()),
         }
     }
 
@@ -751,60 +718,62 @@ impl Root {
                 .child(div().mt(px(8.)).child(control))
                 .into_any_element()
         };
-        let name_of_user = |id: Id| self.filter_user_name(id);
+        let words = |chosen: &[String], list: &[tokens::Word], icon: fn(&str) -> &'static str| {
+            let tag = |sent: &String| FilterOption {
+                label: tokens::written_as(sent, list),
+                icon: Some(icon(sent)),
+                ..FilterOption::of(What::Word)
+            };
+            chosen.iter().map(tag).collect::<Vec<_>>()
+        };
+        let people = |chosen: &[Id]| {
+            let tag = |id: &Id| {
+                self.person_option(*id).unwrap_or_else(|| FilterOption {
+                    label: id.to_string(),
+                    ..FilterOption::of(What::Word)
+                })
+            };
+            chosen.iter().map(tag).collect::<Vec<_>>()
+        };
         let from = self.filter_field(
             Field::From,
-            filters
-                .from
-                .iter()
-                .map(|id| (name_of_user(*id), None))
-                .collect(),
+            people(&filters.from),
             Some(filters.from_text.clone()),
-            "Any user",
+            "",
             cx,
         );
+        let channel_tag = |id: &Id| {
+            self.channel_option(*id).unwrap_or_else(|| FilterOption {
+                label: id.to_string(),
+                ..FilterOption::of(What::Word)
+            })
+        };
         let channels = self.filter_field(
             Field::In,
-            filters
-                .channels
-                .iter()
-                .map(|id| (self.channel_name(*id), Some("channel_type_text")))
-                .collect(),
+            filters.channels.iter().map(channel_tag).collect(),
             Some(filters.in_text.clone()),
-            "Any channel",
+            "",
             cx,
         );
         let has = self.filter_field(
             Field::Has,
-            filters
-                .has
-                .iter()
-                .map(|has| ((*has).to_owned(), Some(has_icon(has))))
-                .collect(),
+            words(&filters.has, &HAS, has_icon),
             None,
-            dc_intl::tr("Any content"),
+            dc_intl::t("tROvHH"),
             cx,
         );
         let mentions = self.filter_field(
             Field::Mentions,
-            filters
-                .mentions
-                .iter()
-                .map(|id| (name_of_user(*id), None))
-                .collect(),
+            people(&filters.mentions),
             Some(filters.mentions_text.clone()),
-            "Anyone",
+            "",
             cx,
         );
         let authors = self.filter_field(
             Field::AuthorType,
-            filters
-                .authors
-                .iter()
-                .map(|author| ((*author).to_owned(), Some(author_icon(author))))
-                .collect(),
+            words(&filters.authors, &AUTHOR_TYPES, author_icon),
             None,
-            dc_intl::tr("ex. Bot"),
+            dc_intl::t("CAdOdf"),
             cx,
         );
         let pinned = self.filter_field(
@@ -813,9 +782,10 @@ impl Root {
             None,
             filters
                 .pinned
-                .map_or(dc_intl::tr("ex. True"), |pinned| if pinned { "true" } else { "false" }),
+                .map_or(dc_intl::t("AQpFbX"), |pinned| if pinned { "true" } else { "false" }),
             cx,
         );
+        let offers = |filter: Filter| self.search_offers(filter);
         let date_rows: Vec<AnyElement> = filters
             .dates
             .iter()
@@ -881,46 +851,29 @@ impl Root {
                     }),
             )
             .into_any_element();
+        let in_dms = self.search_place() == Some(Place::Dms);
         let content = div()
             .w(px(430.))
             .flex()
             .flex_col()
+            .when(offers(Filter::From), |content| {
+                let field = labelled(dc_intl::t("Qz6eOR"), dc_intl::t("2JyXnO"), from);
+                content.child(section(true, false, field))
+            })
+            .when(offers(Filter::In), |content| {
+                let hint = dc_intl::t(if in_dms { "b+abYv" } else { "x8cC0z" });
+                let field = labelled(dc_intl::t("kLrM/s"), hint, channels);
+                content.child(section(!offers(Filter::From), false, field))
+            })
             .child(section(
-                true,
+                !offers(Filter::From) && !offers(Filter::In),
                 false,
-                labelled(
-                    dc_intl::tr("From"),
-                    dc_intl::tr("Sent by any of the selected users"),
-                    from,
-                ),
+                labelled(dc_intl::t("892qg1"), dc_intl::t("Oa//IE"), has),
             ))
-            .child(section(
-                false,
-                false,
-                labelled(
-                    dc_intl::tr("In"),
-                    dc_intl::tr("Sent in any of the selected channels"),
-                    channels,
-                ),
-            ))
-            .child(section(
-                false,
-                false,
-                labelled(
-                    dc_intl::tr("Has"),
-                    dc_intl::tr("Includes any of the selected types of data"),
-                    has,
-                ),
-            ))
-            .child(section(
-                false,
-                false,
-                labelled(
-                    dc_intl::tr("Mentions"),
-                    dc_intl::tr("Mentions any of the selected users"),
-                    mentions,
-                ),
-            ))
+            .when(offers(Filter::Mentions), |content| {
+                let field = labelled(dc_intl::t("HEBnRU"), dc_intl::t("PdfTqT"), mentions);
+                content.child(section(false, false, field))
+            })
             .child(section(false, false, dates))
             .child(section(
                 false,
@@ -992,7 +945,7 @@ impl Root {
                 cx.notify();
             }))
             .into_any_element();
-        let changed = count > 0 && filters.dates_valid(cx);
+        let changed = filters.changed() && filters.dates_valid(cx);
         let dropdown = self.filters_dropdown(cx);
         let modal = super::modal::render_with_input(
             super::modal::Spec {
@@ -1030,7 +983,7 @@ impl Root {
     fn filter_field(
         &self,
         field: Field,
-        tags: Vec<(String, Option<&'static str>)>,
+        tags: Vec<FilterOption>,
         text: Option<Entity<Editor>>,
         placeholder: &'static str,
         cx: &mut Context<Self>,
@@ -1044,8 +997,7 @@ impl Root {
         let tag_views: Vec<AnyElement> = tags
             .iter()
             .enumerate()
-            .map(|(index, (label, symbol))| {
-                let label = label.clone();
+            .map(|(index, tag)| {
                 div()
                     .id(SharedString::from(format!("{id}-tag-{index}")))
                     .flex_none()
@@ -1062,10 +1014,8 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--control-secondary-text-default"))
-                    .when_some(*symbol, |this, symbol| {
-                        this.child(icon(symbol, 16., "--control-secondary-text-default"))
-                    })
-                    .child(label.clone())
+                    .children(self.option_mark(tag, 16., "--control-secondary-text-default"))
+                    .child(tag.label.clone())
                     .child(
                         div()
                             .id(SharedString::from(format!("{id}-tag-{index}-remove")))
@@ -1165,16 +1115,11 @@ impl Root {
                     } else {
                         Some(field)
                     };
-                    let typed = match field {
-                        Field::From => Some(filters.from_text.clone()),
-                        Field::In => Some(filters.in_text.clone()),
-                        Field::Mentions => Some(filters.mentions_text.clone()),
-                        _ => None,
-                    };
-                    if let Some(typed) = typed {
+                    if let Some(typed) = filters.text_of(field) {
                         window.focus(&gpui::Focusable::focus_handle(typed.read(cx), cx), cx);
                     }
                 }
+                this.request_filter_pictures(cx);
                 cx.notify();
             }))
             .into_any_element()
@@ -1440,10 +1385,6 @@ impl Root {
         } else {
             anchor.top() - px(4.) - px(height)
         };
-        let multiple = matches!(
-            field,
-            Field::From | Field::In | Field::Has | Field::Mentions | Field::AuthorType
-        );
         let rows: Vec<AnyElement> = options
             .iter()
             .enumerate()
@@ -1460,7 +1401,7 @@ impl Root {
                     .pl(px(8.))
                     .pr(px(4.))
                     .gap(px(4.))
-                    .when_some(option.icon, |this, symbol| {
+                    .when_some(self.option_mark(option, 20., "--text-subtle"), |this, mark| {
                         this.child(
                             div()
                                 .w(px(28.))
@@ -1468,7 +1409,7 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(symbol, 20., "--text-subtle")),
+                                .child(mark),
                         )
                     })
                     .child(
@@ -1490,7 +1431,7 @@ impl Root {
                                 .child(trailing),
                         )
                     })
-                    .when(multiple, |this| {
+                    .when(field.multiple(), |this| {
                         this.child(
                             div()
                                 .p(px(4.))
@@ -1564,28 +1505,31 @@ impl Root {
 }
 
 struct FilterOption {
-    id: Id,
+    what: What,
     label: String,
     trailing: Option<String>,
     icon: Option<&'static str>,
     checked: bool,
+    /// A word as it is sent.
+    sent: String,
 }
 
 impl FilterOption {
-    fn user(id: Id, name: String, tag: String) -> Self {
+    fn of(what: What) -> Self {
         Self {
-            id,
-            trailing: (tag != name).then_some(tag),
-            label: name,
-            icon: Some("search_from"),
+            what,
+            label: String::new(),
+            trailing: None,
+            icon: None,
             checked: false,
+            sent: String::new(),
         }
     }
 }
 
 /// Icons of the `has:` rows: the six captured ones, and the three beyond the list's first screen from the nearest
 /// assets (the list was not scrolled in the capture).
-fn has_icon(has: &str) -> &'static str {
+pub(super) fn has_icon(has: &str) -> &'static str {
     match has {
         "image" => "search_has_image",
         "video" => "search_has_video",
@@ -1599,7 +1543,7 @@ fn has_icon(has: &str) -> &'static str {
     }
 }
 
-fn author_icon(author: &str) -> &'static str {
+pub(super) fn author_icon(author: &str) -> &'static str {
     match author {
         "bot" => "oauth_entry_robot",
         "webhook" => "integrations_webhook",
@@ -1610,7 +1554,6 @@ fn author_icon(author: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -1633,59 +1576,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn filters_become_a_query_in_the_official_order() {
-        let query = filter_query(&Selection {
-            from: &["onugeccen".to_owned()],
-            mentions: &["lorean".to_owned()],
-            channels: &["general".to_owned()],
-            has: &["link", "image"],
-            dates: &[
-                (DateKind::Before, day(2026, 11, 9)),
-                (DateKind::After, day(2026, 1, 2)),
-            ],
-            authors: &["bot"],
-            pinned: Some(true),
-        });
-        assert_eq!(
-            query,
-            "from:onugeccen mentions:lorean in:general has:link has:image before:2026-11-09 \
-             after:2026-01-02 authorType:bot pinned:true"
-        );
-        let nothing = Selection {
-            from: &[],
-            mentions: &[],
-            channels: &[],
-            has: &[],
-            dates: &[],
-            authors: &[],
-            pinned: None,
-        };
-        assert_eq!(filter_query(&nothing), "");
-        assert_eq!(
-            filter_query(&Selection {
-                pinned: Some(false),
-                ..nothing
-            }),
-            "pinned:false"
-        );
+    struct Known;
+    impl tokens::Names for Known {
+        fn user(&self, value: &str) -> Option<Id> {
+            ["ghost", "lorean"].iter().position(|name| *name == value).map(|at| at as Id)
+        }
+        fn channels(&self, name: &str) -> Vec<Id> {
+            if name == "my thread" { vec![7, 8] } else { Vec::new() }
+        }
+    }
+
+    fn query(chosen: &Chosen) -> String {
+        let person = |id: Id| (id == 1).then(|| "lorean".to_owned());
+        filter_query(chosen, person, |_| Some("my thread".to_owned()))
     }
 
     #[test]
-    fn date_filters_bound_by_snowflake_like_the_official_tokens() {
-        let date = day(2026, 11, 9);
-        let start = Utc
-            .with_ymd_and_hms(2026, 11, 9, 0, 0, 0)
-            .unwrap()
-            .timestamp_millis();
-        let next = start + 86_400_000;
-        let (min, max) = date_bounds(&Utc, DateKind::Before, date);
-        assert_eq!((min, max), (None, Some(snowflake(start))));
-        let (min, max) = date_bounds(&Utc, DateKind::After, date);
-        assert_eq!((min, max), (Some(snowflake(next)), None));
-        let (min, max) = date_bounds(&Utc, DateKind::During, date);
-        assert_eq!((min, max), (Some(snowflake(start)), Some(snowflake(next))));
-        // The Discord epoch is the zero of the snowflake clock.
+    fn the_filters_of_the_box_are_read_and_written_in_the_official_order() {
+        let text = "two pinned:true has:-forward words during: 2026-01-02 in:\"my thread\" from: lorean \
+                    from:lorean authorType:bot after:2026-11-09 before:2026-03-04 pinned:false";
+        let (chosen, rest) = chosen_in(text, &tokens::scan(text, &Known));
+        assert_eq!(rest, "two words");
+        assert_eq!(
+            chosen,
+            Chosen {
+                from: vec![1],
+                channels: vec![7, 8],
+                has: vec!["-snapshot".to_owned()],
+                dates: vec![
+                    (DateKind::During, day(2026, 1, 2)),
+                    (DateKind::After, day(2026, 11, 9)),
+                    (DateKind::Before, day(2026, 3, 4)),
+                ],
+                authors: vec!["bot".to_owned()],
+                pinned: Some(true),
+                ..Chosen::default()
+            }
+        );
+        let chosen = Chosen {
+            channels: vec![7],
+            mentions: vec![1, 9],
+            ..chosen
+        };
+        assert_eq!(
+            query(&chosen),
+            "from: lorean mentions: lorean in: \"my thread\" has: -forward during: 2026-01-02 \
+             after: 2026-11-09 before: 2026-03-04 authorType: bot pinned: true"
+        );
+        // What is written is read back the same.
+        let text = query(&chosen);
+        let (read, rest) = chosen_in(&text, &tokens::scan(&text, &Known));
+        assert_eq!((read.dates, read.has, rest.as_str()), (chosen.dates, chosen.has, ""));
+        assert_eq!(query(&Chosen::default()), "");
+    }
+
+    #[test]
+    fn the_snowflake_clock_starts_at_the_discord_epoch() {
         assert_eq!(snowflake(1_420_070_400_000), 0);
         assert_eq!(snowflake(1_420_070_400_001), 1 << 22);
         assert_eq!(snowflake(0), 0);
@@ -1706,9 +1652,10 @@ mod tests {
     }
 
     #[test]
-    fn the_has_list_keeps_the_dropdowns_order() {
-        assert_eq!(&HAS[..5], &["image", "video", "link", "file", "embed"]);
-        assert_eq!(HAS.len(), 9);
+    fn a_word_that_is_sent_is_shown_as_it_is_written() {
+        assert_eq!(tokens::written_as("snapshot", &HAS), "forward");
+        assert_eq!(tokens::written_as("-image", &HAS), "-image");
         assert_eq!(has_icon("image"), "search_has_image");
+        assert_eq!(has_icon("snapshot"), "forwarded_icon");
     }
 }

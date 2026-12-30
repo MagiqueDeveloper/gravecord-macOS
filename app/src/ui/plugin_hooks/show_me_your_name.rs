@@ -1,8 +1,9 @@
 //! ShowMeYourName (Vencord/Equicord `src/plugins/showMeYourName`, GPL-3.0-or-later):
 //! formats custom combinations of custom nick, friend nick, server nick, display name, and username.
 
-use super::super::{Root, color, name_styles, role_gradient};
-use super::action_chip;
+use super::super::name_styles::{Display, Slide};
+use super::super::{Root, color, name_styles};
+use super::{action_chip, custom_user_colors};
 use crate::editor::{Editor, EditorEvent};
 use crate::plugins::State;
 use crate::plugins::show_me_your_name::{
@@ -10,7 +11,8 @@ use crate::plugins::show_me_your_name::{
     all_custom_nicknames, custom_nickname, format_names, parse_template, remove_custom_nickname,
     resolve_color, set_custom_nickname,
 };
-use dc_state::{Id, User};
+use dc_state::display_name_styles::{DisplayNameStyles, Font};
+use dc_state::{Id, RoleColors, User};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Subscription, div,
@@ -18,6 +20,7 @@ use gpui::{
 };
 use serde_json::Value;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 const ID: &str = "ShowMeYourName";
 
@@ -58,6 +61,7 @@ pub(in crate::ui) struct Settings {
     pub animate_effects: bool,
     pub always_animate_effects: bool,
     pub gradient_glow: bool,
+    pub effects_in_servers: bool,
     pub name_separator: String,
     pub friend_only_in_dms: bool,
     pub custom_only_in_dms: bool,
@@ -67,7 +71,6 @@ pub(in crate::ui) struct Settings {
     pub nickname_color: String,
     pub display_name_color: String,
     pub username_color: String,
-    pub trigger_name_rerender: bool,
 }
 
 pub(in crate::ui) fn read_in(state: &State) -> Option<Settings> {
@@ -104,6 +107,7 @@ pub(in crate::ui) fn read_in(state: &State) -> Option<Settings> {
         animate_effects: state.value(ID, "animateEffects") == Value::Bool(true),
         always_animate_effects: state.value(ID, "alwaysAnimateEffects") == Value::Bool(true),
         gradient_glow: state.value(ID, "gradientGlow") == Value::Bool(true),
+        effects_in_servers: state.value(ID, "effectsInServers") == Value::Bool(true),
         name_separator: text(state.value(ID, "nameSeparator"), " "),
         friend_only_in_dms: state.value(ID, "friendNameOnlyInDirectMessages") == Value::Bool(true),
         custom_only_in_dms: state.value(ID, "customNameOnlyInDirectMessages") == Value::Bool(true),
@@ -120,7 +124,6 @@ pub(in crate::ui) fn read_in(state: &State) -> Option<Settings> {
         nickname_color: text(state.value(ID, "nicknameColor"), DEFAULT_COLOR),
         display_name_color: text(state.value(ID, "displayNameColor"), DEFAULT_COLOR),
         username_color: text(state.value(ID, "usernameColor"), DEFAULT_COLOR),
-        trigger_name_rerender: state.value(ID, "triggerNameRerender") == Value::Bool(true),
     })
 }
 
@@ -139,6 +142,32 @@ impl Settings {
         }
     }
 
+    /// `shouldAnimateNameEffects`: under the pointer, or always where the effect shows at rest.
+    fn moves(&self, active: bool, at_rest: bool) -> bool {
+        active || (at_rest && self.always_animate_effects)
+    }
+
+    /// `getDisplayNameEffectDisplayType`, for a place whose setting shows the effect `at_rest`.
+    fn effect_display(&self, active: bool, at_rest: bool) -> Display {
+        let rest = if at_rest {
+            Display::Static
+        } else {
+            Display::Font
+        };
+        Display::moving(self.moves(active, at_rest), rest)
+    }
+
+    /// How the plugin moves a Gradient or Glow name. `first_name`: the first name of the plugin's own name element,
+    /// which sets `--smyn-gradient-duration` by its length; the lists that keep the official element have 1.5s.
+    fn slide(&self, first_name: Option<&str>) -> Slide {
+        Slide {
+            seconds: first_name.map_or(1.5, |name| {
+                (1.5 * name.encode_utf16().count() as f32 / 12.).max(1.)
+            }),
+            glow: self.gradient_glow,
+        }
+    }
+
     pub(in crate::ui) fn color_setting_for(&self, key: NameKey) -> &str {
         match key {
             NameKey::Custom => &self.custom_name_color,
@@ -150,8 +179,44 @@ impl Settings {
     }
 }
 
-pub(in crate::ui) fn current_settings() -> Option<Settings> {
-    crate::plugins::with(read_in)
+/// The settings, read again when a plugin or one of its settings changes: every name drawn asks for them.
+pub(in crate::ui) fn current_settings() -> Option<Rc<Settings>> {
+    if crate::plugins::bypassed() {
+        return None;
+    }
+    type Cached = Option<(u64, Option<Rc<Settings>>)>;
+    thread_local! {
+        static CACHE: RefCell<Cached> = const { RefCell::new(None) };
+    }
+    let rev = crate::plugins::revision();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((known, settings)) = cache.as_ref()
+            && *known == rev
+        {
+            return settings.clone();
+        }
+        let settings = crate::plugins::with(read_in).map(Rc::new);
+        *cache = Some((rev, settings.clone()));
+        settings
+    })
+}
+
+/// The moving gradient of a name in the lists that keep the official element; `None` without the plugin.
+pub(in crate::ui) fn list_slide() -> Option<Slide> {
+    current_settings().map(|settings| settings.slide(None))
+}
+
+/// The moving gradient of `name` where the plugin puts its own element; `None` where it does not.
+pub(in crate::ui) fn place_slide(place: Place, name: &str) -> Option<Slide> {
+    current_settings()
+        .filter(|settings| settings.allows(place))
+        .map(|settings| settings.slide(Some(name)))
+}
+
+/// Whether the member list of a server shows the effects.
+pub(in crate::ui) fn effects_in_member_list() -> bool {
+    current_settings().is_some_and(|settings| settings.member_list && settings.effects_in_servers)
 }
 
 /// Revision-cached check for `ShowMeYourName`'s `alwaysAnimateEffects` switch without allocating per frame.
@@ -234,13 +299,117 @@ pub(in crate::ui) fn card_editors() -> Vec<Entity<Editor>> {
     })
 }
 
+/// What the parts of one author's name are drawn from (`renderUsername`).
+struct NameLook {
+    /// `shouldShowDisplayNameEffect`: a private chat's names have their effect; a server's the font and the gradient,
+    /// unless "Effects in Servers" is on.
+    effects: bool,
+    /// The effect shows while nothing moves it.
+    at_rest: bool,
+    moves: bool,
+    styles: Option<DisplayNameStyles>,
+    gradient: Option<RoleColors>,
+    own_rgb: Option<u32>,
+}
+
+/// How one part of a name is drawn.
+#[derive(Debug, PartialEq)]
+struct PartLook {
+    styles: Option<DisplayNameStyles>,
+    display: Display,
+    gradient: Option<(RoleColors, bool)>,
+    /// The part's own colour; without one it takes the name's.
+    rgb: Option<u32>,
+}
+
+/// The look of the name's first part. `ignoreEffects`, `ignoreFonts`, `animateEffects` and the colours are settings of
+/// the parts after it.
+fn primary_look(settings: &Settings, look: &NameLook) -> PartLook {
+    let moves = settings.moves(look.moves, look.at_rest);
+    PartLook {
+        styles: look.styles.clone(),
+        display: if look.effects {
+            settings.effect_display(look.moves, look.at_rest)
+        } else {
+            Display::Font
+        },
+        gradient: look.gradient.map(|colors| (colors, moves)),
+        rgb: None,
+    }
+}
+
+/// The look of a part after the first one (`getSecondaryNameStyle`), coloured by `spec`, its colour setting.
+fn secondary_look(settings: &Settings, look: &NameLook, spec: &str, default_rgb: u32) -> PartLook {
+    let shown = settings.moves(look.moves, look.at_rest);
+    let moves = shown && settings.animate_effects && !settings.ignore_effects;
+    let mut styles = look.styles.clone();
+    let effect = look.effects && styles.is_some() && !settings.ignore_effects;
+    if settings.ignore_fonts {
+        styles = styles.filter(|_| effect).map(|styles| DisplayNameStyles {
+            font_id: Font::Default.id(),
+            ..styles
+        });
+    }
+    if effect {
+        let rest = if look.at_rest {
+            Display::Static
+        } else {
+            Display::Font
+        };
+        return PartLook {
+            styles,
+            display: Display::moving(moves, rest),
+            gradient: None,
+            rgb: None,
+        };
+    }
+    PartLook {
+        styles,
+        display: Display::Font,
+        gradient: look
+            .gradient
+            .filter(|_| !settings.ignore_effects && spec.to_ascii_lowercase().contains("role"))
+            .map(|colors| (colors, moves)),
+        rgb: (look.at_rest || shown).then(|| resolve_color(spec, look.own_rgb, default_rgb)),
+    }
+}
+
+fn render_smyn_part(
+    key: &str,
+    idx: usize,
+    part: &ResolvedPart,
+    settings: &Settings,
+    look: &NameLook,
+    slide: Slide,
+) -> AnyElement {
+    let part_look = if part.is_primary {
+        primary_look(settings, look)
+    } else {
+        let spec = settings.color_setting_for(part.key);
+        secondary_look(settings, look, spec, 0xDCDDDE)
+    };
+    div()
+        .when_some(part_look.rgb, |this, rgb| this.text_color(gpui::rgb(rgb)))
+        .child(
+            name_styles::name(
+                format!("{key}-smyn-{idx}"),
+                format!("{}{}{}", part.prefix, part.text, part.suffix),
+                part_look.styles.as_ref(),
+                part_look.display,
+            )
+            .role_gradient(part_look.gradient)
+            .slide(Some(slide)),
+        )
+        .into_any_element()
+}
+
 impl Root {
     pub(in crate::ui) fn smyn_format_for(
         &self,
         user: &User,
         guild_override: Option<Id>,
         place: Place,
-    ) -> Option<(Settings, crate::plugins::show_me_your_name::FormattedName)> {
+    ) -> Option<(Rc<Settings>, crate::plugins::show_me_your_name::FormattedName)> {
         let settings = current_settings()?;
         if !settings.allows(place) {
             return None;
@@ -334,150 +503,83 @@ impl Root {
         }
     }
 
-    /// Formats a DM row's `name_styles::Display` mode respecting `styleDirectMessagesList`.
+    /// What a DM row shows of the name's effect with `styleDirectMessagesList`; `default_mode` without the plugin.
     pub(in crate::ui) fn smyn_dm_display_mode(
         &self,
-        default_mode: name_styles::Display,
-        hovered: bool,
-        selected: bool,
-    ) -> name_styles::Display {
+        default_mode: Display,
+        active: bool,
+    ) -> Display {
         let Some(settings) = current_settings() else {
             return default_mode;
         };
-        if !settings.style_dm_list && !hovered && !selected {
-            return name_styles::Display::Font;
+        // Not in the pinned client: AlwaysAnimate moves the row's name whatever this plugin says.
+        if default_mode == Display::Animated {
+            return default_mode;
         }
-        if settings.style_dm_list && !settings.ignore_effects && settings.always_animate_effects {
-            return name_styles::Display::Animated;
-        }
-        default_mode
+        settings.effect_display(active, settings.style_dm_list)
     }
 
-    /// Renders multi-part author names for message headers and replies when `ShowMeYourName` is active.
+    /// What the friends list shows of a name's effect with `styleFriendsList`; without the plugin the font alone
+    /// (module 119173: `effectDisplayType: PLAIN`).
+    pub(in crate::ui) fn smyn_friends_display_mode(&self, active: bool) -> Display {
+        current_settings().map_or(Display::Font, |settings| {
+            settings.effect_display(active, settings.style_friends_list)
+        })
+    }
+
+    /// What an Active Now card's title shows of the name's effect with `styleActiveNow`; without the plugin the font
+    /// alone (module 375341: `displayNameFont`).
+    pub(in crate::ui) fn smyn_active_now_display_mode(&self, active: bool) -> Display {
+        current_settings().map_or(Display::Font, |settings| {
+            settings.effect_display(active, settings.style_active_now)
+        })
+    }
+
+    /// Renders multi-part author names for message headers and replies when `ShowMeYourName` is active. `moves`: the
+    /// pointer is on the message, or another plugin keeps the names moving.
     pub(in crate::ui) fn smyn_author_element(
         &self,
         key: String,
         user: &User,
         place: Place,
+        moves: bool,
     ) -> Option<AnyElement> {
         let (settings, formatted) = self.smyn_format_for(user, self.guild, place)?;
+        let private = self.current_guild().is_none();
         let role_rgb = self.role_color_of(user.id);
-        let in_dm = self.current_guild().is_none() && self.current_dm().is_some();
-        let default_rgb = 0xDCDDDEu32;
-        let irc_active = self.irc_color_for(user.id, role_rgb, false).is_some();
+        let irc = self.irc_color_for(user.id, role_rgb, false);
+        let styles = self.name_styles(user, self.guild);
+        // `resolveColor`: `colorStrings.primaryColor`, in a private chat the style's first colour after it.
+        let own_rgb = irc
+            .or_else(|| custom_user_colors::chat_color_rgb(user.id, !private))
+            .or(role_rgb)
+            .or_else(|| {
+                let styles = styles.as_ref().filter(|_| private)?;
+                styles.colors.first().copied()
+            });
+        let look = NameLook {
+            effects: (private || settings.effects_in_servers) && irc.is_none(),
+            // `showStaticDisplayNameEffect`.
+            at_rest: place != Place::Messages || !private || settings.style_dm_messages,
+            moves,
+            styles,
+            gradient: self.name_gradient_of(user, false),
+            own_rgb,
+        };
         let sep = if settings.name_separator.is_empty() {
             " "
         } else {
             settings.name_separator.as_str()
         };
+        let slide = settings.slide(formatted.parts.first().map(|part| part.text.as_str()));
         let mut row = div().flex().items_center().min_w(px(0.));
         for (idx, part) in formatted.parts.iter().enumerate() {
             if idx > 0 {
                 row = row.child(sep.to_owned());
             }
-            let part_el = self.render_smyn_part(
-                &key,
-                idx,
-                part,
-                user,
-                &settings,
-                role_rgb,
-                default_rgb,
-                in_dm,
-                irc_active,
-            );
-            row = row.child(part_el);
+            row = row.child(render_smyn_part(&key, idx, part, &settings, &look, slide));
         }
         Some(row.into_any_element())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_smyn_part(
-        &self,
-        key: &str,
-        idx: usize,
-        part: &ResolvedPart,
-        user: &User,
-        settings: &Settings,
-        role_rgb: Option<u32>,
-        default_rgb: u32,
-        in_dm: bool,
-        irc_active: bool,
-    ) -> AnyElement {
-        let _ = (
-            settings.trigger_name_rerender,
-            settings.style_friends_list,
-            settings.style_active_now,
-        );
-        let full = format!("{}{}{}", part.prefix, part.text, part.suffix);
-        if part.is_primary {
-            let allow_effects = !settings.ignore_effects && (!in_dm || settings.style_dm_messages);
-            if !irc_active
-                && allow_effects
-                && let Some(colors) = self.role_gradient_of(user)
-                && self.name_styles(user, self.guild).is_none()
-            {
-                let animate = settings.always_animate_effects
-                    || (settings.gradient_glow
-                        && crate::ui::plugin_hooks::always_animate(
-                            crate::ui::plugin_hooks::AnimatePart::ChatAndMemberGradients,
-                        ));
-                return role_gradient::name(full, colors)
-                    .animate(animate)
-                    .into_any_element();
-            }
-            let styles = if !allow_effects && settings.ignore_fonts {
-                None
-            } else {
-                self.name_styles(user, self.guild)
-            };
-            let display_mode = if !allow_effects {
-                name_styles::Display::Font
-            } else if settings.always_animate_effects {
-                name_styles::Display::Animated
-            } else if in_dm {
-                name_styles::Display::FontOnHover
-            } else {
-                name_styles::Display::Font
-            };
-            return name_styles::name(
-                format!("{key}-smyn-{idx}"),
-                full,
-                styles.as_ref(),
-                display_mode,
-            )
-            .into_any_element();
-        }
-
-        let spec = settings.color_setting_for(part.key);
-        let rgb = resolve_color(spec, role_rgb, default_rgb);
-        let animate_non_primary = !settings.ignore_effects && settings.animate_effects;
-        if !settings.ignore_effects
-            && let Some(colors) = self.role_gradient_of(user)
-            && spec.trim().eq_ignore_ascii_case("role")
-        {
-            return role_gradient::name(full, colors)
-                .animate(animate_non_primary || settings.always_animate_effects)
-                .into_any_element();
-        }
-        div()
-            .text_color(gpui::rgb(rgb))
-            .child(if settings.ignore_fonts {
-                full.into_any_element()
-            } else {
-                name_styles::name(
-                    format!("{key}-smyn-sub-{idx}"),
-                    full,
-                    self.name_styles(user, self.guild).as_ref(),
-                    if animate_non_primary {
-                        name_styles::Display::Animated
-                    } else {
-                        name_styles::Display::Font
-                    },
-                )
-                .into_any_element()
-            })
-            .into_any_element()
     }
 
     pub(in crate::ui) fn show_me_your_name_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -601,5 +703,135 @@ mod tests {
         assert!(cfg.allows(Place::MemberList));
         assert!(!cfg.hide_default_at_sign);
         assert_eq!(cfg.included_names, DEFAULT_TEMPLATE);
+    }
+
+    fn settings(changes: &[(&str, Value)]) -> Settings {
+        let mut state = State::default();
+        state.set_enabled(ID, true);
+        for (key, value) in changes {
+            state.set_value(ID, key, value);
+        }
+        read_in(&state).unwrap()
+    }
+
+    const GRADIENT: RoleColors = RoleColors {
+        primary: 0x112233,
+        secondary: Some(0x445566),
+        tertiary: None,
+    };
+
+    /// A name with a style, in a private chat (`effects`) or in a server, there with a gradient role.
+    fn look(effects: bool, at_rest: bool, moves: bool) -> NameLook {
+        NameLook {
+            effects,
+            at_rest,
+            moves,
+            styles: Some(DisplayNameStyles {
+                font_id: 3,
+                effect_id: 3,
+                colors: vec![0xff0000],
+            }),
+            gradient: (!effects).then_some(GRADIENT),
+            own_rgb: Some(0xabcdef),
+        }
+    }
+
+    #[test]
+    fn lists_show_the_effect_at_rest_and_move_it_under_the_pointer() {
+        let defaults = settings(&[]);
+        assert_eq!(defaults.effect_display(false, defaults.style_dm_list), Display::Static);
+        assert_eq!(defaults.effect_display(true, defaults.style_dm_list), Display::Animated);
+        let plain = settings(&[("styleDirectMessagesList", Value::Bool(false))]);
+        assert_eq!(plain.effect_display(false, plain.style_dm_list), Display::Font);
+        assert_eq!(plain.effect_display(true, plain.style_dm_list), Display::Animated);
+        let always = settings(&[("alwaysAnimateEffects", Value::Bool(true))]);
+        assert_eq!(always.effect_display(false, true), Display::Animated);
+        assert_eq!(always.effect_display(false, false), Display::Font);
+    }
+
+    #[test]
+    fn a_moving_gradient_is_slower_on_a_long_name() {
+        let defaults = settings(&[]);
+        assert_eq!(defaults.slide(None), Slide { seconds: 1.5, glow: true });
+        assert_eq!(defaults.slide(Some("Ann")).seconds, 1.);
+        assert_eq!(defaults.slide(Some("sixteen letters!")).seconds, 2.);
+        assert!(!settings(&[("gradientGlow", Value::Bool(false))]).slide(None).glow);
+        assert!(!defaults.effects_in_servers, "the original keeps them out of servers");
+    }
+
+    #[test]
+    fn a_direct_message_keeps_the_effect_of_the_first_name() {
+        let defaults = settings(&[]);
+        assert!(defaults.ignore_effects, "a setting of the names after the first");
+        let rest = primary_look(&defaults, &look(true, true, false));
+        assert_eq!(rest.display, Display::Static);
+        assert!(rest.styles.is_some());
+        assert_eq!(
+            primary_look(&defaults, &look(true, true, true)).display,
+            Display::Animated
+        );
+        let always = settings(&[("alwaysAnimateEffects", Value::Bool(true))]);
+        assert_eq!(
+            primary_look(&always, &look(true, true, false)).display,
+            Display::Animated
+        );
+    }
+
+    #[test]
+    fn a_server_name_has_its_font_and_the_sliding_gradient() {
+        let defaults = settings(&[]);
+        let rest = primary_look(&defaults, &look(false, true, false));
+        assert_eq!(rest.display, Display::Font);
+        assert!(rest.styles.is_some());
+        assert_eq!(rest.gradient, Some((GRADIENT, false)));
+        assert_eq!(
+            primary_look(&defaults, &look(false, true, true)).gradient,
+            Some((GRADIENT, true))
+        );
+        let always = settings(&[("alwaysAnimateEffects", Value::Bool(true))]);
+        assert_eq!(
+            primary_look(&always, &look(false, true, false)).gradient,
+            Some((GRADIENT, true))
+        );
+    }
+
+    #[test]
+    fn the_names_after_the_first_follow_their_own_settings() {
+        let defaults = settings(&[]);
+        let plain = secondary_look(&defaults, &look(true, true, true), "Role", 0);
+        assert_eq!((plain.display, plain.gradient), (Display::Font, None));
+        assert_eq!(plain.rgb, Some(0xabcdef), "the person's own colour");
+        assert_eq!(
+            secondary_look(&defaults, &look(false, true, false), "#00ff00", 0).rgb,
+            Some(0x00ff00)
+        );
+        let kept = settings(&[
+            ("ignoreEffects", Value::Bool(false)),
+            ("animateEffects", Value::Bool(true)),
+        ]);
+        assert_eq!(
+            secondary_look(&kept, &look(true, true, false), "Role", 0).display,
+            Display::Static
+        );
+        let moving = secondary_look(&kept, &look(true, true, true), "Role", 0);
+        assert_eq!((moving.display, moving.rgb), (Display::Animated, None));
+        assert_eq!(
+            secondary_look(&kept, &look(false, true, true), "Role", 0).gradient,
+            Some((GRADIENT, true))
+        );
+        let still = settings(&[
+            ("ignoreEffects", Value::Bool(false)),
+            ("animateEffects", Value::Bool(false)),
+        ]);
+        assert_eq!(
+            secondary_look(&still, &look(true, true, true), "Role", 0).display,
+            Display::Static
+        );
+        let own_font = settings(&[("ignoreFonts", Value::Bool(true))]);
+        assert!(
+            secondary_look(&own_font, &look(true, true, false), "Role", 0)
+                .styles
+                .is_none()
+        );
     }
 }

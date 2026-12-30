@@ -553,7 +553,8 @@ impl Root {
     }
 
     /// Makes the middle button on `row` open its channel in a tab behind the open one (`onAuxClick` of the channel, DM,
-    /// thread and server rows, module 753502, as Ctrl+Click does). The press starts no autoscroll there (its `q`).
+    /// thread and server rows, module 753502, as Ctrl+Click does). A press held or dragged there autoscrolls the list
+    /// instead (`autoscroll::arm`).
     pub(super) fn middle_click_tab<E: gpui::StatefulInteractiveElement>(
         row: E,
         guild: Option<Id>,
@@ -566,15 +567,16 @@ impl Root {
         )
         .on_mouse_down(
             MouseButton::Middle,
-            cx.listener(|this, _, window, cx| {
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 if this.native_tabs_enabled() {
                     window.prevent_default();
                     cx.stop_propagation();
+                    super::autoscroll::arm(&this.autoscroll, event.position, window, cx);
                 }
             }),
         )
         .on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-            if event.is_middle_click() {
+            if event.is_middle_click() && !super::autoscroll::press_taken() {
                 this.background_tab(guild, channel, cx);
             }
         }))

@@ -5,8 +5,11 @@ packaging/arch/PKGBUILD text eol=lf
 # sh runs these in the AppImage container, which reads a carriage return as part of each command.
 packaging/appimage/*.sh text eol=lf
 app/assets/models/*.tflite binary
+app/assets/lottie/burst/*.z binary
 app/assets/models/LICENSE text eol=lf
 crates/dc-denoise/model/*.bin binary
+crates/dc-media/tests/data/*.h264 binary
 crates/dc-denoise/model/LICENSE text eol=lf
 crates/dc-keyword/model/*.bin binary
 crates/dc-keyword/model/LICENSE text eol=lf
+third_party/openh264-sys2/** -text

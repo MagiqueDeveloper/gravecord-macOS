@@ -63,6 +63,12 @@ pub trait Media: Send + 'static {
 
 /// The packets of a sound track that the caller finds in the file itself.
 pub trait TrackPackets: Send + 'static {
+    /// When the first packet plays, when that is known without reading it: then nothing is read until the sound is
+    /// wanted.
+    fn first_time(&self) -> Option<f64> {
+        None
+    }
+
     /// The next packet and when it plays, in seconds; `None` at the end.
     fn next(&mut self, cancel: &Cancel) -> std::io::Result<Option<(Vec<u8>, f64)>>;
 
@@ -539,6 +545,7 @@ impl Decoder {
             let interrupt = Arc::clone(&interrupt);
             Arc::new(move || interrupt.raised())
         };
+        let known = packets.first_time();
         let packets = Arc::new(Mutex::new(packets));
         let open: Open = Box::new(move || {
             let mut given = GivenPackets {
@@ -552,7 +559,10 @@ impl Decoder {
         });
         let first = open()?;
         let len = seconds.map(|seconds| (seconds * RATE as f64) as usize);
-        Self::new(open, first, params, len, interrupt)
+        match known {
+            Some(origin) => Self::starting(open, first, params, len, interrupt, (None, origin)),
+            None => Self::new(open, first, params, len, interrupt),
+        }
     }
 
     fn new(
@@ -567,12 +577,25 @@ impl Decoder {
             Ok(None) | Err(Stop::Place) => return Err("The sound file holds no audio".to_owned()),
             Err(Stop::Failed(reason)) => return Err(reason),
         };
+        let origin = first.1;
+        Self::starting(open, packets, params, len, interrupt, (Some(first), origin))
+    }
+
+    /// `pending` was read from `packets` already; the first packet of the file plays at `origin`.
+    fn starting(
+        open: Open,
+        packets: Box<dyn Packets>,
+        params: CodecParameters,
+        len: Option<usize>,
+        interrupt: Arc<Interrupt>,
+        (pending, origin): (Option<(Packet, f64)>, f64),
+    ) -> Result<Self, String> {
         let clock = clock_of(&params);
         Ok(Self {
             open,
             packets: Some(packets),
-            origin: first.1,
-            pending: Some(first),
+            origin,
+            pending,
             codec: Codec::new(&params)?,
             rounded: clock.denom / clock.numer.max(1) <= 1000 && params.codec != CODEC_TYPE_VORBIS,
             params,
@@ -1192,8 +1215,12 @@ pub(crate) mod tests {
                 engine.play("a", Arc::clone(&clip), 0.);
             }
             assert_eq!(clip.len(), exact);
-            engine.seek(exact as f64 / 48_000. - 0.2);
-            until("the end", || engine.status().ended);
+            // A seek alone would leave a sound that has ended paused.
+            let play = engine.play("a", Arc::clone(&clip), exact as f64 / 48_000. - 0.2);
+            until("the end", || {
+                let status = engine.status();
+                status.play_seq == play && status.ended
+            });
             assert_eq!(clip.len(), exact);
             assert!((engine.status().position - exact as f64 / 48_000.).abs() < 1e-6);
             // Played again, it starts over.

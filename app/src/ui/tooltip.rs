@@ -43,6 +43,8 @@ impl Side {
 #[derive(Clone)]
 pub(super) enum Body {
     Text(SharedString),
+    /// The older tooltip's text (`tooltip_3_v8qp`, module 664343), which looks the same but under a colour theme.
+    Legacy(SharedString),
     /// Plain muted text (`body-sm/normal`, `text-muted`): the voters of a poll answer (module 119591 `L`).
     Muted(SharedString),
     /// The rail's text, in the guild tooltip's `body-md/semibold`.
@@ -288,7 +290,7 @@ impl Active {
     #[cfg(all(test, feature = "capture"))]
     pub fn text(&self) -> Option<&str> {
         match &self.tip.body {
-            Body::Text(text) => Some(text),
+            Body::Text(text) | Body::Legacy(text) => Some(text),
             _ => None,
         }
     }
@@ -526,7 +528,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use super::hover_popout::Region;
-        let body = frame_unbounded().p(px(7.)).child(content);
+        let body = frame_unbounded()
+            .border_color(color(legacy_border("--border-subtle")))
+            .p(px(7.))
+            .child(content);
         deferred(Placed {
             anchor,
             side: Side::Top,
@@ -540,20 +545,40 @@ impl Root {
                     Region::Caret,
                     // Extend the hit area 3px downward to meet `anchor.top()` (body.bottom + 8 + 3 = SPACING 11)
                     // without shifting the SVG caret or overlapping the icon below it.
-                    div().pb(px(3.)).child(caret(Side::Top)),
+                    div().pb(px(3.)).child(legacy_caret(Side::Top)),
                     cx,
                 )
                 .into_any_element(),
             scale: 1.,
             shake: (0., 0.),
             inverted: Some(
-                self.hover_popout_region(key, Region::FlippedCaret, caret(Side::Bottom), cx)
+                self.hover_popout_region(key, Region::FlippedCaret, legacy_caret(Side::Bottom), cx)
                     .into_any_element(),
             ),
             flipped: false,
         })
         .with_priority(200)
         .into_any_element()
+    }
+}
+
+/// `.custom-theme-background .tooltip_3_v8qp` and `.tooltipPointer_3_v8qp`: under a colour theme the older tooltip has
+/// a `--border-strong` border and no pointer. The newer one (`tooltip_ZDdyhE`) keeps its own.
+fn legacy_themed() -> bool {
+    super::settings::client_theme::active().is_some()
+}
+
+/// The older tooltip's border, `plain` without a colour theme.
+fn legacy_border(plain: &'static str) -> &'static str {
+    if legacy_themed() { "--border-strong" } else { plain }
+}
+
+/// The older tooltip's caret: only its room under a colour theme, which the pointer still crosses to the box.
+fn legacy_caret(side: Side) -> gpui::Div {
+    if legacy_themed() {
+        div().w(px(16.)).h(px(10.))
+    } else {
+        div().child(caret(side))
     }
 }
 
@@ -1016,7 +1041,10 @@ impl Root {
 
     fn tip_body(&self, body: &Body) -> Option<AnyElement> {
         Some(match body {
-            Body::Text(text) => frame()
+            Body::Text(text) | Body::Legacy(text) => frame()
+                .when(matches!(body, Body::Legacy(_)), |frame| {
+                    frame.border_color(color(legacy_border("--border-subtle")))
+                })
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
@@ -1036,7 +1064,7 @@ impl Root {
                 .into_any_element(),
             Body::Green(text) => frame()
                 .bg(color("--green-360"))
-                .border_color(color("--green-360"))
+                .border_color(color(legacy_border("--green-360")))
                 .text_color(color("--white"))
                 .text_size(px(14.))
                 .line_height(px(16.))
@@ -1661,7 +1689,8 @@ impl Root {
                 let has_caret = !matches!(
                     active.tip.body,
                     Body::Reaction { .. } | Body::StreamViewers { .. }
-                );
+                ) && !(legacy_themed()
+                    && matches!(active.tip.body, Body::Legacy(_) | Body::Green(_)));
                 let is_green = matches!(active.tip.body, Body::Green(_));
                 let caret = div()
                     .when(has_caret, |this| {

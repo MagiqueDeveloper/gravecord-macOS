@@ -126,12 +126,14 @@ pub(in crate::ui) fn shiki_code_theme(language: Option<&str>) -> Option<CodeBloc
 
 pub(in crate::ui) fn token_hsla(theme: &CodeBlockTheme, token: Token) -> Hsla {
     let hex = match token {
-        Token::Plain => theme.palette.fg,
-        Token::Keyword => theme.palette.keyword,
-        Token::Title => theme.palette.title,
+        Token::Plain | Token::Operator | Token::Variable | Token::Property | Token::Embedded => {
+            theme.palette.fg
+        }
+        Token::Keyword | Token::Tag | Token::Heading => theme.palette.keyword,
+        Token::Title | Token::Attribute => theme.palette.title,
         Token::Namespace => theme.palette.namespace,
-        Token::String => theme.palette.string,
-        Token::Number => theme.palette.number,
+        Token::String | Token::Link | Token::Code | Token::Deletion => theme.palette.string,
+        Token::Number | Token::Literal | Token::Addition => theme.palette.number,
         Token::Comment => theme.palette.comment,
         Token::Type => theme.palette.type_name,
     };

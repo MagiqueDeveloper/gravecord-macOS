@@ -53,7 +53,8 @@ pub enum WindowKind {
     /// The Alt+Tab switcher (`GetAltTabInfoW` answers for it), the taskbars, tooltips and the shell's switcher and
     /// staging windows: a focus change to one of them changes nothing.
     Ignored,
-    /// A standard dialog (`#32770`): never the window the overlay is drawn over, even of the game's own process.
+    /// A standard dialog (`#32770`): never the window the overlay is drawn over, even of the game's own process. Not in
+    /// the native module: a console window is one too, as the log window of a game is not its picture.
     Dialog,
 }
 
@@ -72,7 +73,7 @@ pub const IGNORED_CLASSES: [&str; 7] = [
 pub fn window_kind(class: &str, alt_tab: bool) -> WindowKind {
     if alt_tab || IGNORED_CLASSES.contains(&class) {
         WindowKind::Ignored
-    } else if class == "#32770" {
+    } else if matches!(class, "#32770" | "ConsoleWindowClass") {
         WindowKind::Dialog
     } else {
         WindowKind::Normal
@@ -777,6 +778,7 @@ mod tests {
         );
         assert_eq!(window_kind("Chrome_WidgetWin_1", true), WindowKind::Ignored);
         assert_eq!(window_kind("#32770", false), WindowKind::Dialog);
+        assert_eq!(window_kind("ConsoleWindowClass", false), WindowKind::Dialog);
         assert_eq!(window_kind("Chrome_WidgetWin_1", false), WindowKind::Normal);
     }
 

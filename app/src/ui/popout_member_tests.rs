@@ -87,6 +87,26 @@ fn the_popouts_own_read_fills_the_member() {
     });
 }
 
+/// Module 851767 leaves out a mutual server that is not in the server list, so the count is what the list shows.
+#[test]
+fn a_mutual_server_the_account_does_not_see_is_not_counted() {
+    with_window(|cx| {
+        let (root, _queue, cx) = root(cx);
+        open_popout(&root, cx);
+        root.update(cx, |root, cx| {
+            let key = format!("profile:{MEMBER}");
+            let body = json!({
+                "user": {"id": MEMBER.to_string(), "username": "someone"},
+                "user_profile": {"bio": ""},
+                "mutual_guilds": [{"id": "987654321"}, {"id": GUILD.to_string(), "nick": null}]
+            });
+            root.update(Update::Fetched { key: key.clone(), body }, cx);
+            let servers = &root.fetched[&key]["mutual_guilds"];
+            assert_eq!(servers, &json!([{"id": GUILD.to_string(), "nick": null}]));
+        });
+    });
+}
+
 #[test]
 fn somebody_who_left_is_not_a_member_again_in_their_profile() {
     with_window(|cx| {

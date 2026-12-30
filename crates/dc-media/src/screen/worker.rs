@@ -1375,6 +1375,8 @@ fn run(
     let mut black_probe: Option<mpsc::Receiver<super::black_frame::ProbeOutcome>> = None;
     #[cfg(windows)]
     let mut exclusive = super::exclusive::ExclusiveWatch::new(settings.source);
+    #[cfg(windows)]
+    let mut keep_shown = super::keep_shown::KeepShown::default();
     let mut window = WindowDrop::default();
 
     while !state.stop.load(Ordering::Acquire) {
@@ -1511,9 +1513,14 @@ fn run(
                     exclusive.record_sample(class);
                 }
             }
-            if fresh.is_none() && !state.held.load(Ordering::Acquire) {
-                exclusive.record_silence(now, last_fresh.elapsed());
+            let held = state.held.load(Ordering::Acquire);
+            if let Some((handle, identity)) = capture.window() {
+                exclusive.set_game(super::last_look::is_game(handle, identity));
+                if !policy.recording && !held {
+                    keep_shown.poll(now, handle, identity);
+                }
             }
+            exclusive.record_rate(now, fresh.is_some(), held);
             if let Some(switch) = exclusive.poll(
                 now,
                 capture.method(),
@@ -2832,7 +2839,8 @@ pub(super) fn thumbnail_with_policy(
     match source {
         super::SourceId::Window(hwnd_raw) => {
             if super::enumerate::is_window_minimized_or_cloaked(hwnd_raw) {
-                return Err(Error::unavailable("minimized window has no live preview"));
+                return super::last_look::recall(hwnd_raw, max_width, max_height)
+                    .ok_or_else(|| Error::unavailable("minimized window has no live preview"));
             }
             let hwnd = HWND(hwnd_raw as usize as _);
             let expected_identity = gdi::window_identity(hwnd)
@@ -4407,6 +4415,7 @@ mod tests {
                     right: 160,
                     bottom: 120,
                 },
+                exclusive: true,
             });
             simulate_gate(handle, Err(Blocked::NotForeground));
             let source = Source {

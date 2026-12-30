@@ -815,14 +815,7 @@ impl Selection {
     /// The text each line of a drawn block shows, pictures left out.
     #[cfg(all(test, feature = "capture"))]
     pub fn drawn_lines(&self, key: (u64, u32)) -> Option<Vec<String>> {
-        let laid = self.blocks.get(&key)?.laid.as_ref()?.borrow();
-        let mut lines = vec![String::new(); laid.lines];
-        for fragment in &laid.fragments {
-            if let Some(line) = lines.get_mut(fragment.line) {
-                line.push_str(&fragment.shaped.text);
-            }
-        }
-        Some(lines)
+        Some(self.blocks.get(&key)?.laid.as_ref()?.borrow().line_texts())
     }
 
     /// Where a block was last drawn.
@@ -1106,6 +1099,8 @@ pub struct Laid {
     bidi: Option<Rc<Bidi>>,
     /// A line was moved to the right edge of the box.
     right_aligned: bool,
+    /// The first and the last line that have fragments, when others were left out ([`Rows`]).
+    drawn: Option<(usize, usize)>,
 }
 
 /// The room a block was laid out in: the width its lines wrap at and the indent of the first one.
@@ -1783,6 +1778,112 @@ fn lay_out(
     laid
 }
 
+/// Some rows of one long line of text, laid out once and drawn for as long as they stay in view. The rows left out keep
+/// their place: each is as high as the line height.
+#[derive(Clone)]
+pub struct Rows {
+    /// The whole line, which the rows are selected in.
+    text: Rc<String>,
+    pieces: Rc<Vec<Piece>>,
+    laid: Rc<RefCell<Laid>>,
+}
+
+impl Rows {
+    /// `rows`, top to bottom: the place of each among the `count` of the line, the byte it starts at and its pieces.
+    pub fn new(
+        text: Rc<String>,
+        count: usize,
+        rows: impl Iterator<Item = (usize, usize, Vec<Piece>)>,
+        window: &Window,
+    ) -> Self {
+        let mut pieces = Vec::new();
+        let mut laid = Laid {
+            lines: count,
+            ..Laid::default()
+        };
+        for (row, start, row_pieces) in rows {
+            let part = lay_out(&row_pieces, None, false, px(0.), Direction::Ltr, window);
+            laid.width = laid.width.max(part.width);
+            laid.drawn = Some((laid.drawn.map_or(row, |(first, _)| first), row));
+            laid.fragments
+                .extend(part.fragments.into_iter().map(|fragment| Fragment {
+                    line: row,
+                    piece: fragment.piece + pieces.len(),
+                    start: fragment.start + start,
+                    ..fragment
+                }));
+            pieces.extend(row_pieces);
+        }
+        Self {
+            text,
+            pieces: Rc::new(pieces),
+            laid: Rc::new(RefCell::new(laid)),
+        }
+    }
+
+    /// All of the line, wrapped at `width`: for text that runs right to left, whose order is that of the whole line.
+    pub fn whole(
+        text: Rc<String>,
+        pieces: Vec<Piece>,
+        width: Option<Pixels>,
+        window: &Window,
+    ) -> Self {
+        let mut laid = lay_out(&pieces, width, false, px(0.), Direction::Ltr, window);
+        order_lines(&mut laid, &pieces, width, Direction::Ltr);
+        Self {
+            text,
+            pieces: Rc::new(pieces),
+            laid: Rc::new(RefCell::new(laid)),
+        }
+    }
+
+    pub fn text(&self) -> Rc<String> {
+        self.text.clone()
+    }
+
+    /// How many rows the line has, with those left out.
+    pub fn count(&self) -> usize {
+        self.laid.borrow().lines
+    }
+
+    /// The text of each row; nothing for one left out.
+    #[cfg(all(test, feature = "capture"))]
+    pub fn drawn_lines(&self) -> Vec<String> {
+        self.laid.borrow().line_texts()
+    }
+
+    /// The byte of the line at `position`, measured from the first row.
+    #[cfg(all(test, feature = "capture"))]
+    pub fn index_at(&self, position: Point<Pixels>, line_height: Pixels) -> usize {
+        self.laid.borrow().index_at(position, line_height)
+    }
+}
+
+/// Draws `rows` in a box as high as all rows of their line.
+pub fn rows(rows: &Rows, line_height: Pixels) -> Inline {
+    Inline {
+        pieces: rows.pieces.clone(),
+        laid: rows.laid.clone(),
+        text: Some(rows.text.clone()),
+        ..inline(Vec::new(), line_height)
+    }
+}
+
+/// The byte each row of `pieces` but the first starts at when they wrap at `width`.
+pub fn row_starts(pieces: &[Piece], width: Pixels, window: &Window) -> Vec<usize> {
+    let laid = lay_out(pieces, Some(width), false, px(0.), Direction::Ltr, window);
+    laid.fragments
+        .windows(2)
+        .filter(|pair| pair[1].line > pair[0].line)
+        .map(|pair| pair[1].start)
+        .collect()
+}
+
+/// How wide `pieces` are on one line.
+pub fn width_of(pieces: &[Piece], window: &Window) -> Pixels {
+    lay_out(pieces, None, false, px(0.), Direction::Ltr, window).width
+}
+
 /// Where each item of a line starts: items come in reading order with their levels and widths and are drawn in
 /// visual order from `start`, or against the right edge of a box `container` wide.
 fn line_positions(
@@ -1950,6 +2051,8 @@ fn clamp_in_group(
 
 pub struct Inline {
     pieces: Rc<Vec<Piece>>,
+    /// The text the pieces are only a part of ([`Rows`]).
+    text: Option<Rc<String>>,
     line_height: Pixels,
     laid: Rc<RefCell<Laid>>,
     selectable: Option<Selectable>,
@@ -2032,6 +2135,11 @@ pub fn middle_press_on_link(position: Point<Pixels>) -> bool {
         .is_some_and(|bounds| bounds.contains(&position))
 }
 
+/// Autoscroll took the middle press that is down on a link: its release opens nothing.
+pub fn forget_middle_press() {
+    AUX_PRESS.set(None);
+}
+
 fn press_target(selectable: Option<&Selectable>, bounds: Bounds<Pixels>) -> PressTarget {
     match selectable {
         Some(selectable) => PressTarget::Selectable(selectable.key),
@@ -2068,6 +2176,7 @@ fn selection_blocks_click(
 pub fn inline(pieces: Vec<Piece>, line_height: Pixels) -> Inline {
     Inline {
         pieces: Rc::new(pieces),
+        text: None,
         line_height,
         laid: Rc::default(),
         selectable: None,
@@ -2215,10 +2324,18 @@ impl Inline {
         self
     }
 
+    /// The length of the whole text in bytes.
+    fn length(&self) -> usize {
+        self.text.as_ref().map_or_else(
+            || self.pieces.iter().map(|piece| piece.text.len()).sum(),
+            |text| text.len(),
+        )
+    }
+
     /// The selected bytes of this text.
     fn selected_bytes(&self) -> Option<(usize, usize)> {
         let selectable = self.selectable.as_ref()?;
-        let length = self.pieces.iter().map(|piece| piece.text.len()).sum();
+        let length = self.length();
         selectable
             .selection
             .borrow()
@@ -2230,7 +2347,7 @@ impl Inline {
             return;
         };
         let laid = self.laid.borrow();
-        let length: usize = self.pieces.iter().map(|piece| piece.text.len()).sum();
+        let length = self.length();
         let selection = selectable.selection.borrow();
         let Some((from, to)) = selection.range_in(selectable.key, length) else {
             return;
@@ -2707,12 +2824,14 @@ impl Element for Inline {
         cx: &mut App,
     ) {
         if let Some(selectable) = &self.selectable {
-            let text = Rc::new(
-                self.pieces
-                    .iter()
-                    .map(|piece| piece.text.as_str())
-                    .collect::<String>(),
-            );
+            let text = self.text.clone().unwrap_or_else(|| {
+                Rc::new(
+                    self.pieces
+                        .iter()
+                        .map(|piece| piece.text.as_str())
+                        .collect::<String>(),
+                )
+            });
             selectable.selection.borrow_mut().register_block(
                 selectable.key,
                 bounds,
@@ -3153,6 +3272,18 @@ fn nearest_caret(line: &ShapedLine, x: Pixels) -> usize {
 }
 
 impl Laid {
+    /// The text of each line, pictures left out.
+    #[cfg(all(test, feature = "capture"))]
+    fn line_texts(&self) -> Vec<String> {
+        let mut lines = vec![String::new(); self.lines];
+        for fragment in &self.fragments {
+            if let Some(line) = lines.get_mut(fragment.line) {
+                line.push_str(&fragment.shaped.text);
+            }
+        }
+        lines
+    }
+
     /// The byte ranges of the pictures, each selected and copied whole.
     fn atoms(&self) -> Vec<(usize, usize)> {
         self.fragments
@@ -3252,7 +3383,8 @@ impl Laid {
 
     pub fn index_at(&self, position: Point<Pixels>, line_height: Pixels) -> usize {
         let line = (position.y / line_height).floor().max(0.) as usize;
-        let line = line.min(self.lines.saturating_sub(1));
+        let (first, last) = self.drawn.unwrap_or((0, self.lines.saturating_sub(1)));
+        let line = line.clamp(first, last);
         if self.bidi.is_some() {
             return self.index_at_reordered(position.x, line);
         }
@@ -3931,6 +4063,7 @@ mod tests {
                     atom: 0,
                 }],
                 lines: 1,
+                drawn: None,
                 width: px(text.len() as f32 * 10.),
                 cut: false,
                 bidi: None,
@@ -4120,6 +4253,7 @@ mod tests {
                 },
             ],
             lines: 1,
+            drawn: None,
             width: px(70.),
             cut: false,
             bidi: Some(bidi),
@@ -4221,6 +4355,7 @@ mod tests {
                 },
             ],
             lines: 1,
+            drawn: None,
             width: px(39.),
             cut: false,
             bidi: Some(bidi),

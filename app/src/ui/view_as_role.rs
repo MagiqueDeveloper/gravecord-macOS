@@ -413,6 +413,11 @@ impl Root {
         cx.notify();
     }
 
+    /// `isFullServerPreview`: the server is viewed as a new member.
+    pub(super) fn viewing_as_new_member(&self) -> bool {
+        self.view_as_role.mode == ImpersonateMode::NewMember
+    }
+
     /// The sidebar filter while viewing as roles.
     pub(super) fn view_as_role_shows(&self, guild: &Guild, row: &Channel) -> bool {
         guild.viewing_roles.is_none()

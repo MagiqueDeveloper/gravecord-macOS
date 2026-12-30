@@ -42,6 +42,10 @@ mod enumerate;
 mod exclusive;
 #[cfg(windows)]
 mod gdi;
+#[cfg(windows)]
+mod keep_shown;
+#[cfg(windows)]
+mod last_look;
 #[cfg(target_os = "linux")]
 #[path = "enumerate_linux.rs"]
 mod enumerate;
@@ -139,6 +143,16 @@ pub fn window_source_fallback(hwnd: u64, fallback_name: &str) -> Option<Source> 
 pub fn window_source_fallback(_hwnd: u64, _fallback_name: &str) -> Option<Source> {
     None
 }
+
+/// Keeps a small picture of the game that fills the screen in front, for [`thumbnail`] once its window is minimized.
+/// Called every few seconds with the processes of the running games, and the one in front if it fills the screen.
+#[cfg(windows)]
+pub fn watch_fullscreen_game(running: &[u32], in_front: Option<u32>) {
+    last_look::watch(running, in_front);
+}
+
+#[cfg(not(windows))]
+pub fn watch_fullscreen_game(_running: &[u32], _in_front: Option<u32>) {}
 
 /// One picture of `source`, scaled down (never up) to fit `max_width` x `max_height`, RGBA.
 #[cfg(any(windows, target_os = "macos"))]

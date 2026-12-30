@@ -483,11 +483,16 @@ pub fn refresh_at_launch() {
 /// A window opened hidden (`--start-minimized`) has no position yet: gpui applies its bounds when it first shows the
 /// window itself, and the tray shows it with a plain `ShowWindow`. This puts the hidden window where it would have
 /// opened, so the tray's first show lands there.
+///
+/// `bounds` come from `GetWindowPlacement`, whose coordinates start below a taskbar at the top of the screen (right of
+/// one at the left), so they go back the same way: as screen coordinates each hidden start would move the window under
+/// that taskbar by its height.
 #[cfg(windows)]
 pub fn place_hidden(window: &gpui::Window, bounds: gpui::Bounds<gpui::Pixels>) {
-    use ::windows::Win32::Foundation::HWND;
+    use ::windows::Win32::Foundation::{HWND, RECT};
     use ::windows::Win32::UI::WindowsAndMessaging::{
-        SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOZORDER, SetWindowPos,
+        GetClientRect, GetWindowPlacement, GetWindowRect, SW_HIDE, SetWindowPlacement,
+        WINDOWPLACEMENT,
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
@@ -499,17 +504,32 @@ pub fn place_hidden(window: &gpui::Window, bounds: gpui::Bounds<gpui::Pixels>) {
     let hwnd = HWND(handle.hwnd.get() as *mut _);
     let scale = window.scale_factor();
     let device = |value: gpui::Pixels| (f32::from(value) * scale).round() as i32;
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            device(bounds.origin.x),
-            device(bounds.origin.y),
-            device(bounds.size.width),
-            device(bounds.size.height),
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
-        )
+    let (mut outer, mut client) = (RECT::default(), RECT::default());
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
     };
+    unsafe {
+        if GetWindowRect(hwnd, &mut outer).is_err()
+            || GetClientRect(hwnd, &mut client).is_err()
+            || GetWindowPlacement(hwnd, &mut placement).is_err()
+        {
+            return;
+        }
+        // The bounds are the drawn area; the frame around it is split as gpui splits it.
+        let frame_w = (outer.right - outer.left) - (client.right - client.left);
+        let frame_h = (outer.bottom - outer.top) - (client.bottom - client.top);
+        let left = device(bounds.origin.x) - frame_w / 2;
+        let top = device(bounds.origin.y) - frame_h / 2;
+        placement.rcNormalPosition = RECT {
+            left,
+            top,
+            right: left + device(bounds.size.width) + frame_w,
+            bottom: top + device(bounds.size.height) + frame_h,
+        };
+        placement.showCmd = SW_HIDE.0 as u32;
+        let _ = SetWindowPlacement(hwnd, &placement);
+    }
 }
 
 #[cfg(not(windows))]

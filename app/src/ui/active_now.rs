@@ -82,7 +82,7 @@ fn now() -> u64 {
 }
 
 fn text(
-    value: impl Into<SharedString>,
+    value: impl IntoElement,
     size: f32,
     line: f32,
     weight: f32,
@@ -95,7 +95,7 @@ fn text(
         .line_height(px(line))
         .font_weight(FontWeight(weight))
         .text_color(color(tint))
-        .child(value.into())
+        .child(value)
 }
 
 fn elapsed(activity: &Activity, time: u64) -> String {
@@ -712,7 +712,31 @@ impl Root {
         }
     }
 
+    /// The card's title: one person's name takes the font of their display name style (375341: `displayNameFont` for a
+    /// party of one). `hover_key` is the hover state of the card.
+    fn active_now_title_view(&self, party: &Party, hover_key: u64) -> AnyElement {
+        let title = self.active_now_title(party);
+        let alone = party
+            .priority
+            .first()
+            .filter(|_| party.members.len() < 2)
+            .and_then(|id| self.stores.users.get(id));
+        let Some(person) = alone else {
+            return title.into_any_element();
+        };
+        let slide = super::plugin_hooks::show_me_your_name::list_slide();
+        super::name_styles::name(
+            format!("active-now-name-{}", party.id),
+            title,
+            self.name_styles(person, None).as_ref(),
+            self.smyn_active_now_display_mode(super::motion::hovered(hover_key)),
+        )
+        .slide(slide)
+        .into_any_element()
+    }
+
     fn active_now_party(&self, party: &Party, first: bool, cx: &mut Context<Self>) -> AnyElement {
+        let hover_key = super::motion::key(&("active-now-party", &party.id));
         let activity = party.activities.first();
         let subtitle = if party.activities.len() > 1 {
             dc_intl::t!("sau5tt").to_owned()
@@ -805,7 +829,7 @@ impl Root {
                             .flex_1()
                             .min_w(px(20.))
                             .child(text(
-                                self.active_now_title(party),
+                                self.active_now_title_view(party, hover_key),
                                 16.,
                                 20.,
                                 600.,
@@ -963,6 +987,7 @@ impl Root {
             .when(first, |card| card.parity_with_border("active-now-card", 1.))
             .relative()
             .child(self.anchor_probe(format!("active-now-party-{}", party.id)))
+            .child(super::motion::hover_probe(hover_key))
             // The card is the popout's button (`aria-haspopup: "menu"`); its links and buttons keep their own clicks
             // (`E_` of module 596339).
             .cursor_pointer()

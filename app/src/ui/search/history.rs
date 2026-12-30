@@ -2,6 +2,7 @@
 //! as each search starts. Five per server or conversation, the newest first. The official client empties the store when
 //! the account signs out; here an account has its own lists, so switching accounts keeps them and signing out of one
 //! forgets that one's.
+use super::tokens::{Answer, Filter, Kind, Token};
 use super::*;
 use crate::ui::tooltip::{Body, Side, Tip};
 use serde_json::{Map, Value};
@@ -85,71 +86,39 @@ pub(crate) fn forget(account: u64) {
 }
 
 /// `EH` of module 822382: inside one conversation the rows leave out the `in:` filter and its answer.
-fn without_channels(query: &str) -> String {
+pub(super) fn without_channels(query: &str) -> String {
     let mut out = String::new();
-    let mut at = 0;
-    let mut answer_goes = false;
-    for span in tokens::lenient(query) {
-        out.push_str(&query[at..span.range.start]);
-        let channel = if span.filter {
-            answer_goes = query[span.range.clone()].eq_ignore_ascii_case("in:");
-            answer_goes
-        } else {
-            std::mem::take(&mut answer_goes)
-        };
-        if !channel {
-            out.push_str(&query[span.range.clone()]);
+    for token in tokens::scan(query, &tokens::Anything) {
+        if !matches!(
+            token.kind,
+            Kind::Filter(Filter::In) | Kind::Answer(Filter::In, _)
+        ) {
+            out.push_str(&query[token.range]);
         }
-        at = span.range.end;
     }
-    out.push_str(&query[at..]);
     out.trim().to_owned()
 }
 
-/// What a row draws of a query (`eT` of module 586944).
-#[derive(Debug, PartialEq)]
-enum Piece<'a> {
-    Text(&'a str),
-    Filter(&'a str),
-    /// The answer with the filter it belongs to.
-    Answer(&'a str, &'a str),
-}
-
-fn pieces<'a>(query: &'a str, spans: &[crate::editor::TokenSpan]) -> Vec<Piece<'a>> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    let mut filter = "";
-    let text = |out: &mut Vec<Piece<'a>>, part: &'a str| {
-        if !part.trim().is_empty() {
-            out.push(Piece::Text(part.trim()));
-        }
-    };
-    for span in spans {
-        text(&mut out, &query[at..span.range.start]);
-        let part = &query[span.range.clone()];
-        if span.filter {
-            filter = part;
-            out.push(Piece::Filter(part));
-        } else {
-            out.push(Piece::Answer(filter, part.trim()));
-        }
-        at = span.range.end;
-    }
-    text(&mut out, &query[at..]);
-    out
+/// What a row draws of a query (`eT` of module 586944): its parts, without the space around them.
+fn pieces<'a>(query: &'a str, tokens: &'a [Token]) -> Vec<(&'a str, &'a Kind)> {
+    tokens
+        .iter()
+        .map(|token| (query[token.range.clone()].trim(), &token.kind))
+        .filter(|(part, _)| !part.is_empty())
+        .collect()
 }
 
 impl Root {
     /// The account and the place whose searches are listed (`Jl` of module 822382): the server, else the open
     /// conversation, which also names the list while the search covers every conversation.
-    fn search_place(&self) -> Option<(String, String)> {
+    fn history_place(&self) -> Option<(String, String)> {
         let account = self.stores.current_user.as_ref()?.id;
         let place = self.guild.or(self.channel)?;
         Some((account.to_string(), place.to_string()))
     }
 
     fn edit_search_history(&self, edit: impl FnOnce(&mut Vec<String>)) {
-        if let Some((account, place)) = self.search_place() {
+        if let Some((account, place)) = self.history_place() {
             let store = crate::storage::get(STORAGE_KEY).unwrap_or_default();
             save(edited(store, &account, &place, edit));
         }
@@ -159,29 +128,48 @@ impl Root {
         self.edit_search_history(|list| add(list, query));
     }
 
-    /// The queries the popout lists; none under Streamer Mode's Hide Personal Information.
-    fn past_searches(&self) -> Vec<String> {
+    /// The queries the popout lists, with their tokens; none under Streamer Mode's Hide Personal Information.
+    pub(super) fn past_searches(&self) -> Vec<(String, Vec<Token>)> {
         if self.streamer_hides_personal() {
             return Vec::new();
         }
-        let Some((account, place)) = self.search_place() else {
+        let Some((account, place)) = self.history_place() else {
             return Vec::new();
         };
         let list = crate::storage::read(STORAGE_KEY, |store| list_of(&store[&account][&place]));
-        if self.guild.is_some() || self.search_all_dms() {
-            return list;
-        }
-        let mut shown: Vec<String> = Vec::new();
+        let one_conversation = self.guild.is_none() && !self.search_all_dms();
+        let mut shown: Vec<(String, Vec<Token>)> = Vec::new();
         for query in list {
-            let query = without_channels(&query);
-            if !query.is_empty() && !shown.contains(&query) {
-                shown.push(query);
+            let query = if one_conversation {
+                without_channels(&query)
+            } else {
+                query
+            };
+            if !query.is_empty() && !shown.iter().any(|(known, _)| *known == query) {
+                let tokens = self.scan_search(&query);
+                shown.push((query, tokens));
             }
         }
         shown
     }
 
-    fn search_piece(&self, piece: Piece, last: bool) -> AnyElement {
+    /// A query with its filters and answers in boxes (`eO` of module 804227).
+    pub(super) fn search_label(&self, query: &str, tokens: &[Token]) -> AnyElement {
+        let pieces = pieces(query, tokens);
+        let last = pieces.len().saturating_sub(1);
+        let pieces = pieces.into_iter().enumerate();
+        div()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .font_weight(FontWeight(600.))
+            .text_color(color("--text-strong"))
+            .children(pieces.map(|(at, (part, kind))| self.search_piece(part, kind, at == last)))
+            .into_any_element()
+    }
+
+    fn search_piece(&self, part: &str, kind: &Kind, last: bool) -> AnyElement {
         let pill = || {
             div()
                 .flex_none()
@@ -190,26 +178,26 @@ impl Root {
                 .py(px(3.))
                 .bg(color("--background-mod-strong"))
         };
-        let (filter, answer) = match piece {
-            Piece::Text(text) => {
+        let answer = match kind {
+            Kind::Text => {
                 return div()
                     .map(|text| match last {
                         // The end of a query wider than the row gives way.
                         true => text.flex_1().min_w(px(0.)).truncate(),
                         false => text.flex_none().mr(px(8.)),
                     })
-                    .child(text.to_owned())
+                    .child(part.to_owned())
                     .into_any_element();
             }
-            Piece::Filter(text) => {
+            Kind::Filter(_) => {
                 return pill()
                     .rounded_l(px(4.))
                     .pl(px(6.))
                     .pr(px(2.))
-                    .child(text.to_owned())
+                    .child(part.to_owned())
                     .into_any_element();
             }
-            Piece::Answer(filter, answer) => (filter.to_ascii_lowercase(), answer),
+            Kind::Answer(_, answer) => answer,
         };
         let pill = pill()
             .rounded_r(px(4.))
@@ -217,58 +205,45 @@ impl Root {
             .pr(px(6.))
             .mr(px(8.))
             .gap(px(4.));
-        let user = matches!(filter.as_str(), "from:" | "mentions:")
-            .then(|| self.search_user_id(answer))
-            .flatten()
-            .map(|id| self.user_of(id));
-        if let Some(user) = user {
-            let picture = self.images.get(&avatar_source(&user).0).cloned();
-            return pill
-                .children(picture.map(|picture| img(picture).size(px(16.)).rounded_full()))
-                .child(user.username.clone())
-                .into_any_element();
-        }
-        let channel = (filter == "in:")
-            .then(|| self.search_channel_id(&tokens::unquote(answer)))
-            .flatten();
-        let named = channel.and_then(|id| {
-            if let Some(guild) = self.current_guild() {
-                if let Some(channel) = guild.channels.iter().find(|channel| channel.id == id) {
-                    let glyph =
-                        crate::ui::server_onboarding::channel_glyph(guild, channel, None);
-                    return Some((Some(glyph), channel.name.clone()));
-                }
-                let thread = guild.threads.iter().find(|thread| thread.id == id)?;
-                return Some((Some("search_thread"), thread.name.clone()));
-            }
-            let dm = self.stores.private_channels.iter().find(|dm| dm.id == id)?;
-            Some((None, self.private_channel_name(dm)))
-        });
+        let named = match answer {
+            Answer::User(id) => self
+                .search_person(*id)
+                .map(|user| (Some(self.search_avatar(user, 16.)), user.username.clone())),
+            Answer::Channels(ids) => ids.first().and_then(|id| {
+                let mark = self.search_channel_mark(*id, 16., "--text-default");
+                Some((mark, self.search_channel_name(*id)?))
+            }),
+            _ => None,
+        };
         match named {
-            Some((glyph, name)) => pill
-                .gap(px(2.))
-                .children(glyph.map(|glyph| icon(glyph, 16., "--text-default")))
-                .child(name)
-                .into_any_element(),
-            None => pill.child(answer.to_owned()).into_any_element(),
+            Some((mark, name)) => pill.children(mark).child(name),
+            None => pill.child(part.to_owned()),
         }
+        .into_any_element()
     }
 
-    /// The History group under the filters of an empty search box (module 586944, `ed(HISTORY)`): a press searches for
-    /// the query again, the bin (`clearSearchHistory_lm2_KW`) empties the list.
-    pub(super) fn search_history_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let empty = self
-            .search
-            .as_ref()
-            .is_some_and(|search| search.field.read(cx).text().is_empty());
-        let past = if empty {
-            self.past_searches()
-        } else {
-            Vec::new()
-        };
-        if past.is_empty() {
-            return Vec::new();
+    /// `E3` of module 822382: a channel by its name, told apart from others of it, a thread by its name, a direct
+    /// message by the other person's.
+    pub(in crate::ui) fn search_channel_name(&self, id: Id) -> Option<String> {
+        if let Some(guild) = self.current_guild() {
+            let Some(channel) = guild.channels.iter().find(|channel| channel.id == id) else {
+                let thread = guild.threads.iter().find(|thread| thread.id == id)?;
+                return Some(thread.name.clone());
+            };
+            let mut others = guild.channels.iter().filter(|other| other.id != id);
+            if others.any(|other| other.name == channel.name) {
+                let names = super::prefill::guild_channel_names(guild);
+                let name = names.into_iter().find(|(known, _)| *known == id);
+                return name.map(|(_, name)| name);
+            }
+            return Some(channel.name.clone());
         }
+        let dm = self.stores.private_channels.iter().find(|dm| dm.id == id)?;
+        self.dm_search_name(dm)
+    }
+
+    /// The bin at the head of the earlier searches (`clearSearchHistory_lm2_KW`), which empties the list.
+    pub(super) fn clear_searches_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let clear = div()
             .id("search-history-clear")
             .group("search-history-clear")
@@ -278,6 +253,7 @@ impl Root {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.edit_search_history(Vec::clear);
+                this.refresh_search_suggestions();
                 cx.notify();
             }))
             .child(
@@ -286,82 +262,13 @@ impl Root {
                         style.text_color(color("--text-strong"))
                     }),
             );
-        let mut rows = vec![
-            // `divider_lm2_KW` reaches the popout's edges; 4 px of its 8 above and below are the column's gap.
-            div()
-                .flex_none()
-                .h(px(1.))
-                .mx(px(-8.))
-                .my(px(4.))
-                .bg(color("--border-subtle"))
-                .into_any_element(),
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(8.))
-                .py(px(4.))
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .font_weight(FontWeight(600.))
-                .text_color(color("--text-subtle"))
-                .child(dc_intl::t!("tSZd5c"))
-                .child(self.with_tip(
-                    "search-history-clear",
-                    Tip::body(Body::Text(dc_intl::t!("dwAvX1").into()), Side::Left),
-                    clear,
-                    cx,
-                ))
-                .into_any_element(),
-        ];
-        rows.extend(past.into_iter().enumerate().map(|(index, query)| {
-            let spans = self.search_tokens(&query);
-            let pieces = pieces(&query, &spans);
-            let last = pieces.len().saturating_sub(1);
-            let label: Vec<AnyElement> = pieces
-                .into_iter()
-                .enumerate()
-                .map(|(at, piece)| self.search_piece(piece, at == last))
-                .collect();
-            div()
-                .id(("search-history", index))
-                .flex()
-                .items_center()
-                .min_h(px(28.))
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(8.))
-                .overflow_hidden()
-                .cursor_pointer()
-                .text_size(px(14.))
-                .line_height(px(18.))
-                .font_weight(FontWeight(600.))
-                .text_color(color("--text-strong"))
-                .whitespace_nowrap()
-                .hover(|style| style.bg(color("--background-mod-subtle")))
-                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                    window.prevent_default()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(search) = &this.search {
-                        // `J` ends the query it puts in the box with a space.
-                        search.field.update(cx, |field, cx| {
-                            field.set_text(&format!("{query} "));
-                            cx.notify();
-                        });
-                    }
-                    this.run_search(query.clone(), cx);
-                }))
-                .child(
-                    div()
-                        .flex_none()
-                        .mr(px(8.))
-                        .child(icon("search", 20., "--text-muted")),
-                )
-                .children(label)
-                .into_any_element()
-        }));
-        rows
+        self.with_tip(
+            "search-history-clear",
+            Tip::body(Body::Text(dc_intl::t!("dwAvX1").into()), Side::Left),
+            clear,
+            cx,
+        )
+        .into_any_element()
     }
 }
 
@@ -426,15 +333,18 @@ mod tests {
     #[test]
     fn a_row_splits_a_query_into_text_filters_and_answers() {
         let query = "hello from: lorean has:image cat food";
+        let tokens = tokens::scan(query, &tokens::Anything);
+        let filter = |filter| Kind::Filter(filter);
+        let word = Answer::Word("image".to_owned());
         assert_eq!(
-            pieces(query, &tokens::lenient(query)),
+            pieces(query, &tokens),
             vec![
-                Piece::Text("hello"),
-                Piece::Filter("from:"),
-                Piece::Answer("from:", "lorean"),
-                Piece::Filter("has:"),
-                Piece::Answer("has:", "image"),
-                Piece::Text("cat food"),
+                ("hello", &Kind::Text),
+                ("from:", &filter(Filter::From)),
+                ("lorean", &Kind::Answer(Filter::From, Answer::User(0))),
+                ("has:", &filter(Filter::Has)),
+                ("image", &Kind::Answer(Filter::Has, word)),
+                ("cat food", &Kind::Text),
             ]
         );
     }

@@ -178,6 +178,15 @@ pub(super) fn cancel() {
     });
 }
 
+/// Whether the scrolling going on is a step of the glide, not an event of a touchpad.
+pub(super) fn gliding() -> bool {
+    CURRENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|shared| shared.0.borrow().sending)
+    })
+}
+
 /// A wheel step lands at once, without a glide.
 fn instant() -> bool {
     motion::reduced() || INSTANT.with(Cell::get)
@@ -215,6 +224,7 @@ fn send_step(shared: &Shared, window: &mut Window, cx: &mut App) -> bool {
         }),
         cx,
     );
+    super::scrollbar::wheel_scrolled(live_pos);
     let mut state = shared.0.borrow_mut();
     state.sending = false;
     state.active
@@ -254,6 +264,11 @@ pub(super) fn layer(shared: Shared, bypass_all: bool) -> impl IntoElement {
                     ScrollDelta::Pixels(_) => {
                         // Touchpad, middle-click autoscroll, or scripted pixel scroll takes over immediately.
                         wheel_state.0.borrow_mut().cancel();
+                        // Once this event is through.
+                        let position = event.position;
+                        window.defer(cx, move |_, _| {
+                            super::scrollbar::wheel_scrolled(position);
+                        });
                     }
                     ScrollDelta::Lines(lines) => {
                         if event.modifiers.control || bypass_all || is_bypassed(event.position) {
@@ -263,6 +278,7 @@ pub(super) fn layer(shared: Shared, bypass_all: bool) -> impl IntoElement {
                             return;
                         }
                         cx.stop_propagation();
+                        super::scrollbar::wheel_turned(event.position);
                         wheel_state.0.borrow_mut().add_wheel(
                             Instant::now(),
                             event.position,

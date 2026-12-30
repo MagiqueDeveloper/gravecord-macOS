@@ -977,7 +977,7 @@ impl Root {
             editor
         });
         let body = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::new(super::message_box_style(), cx);
             editor.set_placeholder("Enter a message...".into());
             editor.set_markdown_preview(true);
             editor.set_max_height(px(360.));
@@ -1691,11 +1691,15 @@ impl Root {
                 .px(px(6.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(gpui::transparent_black())
-                .bg(color("--reaction-background-default"))
-                .hover(|s| {
-                    s.bg(color("--reaction-background-hover"))
-                        .border_color(color("--reaction-border-hover"))
+                .map(|chip| match super::settings::client_theme::reaction_look(false) {
+                    Some((fill, border)) => chip.bg(fill).border_color(border),
+                    None => chip
+                        .border_color(gpui::transparent_black())
+                        .bg(color("--reaction-background-default"))
+                        .hover(|s| {
+                            s.bg(color("--reaction-background-hover"))
+                                .border_color(color("--reaction-border-hover"))
+                        }),
                 })
                 .flex()
                 .items_center()
@@ -2888,15 +2892,19 @@ impl Root {
                         .mr(px(4.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(gpui::transparent_black())
-                        .bg(color("--reaction-background-default"))
-                        .hover(|s| {
-                            s.bg(color("--reaction-background-hover"))
-                                .border_color(color("--reaction-border-hover"))
-                        })
-                        .active(|s| {
-                            s.bg(color("--reaction-background-active"))
-                                .border_color(color("--reaction-border-active"))
+                        .map(|chip| match super::settings::client_theme::reaction_look(false) {
+                            Some((fill, border)) => chip.bg(fill).border_color(border),
+                            None => chip
+                                .border_color(gpui::transparent_black())
+                                .bg(color("--reaction-background-default"))
+                                .hover(|s| {
+                                    s.bg(color("--reaction-background-hover"))
+                                        .border_color(color("--reaction-border-hover"))
+                                })
+                                .active(|s| {
+                                    s.bg(color("--reaction-background-active"))
+                                        .border_color(color("--reaction-border-active"))
+                                }),
                         })
                         .cursor_pointer()
                         .flex()
@@ -3252,7 +3260,7 @@ impl Root {
                         header.bg(fill)
                     })
                     .relative()
-                    .children(super::settings::client_theme::header_bar_cover())
+                    .children(super::settings::client_theme::chat_header_bar_cover())
             })
             .pl(px(15.))
             .pr(px(8.))
@@ -3319,20 +3327,24 @@ impl Root {
                         self.with_tip(
                             "forum-col-members",
                             super::tooltip::Tip::text(
-                                if self.show_members {
+                                if self.show_members && !self.search_results_open() {
                                     dc_intl::t("Axvx8c")
                                 } else {
                                     dc_intl::t("gxChDx")
                                 },
                                 super::tooltip::Side::Bottom,
                             ),
-                            glyph("forum-col-members-btn", "members", self.show_members),
+                            glyph(
+                                "forum-col-members-btn",
+                                "members",
+                                self.show_members && !self.search_results_open(),
+                            ),
                             cx,
                         )
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.tip = None;
-                            this.show_members = !this.show_members;
+                            this.show_members = this.toggled_beside_search(this.show_members, cx);
                             this.sections_toggled();
                             cx.notify();
                         })),

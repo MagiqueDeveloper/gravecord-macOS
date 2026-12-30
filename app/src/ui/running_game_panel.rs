@@ -226,7 +226,9 @@ impl Root {
                 .flex_none()
                 .p(px(12.))
                 .rounded_t(px(8.))
-                .bg(color("--background-surface-high"))
+                .when_some(super::settings::client_theme::panel_fill(), |panel, fill| {
+                    panel.bg(fill)
+                })
                 .border_b_1()
                 .border_color(color("--border-muted"))
                 .child(row)

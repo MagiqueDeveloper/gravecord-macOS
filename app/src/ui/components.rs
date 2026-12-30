@@ -97,12 +97,48 @@ pub(super) fn embed_components(embed: &dc_state::Embed) -> &[Component] {
     }
 }
 
-pub(super) fn wanted(message: &Message, checkpoint_cards_enabled: bool) -> Vec<(String, String)> {
+pub(super) fn wanted(
+    message: &Message,
+    animate_emoji: bool,
+    checkpoint_cards_enabled: bool,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for component in drawn(message) {
         collect_wanted_in(message.id, component, false, checkpoint_cards_enabled, &mut out);
+        emoji_wanted_in(component, animate_emoji, &mut out);
     }
     out
+}
+
+/// The emoji of the buttons and select options of `component` and the components in it.
+fn emoji_wanted_in(component: &Component, animate: bool, out: &mut Vec<(String, String)>) {
+    match component {
+        Component::ActionRow { components, .. } | Component::Container { components, .. } => {
+            for inner in components {
+                emoji_wanted_in(inner, animate, out);
+            }
+        }
+        Component::Section {
+            components,
+            accessory,
+            ..
+        } => {
+            for inner in components {
+                emoji_wanted_in(inner, animate, out);
+            }
+            emoji_wanted_in(accessory, animate, out);
+        }
+        Component::Button {
+            emoji: Some(emoji), ..
+        } => out.extend(emoji_picture(emoji, animate)),
+        Component::Select(select) => out.extend(
+            select
+                .options
+                .iter()
+                .filter_map(|option| emoji_picture(option.emoji.as_ref()?, animate)),
+        ),
+        _ => {}
+    }
 }
 
 /// The SKUs of the message's Premium buttons (a forward's included), each read once for its label (module 232430 `D`).
@@ -144,20 +180,28 @@ pub(super) fn media_key(message: Id, component: &str, index: usize) -> String {
     format!("comp:{message}:{component}:{index}")
 }
 
-fn emoji_wanted(emoji: &ComponentEmoji, out: &mut Vec<(String, String)>) {
+/// The picture of a button's or an option's emoji, its key and address: the moving file of an animated one while
+/// "Play animated emoji" is on (565645 `Emoji` of 713235: `animated: y && shouldAnimate`).
+fn emoji_picture(emoji: &ComponentEmoji, animate: bool) -> Option<(String, String)> {
     if let Some(id) = emoji.id {
-        out.push((
-            format!("custom:{id}"),
-            format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
-        ));
-    } else if let Some(name) = &emoji.name
-        && let Some(file) = dc_tokens::emoji_file(name)
-    {
-        out.push((
-            format!("emoji:{name}"),
-            format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
-        ));
+        return Some(if emoji.animated && animate {
+            (
+                format!("custom-animated:{id}"),
+                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&animated=true"),
+            )
+        } else {
+            (
+                format!("custom:{id}"),
+                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+            )
+        });
     }
+    let name = emoji.name.as_ref()?;
+    let file = dc_tokens::emoji_file(name)?;
+    Some((
+        format!("emoji:{name}"),
+        format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+    ))
 }
 
 fn collect_wanted_in(
@@ -187,16 +231,6 @@ fn collect_wanted_in(
                 collect_wanted_in(message, inner, inside_container, checkpoint_cards_enabled, out);
             }
             collect_wanted_in(message, accessory, inside_container, checkpoint_cards_enabled, out);
-        }
-        Component::Button {
-            emoji: Some(emoji), ..
-        } => emoji_wanted(emoji, out),
-        Component::Select(select) => {
-            for option in &select.options {
-                if let Some(emoji) = &option.emoji {
-                    emoji_wanted(emoji, out);
-                }
-            }
         }
         Component::File { file, name, .. } => {
             let title = name
@@ -640,7 +674,12 @@ impl Root {
                 cx,
             ),
             Component::Select(select) => self.component_select(message, component, select, cx),
-            Component::TextInput(_) | Component::Label { .. } => {
+            Component::TextInput(_)
+            | Component::Label { .. }
+            | Component::FileUpload(_)
+            | Component::RadioGroup(_)
+            | Component::CheckboxGroup(_)
+            | Component::Checkbox(_) => {
                 // These belong to a modal; in a message the official renderer shows its placeholder.
                 self.unsupported()
             }
@@ -780,7 +819,7 @@ impl Root {
                     .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(color(crate::ui::settings::client_theme::card_fill()))
                     .when_some(accent, |this, accent| {
                         this.child(
                             div()
@@ -1354,7 +1393,7 @@ impl Root {
             .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(color(crate::ui::settings::client_theme::card_fill()))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -1401,19 +1440,41 @@ impl Root {
             .into_any_element()
     }
 
-    /// An emoji of a button or an option: 20px, from the images the message asked for.
+    /// An emoji of a button or an option: 20px, from the images the message asked for. An animated one plays on screen in
+    /// a focused window.
     fn component_emoji(&self, emoji: &ComponentEmoji, size: f32) -> Option<AnyElement> {
+        let animate = self.pref_on("animate_emojis", true);
         let key = match (&emoji.id, &emoji.name) {
-            (Some(id), _) => format!("custom:{id}"),
             (None, Some(name)) => format!("emoji:{name}"),
-            _ => return None,
+            _ => emoji_picture(emoji, animate)?.0,
         };
-        let shown = self.images.get(&key).cloned();
+        let side = (size * self.ui_scale.get().max(1.)).round().max(1.) as u32;
+        let shown = self.images.get(&key).cloned().map(|image| {
+            if animate
+                && !crate::ui::motion::reduced()
+                && crate::ui::gif_tiles::animated(image.bytes())
+            {
+                self.media_tile_weak(
+                    &format!("component-emoji-{side}-{key}"),
+                    image,
+                    crate::ui::gif_tiles::TileLook {
+                        pixels: (side, side),
+                        radius: 0.,
+                        cover: false,
+                        post: None,
+                        wanted: true,
+                    },
+                )
+            } else {
+                img(image).size(px(size)).into_any_element()
+            }
+        });
         Some(
             div()
+                .relative()
                 .flex_none()
                 .size(px(size))
-                .when_some(shown, |this, image| this.child(img(image).size(px(size))))
+                .children(shown)
                 .into_any_element(),
         )
     }
@@ -1591,13 +1652,21 @@ impl Root {
                 .collect(),
             Some(Chosen::Entities(values)) => values.clone(),
             Some(Chosen::Text(_)) => Vec::new(),
-            None if select.kind == model::STRING_SELECT => select
+            None => self.preselected(select),
+        }
+    }
+
+    /// The values and labels the payload preselects.
+    pub(super) fn preselected(&self, select: &Select) -> Vec<(String, String)> {
+        if select.kind == model::STRING_SELECT {
+            select
                 .options
                 .iter()
                 .filter(|option| option.default)
                 .map(|option| (option.value.clone(), option.label.clone()))
-                .collect(),
-            None => select
+                .collect()
+        } else {
+            select
                 .default_values
                 .iter()
                 .map(|known| {
@@ -1605,7 +1674,7 @@ impl Root {
                     let label = self.entity_label(known.kind, known.id);
                     (value, label)
                 })
-                .collect(),
+                .collect()
         }
     }
 
@@ -2156,6 +2225,52 @@ mod tests {
         }
     }
 
+    /// Module 713235: a button's and an option's animated emoji is the moving file, unless "Play animated emoji" is off.
+    #[test]
+    fn animated_emoji_of_buttons_and_options_ask_for_the_moving_file() {
+        let message = Message::from_value(&json!({
+            "id": "1", "channel_id": "2", "timestamp": "2026-12-01T12:00:00Z",
+            "author": {"id": "3", "username": "fixture"}, "content": "",
+            "components": [
+                {"type": 1, "id": 1, "components": [
+                    {"type": 2, "id": 2, "style": 1, "custom_id": "a", "label": "Spin",
+                     "emoji": {"id": "11", "name": "spin", "animated": true}},
+                    {"type": 2, "id": 3, "style": 1, "custom_id": "b", "label": "Still",
+                     "emoji": {"id": "12", "name": "still"}}
+                ]},
+                {"type": 1, "id": 4, "components": [
+                    {"type": 3, "id": 5, "custom_id": "c", "options": [
+                        {"label": "One", "value": "1",
+                         "emoji": {"id": "13", "name": "turn", "animated": true}}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let keys = |animate| {
+            wanted(&message, animate, false)
+                .into_iter()
+                .map(|(key, url)| (key, url.contains("animated=true")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(true),
+            [
+                ("custom-animated:11".to_owned(), true),
+                ("custom:12".to_owned(), false),
+                ("custom-animated:13".to_owned(), true),
+            ]
+        );
+        assert_eq!(
+            keys(false),
+            [
+                ("custom:11".to_owned(), false),
+                ("custom:12".to_owned(), false),
+                ("custom:13".to_owned(), false),
+            ]
+        );
+    }
+
     #[test]
     fn a_spoiler_stays_covered_until_its_own_item_is_clicked() {
         let mut revealed = HashSet::new();
@@ -2285,7 +2400,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let requested = wanted(&message, false);
+        let requested = wanted(&message, false, true);
         let thumb = requested
             .iter()
             .find(|(key, _)| key == &media_key(9001, "0,0,1", 0))
@@ -2316,7 +2431,7 @@ mod tests {
             .unwrap()
         };
         let key = media_key(9002, "1000,0,0", 0);
-        let asked = |kind| wanted(&message(kind), true).iter().any(|(wanted, _)| *wanted == key);
+        let asked = |kind| wanted(&message(kind), true, true).iter().any(|(wanted, _)| *wanted == key);
         assert!(asked("components"));
         assert!(!asked("link"), "only a component embed is drawn from components");
     }

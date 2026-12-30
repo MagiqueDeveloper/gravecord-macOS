@@ -91,7 +91,7 @@ impl Root {
             }
             // The overlay is a separate window with its own scale: main-window covers never hide it, and the picture
             // is kept whole while it shows.
-            self.video_shown_unmasked(key, super::video_tiles::Shown::Whole);
+            self.video_shown_unmasked(key, super::video_tiles::Shown::Overlay);
         }
         let fit = if cover {
             gpui::ObjectFit::Cover

@@ -880,9 +880,6 @@ pub fn set_join_sound(
     sound: u64,
     sound_guild: u64,
 ) -> (String, Vec<u8>) {
-    let all = fields(current)
-        .find(|(number, _)| *number == 3)
-        .map_or(&[][..], |(_, payload)| payload);
     let mut call_sound = Vec::new();
     if sound != 0 {
         push_fixed64_field(&mut call_sound, 1, sound);
@@ -890,13 +887,58 @@ pub fn set_join_sound(
     if sound_guild != 0 {
         push_fixed64_field(&mut call_sound, 2, sound_guild);
     }
+    set_guild_message(current, guild, 6, &call_sound)
+}
+
+/// When the recents of `guild` were dismissed, in Unix milliseconds (`getGuildRecentsDismissedAt` of module 617617):
+/// `guild_recents_dismissed_at` (4, a `Timestamp` of `seconds` 1 and `nanos` 2) of the guild's `GuildSettings`
+/// (module 873298); 0 when they never were.
+pub fn guild_recents_dismissed_at(current: &[u8], guild: u64) -> u64 {
+    let Some((_, all)) = fields(current).find(|(number, _)| *number == 3) else {
+        return 0;
+    };
+    fields(all)
+        .filter(|(number, _)| *number == 1)
+        .filter(|(_, entry)| fixed64_of(entry, 1).unwrap_or(0) == guild)
+        .filter_map(|(_, entry)| fields(entry).find(|(number, _)| *number == 2))
+        .find_map(|(_, settings)| fields(settings).find(|(number, _)| *number == 4))
+        .map_or(0, |(_, at)| {
+            varint_of(at, 1)
+                .unwrap_or(0)
+                .saturating_mul(1000)
+                .saturating_add(varint_of(at, 2).unwrap_or(0) / 1_000_000)
+        })
+}
+
+/// Dismisses the recents of `guild` at `now_ms` (`DD` of module 406997 through `updateGuildSettings`). The PATCH
+/// carries the whole `AllGuildSettings` (3).
+pub fn dismiss_guild_recents(current: &[u8], guild: u64, now_ms: u64) -> (String, Vec<u8>) {
+    let mut at = Vec::new();
+    push_varint(&mut at, 1 << 3 | WIRE_VARINT);
+    push_varint(&mut at, now_ms / 1000);
+    push_varint(&mut at, 2 << 3 | WIRE_VARINT);
+    push_varint(&mut at, now_ms % 1000 * 1_000_000);
+    set_guild_message(current, guild, 4, &at)
+}
+
+/// The settings with the message field `field` of the `GuildSettings` of `guild` set to `message`; every other field
+/// of the entry stays. The PATCH carries the whole `AllGuildSettings` (3).
+fn set_guild_message(
+    current: &[u8],
+    guild: u64,
+    field: u64,
+    message: &[u8],
+) -> (String, Vec<u8>) {
+    let all = fields(current)
+        .find(|(number, _)| *number == 3)
+        .map_or(&[][..], |(_, payload)| payload);
     let entry_for = |settings: &[u8]| {
         let mut kept: Vec<u8> = raw_fields(settings)
             .into_iter()
-            .filter(|(number, _)| *number != 6)
+            .filter(|(number, _)| *number != field)
             .flat_map(|(_, raw)| raw.iter().copied())
             .collect();
-        push_bytes_field(&mut kept, 6, &call_sound);
+        push_bytes_field(&mut kept, field, message);
         let mut entry = Vec::new();
         push_fixed64_field(&mut entry, 1, guild);
         push_bytes_field(&mut entry, 2, &kept);
@@ -2048,6 +2090,21 @@ mod tests {
         assert_eq!(super::recurring_dismissed_at_ms(&current, 422), Some(2_000));
         let state = super::recurring_state(&current, 422).unwrap();
         assert_eq!(super::varint_of(state, 4), Some(2));
+    }
+
+    #[test]
+    fn dismissing_the_recents_of_a_server_keeps_its_other_settings() {
+        let (_, current) = super::set_join_sound(&[], 8, 99, 5);
+        assert_eq!(super::guild_recents_dismissed_at(&current, 8), 0);
+        let (patch, updated) = super::dismiss_guild_recents(&current, 8, 1_790_000_000_123);
+        assert_eq!(super::guild_recents_dismissed_at(&updated, 8), 1_790_000_000_123);
+        assert_eq!(super::guild_recents_dismissed_at(&updated, 9), 0);
+        assert!(super::join_sound_set(&updated, 8));
+        assert_eq!(STANDARD.decode(patch).unwrap(), updated);
+        // A later one replaces the time.
+        let (_, later) = super::dismiss_guild_recents(&updated, 8, 1_790_000_005_000);
+        assert_eq!(super::guild_recents_dismissed_at(&later, 8), 1_790_000_005_000);
+        assert_eq!(super::fields(&later).count(), 1);
     }
 
     #[test]
