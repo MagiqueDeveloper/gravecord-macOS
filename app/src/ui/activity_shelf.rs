@@ -76,6 +76,22 @@ pub(crate) fn voice_banner_image_url(item_id: &str, hash: &str) -> String {
 
 const RECENTS_SHOWN: usize = 8;
 
+const CARD_WIDTH: f32 = 224.;
+const CARD_HEIGHT: f32 = 180.;
+const CARD_GAP: f32 = 12.;
+/// The cards beside each other in the modal's width.
+const CARDS_IN_ROW: usize = 2;
+
+/// The rows of the grid to build when `above` of the grid lies over the top of a view of `height`: those in view and
+/// one on either side.
+fn rows_near(cards: usize, above: f32, height: f32) -> std::ops::Range<usize> {
+    let step = CARD_HEIGHT + CARD_GAP;
+    let rows = cards.div_ceil(CARDS_IN_ROW);
+    let first = (above / step).floor().max(1.) as usize - 1;
+    let last = ((above + height) / step).ceil().max(0.) as usize + 1;
+    first.min(rows)..last.min(rows)
+}
+
 pub(crate) struct ActivityShelf {
     search: Entity<Editor>,
     _events: Subscription,
@@ -192,7 +208,9 @@ fn label_active(web: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
 /// `nsfw_allowed` is unknown, which passes, as the bundle does); then each NEW or UPDATED item whose label is
 /// current moves forward to `shelf_rank - 1`. Promoted items get no special place.
 pub(crate) fn parse_shelf(body: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<ShelfCard> {
-    let applications = body["applications"].as_array().cloned().unwrap_or_default();
+    let applications = body["applications"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     let assets = &body["assets"];
     let mut kept: Vec<(ShelfCard, Option<usize>)> = Vec::new();
     for config in body["activities"].as_array().into_iter().flatten() {
@@ -460,8 +478,8 @@ impl Root {
         let app_id = card.app_id.clone();
         div()
             .id(id)
-            .w(px(224.))
-            .h(px(180.))
+            .w(px(CARD_WIDTH))
+            .h(px(CARD_HEIGHT))
             .rounded(px(12.))
             .overflow_hidden()
             .debug_selector({
@@ -610,6 +628,9 @@ impl Root {
         let searching = !shelf.query.trim().is_empty();
         let height = f32::from(window.viewport_size().height).min(680.);
         let mut sections: Vec<AnyElement> = Vec::new();
+        // How far the top of the cards lies over the top of the view: a section is its 24px header, and Recents its
+        // 48px pictures with 8px over and 32px under them.
+        let scrolled = -f32::from(shelf.scroll.offset().y) - 24. - 8.;
         match &state {
             Shelf::Loading => {
                 // 4 placeholder cards per section.
@@ -643,7 +664,8 @@ impl Root {
                     } else {
                         sections.push(Self::shelf_header(dc_intl::tr("Activities")));
                         // `lx`: a card of the search opens the activity's page.
-                        sections.push(self.shelf_grid(&found, "shelf-found", true, cx));
+                        let near = rows_near(found.len(), scrolled, height);
+                        sections.push(self.shelf_grid(&found, near, "shelf-found", true, cx));
                     }
                 } else {
                     let recent: Vec<&ShelfCard> = recents
@@ -688,7 +710,13 @@ impl Root {
                         sections.push(Self::shelf_header(dc_intl::tr("Activities")));
                         // `lT`: `isOneClickCTA: !developerMode`.
                         let opens_page = self.developer_mode();
-                        sections.push(self.shelf_grid(cards, "shelf-card", opens_page, cx));
+                        let scrolled = if recent.is_empty() {
+                            scrolled
+                        } else {
+                            scrolled - (24. + 8. + 48. + 32.)
+                        };
+                        let near = rows_near(cards.len(), scrolled, height);
+                        sections.push(self.shelf_grid(cards, near, "shelf-card", opens_page, cx));
                     }
                 }
             }
@@ -802,27 +830,42 @@ impl Root {
             .into_any_element()
     }
 
+    /// The grid of all cards, with only the ones in the rows `near` built: a shelf holds dozens, and each frame of the
+    /// opening builds what is here again.
     fn shelf_grid(
         &self,
         cards: &[ShelfCard],
+        near: std::ops::Range<usize>,
         prefix: &'static str,
         opens_page: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let rows = cards.len().div_ceil(CARDS_IN_ROW) as f32;
+        let from = near.start * CARDS_IN_ROW;
+        let count = near.len() * CARDS_IN_ROW;
         div()
             .mt(px(8.))
             .mb(px(32.))
-            .flex()
-            .flex_wrap()
-            .gap(px(12.))
-            .children(cards.iter().enumerate().map(|(index, card)| {
-                self.shelf_card(
-                    card,
-                    SharedString::from(format!("{prefix}-{index}")),
-                    opens_page,
-                    cx,
-                )
-            }))
+            .flex_none()
+            .relative()
+            .w_full()
+            .h(px((rows * (CARD_HEIGHT + CARD_GAP) - CARD_GAP).max(0.)))
+            .children(
+                cards
+                    .iter()
+                    .enumerate()
+                    .skip(from)
+                    .take(count)
+                    .map(|(index, card)| {
+                        let (row, column) = (index / CARDS_IN_ROW, index % CARDS_IN_ROW);
+                        let id = SharedString::from(format!("{prefix}-{index}"));
+                        div()
+                            .absolute()
+                            .left(px(column as f32 * (CARD_WIDTH + CARD_GAP)))
+                            .top(px(row as f32 * (CARD_HEIGHT + CARD_GAP)))
+                            .child(self.shelf_card(card, id, opens_page, cx))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1176,6 +1219,17 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_near_the_view_are_the_ones_in_it_and_one_more_on_either_side() {
+        assert_eq!(rows_near(60, -32., 680.), 0..5);
+        assert_eq!(rows_near(60, 192. * 10., 680.), 9..15);
+        assert_eq!(rows_near(60, 192. * 29., 680.), 28..30);
+        assert_eq!(rows_near(3, -32., 680.), 0..2);
+        assert_eq!(rows_near(0, -32., 680.), 0..0);
+        // A list that got shorter while it was scrolled down.
+        assert_eq!(rows_near(4, 192. * 29., 680.), 2..2);
+    }
+
+    #[test]
     fn a_label_needs_both_ends_of_its_window() {
         let mut shelf = body();
         shelf["activities"][3]["client_platform_config"]["web"]["label_from"] = json!(null);
@@ -1415,6 +1469,47 @@ mod page_tests {
             root.read_with(cx, |root, _| {
                 assert!(root.activities.is_launching() || root.activities.dialog_open());
             });
+        });
+    }
+
+    /// Every frame of the opening builds the cards again, so the ones far from view are left out; the list is as long
+    /// as with them, and they are there once scrolled to.
+    #[test]
+    fn only_the_cards_near_the_view_are_built() {
+        with_stack(|| {
+            let mut app = TestAppContext::single();
+            let (root, cx) = open(&mut app);
+            root.update(cx, |root, _| {
+                let ids = 100..160;
+                let activities: Vec<Value> = ids
+                    .clone()
+                    .map(|id| {
+                        json!({"application_id": id.to_string(), "supported_platforms": ["web"],
+                            "client_platform_config": {"web": {"label_type": 0}}})
+                    })
+                    .collect();
+                let applications: Vec<Value> = ids
+                    .map(|id| json!({"id": id.to_string(), "name": "A", "description": "B", "flags": 0}))
+                    .collect();
+                let body = json!({"activities": activities, "applications": applications, "assets": {}});
+                root.fetched.insert(shelf_key(Some(500)), body);
+            });
+            settle(cx, &root);
+            assert!(cx.debug_bounds("activity-card-100").is_some());
+            assert!(cx.debug_bounds("activity-card-101").is_some());
+            assert!(cx.debug_bounds("activity-card-130").is_none());
+            assert!(cx.debug_bounds("activity-card-159").is_none());
+            let scroll = root.read_with(cx, |root, _| {
+                root.activity_shelf.as_ref().unwrap().scroll.clone()
+            });
+            // 30 rows and the header over them, with some room under them.
+            let content = f32::from(scroll.max_offset().y + scroll.bounds().size.height);
+            let cards = 24. + 8. + 30. * 192. - 12.;
+            assert!((cards..=cards + 48.).contains(&content), "{content}");
+            scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+            settle(cx, &root);
+            assert!(cx.debug_bounds("activity-card-159").is_some());
+            assert!(cx.debug_bounds("activity-card-100").is_none());
         });
     }
 

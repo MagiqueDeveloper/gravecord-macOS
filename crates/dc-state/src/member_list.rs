@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Index;
+use std::sync::OnceLock;
 
 static UNKNOWN_ROW: Row = Row::Unknown;
 
@@ -154,7 +155,36 @@ impl Row {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SparseRows {
     len: usize,
-    entries: BTreeMap<usize, Row>,
+    entries: Entries,
+}
+
+/// The rows of [`SparseRows`]. Every change to them forgets who was in them.
+#[derive(Clone, Debug, Default)]
+struct Entries {
+    rows: BTreeMap<usize, Row>,
+    /// Everyone in the rows, once asked for: each row holds its person in a place of its own, which may be on the disk
+    /// when the list was not shown for a while.
+    members: OnceLock<Box<[Id]>>,
+}
+
+impl PartialEq for Entries {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+}
+
+impl std::ops::Deref for Entries {
+    type Target = BTreeMap<usize, Row>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl std::ops::DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.members.take();
+        &mut self.rows
+    }
 }
 
 impl SparseRows {
@@ -193,6 +223,21 @@ impl SparseRows {
     /// Iterates only populated `&Row` values in ascending index order.
     pub fn populated_values(&self) -> std::collections::btree_map::Values<'_, usize, Row> {
         self.entries.values()
+    }
+
+    /// Everyone in the rows sent so far. The rows are read only when they changed since the last call.
+    pub(crate) fn members(&self) -> &[Id] {
+        self.entries.members.get_or_init(|| {
+            #[cfg(test)]
+            tests::ROWS_READ.set(tests::ROWS_READ.get() + self.entries.len());
+            self.entries
+                .values()
+                .filter_map(|row| match row {
+                    Row::Member { user, .. } => Some(user.id),
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     /// Iterates only populated `&mut Row` values in ascending index order.
@@ -333,7 +378,13 @@ impl From<Vec<Row>> for SparseRows {
             .enumerate()
             .filter(|(_, row)| *row != Row::Unknown)
             .collect();
-        Self { len, entries }
+        Self {
+            len,
+            entries: Entries {
+                rows: entries,
+                members: OnceLock::new(),
+            },
+        }
     }
 }
 
@@ -579,14 +630,9 @@ impl MemberLists {
     /// may reuse these without a second SYNC, including after a trim.
     pub(crate) fn populated_members(&self) -> impl Iterator<Item = (Id, Id)> + '_ {
         self.lists.iter().flat_map(|(&guild, lists)| {
-            lists.values().flat_map(move |list| {
-                list.rows
-                    .populated_values()
-                    .filter_map(move |row| match row {
-                        Row::Member { user, .. } => Some((guild, user.id)),
-                        _ => None,
-                    })
-            })
+            lists
+                .values()
+                .flat_map(move |list| list.rows.members().iter().map(move |&user| (guild, user)))
         })
     }
 
@@ -750,9 +796,14 @@ fn murmur3(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    thread_local! {
+        /// Rows read to learn who is in them ([`SparseRows::members`]).
+        pub(crate) static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn member(id: &str, status: &str) -> Value {
         json!({"member": {"nick": null, "user": {"id": id, "username": format!("user{id}"), "discriminator": "0"}, "presence": {"status": status}}})

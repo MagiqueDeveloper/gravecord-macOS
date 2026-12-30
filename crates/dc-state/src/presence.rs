@@ -665,12 +665,24 @@ impl PresenceStore {
         active_guilds: &HashSet<Id>,
         protected_users: &HashSet<Id>,
     ) -> usize {
-        self.prune_with_rows(
+        let removed = self.prune_with_rows(
             max_entries,
             active_guilds,
             protected_users,
             std::iter::empty(),
-        )
+        );
+        self.pack_unread(active_guilds, protected_users);
+        removed
+    }
+
+    /// Whether [`Self::prune_with_rows`] has anything to let go of.
+    pub(crate) fn over(&self, max_entries: usize) -> bool {
+        let asked = self
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        self.entries.len() > max_entries || asked > max_entries
     }
 
     /// A cached member row may be displayed again without another gateway
@@ -717,21 +729,6 @@ impl PresenceStore {
                 removed += 1;
             }
         }
-        // Keep identities, scope priority and status available to every reader.
-        // Skip rows that the active view is likely to visit immediately.
-        for (&(scope, user), presence) in &mut self.entries {
-            if let Some(guild) = scope
-                && !presence.activities.is_empty()
-                && self.me != Some(user)
-                && !active_guilds.contains(&guild)
-                && !protected_users.contains(&user)
-            {
-                presence.activities.pack();
-            }
-        }
-        crate::shrink_map_if_sparse(&mut self.entries);
-        crate::shrink_map_if_sparse(&mut self.by_user);
-
         let mut asked = self
             .asked
             .lock()
@@ -745,6 +742,27 @@ impl PresenceStore {
             crate::shrink_map_if_sparse(&mut asked);
         }
         removed
+    }
+
+    /// Encodes the activities that something read and nothing in `active_guilds` or `protected_users` will read again
+    /// soon. Identities, scope priority and status stay available to every reader.
+    pub(crate) fn pack_unread(
+        &mut self,
+        active_guilds: &HashSet<Id>,
+        protected_users: &HashSet<Id>,
+    ) {
+        for (&(scope, user), presence) in &mut self.entries {
+            if let Some(guild) = scope
+                && !presence.activities.is_empty()
+                && self.me != Some(user)
+                && !active_guilds.contains(&guild)
+                && !protected_users.contains(&user)
+            {
+                presence.activities.pack();
+            }
+        }
+        crate::shrink_map_if_sparse(&mut self.entries);
+        crate::shrink_map_if_sparse(&mut self.by_user);
     }
 
     fn remove_entry(&mut self, scope: Option<Id>, user: Id) {

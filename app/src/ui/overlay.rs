@@ -3258,17 +3258,20 @@ impl Root {
     }
 
     /// `tx.H` (module 46282) from the overlay: nothing outside a voice channel (`canStream` needs one); in one, the
-    /// overlay unlocks and the Go Live modal opens over the game. The one-click start of the game's own window
-    /// (module 474834) is not ported: the modal opens instead.
-    fn overlay_go_live(&mut self, cx: &mut Context<Self>) {
+    /// overlay unlocks and the game starts to stream, or the Go Live modal opens over it.
+    pub(super) fn overlay_go_live(&mut self, cx: &mut Context<Self>) {
         if self.call.is_none() || self.own_stream_active() {
             return;
         }
         if self.overlay.locked {
             self.overlay_toggle_lock(cx);
         }
-        self.overlay.modals = true;
-        self.open_go_live(cx);
+        self.go_live_from_overlay(cx);
+    }
+
+    /// Whether the overlay draws the Go Live and invite modals itself while it is unlocked.
+    pub(super) fn overlay_show_modals(&mut self, on: bool) {
+        self.overlay.modals = on;
     }
 
     /// The lock keybind as the overlay writes it (`dI(shortcut, true)`), `???` without one.

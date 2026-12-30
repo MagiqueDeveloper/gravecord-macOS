@@ -1,7 +1,7 @@
 //! Looks at the thread of the windows from beside while one of its turns lasts long, and notes what it waits for. The
 //! thread itself cannot tell afterwards. Between slow turns this only sleeps, and it rests while there are no turns.
 
-use super::waits::{self, Doing};
+use super::waits::{self, Doing, Look};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -22,7 +22,7 @@ static WATCHER: OnceLock<Thread> = OnceLock::new();
 static RESTING: AtomicBool = AtomicBool::new(false);
 /// Set as a turn begins.
 static TURNED: AtomicBool = AtomicBool::new(false);
-static SEEN: Mutex<Vec<(Instant, Doing)>> = Mutex::new(Vec::new());
+static SEEN: Mutex<Vec<(Instant, Look)>> = Mutex::new(Vec::new());
 
 /// Starts to watch the calling thread.
 pub(super) fn start() {
@@ -56,14 +56,14 @@ fn run(thread: u32) {
     loop {
         match gpui::turns::open_for() {
             Some(age) if age >= SLOW => {
-                if let Some(doing) = waits::look(&mut table, thread) {
+                if let Some(look) = waits::look(&mut table, thread) {
                     let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
                     if !std::mem::replace(&mut looking, true) {
                         // What a turn that was not slow enough left behind.
                         seen.clear();
                     }
                     if seen.len() < KEPT {
-                        seen.push((Instant::now(), doing));
+                        seen.push((Instant::now(), look));
                     }
                 }
                 std::thread::sleep(BETWEEN.max(age / 10));
@@ -99,26 +99,35 @@ fn run(thread: u32) {
 pub(super) fn seen_since(from: Instant) -> String {
     let mut seen = std::mem::take(&mut *SEEN.lock().unwrap_or_else(PoisonError::into_inner));
     seen.retain(|(at, _)| *at >= from);
-    describe(seen.iter().map(|(_, doing)| *doing))
+    let looks: Vec<Look> = seen.iter().map(|(_, look)| *look).collect();
+    describe(&looks)
 }
 
-fn describe(seen: impl Iterator<Item = Doing>) -> String {
+fn describe(seen: &[Look]) -> String {
     let mut counts: Vec<(Doing, usize)> = Vec::new();
-    for doing in seen {
-        match counts.iter_mut().find(|(known, _)| *known == doing) {
+    for look in seen {
+        match counts.iter_mut().find(|(known, _)| *known == look.doing) {
             Some((_, count)) => *count += 1,
-            None => counts.push((doing, 1)),
+            None => counts.push((look.doing, 1)),
         }
     }
     if counts.is_empty() {
         return String::new();
     }
     counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-    let looks: usize = counts.iter().map(|(_, count)| count).sum();
-    let mut text = format!(". Seen {looks} times:");
+    let mut text = format!(". Seen {} times:", seen.len());
     for (index, (doing, count)) in counts.iter().enumerate() {
         let comma = if index == 0 { "" } else { "," };
         let _ = write!(text, "{comma} {} {count}", doing.name());
+    }
+    if let [first, .., last] = seen
+        && last.read != first.read
+    {
+        let read = last.read.wrapping_sub(first.read);
+        let _ = write!(
+            text,
+            ". In between the program waited for memory from the disk {read} times"
+        );
     }
     text
 }
@@ -129,11 +138,19 @@ mod tests {
 
     #[test]
     fn a_line_ends_with_what_was_seen_most_first() {
-        let seen = [Doing::Running, Doing::PageFromDisk, Doing::PageFromDisk];
+        let look = |doing, read| Look { doing, read };
         assert_eq!(
-            describe(seen.into_iter()),
-            ". Seen 3 times: memory read from the disk 2, running 1"
+            describe(&[
+                look(Doing::Running, 7),
+                look(Doing::Disk, 7),
+                look(Doing::Disk, 7)
+            ]),
+            ". Seen 3 times: the disk or a driver 2, running 1"
         );
-        assert_eq!(describe([].into_iter()), "");
+        assert_eq!(
+            describe(&[look(Doing::Disk, 7), look(Doing::Disk, 319)]),
+            ". Seen 2 times: the disk or a driver 2. In between the program waited for memory from the disk 312 times"
+        );
+        assert_eq!(describe(&[]), "");
     }
 }

@@ -712,12 +712,13 @@ impl Root {
         }
     }
 
-    fn overlay_quick_pressed(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn overlay_quick_pressed(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             "overlay-quick-mute" => self.toggle_self_mute(cx),
             "overlay-quick-deafen" => self.toggle_self_deaf(cx),
             "overlay-quick-camera" => self.voice_camera_clicked(cx),
-            "overlay-quick-go-live" => self.voice_screen_clicked(cx),
+            "overlay-quick-go-live" if self.own_stream_active() => self.stream_stop(cx),
+            "overlay-quick-go-live" => self.overlay_go_live(cx),
             "overlay-quick-soundboard" => self.toggle_soundboard(window, cx),
             "overlay-quick-call" if self.call.is_some() => self.leave_voice(cx),
             "overlay-quick-call" => self.toggle_overlay_voice_switcher(window, cx),

@@ -75,10 +75,26 @@ impl Lines {
 pub(crate) fn start() {
     // A draw is named by the line that asked for it.
     gpui::set_dirty_stamps(true);
-    if gpui::turns::set_slow_turn_hook(LIMIT, turn_clock, report) {
+    if gpui::turns::set_slow_turn_hook(listed_from().unwrap_or(LIMIT), turn_clock, report) {
         #[cfg(all(windows, target_arch = "x86_64"))]
         watch::start();
     }
+}
+
+/// `GRAVECORD_TURNS_FROM=<ms>`: a perf run has the log list every turn from this length on, to see what fills a stretch
+/// of time that no single turn explains.
+#[cfg(feature = "capture")]
+fn listed_from() -> Option<Duration> {
+    static FROM: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let from = std::env::var("GRAVECORD_TURNS_FROM").ok()?.parse().ok()?;
+        Some(Duration::from_millis(from))
+    })
+}
+
+#[cfg(not(feature = "capture"))]
+fn listed_from() -> Option<Duration> {
+    None
 }
 
 /// The clock is read as each turn begins: the watching thread rests until then.
@@ -96,6 +112,10 @@ fn report(slow: SlowTurn) {
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let seen = String::new();
     let line = describe(&slow, trimmed) + &seen;
+    if listed_from().is_some() {
+        tracing::warn!(target: "gravecord::health", "{line}");
+        return;
+    }
     let logged = LINES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

@@ -328,6 +328,17 @@ impl GuildMembers {
             .flat_map(|list| list.iter().map(|member| member.user.id))
     }
 
+    /// The guilds with a known member who is not one of `users`.
+    pub(crate) fn guilds_beside<'a>(
+        &'a self,
+        users: &'a std::collections::HashSet<Id>,
+    ) -> impl Iterator<Item = Id> + 'a {
+        self.index
+            .iter()
+            .filter(|(_, index)| index.keys().any(|user| !users.contains(user)))
+            .map(|(&guild, _)| guild)
+    }
+
     /// Prunes oldest unprotected member entries down to `max_members`, evicting non-active guilds first,
     /// rebuilding indices, dropping empty guilds, and shrinking sparse backing allocations.
     pub fn prune_to(
@@ -341,11 +352,12 @@ impl GuildMembers {
         if total > max_members {
             let excess = total - max_members;
             let mut candidates: Vec<(bool, usize, Id, Id)> = Vec::new();
-            for (&guild, list) in &self.guilds {
+            // The index names everyone without a look at the members themselves.
+            for (&guild, index) in &self.index {
                 let active = active_guilds.contains(&guild);
-                for (pos, member) in list.iter().enumerate() {
-                    if !is_protected(guild, member.user.id) {
-                        candidates.push((active, pos, guild, member.user.id));
+                for (&user, &pos) in index {
+                    if !is_protected(guild, user) {
+                        candidates.push((active, pos, guild, user));
                     }
                 }
             }

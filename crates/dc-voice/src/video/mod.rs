@@ -97,8 +97,8 @@ pub struct VideoHub {
     /// person whose camera is hidden still requests their stream.
     camera_prefs: Arc<Mutex<camera_wants::Preferences>>,
     camera_changed: Arc<AtomicBool>,
-    /// Level of each watched stream's audio in the mixer, 0.0 to 2.0, by the stream's owner (the app's per-stream
-    /// volume); 1.0 for an owner without one.
+    /// Level of each watched stream's audio in the mixer, up to [`crate::MAX_USER_GAIN`], by the stream's owner (the
+    /// app's per-stream volume); 1.0 for an owner without one.
     stream_volumes: Arc<Mutex<HashMap<u64, f32>>>,
     /// Watched stream audio in stereo, as each sender captured it, by the stream's owner.
     stream_audio: Arc<Mutex<HashMap<u64, StreamAudio>>>,
@@ -419,9 +419,9 @@ impl VideoHub {
             .map_or((0, 0), |audio| (audio.underruns, audio.trimmed))
     }
 
-    /// The level of `owner`'s stream audio, relative to the 1.0 default.
+    /// The level of `owner`'s stream audio, relative to the 1.0 default; as loud as a voice can be made.
     pub fn set_stream_volume(&self, owner: u64, volume: f32) {
-        let clamped = volume.clamp(0.0, 2.0);
+        let clamped = volume.clamp(0.0, crate::MAX_USER_GAIN);
         self.stream_volumes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -556,8 +556,10 @@ mod tests {
         hub.clear_stream_audio();
         assert!(hub.pop_stream_audio(None).is_none());
         hub.set_stream_volume(7, 1.0);
-        hub.set_stream_volume(7, 9.0);
-        assert_eq!(hub.stream_volume(7), 2.0);
+        hub.set_stream_volume(7, 4.0);
+        assert_eq!(hub.stream_volume(7), 4.0, "a boost past 200 percent counts");
+        hub.set_stream_volume(7, f32::MAX);
+        assert_eq!(hub.stream_volume(7), crate::MAX_USER_GAIN);
     }
 
     #[test]

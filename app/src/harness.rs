@@ -18,7 +18,7 @@ use gpui::{
     ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px,
 };
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod crawl;
@@ -3339,6 +3339,13 @@ pub async fn run(
             ["perf", "heaptrim"] => {
                 let _ = writeln!(output, "perf heaptrim: {}", crate::heap_trim::stats());
             }
+            // `perf trim <passes>`: what one pass of the memory timer costs, part by part, when none of the program's
+            // memory is in reach: the time and the pages it has to bring back.
+            ["perf", "trim", passes] => {
+                let passes = passes.parse().unwrap_or(1);
+                let cost = root.update(cx, |root, cx| root.script_trim_cost(passes, cx));
+                let _ = writeln!(output, "perf trim: {cost}");
+            }
             // `perf power`: the process's EcoQoS state as Windows reports it.
             ["perf", "power"] => {
                 let _ = writeln!(output, "perf power: {}", crate::power::describe());
@@ -4258,7 +4265,7 @@ pub async fn run(
                 let _ = writeln!(output, "unknown step: {other:?}");
             }
         }
-        let _ = std::fs::write(&log, &output);
+        keep_log(&log, &output, cx).await;
         cx.background_executor().timer(STEP_GAP).await;
         // A step that came back far later than it asked for: a timer answered late, or the script's task waited.
         let asked = Duration::from_millis(match words.as_slice() {
@@ -4277,7 +4284,18 @@ pub async fn run(
             );
         }
     }
-    let _ = std::fs::write(log, output);
+    keep_log(&log, &output, cx).await;
+}
+
+/// Writes what the steps said so far, away from the window's thread: on a busy disk that takes long enough to look like
+/// a freeze of the app.
+async fn keep_log(log: &Path, output: &str, cx: &AsyncApp) {
+    let (log, output) = (log.to_owned(), output.to_owned());
+    cx.background_executor()
+        .spawn(async move {
+            let _ = std::fs::write(log, output);
+        })
+        .await;
 }
 
 /// How much later than asked a step may come back before the log says so.
@@ -4310,10 +4328,10 @@ pub async fn run_window_steps(
                 let _ = writeln!(output, "step needs the main view: {other:?}");
             }
         }
-        let _ = std::fs::write(&log, &output);
+        keep_log(&log, &output, cx).await;
         cx.background_executor().timer(STEP_GAP).await;
     }
-    let _ = std::fs::write(log, output);
+    keep_log(&log, &output, cx).await;
 }
 
 /// The steps that drive the window itself; false for any other step.

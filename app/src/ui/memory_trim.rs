@@ -1,9 +1,18 @@
 //! Lets go of memory nothing needs, on a timer, so a view that was closed or a burst of work gives its memory back to
 //! the system instead of keeping it until the next time something draws.
 
+#[cfg(feature = "capture")]
+pub(crate) mod cost;
+
 use super::Root;
 use gpui::{App, Entity};
 use std::time::{Duration, Instant};
+
+/// A part of the pass is done: its share of the pass's cost goes under `name` ([`cost`]).
+#[cfg(feature = "capture")]
+use cost::done;
+#[cfg(not(feature = "capture"))]
+fn done(_name: &'static str) {}
 
 /// How often the timer looks.
 const PERIOD: Duration = Duration::from_secs(10);
@@ -512,6 +521,7 @@ impl Root {
         let _step = gpui::turns::step("memory trim", gpui::turns::Detail::None);
         let empty = std::collections::HashSet::new();
         self.trim_memory_with(false, &empty, cx);
+        done("profiles and tables");
         #[cfg(windows)]
         super::render_health::note_held(super::render_health::Held {
             media_bytes: self.combined_media_bytes(),
@@ -520,6 +530,7 @@ impl Root {
             presences: self.stores.presences.len(),
             users: self.stores.users.len(),
         });
+        done("counts of what is held");
         self.release_idle_paused_videos(false, cx);
         let now = Instant::now();
         if !super::memory_release::effective_shown() {
@@ -532,6 +543,7 @@ impl Root {
             trim_gpui_buffers_if_idle(now, self.idle_route(), cx);
         }
         self.update_power_mode(cx);
+        done("videos and frame buffers");
     }
 
     fn idle_route(&self) -> IdleRoute {
@@ -608,6 +620,7 @@ impl Root {
         let mut protected = self.protected_image_ids();
         protected.extend(extra_protected.iter().copied());
         let shop_idle = (!self.shop_active()).then_some(SHOP_CLOSED_IDLE_MS);
+        done("pictures in use");
         // The Shop pictures' ids, to drop their decoded copies too once they leave memory.
         let shop_ids: std::collections::HashMap<String, u64> = if shop_idle.is_some() {
             self.images
@@ -655,6 +668,7 @@ impl Root {
             }
             self.requested.remove(&key);
         }
+        done("encoded pictures over their budget");
         if thins_drawn() {
             let hollow = super::image_cache::hollow_ids();
             if !hollow.is_empty() {
@@ -687,6 +701,7 @@ impl Root {
                 }
             }
         }
+        done("encoded copies of drawn pictures");
         let mut tracked = super::image_cache::tracked_ids();
         let cells_shown = self.picker.is_some()
             || self.autocomplete.open.is_some()
@@ -778,6 +793,7 @@ impl Root {
         if !gone.is_empty() {
             super::image_cache::forget_unpainted(&gone, cx);
         }
+        done("pictures of closed surfaces");
         let sticker_picker_open = self
             .picker
             .as_ref()
@@ -866,6 +882,7 @@ impl Root {
                 drop_discover_json,
             );
         }
+        done("answers of closed surfaces");
         self.prune_inactive_member_lists();
         let budget = if pressure {
             dc_state::StoreBudget::CRITICAL
@@ -873,7 +890,9 @@ impl Root {
             dc_state::StoreBudget::NORMAL
         };
         let pins = self.build_store_pins();
+        done("what the stores must keep");
         self.stores.enforce_budget(&budget, &pins);
+        done("stores");
         PROFILE_LRU.with(|lru| {
             prune_profiles_lru(
                 &mut self.fetched,

@@ -1471,3 +1471,62 @@ fn the_layout_is_read_again_only_after_the_storage_changes() {
         });
     });
 }
+
+/// The Go Live button over a game: the window asking what to share is drawn over the game, not in the app behind it.
+#[cfg(windows)]
+#[test]
+fn the_overlays_go_live_button_asks_over_the_game() {
+    window_test(|app| {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        let press = |root: &Entity<Root>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                root.update(cx, |root, cx| {
+                    root.overlay_quick_pressed("overlay-quick-go-live", window, cx);
+                });
+            });
+        };
+        root.update(cx, |root, _| {
+            root.stores.dispatch(
+                "READY",
+                &serde_json::json!({
+                    "user": {"id": "1", "username": "me"},
+                    "guilds": [{
+                        "id": "10",
+                        "properties": {"name": "Guild", "owner_id": "1"},
+                        "roles": [{"id": "10", "name": "@everyone", "permissions": "0"}],
+                        "channels": [{"id": "100", "type": 2, "name": "voice", "position": 0}],
+                        "members": [{"user": {"id": "1", "username": "me"}, "roles": []}]
+                    }]
+                }),
+            );
+            root.fake_guild_call(10, 100);
+            root.overlay.locked = false;
+        });
+        press(&root, cx);
+        root.update(cx, |root, cx| {
+            assert!(root.overlay.modals && root.go_live.is_some());
+            root.overlay.modals = false;
+            root.close_go_live(cx);
+            root.clips.engine.test_game = true;
+            root.clips.engine.game = Some(crate::clips_capture::Game {
+                pid: 7,
+                window: 1,
+                name: "Game".to_owned(),
+                application_id: None,
+            });
+        });
+        press(&root, cx);
+        root.read_with(cx, |root, _| {
+            assert!(!root.overlay.modals, "a running game is shared without a question");
+            assert!(root.go_live.as_ref().is_some_and(|state| state.game.is_some()));
+        });
+        // This account has no voice session here, so the share cannot start: the question comes after all.
+        cx.run_until_parked();
+        root.read_with(cx, |root, _| {
+            assert!(root.overlay.modals);
+            assert!(root.go_live.as_ref().is_some_and(|state| state.game.is_none()));
+        });
+    });
+}

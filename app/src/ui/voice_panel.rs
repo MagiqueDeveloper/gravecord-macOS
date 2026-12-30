@@ -1566,7 +1566,7 @@ impl Root {
         self.toggle_panel_popout(Popout::Camera, cx);
     }
 
-    /// Share Your Screen, call bar split button and overlay quick action: the Go Live picker; while our stream runs
+    /// Share Your Screen, the call bar's split button: the Go Live picker; while our stream runs
     /// the click stops it.
     pub(super) fn voice_screen_clicked(&mut self, cx: &mut Context<Self>) {
         if self.own_stream().is_some() {

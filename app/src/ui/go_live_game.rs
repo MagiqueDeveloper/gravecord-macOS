@@ -44,6 +44,16 @@ enum GameShortcut {
     Start,
 }
 
+/// Who asks for the share of the running game.
+enum Asked {
+    /// The panel's button: the dialog shows the game and waits for its Go Live button.
+    Panel,
+    /// The keybind: it starts at once, for this game only.
+    Keybind(ShareGame),
+    /// The overlay over the game: it starts at once in the call the click was made in.
+    Overlay { guild: Id, channel: Id },
+}
+
 impl ShareGame {
     fn resolve(&self, current: Option<&Self>, source: Option<SourceId>) -> GameShortcut {
         if current != Some(self) {
@@ -249,10 +259,33 @@ impl Root {
     /// asynchronously. A new voice session or foreground game cancels it.
     pub(super) fn go_live_from_keybind(&mut self, cx: &mut Context<Self>) {
         if let Some(game) = self.current_share_game() {
-            self.prepare_game_share(None, Some(game), cx);
+            self.prepare_game_share(None, Asked::Keybind(game), cx);
         } else {
             self.open_go_live_from_keybind(cx);
         }
+    }
+
+    /// The overlay's Go Live (`tx.H`, module 46282): the running game starts to stream; without one that can be
+    /// shared, the Go Live window opens over the game.
+    pub(super) fn go_live_from_overlay(&mut self, cx: &mut Context<Self>) {
+        let call = self
+            .call
+            .as_ref()
+            .filter(|call| call.connected)
+            .map(|call| (call.guild, call.channel));
+        let game = self.panel_running_game().is_some_and(|game| game.pid.is_some());
+        match call {
+            Some((guild, channel)) if game && self.game_stream_allowed() => {
+                self.overlay_show_modals(false);
+                self.prepare_game_share(None, Asked::Overlay { guild, channel }, cx);
+            }
+            _ => self.open_go_live_in_overlay(cx),
+        }
+    }
+
+    fn open_go_live_in_overlay(&mut self, cx: &mut Context<Self>) {
+        self.overlay_show_modals(true);
+        self.open_go_live(cx);
     }
 
     fn open_go_live_from_keybind(&mut self, cx: &mut Context<Self>) {
@@ -284,13 +317,13 @@ impl Root {
     }
 
     pub(super) fn open_game_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prepare_game_share(Some(window), None, cx);
+        self.prepare_game_share(Some(window), Asked::Panel, cx);
     }
 
     fn prepare_game_share(
         &mut self,
         window: Option<&mut Window>,
-        hotkey_game: Option<ShareGame>,
+        asked: Asked,
         cx: &mut Context<Self>,
     ) {
         let Some(game) = self.panel_running_game() else {
@@ -361,7 +394,17 @@ impl Root {
                 {
                     return;
                 }
-                if let Some(expected) = &hotkey_game {
+                if let Asked::Overlay { guild, channel } = asked
+                    && (root.own_stream_active()
+                        || !root.game_stream_allowed()
+                        || root.call.as_ref().is_none_or(|call| {
+                            !call.connected || (call.guild, call.channel) != (guild, channel)
+                        }))
+                {
+                    root.close_go_live(cx);
+                    return;
+                }
+                if let Asked::Keybind(expected) = &asked {
                     let current = root
                         .current_share_game()
                         .filter(|_| root.game_stream_allowed() && !root.own_stream_active());
@@ -387,14 +430,21 @@ impl Root {
                     let game = state.game.as_mut().unwrap();
                     game.source = Some(source);
                     game.director = director;
-                    if let Some(expected) = &hotkey_game {
-                        game.pending_channel = Some((expected.guild, expected.channel));
-                    } else {
-                        game.preview = preview.as_ref().and_then(super::video_tiles::render_image);
+                    match &asked {
+                        Asked::Keybind(expected) => {
+                            game.pending_channel = Some((expected.guild, expected.channel));
+                        }
+                        Asked::Overlay { guild, channel } => {
+                            game.pending_channel = Some((*guild, *channel));
+                        }
+                        Asked::Panel => {
+                            game.preview =
+                                preview.as_ref().and_then(super::video_tiles::render_image);
+                        }
                     }
                 }
                 root.game_share_pending(cx);
-                if hotkey_game.is_some()
+                if !matches!(asked, Asked::Panel)
                     && root
                         .go_live
                         .as_ref()
@@ -402,7 +452,11 @@ impl Root {
                 {
                     // An unavailable source or preset must not arm a later auto-start.
                     root.close_go_live(cx);
-                    root.open_go_live_from_keybind(cx);
+                    if matches!(asked, Asked::Overlay { .. }) {
+                        root.open_go_live_in_overlay(cx);
+                    } else {
+                        root.open_go_live_from_keybind(cx);
+                    }
                 }
                 cx.notify();
             });
