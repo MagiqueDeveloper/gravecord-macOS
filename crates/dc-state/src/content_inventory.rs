@@ -122,25 +122,24 @@ impl Entry {
             && (!self.is_live() || !matches!(author_status, "offline" | "invisible"))
     }
 
-    /// 583846.aJ and the pinned English EOrEJl/LRNgHp/raJpz3/KkvKhi/sDtO6D/ITymou strings.
+    /// 583846.aJ.
     pub fn age_text(&self, now_ms: i64) -> String {
         let seconds = (now_ms - self.timestamp_ms()) / 1000;
         let absolute = seconds.unsigned_abs();
-        let (divisor, unit) = if absolute < 60 {
-            (1., "s")
+        let (divisor, key) = if absolute < 60 {
+            (1., "EOrEJl")
         } else if absolute < 3600 {
-            (60., "m")
+            (60., "LRNgHp")
         } else if absolute < 12 * 3600 {
-            (3600., "h")
+            (3600., "raJpz3")
         } else if absolute < 9 * 86400 {
-            (86400., "d")
+            (86400., "KkvKhi")
         } else if absolute < 4 * 7 * 86400 {
-            (7. * 86400., "w")
+            (7. * 86400., "sDtO6D")
         } else {
-            (30. * 86400., "mo")
+            (30. * 86400., "ITymou")
         };
-        let count = (seconds as f64 / divisor + 0.5).floor() as i64;
-        format!("{count}{unit} ago")
+        dc_intl::format(key, &[("count", dc_intl::Arg::Num((seconds as f64 / divisor + 0.5).floor()))])
     }
 }
 

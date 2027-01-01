@@ -196,18 +196,16 @@ pub(in crate::ui) fn remove_call(password: &str, delete: bool) -> Call {
 }
 
 /// The username rules of `attemptUsername` (module 493527), in its order: characters, repeated dots, length.
-pub(in crate::ui) fn username_problem(username: &str) -> Option<&'static str> {
+pub(in crate::ui) fn username_problem(username: &str) -> Option<String> {
     if !username
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
     {
-        Some(dc_intl::tr(
-            "Please only use numbers, letters, underscores _ , or periods.",
-        ))
+        Some(dc_intl::tr("Please only use numbers, letters, underscores _ , or periods.").to_owned())
     } else if username.contains("..") {
-        Some(dc_intl::tr("Username cannot contain repeating dots."))
+        Some(dc_intl::tr("Username cannot contain repeating dots.").to_owned())
     } else if username.chars().count() < 2 || username.chars().count() > 32 {
-        Some("This must be 2-32 characters.")
+        Some(dc_intl::msg!("IpijXA", minNum = 2, maxNum = 32))
     } else {
         None
     }
@@ -272,7 +270,7 @@ pub(in crate::ui) fn field_error(body: &Value, field: &str) -> Option<String> {
 }
 
 /// Module 181658 `aTVNes`: what the phone dialog shows when the failure has no message of its own.
-const PHONE_FAILURE: &str = "Oops! You've caught an ultra rare error. This is probably our fault, so please try again or check our status page.";
+const PHONE_FAILURE: &str = "aTVNes";
 
 /// The mask of the country dialing code: digits only.
 fn digits(text: &str) -> String {
@@ -337,7 +335,7 @@ fn country_matches(query: &str) -> Vec<usize> {
     let mut ranked: Vec<(u8, usize)> = COUNTRIES
         .iter()
         .enumerate()
-        .filter_map(|(index, country)| Some((match_rank(country.name, query)?, index)))
+        .filter_map(|(index, country)| Some((match_rank(dc_intl::tr(country.name), query)?, index)))
         .collect();
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0).then_with(|| {
@@ -618,9 +616,6 @@ impl Root {
 
     /// `f` of module 938401: the "Country Code" select beside the number box, and the note under them.
     fn phone_number_body(&self, form: &Form, cx: &mut Context<Self>) -> AnyElement {
-        let note = "Your phone number can be used to verify one Discord account at a time and is only used for verification and login.";
-        let bold = "one Discord account";
-        let start = note.find(bold).unwrap_or(0);
         div()
             .flex()
             .flex_col()
@@ -660,13 +655,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child(gpui::StyledText::new(note).with_highlights([(
-                        start..start + bold.len(),
-                        gpui::HighlightStyle {
-                            font_weight: Some(FontWeight(600.)),
-                            ..Default::default()
-                        },
-                    )])),
+                    .child(crate::ui::message_text::bold_message("3BTmqX", &[])),
             )
             .into_any_element()
     }
@@ -824,7 +813,7 @@ impl Root {
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .text_color(color("--text-strong"))
-                                .child(country.name),
+                                .child(dc_intl::tr(country.name)),
                         )
                         .child(
                             div()
@@ -1178,7 +1167,7 @@ impl Root {
             return;
         }
         if let Some(problem) = username_problem(&typed) {
-            form.set_error("username", Some(problem.to_owned()));
+            form.set_error("username", Some(problem));
             cx.notify();
             return;
         }
@@ -1245,7 +1234,7 @@ impl Root {
             Step::Username => {
                 let name = text("username");
                 if let Some(problem) = username_problem(&name) {
-                    form.set_error("username", Some(problem.to_owned()));
+                    form.set_error("username", Some(problem));
                     return;
                 }
                 let tag = form
@@ -1365,7 +1354,7 @@ impl Root {
                 // module 181658 (`aTVNes`). A server answer shows its own field message or `message` instead
                 // (invalid number, rate limit: the text is the server's, handled below).
                 if form.step == Step::PhoneNumber {
-                    form.set_error("phone", Some(PHONE_FAILURE.to_owned()));
+                    form.set_error("phone", Some(dc_intl::t(PHONE_FAILURE).to_owned()));
                 }
                 return;
             }
@@ -1427,7 +1416,7 @@ impl Root {
                     } else {
                         "code"
                     },
-                    Some(PHONE_FAILURE.to_owned()),
+                    Some(dc_intl::t(PHONE_FAILURE).to_owned()),
                 );
             }
             return;
@@ -1630,17 +1619,14 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child(text(
-                                &format!(
-                                    "We\u{2019}ll need to verify your old email address, {}, in order to change it.",
-                                    account.email.clone().unwrap_or_default()
-                                ),
-                                false,
-                            ))
-                            .child(text(
-                                "Lost access to your email? Please contact your email provider to regain access.",
-                                false,
-                            ))
+                            .children(
+                                crate::ui::message_text::paragraphs(
+                                    "oMFSgi",
+                                    &[("oldEmail", account.email.clone().unwrap_or_default().into())],
+                                )
+                                .iter()
+                                .map(|paragraph| text(paragraph, false)),
+                            )
                             .into_any_element(),
                     ],
                     vec![
@@ -1681,7 +1667,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(text("This sounds very similar to common scams going around! Changing your email address can give someone else access to your account - learn more about trending scams here.", false))
+                        .child(text(dc_intl::t("rqWXUf"), false))
                         .child(text(dc_intl::tr("Discord will never ask you to change your email - report anyone who asks you to do this."), false))
                         .into_any_element()],
                     vec![
@@ -1758,7 +1744,11 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(text("Your current phone number is", false))
+                        .children(
+                            crate::ui::message_text::paragraphs("BxZHPD", &[])
+                                .first()
+                                .map(|line| text(line, false)),
+                        )
                         .child(text(account.phone.as_deref().unwrap_or(""), true))
                         .into_any_element()],
                     {
@@ -1851,7 +1841,7 @@ impl Root {
                 // Module 549404 `renderTotp`.
                 Step::MfaCodes => (
                     dc_intl::tr("2FA is activated! \u{1f389}"),
-                    Some("Here is something you should do!".to_owned()),
+                    Some(dc_intl::t("/Nhi8R").to_owned()),
                     vec![self.mfa_codes_body(form, cx)],
                     Vec::new(),
                 ),
@@ -2104,20 +2094,8 @@ impl Root {
             ));
         }
         let subtitle_element = if form.step == Step::MfaCodes {
-            // `/Nhi8R`: "Here is something you <b>should do</b>!".
-            let text = "Here is something you should do!";
-            let start = "Here is something you ".len();
-            Some(
-                gpui::StyledText::new(text)
-                    .with_highlights([(
-                        start..start + "should do".len(),
-                        gpui::HighlightStyle {
-                            font_weight: Some(FontWeight(600.)),
-                            ..Default::default()
-                        },
-                    )])
-                    .into_any_element(),
-            )
+            // "Here is something you <b>should do</b>!".
+            Some(crate::ui::message_text::bold_message("/Nhi8R", &[]).into_any_element())
         } else {
             subtitle.map(|s| div().child(s).into_any_element())
         };
@@ -2193,13 +2171,19 @@ impl Root {
 
     /// Body text (`body-md/normal`, 16/20, `--text-default`) whose linked runs open their address.
     fn mfa_links(&self, id: &'static str, parts: &[(&str, Option<&'static str>)]) -> AnyElement {
+        use dc_intl::parts::Style;
+        let addresses: Vec<&'static str> = parts.iter().filter_map(|(_, url)| *url).collect();
+        let parts: Vec<(&str, Style)> = parts
+            .iter()
+            .map(|(part, url)| (*part, if url.is_some() { Style::Link } else { Style::Plain }))
+            .collect();
         let mut text = String::new();
         let mut highlights = Vec::new();
         let mut urls = Vec::new();
-        for (part, url) in parts {
+        for (part, style, place) in dc_intl::parts::linked(&parts) {
             let start = text.len();
-            text.push_str(part);
-            if let Some(url) = url {
+            text.push_str(&part);
+            if style == Style::Link {
                 highlights.push((
                     start..text.len(),
                     gpui::HighlightStyle {
@@ -2207,7 +2191,7 @@ impl Root {
                         ..Default::default()
                     },
                 ));
-                urls.push((start..text.len(), *url));
+                urls.push((start..text.len(), addresses[place]));
             }
         }
         let ranges: Vec<_> = urls.iter().map(|(range, _)| range.clone()).collect();
@@ -2314,10 +2298,10 @@ impl Root {
                     "mfa-apps",
                     &[
                         ("Download and install ", None),
-                        (dc_intl::tr("Authy"), Some("https://www.authy.com/")),
+                        ("Authy", Some("https://www.authy.com/")),
                         (" or ", None),
                         (
-                            dc_intl::tr("Google Authenticator"),
+                            "Google Authenticator",
                             Some("https://support.google.com/accounts/answer/1066447?hl=en"),
                         ),
                         (" for your phone or tablet.", None),
@@ -2449,7 +2433,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .child(label(dc_intl::tr("Download Backup Codes")))
-                    .child(muted().child("Without your backup codes, you are at risk of losing your account permanently if you lose access to your authenticator! Save these somewhere safe on and off your device to reduce the risk of losing your account!"))
+                    .child(muted().child(dc_intl::t("M0Dogh")))
                     .child(div().flex().child(download)),
             )
             .into_any_element()
@@ -3138,13 +3122,13 @@ mod tests {
 
     #[test]
     fn the_username_rules_use_the_bundles_strings() {
-        assert_eq!(username_problem("a"), Some("This must be 2-32 characters."));
+        assert_eq!(username_problem("a").as_deref(), Some("This must be 2-32 characters."));
         assert_eq!(
-            username_problem("a..b"),
+            username_problem("a..b").as_deref(),
             Some("Username cannot contain repeating dots.")
         );
         assert_eq!(
-            username_problem("a b"),
+            username_problem("a b").as_deref(),
             Some("Please only use numbers, letters, underscores _ , or periods.")
         );
         assert_eq!(username_problem("fine_name.2"), None);
@@ -3243,7 +3227,7 @@ mod tests {
                 .starts_with("Please only use")
         );
         assert_eq!(
-            username_problem("a..b"),
+            username_problem("a..b").as_deref(),
             Some("Username cannot contain repeating dots.")
         );
         assert!(username_problem("a").unwrap().contains("2-32"));

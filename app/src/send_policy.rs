@@ -193,17 +193,12 @@ pub struct Notice {
 
 fn seconds_text(seconds: u64) -> String {
     // `IWntYg`: a cardinal plural of "second".
-    format!(
-        "Slowmode is enabled. Members can send one message every {seconds} second{}.",
-        if seconds == 1 { "" } else { "s" }
-    )
+    dc_intl::msg!("IWntYg", seconds = seconds)
 }
 
 fn undelivered() -> String {
     // `SkGL7l`.
-    format!(
-        "Your message could not be delivered.\n\nYou can see the full list of reasons here: {DELIVERY_HELP}"
-    )
+    dc_intl::msg!("SkGL7l", helpUrl = DELIVERY_HELP)
 }
 
 /// `eK[code]`, else the default (`SkGL7l`, named `SEND_FAILED (code)`).
@@ -219,71 +214,65 @@ pub fn clyde_notice(code: u64, channel: ChannelFacts) -> Notice {
             if channel.is_dm && channel.dm_with_bot {
                 undelivered()
             } else {
-                format!(
-                    "Your message could not be delivered. Send a friend request first and start the conversation once they've accepted.\n\nHere is the full list of reasons why your message could not be delivered: {DELIVERY_HELP}"
-                )
+                dc_intl::msg!("llTkqr", helpUrl = DELIVERY_HELP)
             },
         ),
         50007 => ("INVALID_MESSAGE_SEND_USER", undelivered()),
         160006 => (
             "TOO_MANY_THREADS",
             if channel.is_forum_like {
-                "Your message could not be sent because this server has reached the maximum number of posts. Free up space by archiving a post.".to_owned()
+                dc_intl::tr("Your message could not be sent because this server has reached the maximum number of posts. Free up space by archiving a post.").to_owned()
             } else {
-                "Your message could not be sent because this server has reached the maximum number of threads. Free up space by archiving a thread.".to_owned()
+                dc_intl::tr("Your message could not be sent because this server has reached the maximum number of threads. Free up space by archiving a thread.").to_owned()
             },
         ),
         160007 => (
             "TOO_MANY_ANNOUNCEMENT_THREADS",
-            "Your message could not be sent because this server has reached the maximum number of announcement threads. Free up space by archiving a thread.".to_owned(),
+            dc_intl::tr("Your message could not be sent because this server has reached the maximum number of announcement threads. Free up space by archiving a thread.").to_owned(),
         ),
         240000 => (
             "HARMFUL_LINK_MESSAGE_BLOCKED",
-            format!(
-                "Your message could not be delivered because this message contains a link blocked by Discord. You can learn more here: {HARMFUL_LINKS_HELP}."
-            ),
+            dc_intl::msg!("zSG3Qy", helpUrl = HARMFUL_LINKS_HELP),
         ),
         240001 => (
             "HARMFUL_URL_BLOCKED",
-            "Your message could not be delivered because this message contains a link blocked by Discord.".to_owned(),
+            dc_intl::tr("Your message could not be delivered because this message contains a link blocked by Discord.").to_owned(),
         ),
         40002 => (
             "BOT_REQUIRES_EMAIL_VERIFICATION",
-            "You need to verify your email or phone before you can send messages here.".to_owned(),
+            dc_intl::tr("You need to verify your email or phone before you can send messages here.").to_owned(),
         ),
         400005 => (
             "GUILD_MESSAGE_UPDATE_RATE_LIMIT_EXCEEDED",
-            "Server is too busy, please try again later.".to_owned(),
+            dc_intl::tr("Server is too busy, please try again later.").to_owned(),
         ),
         40003 => (
             "BOT_DM_RATE_LIMITED",
-            "You are sending too many new direct messages. Hold off for a few minutes before trying to message this person again.".to_owned(),
+            dc_intl::tr("You are sending too many new direct messages. Hold off for a few minutes before trying to message this person again.").to_owned(),
         ),
         40004 => (
             "BOT_DM_SEND_MESSAGE_TEMPORARILY_DISABLED",
-            "Sending messages to this channel has been temporarily disabled. Try again in a bit.".to_owned(),
+            dc_intl::tr("Sending messages to this channel has been temporarily disabled. Try again in a bit.").to_owned(),
         ),
         50251 => (
             "BOT_DM_SEND_MESSAGE_INVALID_FOR_GAME_FRIEND",
-            "This user does not allow messages from Game Friends in Discord, try sending them a message in-game instead!".to_owned(),
+            dc_intl::tr("This user does not allow messages from Game Friends in Discord, try sending them a message in-game instead!").to_owned(),
         ),
         50252 => (
             "BOT_DM_SEND_MESSAGE_INVALID_OFFLINE_PROVISIONAL_ACCOUNT",
-            "This user cannot receive messages while offline.".to_owned(),
+            dc_intl::tr("This user cannot receive messages while offline.").to_owned(),
         ),
         30053 => (
             "TOTAL_ATTACHMENT_SIZE_TOO_LARGE",
-            format!(
-                "Your attachment(s) are too large. Maximum total size is {MAX_TOTAL_ATTACHMENT_MB} MB."
-            ),
+            dc_intl::msg!("DYFPg2", maxSizeMb = MAX_TOTAL_ATTACHMENT_MB),
         ),
         50146 => (
             "CLOUD_UPLOAD_NOT_FOUND",
-            "We couldn't find your file upload. Try removing the attachment and adding it again.".to_owned(),
+            dc_intl::tr("We couldn't find your file upload. Try removing the attachment and adding it again.").to_owned(),
         ),
         50013 => (
             "INVALID_PERMISSIONS",
-            "You don't have permission to do that here.".to_owned(),
+            dc_intl::tr("You don't have permission to do that here.").to_owned(),
         ),
         other => {
             return Notice {
@@ -318,7 +307,7 @@ pub fn explicit_media_notice(is_dm: bool, is_group_dm: bool) -> Notice {
     };
     Notice {
         name: name.to_owned(),
-        text: text.to_owned(),
+        text: dc_intl::tr(text).to_owned(),
     }
 }
 

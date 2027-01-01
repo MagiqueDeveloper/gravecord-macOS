@@ -626,7 +626,7 @@ impl Root {
                 {
                     continue;
                 }
-                out.push((member.user.clone(), member.nick.clone()));
+                out.push((member.user.clone(), member.shown_nick().map(str::to_owned)));
             }
         } else if let Some(dm) = channel_id.and_then(|id| {
             self.stores
@@ -802,6 +802,32 @@ impl Root {
         self.emoji_entries_for(guild_id, channel_id, query, false)
     }
 
+    /// Whether a message in the channel can carry a server's emoji: this server's, and every other server's with Nitro
+    /// and USE_EXTERNAL_EMOJIS; an animated one with Nitro. Discord turns any other back into its `:name:`.
+    pub(super) fn custom_emoji_rule(
+        &self,
+        guild_id: Option<Id>,
+        channel_id: Option<Id>,
+    ) -> impl Fn(Id, &dc_state::GuildEmoji) -> bool + use<> {
+        let tier = self.account_premium();
+        let channel_allows_external = guild_id.is_none()
+            || self
+                .autocomplete_channel_for(guild_id, channel_id)
+                .as_ref()
+                .is_none_or(|ch| self.can_in_channel(ch, permissions::USE_EXTERNAL_EMOJIS));
+        // FakeNitro's emoji bypass lets the `CHAT` intention past the external, premium and animated checks of
+        // `getEmojiUnavailableReason`; `preSend` then sends the ones the account may not use as links.
+        let fake_nitro = super::plugin_hooks::fake_nitro::emoji_bypass();
+        let external = fake_nitro
+            || (tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external);
+        let animated = fake_nitro || tier.has(dc_state::premium::Feature::AnimatedEmojis);
+        move |guild, emoji| {
+            emoji.available
+                && (external || Some(guild) == guild_id)
+                && (animated || !emoji.animated)
+        }
+    }
+
     fn emoji_entries_for(
         &self,
         guild_id: Option<Id>,
@@ -846,31 +872,13 @@ impl Root {
                 },
             ));
         }
-        // Custom emoji: this server's, and every other server's with Nitro + USE_EXTERNAL_EMOJIS.
-        let tier = self.account_premium();
-        let channel_allows_external = guild_id.is_none()
-            || self
-                .autocomplete_channel_for(guild_id, channel_id)
-                .as_ref()
-                .is_none_or(|ch| self.can_in_channel(ch, permissions::USE_EXTERNAL_EMOJIS));
-        // FakeNitro's emoji bypass lets the `CHAT` intention past the external, premium and animated checks of
-        // `getEmojiUnavailableReason`; `preSend` then sends the ones the account may not use as links.
-        let fake_nitro = super::plugin_hooks::fake_nitro::emoji_bypass();
-        let can_external = fake_nitro
-            || (tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external);
-        let can_animated = fake_nitro || tier.has(dc_state::premium::Feature::AnimatedEmojis);
+        let usable = self.custom_emoji_rule(guild_id, channel_id);
         for guild in &self.stores.guilds {
-            if Some(guild.id) != guild_id && !can_external {
-                continue;
-            }
             // Not in the pinned client: NoServerEmojis' `shouldSkip` (`plugin_hooks.rs`).
             if super::plugin_hooks::no_server_emojis_skip(guild.id, guild_id) {
                 continue;
             }
-            for emoji in guild.emojis.iter().filter(|emoji| emoji.available) {
-                if emoji.animated && !can_animated {
-                    continue;
-                }
+            for emoji in guild.emojis.iter().filter(|emoji| usable(guild.id, emoji)) {
                 if !wanted.matches(&emoji.name) {
                     continue;
                 }
@@ -984,11 +992,11 @@ impl Root {
                         super::media_image::custom_reaction_emoji_url(*id, false, false),
                     ),
                     picker::Item::Unicode(index) => {
-                        let emoji = &EMOJIS[usize::from(*index)];
-                        if emoji.sprite.is_none() {
-                            self.request_emoji_image(emoji.surrogates);
+                        let key = item.image_key(0);
+                        if picker::is_emoji_cell_key(&key) {
+                            sheet_cells.push(key);
                         } else {
-                            sheet_cells.push(item.image_key(0));
+                            self.request_emoji_image(EMOJIS[usize::from(*index)].surrogates);
                         }
                     }
                 },
@@ -1005,17 +1013,26 @@ impl Root {
         let Some(open) = self.autocomplete.open.as_ref() else {
             return;
         };
-        let cells: Vec<String> = open
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Emoji {
-                    item: item @ picker::Item::Unicode(index),
-                    ..
-                } if EMOJIS[usize::from(*index)].sprite.is_some() => Some(item.image_key(0)),
-                _ => None,
-            })
-            .collect();
+        let mut cells = Vec::new();
+        let mut pictures = Vec::new();
+        for entry in &open.entries {
+            let Entry::Emoji {
+                item: item @ picker::Item::Unicode(index),
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let key = item.image_key(0);
+            if picker::is_emoji_cell_key(&key) {
+                cells.push(key);
+            } else {
+                pictures.push(EMOJIS[usize::from(*index)].surrogates);
+            }
+        }
+        for text in pictures {
+            self.request_emoji_image(text);
+        }
         if !cells.is_empty() {
             self.request_emoji_cells(cells);
         }
@@ -1286,7 +1303,7 @@ impl Root {
                     None,
                     &format!("@{name}"),
                     (*tint != 0).then_some(*tint),
-                    "Notify users with this role who have permission to view this channel."
+                    dc_intl::tr("Notify users with this role who have permission to view this channel.")
                         .to_owned(),
                     selected,
                 ),
@@ -1418,7 +1435,7 @@ impl Root {
                         Some(rgb) => gpui::rgb(rgb).into(),
                         None => gpui::Hsla::from(color("--interactive-text-active")),
                     })
-                    .child(primary.to_owned()),
+                    .child(crate::emoji_font::name(primary.to_owned())),
             )
             .when(!secondary.is_empty(), |this| {
                 this.child(
@@ -1432,7 +1449,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(400.))
                         .text_color(color("--interactive-text-default"))
-                        .child(secondary),
+                        .child(crate::emoji_font::name(secondary)),
                 )
             })
             .into_any_element()
@@ -1764,6 +1781,7 @@ impl Root {
                     ),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2171,6 +2189,52 @@ mod tests {
                 .expect("spawn test thread")
                 .join()
                 .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        }
+
+        /// A typed `:name:` becomes an emoji only where the list offers it too: Discord would send the others back as
+        /// text. Of two with the same name this server's is taken.
+        #[test]
+        fn a_typed_emoji_name_follows_the_same_rule_as_the_list() {
+            with_app(|root, _, cx| {
+                root.update(cx, |root, _| {
+                    let emoji = |id, name: &str, animated| dc_state::GuildEmoji {
+                        id,
+                        name: name.to_owned(),
+                        animated,
+                        available: true,
+                    };
+                    let mut other = make_guild(GUILD + 1, CHAN + 50, "elsewhere");
+                    other.emojis = vec![emoji(1, "both", false), emoji(2, "far", false)];
+                    root.stores.guilds.insert(0, other);
+                    let here = &mut root.stores.guilds[1];
+                    here.owner_id = Some(OTHER);
+                    here.emojis = vec![emoji(3, "both", false), emoji(4, "moving", true)];
+                    let check = |root: &Root, name: &str, token: Option<&str>| {
+                        let typed = format!(":{name}:");
+                        let sent = root.finish_emoji_codes(typed.clone());
+                        assert_eq!(sent, token.unwrap_or(&typed), "{name}");
+                        let listed = root
+                            .emoji_entries_for(Some(GUILD), Some(CHAN), name, false)
+                            .iter()
+                            .any(|entry| entry.markup() == sent);
+                        assert_eq!(listed, token.is_some(), "{name} in the list");
+                    };
+                    // Nitro, in a channel without USE_EXTERNAL_EMOJIS.
+                    root.stores.account.premium_type = Some(2);
+                    check(root, "both", Some("<:both:3>"));
+                    check(root, "far", None);
+                    check(root, "moving", Some("<a:moving:4>"));
+                    // No Nitro.
+                    root.stores.account.premium_type = None;
+                    check(root, "both", Some("<:both:3>"));
+                    check(root, "far", None);
+                    check(root, "moving", None);
+                    // Nitro where external emoji are allowed: the owner may everything.
+                    root.stores.account.premium_type = Some(2);
+                    root.stores.guilds[1].owner_id = Some(ME);
+                    check(root, "far", Some("<:far:2>"));
+                });
+            });
         }
 
         #[test]

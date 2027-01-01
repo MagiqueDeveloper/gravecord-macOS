@@ -93,8 +93,8 @@ impl Root {
         let icon = Some(super::super::avatar_source(&author).1);
         self.plugin_notify(
             Notification {
-                title: format!("{nick} sent a message"),
-                body: format!("Click to jump to {location}"),
+                title: dc_intl::msg!("7FJeVi", username = nick),
+                body: dc_intl::msg!("plugin.message-notifier.click-to-jump-to", location = location),
                 icon,
                 action: Action::JumpTo(
                     channel_id,

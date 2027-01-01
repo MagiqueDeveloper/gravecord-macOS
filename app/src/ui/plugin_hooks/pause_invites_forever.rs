@@ -37,7 +37,7 @@ impl Root {
                 .cursor_pointer()
                 .text_color(color("--text-link"))
                 .underline()
-                .child("Pause Indefinitely.")
+                .child(dc_intl::tr("Pause Indefinitely."))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.disable_invites_forever(guild_id, cx);
                 }))

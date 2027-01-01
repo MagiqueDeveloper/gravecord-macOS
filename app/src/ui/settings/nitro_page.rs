@@ -126,10 +126,9 @@ fn max_upload_label(tier: PremiumType, spaced: bool) -> String {
     file_size_label(tier.max_upload_bytes(true), spaced)
 }
 
-/// `l9` of module 580630: the share as a percent (`Intl.NumberFormat(locale, {style: "percent"})`). The locale's
-/// percent pattern is not in the compiled ICU data, so the number is the locale's and the sign follows it as in en-US.
+/// `l9` of module 580630: the share as a percent (`Intl.NumberFormat(locale, {style: "percent"})`).
 fn percent_label(share: f64) -> String {
-    format!("{}%", dc_intl::number(share * 100.))
+    dc_intl::percent(share * 100.)
 }
 
 /// `FJ` of module 722178 for a month: `FPybU7`.

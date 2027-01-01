@@ -349,7 +349,7 @@ pub(super) fn onboarding_connection_copy(conn: &OnboardingConnection) -> (String
             Some("xbox") => "Xbox".to_owned(),
             Some("playstation") => "PlayStation Network".to_owned(),
             Some("battlenet") => "Battle.net".to_owned(),
-            Some("epicgames") => "Epic Games".to_owned(),
+            Some("epicgames") => dc_intl::tr("Epic Games").to_owned(),
             Some("riotgames") => "Riot Games".to_owned(),
             Some(other) if !other.is_empty() => {
                 let mut chars = other.chars();
@@ -809,10 +809,10 @@ impl Root {
                                     .text_size(px(20.))
                                     .line_height(px(24.))
                                     .font_weight(FontWeight(400.))
-                                    .child(dc_intl::format(
+                                    .child(crate::emoji_font::name(dc_intl::format(
                                         "j59F/c",
                                         &[("guildName", guild.name.clone().into())],
-                                    )),
+                                    ))),
                             )
                             .child(if loading {
                                 div().child(super::login::wandering_cubes())

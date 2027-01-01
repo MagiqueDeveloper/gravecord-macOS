@@ -595,6 +595,8 @@ impl Regions {
         std::rc::Rc<[std::cell::Cell<u32>; KINDS + 1]>,
         Vec<Subscription>,
     ) {
+        WATCHED.set(true);
+        LOOK.set(None);
         let counts: std::rc::Rc<[std::cell::Cell<u32>; KINDS + 1]> = Default::default();
         let count = |index: usize| {
             let counts = counts.clone();
@@ -1124,6 +1126,22 @@ thread_local! {
     static LOOK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "capture"))]
+thread_local! {
+    /// A test counts what this thread's window draws again (`watch_for_tests`).
+    static WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A counter of the whole process as a part of the key of [`sync_look`]. The tests that run beside a watched window
+/// move the same counters, so its key leaves them out.
+pub(crate) fn shared_look(counter: u64) -> u64 {
+    #[cfg(all(test, feature = "capture"))]
+    if WATCHED.get() {
+        return 0;
+    }
+    counter
+}
+
 /// Called each render of the main view with a key of the globals the regions read (theme, saturation, zoom, motion
 /// preference, window activity, high contrast, the client theme). A key that differs from the last redraws every
 /// region on the next frame, so a global that changed without a notify of the main view is never left stale.
@@ -1241,8 +1259,27 @@ mod fade_tests {
 
 #[cfg(all(test, feature = "capture"))]
 mod named_draw_tests {
-    use super::super::watched::{in_a_guild, one_channel};
+    use super::super::settings::client_theme;
+    use super::super::watched::{frame, in_a_guild, one_channel};
     use super::wake_main;
+
+    /// A test beside this one that shows a custom theme moves the count of the whole process: this window keeps the
+    /// areas it has.
+    #[test]
+    fn a_theme_shown_by_another_test_redraws_no_area_here() {
+        in_a_guild(one_channel(), |_, cx, watch| {
+            for _ in 0..2 {
+                frame(cx, 16);
+            }
+            watch.take();
+            client_theme::count_change_for_test();
+            cx.update(|_, cx| wake_main(cx));
+            for _ in 0..3 {
+                frame(cx, 16);
+            }
+            watch.main_alone("the theme of another test");
+        });
+    }
 
     /// Every draw is counted under the line that asked for it, and one of the whole window apart from one of a part.
     #[test]

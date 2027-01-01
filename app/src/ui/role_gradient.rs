@@ -249,7 +249,16 @@ impl RenderOnce for GradientName {
                 ..whole.clone()
             })
             .collect();
-        StyledText::new(self.text).with_runs(runs)
+        // Not in the pinned client: the emoji as a set's pictures (`emoji_names.rs`).
+        let runs = if super::emoji_names::has_pictures(&self.text) {
+            crate::emoji_font::split_runs(&self.text, runs)
+        } else {
+            runs
+        };
+        super::emoji_names::drawn(
+            &self.text,
+            StyledText::new(self.text.clone()).with_runs(runs),
+        )
     }
 }
 

@@ -64,7 +64,7 @@ fn saturation_text(value: f32) -> String {
 }
 
 fn seconds(value: f32) -> String {
-    format!("{value:.0}s")
+    dc_intl::format("pyvjRp", &[("seconds", dc_intl::Arg::Num(f64::from(value.round())))])
 }
 
 /// `x${e.toFixed(2)}`, module 158935 `formatValue`.
@@ -267,7 +267,7 @@ impl Root {
                 if this.speech.is_speaking() {
                     this.speech.stop();
                 } else {
-                    this.speech.speak(TTS_SAMPLE.to_owned(), this.speech_rate());
+                    this.speech.speak(dc_intl::tr(TTS_SAMPLE).to_owned(), this.speech_rate());
                 }
                 cx.notify();
             }))

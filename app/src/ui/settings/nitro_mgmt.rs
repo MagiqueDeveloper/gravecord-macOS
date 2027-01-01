@@ -837,7 +837,7 @@ pub(super) fn render_squad_card(
                         .text_size(px(10.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--white"))
-                        .child("BETA"),
+                        .child(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
                 ),
         )
         // 2-col body
@@ -1270,7 +1270,7 @@ pub(super) fn render_boost_and_payment_blocks(
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--white"))
-                                    .child(format!("{boost_count} Server Boosts")),
+                                    .child(dc_intl::msg!("DbkNFj", numBoosts = boost_count)),
                             ),
                     )
                     .child(
@@ -1298,7 +1298,7 @@ pub(super) fn render_boost_and_payment_blocks(
                         .text_size(px(12.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-muted"))
-                        .child(dc_intl::t("Sb6wI1").to_uppercase()),
+                        .child(dc_intl::uppercase(dc_intl::t("Sb6wI1"))),
                 )
                 .child(
                     div()
@@ -1391,7 +1391,7 @@ impl Root {
             .as_deref()
             .and_then(super::billing::medium_date)
             .or_else(|| sub.current_period_end.clone())
-            .unwrap_or_else(|| "next billing date".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("next billing date").to_owned());
         let active_plan = self.nitro.plans.iter().find(|p| p.id == sub.plan_id);
         let yearly = active_plan.is_some_and(|p| p.is_yearly());
         let period_word = if yearly { "year" } else { "month" };
@@ -1424,7 +1424,7 @@ impl Root {
             renewal_date,
             renewal_rate: None,
             boost_count: boost_count.max(1),
-            boost_price: "Calculating...".to_owned(),
+            boost_price: dc_intl::tr("Calculating...").to_owned(),
             yearly,
             kept_items,
             details_expanded: true,
@@ -1465,7 +1465,7 @@ impl Root {
                 self.nitro_mgmt_overlay = None;
                 self.refresh_subscriptions();
                 self.refresh_boost_slots();
-                self.show_success_toast("Subscription updated.".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Subscription updated.").to_owned(), cx);
             } else {
                 let msg = inner["message"]
                     .as_str()
@@ -1497,7 +1497,7 @@ impl Root {
                     *applied = true;
                     *error = None;
                     self.refresh_subscriptions();
-                    self.show_success_toast("Discount applied!".to_owned(), cx);
+                    self.show_success_toast(dc_intl::tr("Discount applied!").to_owned(), cx);
                 } else {
                     *error = Some(
                         inner["message"]
@@ -1692,9 +1692,7 @@ impl Root {
                                                         .justify_between()
                                                         .text_size(px(13.))
                                                         .text_color(color("--text-default"))
-                                                        .child(format!(
-                                                            "{boost_count}x Server Boost"
-                                                        ))
+                                                        .child(dc_intl::format("5iud9s", &[("quantity", dc_intl::Arg::Num(*boost_count as f64))]))
                                                         .child(boost_price.clone()),
                                                 )
                                                 .child(
@@ -1857,7 +1855,7 @@ impl Root {
                                         }
                                     }))
                                     .child(if is_busy {
-                                        "Canceling...".to_owned()
+                                        dc_intl::tr("Canceling...").to_owned()
                                     } else {
                                         confirm_cta
                                     }),
@@ -2123,7 +2121,7 @@ impl Root {
                                         cx.notify();
                                     }))
                                     .child(if is_busy {
-                                        "Applying..."
+                                        dc_intl::tr("Applying...")
                                     } else if is_applied {
                                         dc_intl::t("BddRzS")
                                     } else {
@@ -2137,7 +2135,7 @@ impl Root {
                 let pending_notice = format_plain(
                     "ar1cPl",
                     &[
-                        ("planName", Arg::Str(Cow::Borrowed("Nitro Basic"))),
+                        ("planName", Arg::Str(Cow::Borrowed(dc_intl::t("t9uG/o")))),
                         (
                             "date",
                             Arg::When {
@@ -2751,14 +2749,15 @@ impl Root {
                 let perks = [
                     (
                         "nitroplan_special_nitro_badge_on_your_profile",
-                        "Nitro Badge",
+                        dc_intl::tr("Nitro Badge"),
                     ),
-                    ("nitroplan_custom_profiles_and_more", "Custom Profiles"),
-                    ("nitroplan_custom_emoji_anywhere", "Custom Emoji & Stickers"),
-                    ("boost_gem", "2 Server Boosts"),
-                    ("golive_tab_screen", "HD Screen Share"),
+                    ("nitroplan_custom_profiles_and_more", dc_intl::tr("Custom Profiles")),
+                    ("nitroplan_custom_emoji_anywhere", dc_intl::tr("Custom Emoji & Stickers")),
+                    ("boost_gem", dc_intl::tr("2 Server Boosts")),
+                    ("golive_tab_screen", dc_intl::tr("HD Screen Share")),
                     ("nitroplan_1gb_uploads", "500MB File Uploads"),
-                ];
+                ]
+                .map(|(art, text)| (art, crate::ui::message_text::filled(text)));
                 div()
                     .id("leave-squad-modal")
                     .w(px(480.))
@@ -3824,6 +3823,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

@@ -134,7 +134,12 @@ fn note(
 
 /// The monitor's picture while the window alone is on it, checked before and after like a share does.
 fn take(window: u64, identity: WindowIdentity) -> Option<Picture> {
-    let owned = exclusive::window_gate(window, identity, true).ok()?;
+    let alone = || {
+        exclusive::window_gate(window, identity, true)
+            .ok()
+            .filter(|owned| !owned.covered)
+    };
+    let owned = alone()?;
     let monitor = HMONITOR(owned.monitor as _);
     let mut dib = None;
     let (bgra, width, height) = gdi::capture_display_bitblt(monitor, false, &mut dib)
@@ -142,7 +147,7 @@ fn take(window: u64, identity: WindowIdentity) -> Option<Picture> {
         .filter(|(bgra, width, height)| !gdi::is_all_black_bgra(bgra, *width, *height))
         .or_else(|| capture::capture_display_duplication_once(monitor).ok())
         .filter(|(bgra, width, height)| !gdi::is_all_black_bgra(bgra, *width, *height))?;
-    let after = exclusive::window_gate(window, identity, true).ok()?;
+    let after = alone()?;
     if after.monitor != owned.monitor {
         return None;
     }

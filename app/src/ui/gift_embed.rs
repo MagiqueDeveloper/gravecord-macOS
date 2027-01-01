@@ -910,7 +910,7 @@ impl Root {
                 .gift_store_listing(&gift.sku_id)
                 .and_then(|l| l.tagline.clone())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Game".to_owned());
+                .unwrap_or_else(|| dc_intl::tr("Game").to_owned());
             let exhausted = gift.uses >= gift.max_uses || gift.redeemed;
             self.open_game_gift_redeem(
                 code.to_owned(),

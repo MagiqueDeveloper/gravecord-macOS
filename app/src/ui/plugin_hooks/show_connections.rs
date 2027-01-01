@@ -176,7 +176,7 @@ impl Root {
                         )),
                         (None, _) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-                            this.show_success_toast("Copied to clipboard!".to_owned(), cx);
+                            this.show_success_toast(dc_intl::tr("Copied to clipboard!").to_owned(), cx);
                         }
                     }));
                 self.with_tip(

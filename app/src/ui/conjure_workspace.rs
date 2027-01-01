@@ -614,7 +614,7 @@ impl Root {
                                     div()
                                         .text_size(px(13.))
                                         .text_color(color("--text-muted"))
-                                        .child(cj_copy("wx/o8Y", "What's next?")),
+                                        .child(cj_copy("wx/o8Y", "What’s next?")),
                                 )
                                 .child(
                                     div()
@@ -896,6 +896,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1213,6 +1214,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2323,6 +2325,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }

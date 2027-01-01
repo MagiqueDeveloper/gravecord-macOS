@@ -2046,8 +2046,10 @@ name = "dc-gateway"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dc-http",
  "dc-proto",
+ "dc-state",
  "flate2",
  "futures-util",
  "rand 0.9.5",
@@ -11603,6 +11605,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "crc32fast",
+ "dc-intl",
  "dc-proto",
  "dc-release",
  "dc-setup",

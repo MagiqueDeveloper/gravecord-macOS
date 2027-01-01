@@ -39,7 +39,7 @@ impl Kind {
         }
     }
 
-    /// The word on the card.
+    /// The English word on the card, which Spotify's own page names the link with too.
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Track => "Song",

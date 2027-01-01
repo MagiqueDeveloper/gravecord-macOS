@@ -60,7 +60,7 @@ impl Root {
         let show_raw =
             !hide_toggle && RAW_TABLES.with(|set| set.borrow().contains(&(message_id, table_idx)));
         let header_toggle = (!hide_toggle).then(|| {
-            let label = if show_raw { "Table" } else { "Raw" };
+            let label = if show_raw { dc_intl::tr("Table") } else { dc_intl::tr("Raw") };
             div()
                 .id(SharedString::from(format!(
                     "md-table-toggle-{message_id}-{table_idx}"

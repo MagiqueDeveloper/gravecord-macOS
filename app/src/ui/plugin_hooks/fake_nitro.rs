@@ -303,8 +303,10 @@ fn transform_blocks_with(
                 if !settings.compound && spans.len() > 1 {
                     return Some(Block::Paragraph(spans));
                 }
+                // A blank line is a paragraph without spans: only one the transform emptied goes.
+                let blank = spans.is_empty();
                 let spans = transform_spans(spans, settings, &sticker_ids, stores);
-                (!spans.is_empty()).then_some(Block::Paragraph(spans))
+                (blank || !spans.is_empty()).then_some(Block::Paragraph(spans))
             }
             other => Some(other),
         })
@@ -1340,6 +1342,20 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn blank_lines_stay_with_the_compound_rule_on() {
+        let stores = Stores::default();
+        for content in ["a\n\n\nb", "\n\na", "a\n\n"] {
+            let message = message_with(content);
+            let blocks = parse(&message.content);
+            assert_eq!(
+                transform_blocks_with(blocks.clone(), &message, &stores, receive(true)),
+                blocks,
+                "{content:?}"
+            );
+        }
     }
 
     #[test]

@@ -139,6 +139,25 @@ pub(super) fn poll_body_with_emojis(
     }))
 }
 
+/// What a press of the "+" button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlusPress {
+    Menu,
+    PickFiles,
+    Nothing,
+}
+
+/// Module 316576: a click opens the menu, and a double click the file picker where files can be sent. `on_click`:
+/// BetterUploadButton picks files on the first click already.
+fn plus_press(clicks: usize, can_pick: bool, on_click: bool) -> PlusPress {
+    match (can_pick, on_click) {
+        (true, true) if clicks > 1 => PlusPress::Nothing,
+        (true, true) => PlusPress::PickFiles,
+        (true, false) if clicks == 2 => PlusPress::PickFiles,
+        _ => PlusPress::Menu,
+    }
+}
+
 /// `text` cut to `max` characters, or `None` when it already fits.
 fn clipped(text: &str, max: usize) -> Option<String> {
     (text.chars().count() > max).then(|| text.chars().take(max).collect())
@@ -194,6 +213,19 @@ impl Root {
     /// The composer of the open channel takes no input: no typing, pasting, uploading or sending.
     pub(super) fn composer_disabled(&self) -> bool {
         self.chat_input().is_some_and(|input| input.disabled)
+    }
+
+    pub(super) fn press_plus(&mut self, clicks: usize, cx: &mut Context<Self>) {
+        let on_click = super::plugin_hooks::better_upload_button();
+        match plus_press(clicks, self.can_pick_files(), on_click) {
+            PlusPress::Menu => self.toggle_plus_menu(cx),
+            PlusPress::PickFiles => {
+                self.plus_menu = false;
+                self.pick_files(cx);
+                cx.notify();
+            }
+            PlusPress::Nothing => {}
+        }
     }
 
     pub(super) fn toggle_plus_menu(&mut self, cx: &mut Context<Self>) {
@@ -416,9 +448,9 @@ impl Root {
         let Some(body) = poll_body_with_emojis(&question, &paired, form.multiple, form.duration)
         else {
             form.error = Some(if question.trim().is_empty() {
-                "Please enter a question."
+                dc_intl::tr("Please enter a question.")
             } else {
-                "Please enter at least one answer."
+                dc_intl::tr("Please enter at least one answer.")
             });
             cx.notify();
             return;
@@ -919,10 +951,9 @@ impl Root {
                     .into_any_element()
             })
             .collect();
-        let duration_label = DURATIONS
-            .iter()
-            .find(|(hours, _)| *hours == form.duration)
-            .map_or(dc_intl::tr("24 hours"), |(_, label)| dc_intl::tr(label));
+        let duration_label = super::message_text::filled(
+            DURATIONS.iter().find(|(hours, _)| *hours == form.duration).map_or("24 hours", |(_, label)| *label),
+        );
         let poll_trigger_bounds = self.tip_anchors.borrow().get("poll-duration").copied();
         let list = form.duration_open.then(|| {
             gpui::deferred(
@@ -966,7 +997,7 @@ impl Root {
                             .hover(|this| this.bg(color("--background-mod-subtle")))
                             .text_size(px(14.))
                             .text_color(color("--text-default"))
-                            .child(div().min_w_0().truncate().child(dc_intl::tr(text)))
+                            .child(div().min_w_0().truncate().child(super::message_text::filled(text)))
                             .on_click(self.on_view(cx, move |this, _, _, cx| {
                                 if let Some(form) = this.poll.as_mut() {
                                     form.duration = hours;
@@ -1169,6 +1200,18 @@ mod tests {
 
     fn texts(items: &[&str]) -> Vec<String> {
         items.iter().map(|text| (*text).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_double_click_on_the_plus_button_picks_files() {
+        assert_eq!(plus_press(1, true, false), PlusPress::Menu);
+        assert_eq!(plus_press(2, true, false), PlusPress::PickFiles);
+        assert_eq!(plus_press(3, true, false), PlusPress::Menu, "the picker opens once");
+        assert_eq!(plus_press(2, false, false), PlusPress::Menu, "no files may be sent here");
+        // BetterUploadButton has the picker open from the first click.
+        assert_eq!(plus_press(1, true, true), PlusPress::PickFiles);
+        assert_eq!(plus_press(2, true, true), PlusPress::Nothing);
+        assert_eq!(plus_press(1, false, true), PlusPress::Menu);
     }
 
     #[test]

@@ -125,7 +125,7 @@ fn rules_of(form: &[Value]) -> Vec<String> {
 fn questions_of(form: &[Value]) -> Vec<Value> {
     let terms = form.iter().find(|field| is_terms(field));
     if form.is_empty() || (form.len() == 1 && terms.is_some()) {
-        let first = json!({"field_type": "TEXT_INPUT", "label": FIRST_QUESTION, "required": true});
+        let first = json!({"field_type": "TEXT_INPUT", "label": dc_intl::tr(FIRST_QUESTION), "required": true});
         return terms.cloned().into_iter().chain([first]).collect();
     }
     form.to_vec()
@@ -138,7 +138,7 @@ fn terms_fields(rules: &[String]) -> Vec<Value> {
     } else {
         vec![json!({
             "field_type": "TERMS",
-            "label": TERMS_LABEL,
+            "label": dc_intl::tr(TERMS_LABEL),
             "values": rules,
             "required": true,
         })]
@@ -249,13 +249,13 @@ impl Root {
         }
         match self.discovery_view(guild)? {
             super::server_discovery::View::Ineligible => Some(AccessBar {
-                message: "You cannot set your server to Discoverable because it does not meet requirements."
+                message: dc_intl::tr("You cannot set your server to Discoverable because it does not meet requirements.")
                     .to_owned(),
                 save: None,
             }),
             super::server_discovery::View::EligibleDisabled => Some(AccessBar {
-                message: "Fill in the required information to list on Discovery.".to_owned(),
-                save: Some(("List on Discovery", !self.discovery_listable(cx))),
+                message: dc_intl::tr("Fill in the required information to list on Discovery.").to_owned(),
+                save: Some((dc_intl::tr("List on Discovery"), !self.discovery_listable(cx))),
             }),
             _ => None,
         }
@@ -279,7 +279,7 @@ impl Root {
     fn make_rule(&mut self, text: &str, cx: &mut Context<Self>) -> Rule {
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
-            editor.set_placeholder("Enter a rule".to_owned());
+            editor.set_placeholder_message("Enter a rule");
             editor.set_text(text);
             editor
         });
@@ -362,7 +362,7 @@ impl Root {
                 state.error = Some(
                     report["body"]["message"]
                         .as_str()
-                        .unwrap_or("Oops! You've caught an ultra rare error. This is probably our fault, so please try again or check our status page.")
+                        .unwrap_or(dc_intl::t("aTVNes"))
                         .to_owned(),
                 );
             }
@@ -476,10 +476,10 @@ impl Root {
         );
         let refused = match join {
             JoinType::Invite | JoinType::Discoverable if require_terms && rules.is_empty() => {
-                Some("You need to add one or more rules.")
+                Some(dc_intl::tr("You need to add one or more rules."))
             }
             JoinType::Apply if !questions.iter().any(|field| !is_terms(field)) => {
-                Some("Add a non-server rules question to enable Apply to Join.")
+                Some(dc_intl::tr("Add a non-server rules question to enable Apply to Join."))
             }
             _ => None,
         };
@@ -584,30 +584,30 @@ impl Root {
         let cards: [(JoinType, &str, &str, &str, bool, &str); 3] = [
             (
                 JoinType::Invite,
-                "Invite Only",
-                "People can join your server directly with an invite",
+                dc_intl::tr("Invite Only"),
+                dc_intl::tr("People can join your server directly with an invite"),
                 "access_lock",
                 !locked_in,
-                "Only server administrators can turn off Server Discovery",
+                dc_intl::tr("Only server administrators can turn off Server Discovery"),
             ),
             (
                 JoinType::Apply,
-                "Apply to Join",
-                "People must submit an application and be approved to join",
+                dc_intl::tr("Apply to Join"),
+                dc_intl::tr("People must submit an application and be approved to join"),
                 "access_envelope",
                 !locked_in,
-                "Only server administrators can turn off Server Discovery",
+                dc_intl::tr("Only server administrators can turn off Server Discovery"),
             ),
             (
                 JoinType::Discoverable,
-                "Discoverable",
-                "Anyone can join your server directly through Server Discovery",
+                dc_intl::t("lhOHL3"),
+                dc_intl::tr("Anyone can join your server directly through Server Discovery"),
                 "access_globe",
                 community && (current == JoinType::Discoverable || admin),
                 if community {
-                    "Only server administrators can turn on Server Discovery"
+                    dc_intl::tr("Only server administrators can turn on Server Discovery")
                 } else {
-                    "Enable Community to access Server Discovery"
+                    dc_intl::tr("Enable Community to access Server Discovery")
                 },
             ),
         ];
@@ -702,7 +702,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-brand"))
-                    .child("Preview"),
+                    .child(dc_intl::tr("Preview")),
             )
             .child(icon("access_launch", 16., "--text-brand"))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -871,7 +871,7 @@ impl Root {
         }
         let full = count == MAX_RULES;
         let mut pills = div().flex().flex_wrap().gap(px(8.));
-        for (index, (label, text)) in EXAMPLE_RULES.into_iter().enumerate() {
+        for (index, (label, text)) in EXAMPLE_RULES.map(|(label, text)| (dc_intl::tr(label), dc_intl::tr(text))).into_iter().enumerate() {
             let pill = Self::access_pill(
                 SharedString::from(format!("access-rule-pill-{group_name}-{index}")),
                 label,
@@ -886,7 +886,7 @@ impl Root {
             pills = pills.child(if full {
                 self.with_tip(
                     format!("access-rule-pill-tip-{group_name}-{index}"),
-                    Tip::text("You can only add up to 16 rules", Side::Top),
+                    Tip::body(Body::Text(dc_intl::msg!("tU718E", number = 16).into()), Side::Top),
                     pill,
                     cx,
                 )
@@ -905,7 +905,7 @@ impl Root {
                         } else {
                             "access-add-rule"
                         },
-                        "Add a rule",
+                        dc_intl::tr("Add a rule"),
                     )
                     .when(enabled, |this| {
                         this.on_click(cx.listener(move |this, _, _, cx| {
@@ -914,7 +914,7 @@ impl Root {
                     }),
                 )
             })
-            .child(Self::access_heading("Example rules").mt(px(24.)).mb(px(8.)))
+            .child(Self::access_heading(dc_intl::tr("Example rules")).mt(px(24.)).mb(px(8.)))
             .child(pills)
             .into_any_element()
     }
@@ -1006,7 +1006,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child("Server Rules"),
+                                    .child(dc_intl::tr("Server Rules")),
                             )
                             .child(
                                 div()
@@ -1014,7 +1014,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-subtle"))
-                                    .child("Members must agree to rules before they can chat or interact in the server."),
+                                    .child(dc_intl::tr("Members must agree to rules before they can chat or interact in the server.")),
                             ),
                     )
                     .child(
@@ -1039,7 +1039,7 @@ impl Root {
                     .rounded(px(8.))
                     .bg(solid("--background-base-lower"))
                     .when(!on, |this| this.opacity(0.5))
-                    .child(Self::access_heading("Rules"))
+                    .child(Self::access_heading(dc_intl::tr("Rules")))
                     .child(self.access_rules_editor(false, on, cx)),
             )
             .into_any_element()
@@ -1055,13 +1055,13 @@ impl Root {
     ) -> AnyElement {
         let kind = field["field_type"].as_str().unwrap_or_default();
         let (glyph, tag) = match kind {
-            "MULTIPLE_CHOICE" => ("access_list", "Multiple Choice"),
-            "PARAGRAPH" => ("access_paragraph", "Paragraph"),
-            "TERMS" => ("access_rules", "Server Rules"),
-            _ => ("access_short", "Short Answer"),
+            "MULTIPLE_CHOICE" => ("access_list", dc_intl::tr("Multiple Choice")),
+            "PARAGRAPH" => ("access_paragraph", dc_intl::tr("Paragraph")),
+            "TERMS" => ("access_rules", dc_intl::tr("Server Rules")),
+            _ => ("access_short", dc_intl::tr("Short Answer")),
         };
         let title = if kind == "TERMS" {
-            "Read and Agree to Server Rules".to_owned()
+            dc_intl::tr("Read and Agree to Server Rules").to_owned()
         } else {
             field["label"].as_str().unwrap_or_default().to_owned()
         };
@@ -1207,13 +1207,11 @@ impl Root {
             .collect();
         let mut form = div()
             .my(px(24.))
-            .child(Self::access_heading_owned(format!(
-                "Questions ({count}/{MAX_QUESTIONS})"
-            )))
+            .child(Self::access_heading_owned(dc_intl::msg!("sm+75n", currentCount = count, maxCount = MAX_QUESTIONS)))
             .children(rows);
         if !full {
             let mut pills = div().flex().flex_wrap().gap(px(8.));
-            for (index, label) in EXAMPLE_QUESTIONS.into_iter().enumerate() {
+            for (index, label) in EXAMPLE_QUESTIONS.map(dc_intl::tr).into_iter().enumerate() {
                 pills = pills.child(
                     Self::access_pill(
                         SharedString::from(format!("access-question-pill-{index}")),
@@ -1232,7 +1230,7 @@ impl Root {
                     })),
                 );
             }
-            let add = Self::access_add_row("access-add-question", "Add a question").on_click(
+            let add = Self::access_add_row("access-add-question", dc_intl::tr("Add a question")).on_click(
                 cx.listener(|this, event: &ClickEvent, _, cx| {
                     if let Some(state) = this.access_mut() {
                         state.menu = Some(event.position());
@@ -1243,12 +1241,12 @@ impl Root {
             form = form
                 .child(div().mt(px(8.)).child(self.with_tip(
                     "access-add-question-tip",
-                    Tip::text("You can add up to 5 questions.", Side::Bottom),
+                    Tip::text(dc_intl::tr("You can add up to 5 questions."), Side::Bottom),
                     add,
                     cx,
                 )))
                 .child(
-                    Self::access_heading("Example questions")
+                    Self::access_heading(dc_intl::tr("Example questions"))
                         .mt(px(24.))
                         .mb(px(8.)),
                 )
@@ -1276,15 +1274,14 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--white"))
-                    .child("Apply to Join"),
+                    .child(dc_intl::tr("Apply to Join")),
             )
             .into_any_element();
         let card = self.invite_preview_sized(guild, None, None, Some(button), 314., cx);
-        let profile_tab = self.text_with_link(
+        let profile_tab = self.link_in_text(
             "access-profile-tab",
-            "You can\u{2019}t enable Apply from Profile if your server has \u{201c}Private Profile\u{201d} enabled. You can change this setting in the ",
-            "Profile tab",
-            ".",
+            super::message_text::split_message("Bk0VOi", &[], "profileLink"),
+            super::message_text::link_style(),
             cx,
             |this, _| {
                 if let Some(open) = this.server_settings.as_mut() {
@@ -1299,7 +1296,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Join Application"),
+                    .child(dc_intl::tr("Join Application")),
             )
             .child(
                 div()
@@ -1310,7 +1307,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-subtle"))
-                    .child("Add questions to your application. People don't join your server until you approve their application. You'll have the option to DM applicants before approving or denying them."),
+                    .child(dc_intl::tr("Add questions to your application. People don't join your server until you approve their application. You'll have the option to DM applicants before approving or denying them.")),
             )
             .child(self.access_preview_link(cx))
             .child(form)
@@ -1343,7 +1340,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
-                                            .child("Apply from Profile"),
+                                            .child(dc_intl::tr("Apply from Profile")),
                                     )
                                     .child(
                                         div()
@@ -1376,7 +1373,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-subtle"))
-                                    .child("Allow people who see your server profile to apply."),
+                                    .child(dc_intl::tr("Allow people who see your server profile to apply.")),
                             )
                             .when(!visible, |this| {
                                 this.child(
@@ -1465,7 +1462,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Access"),
+                    .child(dc_intl::tr("Access")),
             )
             .child(
                 div()
@@ -1475,7 +1472,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("How can people join your server?"),
+                            .child(dc_intl::tr("How can people join your server?")),
                     )
                     .child(
                         div()
@@ -1508,28 +1505,28 @@ impl Root {
         let items: [(&str, &str, &'static str, &'static str, bool); 4] = [
             (
                 "access-menu-text",
-                "Short Answer",
+                dc_intl::tr("Short Answer"),
                 "access_short",
                 "TEXT_INPUT",
                 true,
             ),
             (
                 "access-menu-paragraph",
-                "Paragraph",
+                dc_intl::tr("Paragraph"),
                 "access_paragraph",
                 "PARAGRAPH",
                 true,
             ),
             (
                 "access-menu-choice",
-                "Multiple Choice",
+                dc_intl::tr("Multiple Choice"),
                 "access_list",
                 "MULTIPLE_CHOICE",
                 true,
             ),
             (
                 "access-menu-terms",
-                "Server Rules",
+                dc_intl::tr("Server Rules"),
                 "access_rules",
                 "TERMS",
                 allow_terms,
@@ -1658,7 +1655,7 @@ impl Root {
         let mut events = Vec::new();
         let label = (kind != "TERMS").then(|| {
             let (editor, subscription) = self.field_editor(
-                "Enter your question".to_owned(),
+                dc_intl::tr("Enter your question").to_owned(),
                 field["label"].as_str().unwrap_or_default(),
                 300,
                 kind != "MULTIPLE_CHOICE",
@@ -1680,7 +1677,7 @@ impl Root {
                 .unwrap_or_else(|| vec![String::new()]);
             for (at, choice) in saved.iter().enumerate() {
                 let (editor, subscription) =
-                    self.field_editor(format!("Option {}", at + 1), choice, 150, false, cx);
+                    self.field_editor(dc_intl::msg!("Ep/pbH", index = at + 1), choice, 150, false, cx);
                 events.push(subscription);
                 choices.push(editor);
             }
@@ -1741,17 +1738,17 @@ impl Root {
                     .collect();
                 let rules = trimmed(&rules);
                 if rules.is_empty() {
-                    Err("You need to add one or more rules.")
+                    Err(dc_intl::tr("You need to add one or more rules."))
                 } else {
                     Ok(json!({
                         "field_type": "TERMS",
-                        "label": TERMS_LABEL,
+                        "label": dc_intl::tr(TERMS_LABEL),
                         "values": rules,
                         "required": true,
                     }))
                 }
             }
-            _ if label.as_deref() == Some("") => Err("You must enter a question."),
+            _ if label.as_deref() == Some("") => Err(dc_intl::tr("You must enter a question.")),
             "MULTIPLE_CHOICE" => {
                 let choices: Vec<String> = dialog
                     .choices
@@ -1759,7 +1756,7 @@ impl Root {
                     .map(|editor| editor.read(cx).text().to_owned())
                     .collect();
                 if trimmed(&choices).is_empty() {
-                    Err("You need at least two or more choices.")
+                    Err(dc_intl::tr("You need at least two or more choices."))
                 } else {
                     Ok(json!({
                         "field_type": "MULTIPLE_CHOICE",
@@ -1803,7 +1800,7 @@ impl Root {
             return;
         }
         let (editor, subscription) =
-            self.field_editor(format!("Option {}", at + 1), "", 150, false, cx);
+            self.field_editor(dc_intl::msg!("Ep/pbH", index = at + 1), "", 150, false, cx);
         if let Some(dialog) = self.access_mut().and_then(|state| state.dialog.as_mut()) {
             dialog.choices.push(editor);
             dialog._events.push(subscription);
@@ -1817,14 +1814,14 @@ impl Root {
         let dialog = state.dialog.as_ref()?;
         let (title, subtitle): (&str, Option<&str>) = match dialog.kind {
             "PARAGRAPH" => (
-                "Paragraph",
-                Some("A free-form response with a 1,000 character limit. Let them go wild."),
+                dc_intl::tr("Paragraph"),
+                Some(dc_intl::tr("A free-form response with a 1,000 character limit. Let them go wild.")),
             ),
-            "MULTIPLE_CHOICE" => ("Multiple Choice", None),
-            "TERMS" => ("Server Rules", None),
+            "MULTIPLE_CHOICE" => (dc_intl::tr("Multiple Choice"), None),
+            "TERMS" => (dc_intl::tr("Server Rules"), None),
             _ => (
-                "Short Answer",
-                Some("A free-form response with a 150 character limit."),
+                dc_intl::tr("Short Answer"),
+                Some(dc_intl::tr("A free-form response with a 150 character limit.")),
             ),
         };
         let rules_body = (dialog.kind == "TERMS").then(|| self.access_rules_editor(true, true, cx));
@@ -1948,7 +1945,7 @@ impl Root {
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .text_color(color("--text-link"))
-                                .child("Add an option"),
+                                .child(dc_intl::tr("Add an option")),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.add_choice(cx))),
                 );
@@ -1978,13 +1975,13 @@ impl Root {
                 buttons: vec![
                     super::modal::button(
                         "access-field-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
                     super::modal::button(
                         "access-field-save",
-                        "Save",
+                        dc_intl::t("R3BPH+"),
                         super::modal::Tone::Primary,
                         |this, _, cx| this.save_field_dialog(cx),
                     ),
@@ -1997,7 +1994,7 @@ impl Root {
 
     /// The X on an option: the last one stays as an empty one.
     fn clear_choice(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (editor, subscription) = self.field_editor("Option 1".to_owned(), "", 150, false, cx);
+        let (editor, subscription) = self.field_editor(dc_intl::msg!("EcaRWt", value = 1), "", 150, false, cx);
         if let Some(dialog) = self.access_mut().and_then(|state| state.dialog.as_mut()) {
             if index < dialog.choices.len() {
                 dialog.choices.remove(index);
@@ -2055,7 +2052,7 @@ impl Root {
         let mut questions = div().flex().flex_col().gap(px(16.));
         for field in &fields {
             let label = if is_terms(field) {
-                "Read and Agree to Server Rules".to_owned()
+                dc_intl::tr("Read and Agree to Server Rules").to_owned()
             } else {
                 field["label"].as_str().unwrap_or_default().to_owned()
             };
@@ -2123,7 +2120,7 @@ impl Root {
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--input-placeholder-text-default"))
-                        .child("Enter your answer"),
+                        .child(dc_intl::tr("Enter your answer")),
                 ),
             };
             questions = questions.child(block);
@@ -2192,7 +2189,7 @@ impl Root {
                                             .line_height(px(40.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
-                                            .child(format!("Answer a few questions to join {name}")),
+                                            .child(dc_intl::msg!("cgX47Z", guildName = name)),
                                     )
                                     .child(
                                         div()
@@ -2202,7 +2199,7 @@ impl Root {
                                             .line_height(px(18.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-default"))
-                                            .child("The server admin will get back to you shortly after you submit."),
+                                            .child(dc_intl::tr("The server admin will get back to you shortly after you submit.")),
                                     )
                                     .child(questions)
                                     .child(
@@ -2218,8 +2215,8 @@ impl Root {
                                                     .line_height(px(16.))
                                                     .font_weight(FontWeight(500.))
                                                     .text_color(color("--text-default"))
-                                                    .child("Make sure you have not entered your password or any other sensitive information.")
-                                                    .child(div().mt(px(4.)).child("By applying, you give the server admins permission to message you regarding your application.")),
+                                                    .child(dc_intl::tr("Make sure you have not entered your password or any other sensitive information."))
+                                                    .child(div().mt(px(4.)).child(dc_intl::tr("By applying, you give the server admins permission to message you regarding your application."))),
                                             )
                                             .child(
                                                 div()
@@ -2234,7 +2231,7 @@ impl Root {
                                                     .line_height(px(20.))
                                                     .font_weight(FontWeight(500.))
                                                     .text_color(color("--white"))
-                                                    .child("Submit"),
+                                                    .child(dc_intl::tr("Submit")),
                                             ),
                                     ),
                             )
@@ -2255,6 +2252,7 @@ impl Root {
                     ),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }

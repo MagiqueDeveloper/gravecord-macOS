@@ -23,8 +23,8 @@ pub(crate) const DEFAULT_INDICATORS: &[(&str, &str)] = &[
     ("r", "Romantic"),
     ("a", "Alterous"),
     ("c", "Copypasta"),
-    ("l", "Lyrics"),
-    ("_ly", "Lyrics"),
+    ("l", "word.lyrics"),
+    ("_ly", "word.lyrics"),
     ("lh", "Light-Hearted"),
     ("nm", "Not Mad"),
     ("lu", "A Little Upset"),
@@ -45,7 +45,7 @@ pub(crate) const DEFAULT_INDICATORS: &[(&str, &str)] = &[
     ("hyp", "Hyperbole"),
     ("ex", "Exaggeration"),
     ("f", "Fake"),
-    ("q", "Quote"),
+    ("q", "word.quotation"),
     ("th", "Threat"),
     ("cb", "Clickbait"),
     ("ref", "Reference"),
@@ -89,7 +89,7 @@ pub(crate) fn lookup_indicator(tag: &str, custom: &BTreeMap<String, String>) -> 
     DEFAULT_INDICATORS
         .iter()
         .find(|(k, _)| *k == lower || *k == alias)
-        .map(|(_, v)| (*v).to_owned())
+        .map(|(_, v)| super::word(v).to_owned())
 }
 
 fn is_token_boundary_after(rest: &str, after: usize) -> bool {

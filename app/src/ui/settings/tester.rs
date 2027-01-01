@@ -9,9 +9,12 @@
 //! Report a Bug as a nested page, and the Gravecord server invite button.
 
 use super::{ButtonKind, button, color, divider, mask_icon};
+use crate::parity::Parity;
 use crate::ui::{Root, motion};
 use crate::updater::{self, Channel, State, Version};
-use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*, px, svg};
+use gpui::{
+    AnyElement, ClipboardItem, Context, FontWeight, SharedString, Window, div, prelude::*, px, svg,
+};
 use std::path::Path;
 use std::time::Duration;
 
@@ -58,32 +61,29 @@ impl Report {
     /// What the page says about it.
     fn text(&self, logging: bool) -> String {
         match self {
-            Self::None if !logging => "gravecord has kept no log so far, so a report could not say what went wrong. \
-                 Keep a log from now on, make the problem happen again, then save the report."
-                .to_owned(),
-            Self::None => "Puts the logs, the last crash and your version into one file. Save it soon after the \
-                 problem. If you had to restart in between, that is fine too."
-                .to_owned(),
-            Self::Saving => "Collecting the logs...".to_owned(),
+            Self::None if !logging => dc_intl::t("report.no-log").to_owned(),
+            Self::None => dc_intl::t("report.what").to_owned(),
+            Self::Saving => dc_intl::t("report.collecting").to_owned(),
             Self::Saved(saved) => {
                 let name = saved.path.file_name().unwrap_or_default().to_string_lossy();
                 let folder = saved.path.parent().and_then(Path::file_name).unwrap_or_default();
-                format!(
-                    "{name} ({}) is in {}. Attach it to your post.",
-                    size_text(saved.bytes),
-                    folder.to_string_lossy()
+                dc_intl::msg!(
+                    "report.where",
+                    name = name,
+                    size = size_text(saved.bytes),
+                    folder = folder.to_string_lossy(),
                 )
             }
-            Self::Failed(why) => format!("The report could not be saved: {why}"),
+            Self::Failed(why) => dc_intl::msg!("report.failed", error = why),
         }
     }
 }
 
 fn size_text(bytes: u64) -> String {
     if bytes < 100_000 {
-        format!("{} KB", bytes.div_ceil(1000))
+        dc_intl::msg!("bTzRR6", size = bytes.div_ceil(1000))
     } else {
-        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+        dc_intl::msg!("size.megabytes", size = dc_intl::fixed(bytes as f64 / 1_000_000., 1))
     }
 }
 
@@ -109,7 +109,7 @@ impl MemoryMonitor {
 /// Formats private working set bytes as rounded MiB ("214 MB"), matching Task Manager's MB units.
 pub(crate) fn format_memory_mb(bytes: u64) -> String {
     let mb = bytes.saturating_add(1 << 19) >> 20;
-    format!("{mb} MB")
+    dc_intl::msg!("cS889N", size = mb)
 }
 
 /// Platform capability for updater status copy when `status.not_installed` is set.
@@ -154,24 +154,6 @@ pub(crate) struct UpdaterView {
     pub is_error: bool,
 }
 
-fn month_name(month: u32) -> Option<&'static str> {
-    match month {
-        1 => Some("January"),
-        2 => Some("February"),
-        3 => Some("March"),
-        4 => Some("April"),
-        5 => Some("May"),
-        6 => Some("June"),
-        7 => Some("July"),
-        8 => Some("August"),
-        9 => Some("September"),
-        10 => Some("October"),
-        11 => Some("November"),
-        12 => Some("December"),
-        _ => None,
-    }
-}
-
 fn parse_iso_date(text: &str) -> Option<(i32, u32, u32)> {
     let mut parts = text.trim().split('-');
     let year: i32 = parts.next()?.parse().ok()?;
@@ -191,25 +173,54 @@ pub(crate) fn version_subtitle(version: &Version, tester: bool, build_date: &str
     } else {
         version.to_string()
     };
-    let channel = if nightly { "nightly" } else { "stable" };
     let date = version
         .nightly_stamp_date()
         .or_else(|| parse_iso_date(build_date))
-        .and_then(|(_, month, day)| month_name(month).map(|name| format!("{day} {name}")));
+        .and_then(|(year, month, day)| chrono::NaiveDate::from_ymd_opt(year, month, day))
+        .map(|date| {
+            // The day and the month go to the language together: a month beside a day has its own form in many.
+            if dc_intl::locale() == dc_intl::DEFAULT_LOCALE {
+                date.format("%-d %B").to_string()
+            } else {
+                crate::ui::timestamps::date_words(date, "MMMMd")
+            }
+        });
     match date {
-        Some(date) => format!("{ver} {channel}, {date}"),
-        None => format!("{ver} {channel}"),
+        Some(date) => {
+            let key = if nightly { "gravecord.nightly-build-of" } else { "gravecord.stable-build-of" };
+            dc_intl::msg!(key, version = ver, date = date)
+        }
+        None => {
+            let key = if nightly { "gravecord.nightly-build" } else { "gravecord.stable-build" };
+            dc_intl::msg!(key, version = ver)
+        }
     }
 }
 
 /// "Last checked at 18:30." in local time.
 fn checked_at(seconds: u64) -> String {
-    use chrono::TimeZone as _;
-    chrono::Local
-        .timestamp_opt(seconds as i64, 0)
-        .single()
-        .map(|time| format!("Last checked at {}.", time.format("%H:%M")))
+    dc_state::local_time::local_ms(seconds as i64 * 1000)
+        .map(|time| dc_intl::msg!("update.checked-at", time = time.format("%H:%M")))
         .unwrap_or_default()
+}
+
+/// One sentence after another; `next` may be empty.
+fn sentences(first: &str, next: &str) -> String {
+    if next.is_empty() { first.to_owned() } else { format!("{first} {next}") }
+}
+
+/// What stopped the last check, each cause in the language of the interface; what the system or a library says stays.
+fn stopped_by(error: &str) -> String {
+    let said = |part: &str| {
+        if let Some(status) = part.strip_prefix("the update feed answered ") {
+            dc_intl::msg!("update.feed-answered", status = status)
+        } else if let Some(status) = part.strip_prefix("the setup file answered ") {
+            dc_intl::msg!("update.file-answered", status = status)
+        } else {
+            dc_intl::tr(part).to_owned()
+        }
+    };
+    error.split(": ").map(said).collect::<Vec<_>>().join(": ")
 }
 
 /// Computes the single updater button state and status message for every updater state and platform.
@@ -222,30 +233,22 @@ pub(crate) fn updater_view_for(
     match state {
         State::Ready { version } => {
             let note = if let Some((done, total)) = status.progress {
-                format!(
-                    "Version {version} is ready. Downloading newer version ({}% of {:.1} MB).",
-                    done.saturating_mul(100) / total.max(1),
-                    total as f64 / 1_000_000.
+                dc_intl::msg!(
+                    "update.ready-newer",
+                    version = version,
+                    percent = done.saturating_mul(100) / total.max(1),
+                    size = dc_intl::fixed(total as f64 / 1_000_000., 1),
                 )
             } else if status.checking {
-                format!("Version {version} is ready. Checking for a newer update...")
+                dc_intl::msg!("update.ready-checking", version = version)
             } else if let Some(error) = &status.error {
-                format!("Version {version} is ready. Last check failed: {error}. {checked}")
-                    .trim()
-                    .to_owned()
-            } else if status.last_checked.is_some() {
-                format!(
-                    "Version {version} is ready. Restart to install it. {} opens again on its own. {checked}",
-                    crate::branding::PRODUCT_NAME
-                )
+                let failed = dc_intl::msg!("update.ready-failed", version = version, error = stopped_by(error));
+                sentences(&failed, &checked)
             } else {
-                format!(
-                    "Version {version} is ready. Restart to install it. {} opens again on its own.",
-                    crate::branding::PRODUCT_NAME
-                )
+                sentences(&dc_intl::msg!("update.ready", version = version), &checked)
             };
             UpdaterView {
-                button_label: "Restart to Update".to_owned(),
+                button_label: dc_intl::tr("Restart to Update").to_owned(),
                 primary: true,
                 enabled: true,
                 action: UpdaterAction::Restart,
@@ -258,82 +261,78 @@ pub(crate) fn updater_view_for(
                 Some((done, total)) => {
                     let pct = done.saturating_mul(100) / total.max(1);
                     (
-                        format!("Downloading {pct}%"),
-                        format!(" {pct}% of {:.1} MB.", total as f64 / 1_000_000.),
+                        dc_intl::msg!("update.downloading-percent", percent = pct),
+                        dc_intl::msg!(
+                            "update.downloaded",
+                            percent = pct,
+                            size = dc_intl::fixed(total as f64 / 1_000_000., 1),
+                        ),
                     )
                 }
-                None => ("Downloading...".to_owned(), String::new()),
+                None => (dc_intl::tr("Downloading...").to_owned(), String::new()),
             };
             UpdaterView {
                 button_label,
                 primary: false,
                 enabled: false,
                 action: UpdaterAction::None,
-                note: Some(format!(
-                    "Downloading version {version}. Checked and verified before it can be installed.{progress_note}"
+                note: Some(sentences(
+                    &dc_intl::msg!("update.downloading-version", version = version),
+                    &progress_note,
                 )),
                 is_error: false,
             }
         }
         State::NotAvailable if status.checking => UpdaterView {
-            button_label: "Checking...".to_owned(),
+            button_label: dc_intl::tr("Checking...").to_owned(),
             primary: false,
             enabled: false,
             action: UpdaterAction::None,
-            note: Some("Checking for updates.".to_owned()),
+            note: Some(dc_intl::tr("Checking for updates.").to_owned()),
             is_error: false,
         },
         State::NotAvailable if status.not_installed => {
             let note = match platform {
-                UpdatePlatform::Linux => {
-                    "Updates need the AppImage. This copy was not started from the AppImage, so it is updated by the package or archive it came from."
-                }
-                UpdatePlatform::MacOs => {
-                    "Updates need the installed app. This copy was not started from an installed gravecord.app, so it cannot replace itself."
-                }
-                UpdatePlatform::Windows => {
-                    "Updates need the installed app. This copy was not started from an install (gravecord-setup.exe), so it cannot replace itself."
-                }
-                UpdatePlatform::Unsupported => {
-                    "This build does not update itself. Install updates from the package or archive it came from."
-                }
+                UpdatePlatform::Linux => "update.needs-appimage",
+                UpdatePlatform::MacOs => "update.needs-macos",
+                UpdatePlatform::Windows => "update.needs-install",
+                UpdatePlatform::Unsupported => "update.not-here",
             };
             UpdaterView {
-                button_label: "Check for Updates".to_owned(),
+                button_label: dc_intl::tr("Check for Updates").to_owned(),
                 primary: false,
                 enabled: false,
                 action: UpdaterAction::None,
-                note: Some(note.to_owned()),
+                note: Some(dc_intl::t(note).to_owned()),
                 is_error: false,
             }
         }
         State::NotAvailable => match &status.error {
             Some(error) => UpdaterView {
-                button_label: "Retry".to_owned(),
+                button_label: dc_intl::tr("Retry").to_owned(),
                 primary: false,
                 enabled: true,
                 action: UpdaterAction::Check,
-                note: Some(format!("The last check failed: {error}. {checked}").trim().to_owned()),
+                note: Some(sentences(
+                    &dc_intl::msg!("update.check-failed", error = stopped_by(error)),
+                    &checked,
+                )),
                 is_error: true,
             },
             None if status.last_checked.is_some() => UpdaterView {
-                button_label: "Check for Updates".to_owned(),
+                button_label: dc_intl::tr("Check for Updates").to_owned(),
                 primary: false,
                 enabled: true,
                 action: UpdaterAction::Check,
-                note: Some(
-                    format!("{} is up to date. {checked}", crate::branding::PRODUCT_NAME)
-                        .trim()
-                        .to_owned(),
-                ),
+                note: Some(sentences(dc_intl::tr("Gravecord is up to date."), &checked)),
                 is_error: false,
             },
             None => UpdaterView {
-                button_label: "Check for Updates".to_owned(),
+                button_label: dc_intl::tr("Check for Updates").to_owned(),
                 primary: false,
                 enabled: true,
                 action: UpdaterAction::Check,
-                note: Some("Updates are checked every hour.".to_owned()),
+                note: Some(dc_intl::tr("Updates are checked every hour.").to_owned()),
                 is_error: false,
             },
         },
@@ -532,7 +531,7 @@ impl Root {
         .on_click(cx.listener(|this, _, _, cx| {
             this.settings_open_url(&releases_url(), cx);
         }))
-        .child("All releases")
+        .child(dc_intl::tr("All releases"))
         .into_any_element()
     }
 
@@ -600,13 +599,13 @@ impl Root {
             .child(segment(
                 "gravecord-channel-stable",
                 Channel::Stable,
-                "Stable",
+                dc_intl::tr("Stable"),
                 cx,
             ))
             .child(segment(
                 "gravecord-channel-nightly",
                 Channel::Nightly,
-                "Nightly",
+                dc_intl::tr("Nightly"),
                 cx,
             ))
             .into_any_element()
@@ -763,8 +762,8 @@ impl Root {
         }
 
         let channel_row = row(
-            "Update channel",
-            "Nightly gets fixes first, and new bugs too.",
+            dc_intl::tr("Update channel"),
+            dc_intl::tr("Nightly gets fixes first, and new bugs too."),
             vec![self.channel_control(cx)],
         );
 
@@ -781,11 +780,16 @@ impl Root {
         sections
     }
 
-    pub(super) fn gravecord_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn gravecord_page(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let memory_row = self.settings_extra.memory.bytes.map(|bytes| {
             row(
-                "Memory in use",
-                format!("What {} is using right now.", crate::branding::PRODUCT_NAME),
+                dc_intl::tr("Memory in use"),
+                dc_intl::tr("What gravecord is using right now."),
                 vec![
                     div()
                         .flex_none()
@@ -800,6 +804,20 @@ impl Root {
         });
 
         let mut sections = self.update_sections(memory_row, cx);
+
+        sections.push(divider());
+        sections.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .children(super::pages::nodes(super::Page::Gravecord).iter().map(|node| {
+                    div()
+                        .parity(node.key())
+                        .child(self.render_node(node, width, window, cx))
+                }))
+                .into_any_element(),
+        );
 
         let report_row = self
             .settings_stop(
@@ -829,8 +847,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(label("Report a bug"))
-                    .child(subtle("Save everything needed in one file and send it.")),
+                    .child(label(dc_intl::tr("Report a bug")))
+                    .child(subtle(dc_intl::tr("Save everything needed in one file and send it."))),
             )
             .child(mask_icon(
                 "settings_chevron",
@@ -845,7 +863,7 @@ impl Root {
                     .id("gravecord-server-open-press")
                     .flex_none()
                     .rounded(px(8.))
-                    .child(button("gravecord-server-open", "Open", ButtonKind::Secondary)),
+                    .child(button("gravecord-server-open", dc_intl::t("gravecord.open"), ButtonKind::Secondary)),
                 "gravecord-server-open",
                 8.,
                 cx,
@@ -856,8 +874,8 @@ impl Root {
             .into_any_element();
 
         let server_row = row(
-            "Gravecord server",
-            "Nightly posts, help and suggestions.",
+            dc_intl::tr("Gravecord server"),
+            dc_intl::tr("Nightly posts, help and suggestions."),
             vec![server_btn],
         );
 
@@ -905,10 +923,11 @@ impl Root {
         }
         self.settings_extra.report = Report::Saving;
         cx.notify();
+        let held = self.held_memory(cx);
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
-                .spawn(async { crate::bug_report::save() })
+                .spawn(async move { crate::bug_report::save(&held) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.settings_extra.report = match saved {
@@ -943,28 +962,28 @@ impl Root {
         let mut buttons = Vec::new();
         match report {
             Report::None if !logging => {
-                buttons.push(self.bug_report_button("report-keep", "Keep a Log", Primary, |_, cx| {
+                buttons.push(self.bug_report_button("report-keep", dc_intl::tr("Keep a Log"), Primary, |_, cx| {
                     set_keep_log(true);
                     cx.notify();
                 }, cx));
-                buttons.push(self.bug_report_button("report-save", "Save Anyway", Secondary, Self::save_report, cx));
+                buttons.push(self.bug_report_button("report-save", dc_intl::tr("Save Anyway"), Secondary, Self::save_report, cx));
             }
             Report::None => {
-                buttons.push(self.bug_report_button("report-save", "Save Report", Primary, Self::save_report, cx));
+                buttons.push(self.bug_report_button("report-save", dc_intl::tr("Save Report"), Primary, Self::save_report, cx));
             }
             Report::Saving => buttons.push(
                 div()
                     .opacity(0.5)
-                    .child(button("report-saving", "Save Report", Primary))
+                    .child(button("report-saving", dc_intl::tr("Save Report"), Primary))
                     .into_any_element(),
             ),
             Report::Saved(saved) => {
                 let path = saved.path.clone();
-                buttons.push(self.bug_report_button("report-show", "Show in Folder", Primary, move |_, cx| reveal(&path, cx), cx));
-                buttons.push(self.bug_report_button("report-save", "Save a New One", Secondary, Self::save_report, cx));
+                buttons.push(self.bug_report_button("report-show", dc_intl::tr("Show in Folder"), Primary, move |_, cx| reveal(&path, cx), cx));
+                buttons.push(self.bug_report_button("report-save", dc_intl::tr("Save a New One"), Secondary, Self::save_report, cx));
             }
             Report::Failed(_) => {
-                buttons.push(self.bug_report_button("report-save", "Try Again", Primary, Self::save_report, cx));
+                buttons.push(self.bug_report_button("report-save", dc_intl::tr("Try Again"), Primary, Self::save_report, cx));
             }
         }
         let card = div()
@@ -975,29 +994,26 @@ impl Root {
             .flex_col()
             .gap(px(8.))
             .child(label(match report {
-                Report::Saved(_) => "Report saved",
-                _ => "Report file",
+                Report::Saved(_) => dc_intl::tr("Report saved"),
+                _ => dc_intl::tr("Report file"),
             }))
             .child(subtle(report.text(logging)))
             .child(div().flex().flex_wrap().gap(px(8.)).pt(px(4.)).children(buttons))
             .child(
-                subtle(
-                    "There is no password, token or message in it. It can name accounts, channels and folders of \
-                     your PC.",
-                )
+                subtle(dc_intl::t("report.privacy"))
                 .text_size(px(12.))
                 .line_height(px(16.)),
             )
             .into_any_element();
         let help = row(
-            "Post it in #help",
-            "On the Gravecord server. Say what you did and what happened; a screenshot or video helps too.",
-            vec![self.bug_report_button("report-open-help", "Open #help", Secondary, Self::open_help, cx)],
+            dc_intl::tr("Post it in #help"),
+            dc_intl::tr("On the Gravecord server. Say what you did and what happened; a screenshot or video helps too."),
+            vec![self.bug_report_button("report-open-help", dc_intl::tr("Open #help"), Secondary, Self::open_help, cx)],
         );
         let issues = row(
-            "Or open an issue on GitHub",
-            "Everyone can read it there. A free account is enough.",
-            vec![self.bug_report_button("report-open-issues", "Open GitHub", Secondary, |_, cx| {
+            dc_intl::tr("Or open an issue on GitHub"),
+            dc_intl::tr("Everyone can read it there. A free account is enough."),
+            vec![self.bug_report_button("report-open-issues", dc_intl::tr("Open GitHub"), Secondary, |_, cx| {
                 if crate::storage::is_capture_run() {
                     tracing::info!("report a bug: issues (capture no-op)");
                 } else {
@@ -1006,7 +1022,7 @@ impl Root {
             }, cx)],
         );
         let keep = if updater::tester_build() {
-            row("Keep a log", "Always on in nightly versions. It stays on this PC until you send a report.", Vec::new())
+            row(dc_intl::tr("Keep a log"), dc_intl::t("report.keep-nightly"), Vec::new())
         } else {
             let switch = self.settings_stop(
                 super::render::plain_switch(
@@ -1020,30 +1036,30 @@ impl Root {
                 cx,
             );
             row(
-                "Keep a log",
-                "Stays on this PC until you send a report. Nightly versions always keep one.",
+                dc_intl::tr("Keep a log"),
+                dc_intl::tr("Stays on this PC until you send a report. Nightly versions always keep one."),
                 vec![switch.into_any_element()],
             )
         };
         let folder = logging.then(|| {
-            self.bug_report_button("report-open-logs", "Open Log Folder", Secondary, |_, cx| {
+            self.bug_report_button("report-open-logs", dc_intl::tr("Open Log Folder"), Secondary, |_, cx| {
                 if let Some(folder) = crate::logging::tester_folder() {
                     reveal(&folder, cx);
                 }
             }, cx)
         });
-        let copy = self.bug_report_button("report-copy-version", "Copy", Secondary, |this, cx| {
+        let copy = self.bug_report_button("report-copy-version", dc_intl::tr("Copy"), Secondary, |this, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(crate::bug_report::build()));
-            this.put_app_toast("Copied!".to_owned(), true, cx);
+            this.put_app_toast(dc_intl::tr("Copied!").to_owned(), true, cx);
         }, cx);
         // The whole version and commit: a report has to say which build it is about.
         let version = row(
-            "Version",
+            dc_intl::tr("Version"),
             crate::bug_report::build(),
             folder.into_iter().chain([copy]).collect(),
         );
         vec![
-            heading("Report a Bug"),
+            heading(dc_intl::tr("Report a Bug")),
             card,
             div()
                 .flex()
@@ -1098,6 +1114,36 @@ mod tests {
         assert_eq!(version_subtitle(&stable, false, ""), "0.6.0 stable");
     }
 
+    /// The build date stands in the form its language gives a day with its month. The language is the whole process's,
+    /// so the check runs in one of its own.
+    #[cfg(windows)]
+    #[test]
+    fn the_build_date_follows_the_language() {
+        const CHILD: &str = "GRAVECORD_TEST_BUILD_DATE";
+        const NAME: &str = "the_build_date_follows_the_language";
+        if std::env::var_os(CHILD).is_none() {
+            let path = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{path}::{NAME}")])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let version = Version::parse("0.6.0").unwrap();
+        for (locale, words) in [
+            ("ru", "0.6.0 \u{441}\u{442}\u{430}\u{431}\u{438}\u{43b}\u{44c}\u{43d}\u{430}\u{44f}, 16 \u{434}\u{435}\u{43a}\u{430}\u{431}\u{440}\u{44f}"),
+            ("de", "0.6.0 stabil, 16. Dezember"),
+            ("tr", "0.6.0 kararl\u{131}, 16 Aral\u{131}k"),
+            ("es-ES", "0.6.0 estable, 16 de diciembre"),
+        ] {
+            dc_intl::set_locale(locale);
+            assert_eq!(version_subtitle(&version, false, "2026-12-16"), words);
+        }
+    }
+
     #[test]
     fn updater_view_covers_every_state_and_platform() {
         let idle = updater_view_for(
@@ -1144,6 +1190,14 @@ mod tests {
         assert_eq!(ready.button_label, "Restart to Update");
         assert!(ready.primary && ready.enabled);
         assert_eq!(ready.action, UpdaterAction::Restart);
+
+        for error in [
+            "network error",
+            "the update feed answered 503 Service Unavailable",
+            "could not open the downloaded file: Access is denied. (os error 5)",
+        ] {
+            assert_eq!(stopped_by(error), error);
+        }
 
         let failed = updater_view_for(
             &State::NotAvailable,

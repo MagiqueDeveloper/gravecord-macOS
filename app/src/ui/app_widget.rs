@@ -206,18 +206,6 @@ pub(super) fn resolve(
     }
 }
 
-/// Thousands separators over a run of digits (`1234567` to `1,234,567`).
-fn grouped(digits: &str) -> String {
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
 /// `l` of module 108089: `floor(log10(x))` for `x > 0`, stepped until `10^l <= x < 10^(l + 1)`.
 fn magnitude(value: f64) -> i32 {
     if value == 0. {
@@ -233,88 +221,27 @@ fn magnitude(value: f64) -> i32 {
     order
 }
 
-/// `Intl.NumberFormat("en-US", {notation: "compact", compactDisplay: "short"})`: `K`, `M`, `B` and `T` from a
-/// thousand, then the more precise of no fraction digits and two significant digits (`0.25`, `1.2K`, `123K`), with
-/// thousands separators from five integer digits (`15,000T`).
-fn en_compact(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_owned();
-    }
-    let sign = if value.is_sign_negative() { "-" } else { "" };
-    let size = value.abs();
-    if size.is_infinite() {
-        return format!("{sign}\u{221e}");
-    }
-    let (scaled, suffix) = if size < 1000. {
-        (size, "")
-    } else {
-        let exponent = (magnitude(size) / 3 * 3).min(12);
-        let suffix = match exponent {
-            3 => "K",
-            6 => "M",
-            9 => "B",
-            _ => "T",
-        };
-        (size / 10f64.powf(f64::from(exponent)), suffix)
-    };
-    let digits = if scaled != 0. && scaled < 10. {
-        // Two significant digits, trailing zeros dropped.
-        let decimals = usize::try_from(1 - magnitude(scaled)).unwrap_or(0);
-        let text = format!("{scaled:.decimals$}");
-        if text.contains('.') {
-            text.trim_end_matches('0').trim_end_matches('.').to_owned()
-        } else {
-            text
-        }
-    } else {
-        let whole = format!("{scaled:.0}");
-        if whole.len() < 5 { whole } else { grouped(&whole) }
-    };
-    format!("{sign}{digits}{suffix}")
-}
-
-/// `e` of module 108089 in en-US: the value cut (not rounded) to two significant digits of its compact unit, then
+/// `e` of module 108089: the value cut (not rounded) to two significant digits of its compact unit, then
 /// written compact (`1.2K`, `88`, `0.25`, `1500T`); zero and non-finite values go to the formatter as they are.
 pub(super) fn compact_number(value: f64) -> String {
     if value == 0. || !value.is_finite() {
-        return en_compact(value);
+        return dc_intl::compact(value);
     }
     let order = magnitude(value.abs());
-    // The unit the compact formatter writes `10^order` in: 1 up to 999, then a thousand, a million, a billion and a
-    // trillion, which also carries everything larger.
-    let unit = if order < 3 {
-        1.
-    } else {
-        10f64.powf(f64::from((order / 3 * 3).min(12)))
-    };
+    // The unit the compact formatter writes `10^order` in: 1 up to 999, then a thousand, a million and so on in English.
+    let unit = 10f64.powi(dc_intl::compact_power(10f64.powi(order)));
     let scaled = value / unit;
     let digits = (magnitude(scaled.abs()) - 1).clamp(-15, 0);
     let step = 10f64.powf(f64::from(-digits));
     let cut = (scaled * step).floor() / step * unit;
-    en_compact(if cut.is_finite() { cut } else { value })
+    dc_intl::compact(if cut.is_finite() { cut } else { value })
 }
 
-/// `Intl.DurationFormat("en-US", {style: "narrow"})` (module 314266 `Y`) over the hours, minutes, seconds and
+/// `Intl.DurationFormat(locale, {style: "narrow"})` (module 314266 `Y`) over the hours, minutes, seconds and
 /// milliseconds of module 886100 `q`: the units that are not zero, `1h 22m 12s`, hours with thousands separators, and
 /// an empty string for zero.
 pub(super) fn narrow_duration(ms: f64) -> String {
-    let total = if ms.is_finite() {
-        ms.max(0.).floor() as u64
-    } else {
-        0
-    };
-    let hours = total / 3_600_000;
-    [
-        (hours, format!("{}h", grouped(&hours.to_string()))),
-        (total / 60_000 % 60, format!("{}m", total / 60_000 % 60)),
-        (total / 1_000 % 60, format!("{}s", total / 1_000 % 60)),
-        (total % 1_000, format!("{}ms", total % 1_000)),
-    ]
-    .into_iter()
-    .filter(|(value, _)| *value > 0)
-    .map(|(_, text)| text)
-    .collect::<Vec<_>>()
-    .join(" ")
+    dc_intl::narrow_duration(if ms.is_finite() { ms.max(0.) as u64 } else { 0 })
 }
 
 /// What a part of a component shows (the `status` of module 779300): nothing, the skeleton bar of a field that did
@@ -1642,6 +1569,7 @@ impl Root {
                     ),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

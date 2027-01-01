@@ -45,11 +45,14 @@ mod dataset_cache;
 pub(in crate::ui) mod dearrow;
 pub(in crate::ui) mod declutter;
 pub(in crate::ui) mod decode_base64;
+pub(in crate::ui) mod dialogs;
 pub(in crate::ui) mod discord_dev_banner;
+pub(in crate::ui) mod dont_control_me;
 pub(in crate::ui) mod drag_favorite_emotes;
 pub(in crate::ui) mod draft_navigator;
 pub(in crate::ui) mod dragify;
 pub(in crate::ui) mod duplicate_category;
+pub(in crate::ui) mod edit_users;
 pub(in crate::ui) mod equi_tweaks;
 pub(in crate::ui) mod equicord_toolbox;
 pub(in crate::ui) mod equissant;
@@ -226,6 +229,8 @@ pub(in crate::ui) use expression_manager::on as expression_manager_on;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
 pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
+mod flatten_copy_server_info;
+mod folder_notification_settings;
 pub(in crate::ui) use fix_youtube_embeds::{
     VideoDescription, toggle_video_description, video_description, youtube_embed_policy,
 };
@@ -273,11 +278,13 @@ pub(in crate::ui) use message_logger::{
 };
 pub(in crate::ui) mod message_logger_enhanced;
 pub(in crate::ui) use message_logger_enhanced::{
-    IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on, message_logger_enhanced_view_open,
+    IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on,
 };
 mod message_peek;
 pub(in crate::ui) mod message_pronouns;
 mod message_tags;
+mod middle_click_tweaks;
+pub(in crate::ui) use middle_click_tweaks::{Anchor, middle_click_opens};
 mod more_quick_reactions;
 pub(in crate::ui) use more_quick_reactions::{
     grid as more_quick_grid, menu_width as more_quick_menu_width,
@@ -298,6 +305,7 @@ mod notification_title;
 mod notification_volume;
 pub(crate) use notification_volume::notification_volume_factor;
 mod open_in_app;
+pub(in crate::ui) mod open_in_mpv;
 pub(in crate::ui) mod pause_invites_forever;
 pub(in crate::ui) mod permissions_viewer;
 pub(in crate::ui) use permissions_viewer::{permissions_viewer, permissions_viewer_popout_open};
@@ -529,7 +537,7 @@ pub(super) fn with_user_url_row(
         items.push(super::context_menu::Entry::Row(
             super::context_menu::Row::new(
                 super::context_menu::Act::CopyLink,
-                "Copy User URL".to_owned(),
+                dc_intl::tr("Copy User URL").to_owned(),
             )
             .icon("menu_copy_message_link"),
         ));
@@ -627,7 +635,7 @@ pub(super) fn with_copy_emoji_markdown_row(
         items.push(super::context_menu::Entry::Row(
             super::context_menu::Row::new(
                 super::context_menu::Act::PluginCopyEmojiMarkdown,
-                "Copy Emoji Markdown".to_owned(),
+                dc_intl::tr("Copy Emoji Markdown").to_owned(),
             )
             .icon("menu_copy_text"),
         ));
@@ -680,7 +688,7 @@ pub(super) fn with_user_mention_row(
     if user.is_some() && !crate::plugins::bypassed() && crate::plugin_on!("CopyUserMention") {
         let mut row = super::context_menu::Row::new(
             super::context_menu::Act::PluginCopyUserMention,
-            "Copy User Mention".to_owned(),
+            dc_intl::tr("Copy User Mention").to_owned(),
         )
         .icon("plugin_mention");
         row.trailing = Some("plugin_mention");
@@ -856,7 +864,7 @@ pub(in crate::ui) fn anonymised_name(name: &str, choice: Option<bool>) -> Option
     if crate::plugins::bypassed() {
         return None;
     }
-    let now = chrono::Local::now();
+    let now = dc_state::local_time::local_now();
     crate::plugins::with(|state| {
         anonymised_name_in(state, name, choice, now, |count| {
             rand::random_range(0..count.max(1))
@@ -1442,7 +1450,7 @@ impl super::Root {
                 gpui::div()
                     .text_size(gpui::px(14.))
                     .text_color(gpui::white())
-                    .child(search_fix::NOTE)
+                    .child(dc_intl::tr(search_fix::NOTE))
                     .into_any_element(),
             ),
             "ClipsEnhancements" => Some(
@@ -1459,7 +1467,7 @@ impl super::Root {
                     .hover(|style| style.bg(super::color("--control-primary-background-hover")))
                     .text_size(gpui::px(14.))
                     .text_color(super::color("--control-primary-text-default"))
-                    .child("Change FPS and duration options in Clips settings!")
+                    .child(dc_intl::tr("Change FPS and duration options in Clips settings!"))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings_section("Clips", cx)))
                     .into_any_element(),
             ),
@@ -1472,6 +1480,7 @@ impl super::Root {
 pub(in crate::ui) fn batch_d_editors() -> Vec<gpui::Entity<crate::editor::Editor>> {
     let mut out = command_palette::editors();
     out.extend(draft_navigator::editors());
+    out.extend(edit_users::editors());
     out.extend(font_loader::editors());
     out.extend(gif_collections::editors());
     out.extend(keyboard_navigation::editors());
@@ -1697,6 +1706,7 @@ pub(super) mod plugin_modal {
                 .child(card),
         )
         .with_priority(6)
+        .stacked()
         .into_any_element()
     }
 }

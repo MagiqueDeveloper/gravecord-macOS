@@ -6,6 +6,7 @@
 use super::{Root, color};
 use crate::parity::Parity;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, prelude::*, px};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `VerificationLevels` (`PvD`).
@@ -22,12 +23,18 @@ const BYPASSES_VERIFICATION: u64 = 1 << 2;
 const STAFF: u64 = 1;
 /// `new Date("2022-12-02 00:00:00")`, local time, as milliseconds: members who joined before it keep their roles'
 /// exemption even where onboarding was ever enabled.
+/// Worked out once: it is read in every draw, and Windows can hold the question for the time zone up for 100 ms.
 fn onboarding_cutoff_ms() -> i64 {
-    use chrono::TimeZone;
-    chrono::Local
-        .with_ymd_and_hms(2022, 12, 2, 0, 0, 0)
-        .single()
-        .map_or(1_669_939_200_000, |at| at.timestamp_millis())
+    static CUTOFF: OnceLock<i64> = OnceLock::new();
+    *CUTOFF.get_or_init(|| {
+        use chrono::TimeZone;
+        #[cfg(test)]
+        tests::ASKED.fetch_add(1, Ordering::Relaxed);
+        chrono::Local
+            .with_ymd_and_hms(2022, 12, 2, 0, 0, 0)
+            .single()
+            .map_or(1_669_939_200_000, |at| at.timestamp_millis())
+    })
 }
 
 /// What module 834942 `I` reads.
@@ -335,6 +342,18 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
+
+    /// How often the cutoff was worked out.
+    pub(super) static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn the_time_zone_is_asked_for_once() {
+        let first = onboarding_cutoff_ms();
+        for _ in 0..100 {
+            assert_eq!(onboarding_cutoff_ms(), first);
+        }
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
+    }
 
     fn fresh() -> GateFacts {
         GateFacts {

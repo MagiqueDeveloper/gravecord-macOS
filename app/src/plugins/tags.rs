@@ -56,9 +56,9 @@ impl PluginTag {
             PluginTag::Accessibility => "Accessibility",
             PluginTag::Activity => "Activity",
             PluginTag::Appearance => "Appearance",
-            PluginTag::Chat => "Chat",
+            PluginTag::Chat => "word.chat",
             PluginTag::Commands => "Commands",
-            PluginTag::Console => "Console",
+            PluginTag::Console => "word.console",
             PluginTag::Customisation => "Customisation",
             PluginTag::Developers => "Developers",
             PluginTag::Emotes => "Emotes",
@@ -160,12 +160,14 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "DisableCallIdle" => &[Voice, Utility],
         "DisableCameras" => &[Appearance, Customisation, Media, Privacy],
         "DiscordDevBanner" => &[Appearance, Console, Developers],
+        "DontControlMe" => &[Servers, Utility, Voice],
         "DontRoundMyTimestamps" => &[Appearance, Utility],
         "DownloadAllAttachments" => &[Utility, Chat],
         "DraftNavigator" => &[Chat, Utility],
         "DragFavoriteEmotes" => &[Customisation, Chat, Emotes],
         "Dragify" => &[Chat, Servers, Utility, Voice],
         "DuplicateCategory" => &[Utility],
+        "EditUsers" => &[Appearance, Customisation],
         "EquiTweaks" => &[Appearance, Commands, Utility],
         "EquibopStreamFixes" => &[Voice],
         "EquicordToolbox" => &[Voice, Accessibility],
@@ -186,6 +188,8 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "FixImagesQuality" => &[Media, Appearance],
         "FixSpotifyEmbeds" => &[Media, Customisation],
         "FixYoutubeEmbeds" => &[Media, Utility],
+        "FlattenCopyServerInfo" => &[Utility],
+        "FolderNotificationSettings" => &[Notifications, Servers],
         "FollowVoiceUser" => &[Voice],
         "FontLoader" => &[Appearance, Customisation],
         "FrequentQuickSwitcher" => &[Shortcuts, Servers],
@@ -237,6 +241,7 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "LastActive" => &[Chat, Utility],
         "LastOnline" => &[Activity, Friends, Servers],
         "LimitlessScreenshare" => &[Utility, Voice],
+        "LimitMiddleClickPaste" => &[Utility],
         "LoadingQuotes" => &[Appearance, Fun, Customisation],
         "LoginWithQR" => &[Utility],
         "MarkdownTables" => &[Chat, Appearance],
@@ -288,6 +293,7 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "NoUnblockToJump" => &[Utility],
         "OnePingPerDM" => &[Notifications, Customisation],
         "OpenInApp" => &[Utility],
+        "OpenInMpv" => &[Media],
         "OrbolayBridge" => &[Utility, Voice],
         "OverrideForumDefaults" => &[Servers, Organisation, Customisation],
         "PartyMode" => &[Fun],
@@ -433,12 +439,8 @@ mod tests {
     #[test]
     fn every_registered_plugin_has_at_least_one_valid_tag() {
         for pair in PluginTag::ALL.windows(2) {
-            assert!(
-                pair[0].label() < pair[1].label(),
-                "tags must stay sorted alphabetically: {} vs {}",
-                pair[0].label(),
-                pair[1].label()
-            );
+            let [first, second] = [pair[0], pair[1]].map(|tag| super::super::word_in_english(tag.label()));
+            assert!(first < second, "tags must stay sorted alphabetically: {first} vs {second}");
         }
         for def in super::super::DEFS {
             assert!(

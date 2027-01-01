@@ -79,7 +79,7 @@ fn forum_post_notice(stores: &dc_state::Stores, thread: &Value) -> Option<Notice
     let name = stores
         .members
         .get(guild.id, owner)
-        .and_then(|member| member.nick.clone())
+        .and_then(|member| member.shown_nick().map(str::to_owned))
         .unwrap_or_else(|| user.display_name().to_owned());
     let title = dc_intl::format(
         "2IGVl5",
@@ -99,6 +99,8 @@ fn forum_post_notice(stores: &dc_state::Stores, thread: &Value) -> Option<Notice
         ],
     );
     Some(Notice {
+        account: None,
+        account_line: None,
         channel: id,
         message: id,
         title,
@@ -117,17 +119,14 @@ fn fallback_body_with(message: &Value, text: &dyn Fn(&dc_markdown::Span) -> Stri
         .as_array()
         .and_then(|items| items.first())
     {
-        return format!(
-            "Sent a sticker: {}",
-            sticker["name"].as_str().unwrap_or_default()
-        );
+        return dc_intl::msg!("zY4v1B", stickerName = sticker["name"].as_str().unwrap_or_default());
     }
     // `slFYgi` (module 119173): a voice message has no text, so the preview says what it is.
     if message["flags"].as_u64().unwrap_or(0) & dc_state::VOICE_MESSAGE_FLAG != 0 {
-        return "Sent a voice message".to_owned();
+        return dc_intl::tr("Sent a voice message").to_owned();
     }
     if let Some(question) = message["poll"]["question"]["text"].as_str() {
-        return format!("[poll] {question}");
+        return dc_intl::msg!("ImizdM", question = question);
     }
     if let Some(content) = message["content"].as_str().filter(|text| !text.is_empty()) {
         use dc_markdown::Block;
@@ -168,14 +167,170 @@ fn fallback_body_with(message: &Value, text: &dyn Fn(&dc_markdown::Span) -> Stri
         }
     }
     if message["flags"].as_u64().unwrap_or(0) & (1 << 13) != 0 {
-        return "Sent a voice message".to_owned();
+        return dc_intl::tr("Sent a voice message").to_owned();
     }
     message["attachments"]
         .as_array()
         .and_then(|files| files.first())
         .and_then(|file| file["filename"].as_str())
-        .map(|name| format!("Uploaded {name}"))
+        .map(|name| dc_intl::msg!("51OkwL", filename = name))
         .unwrap_or_default()
+}
+
+/// A system message's own line as a notification's body; `None` for a message with a content of its own.
+fn system_body(
+    stores: &dc_state::Stores,
+    message: &Value,
+    hub_users: &dyn Fn(&dc_state::Message) -> Vec<dc_state::User>,
+    name: &dyn Fn(&dc_state::User) -> String,
+) -> Option<String> {
+    use dc_state::message_kinds::{LineContext, Part, is_system, system_line};
+    if !is_system(message["type"].as_u64().unwrap_or(0)) {
+        return None;
+    }
+    let parsed = dc_state::Message::from_value(message)?;
+    let line = system_line(
+        &parsed,
+        &LineContext {
+            in_group_dm: stores
+                .private_channels
+                .iter()
+                .any(|known| known.id == parsed.channel_id && known.kind == 3),
+            me: stores.current_user.as_ref()?.id,
+            hub_users: hub_users(&parsed),
+            ..LineContext::default()
+        },
+    )?;
+    let text = line.parts.iter().map(|part| match part {
+        Part::User(user) => name(user),
+        Part::Text(text) | Part::Name(text) | Part::Bold(text) | Part::Link(text) => text.clone(),
+        Part::Winner => String::new(),
+    });
+    Some(text.collect())
+}
+
+/// What a mention or an emoji of a notification's text reads as; `None` for a span that stays as written. `name` is
+/// the name of a known user where the message is.
+fn span_text(
+    stores: &dc_state::Stores,
+    guild: Option<Id>,
+    message: &Value,
+    span: &dc_markdown::Span,
+    name: &dyn Fn(&dc_state::User) -> String,
+) -> Option<String> {
+    use dc_markdown::Kind;
+    match &span.kind {
+        Kind::User(id) => {
+            // The message names the users it mentions, with their server nickname: they need not be in the
+            // client's stores.
+            let mentioned = message["mentions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|user| user["id"].as_str() == Some(id.to_string().as_str()));
+            let nick = guild
+                .and_then(|guild| stores.members.get(guild, *id))
+                .and_then(|member| member.shown_nick().map(str::to_owned))
+                .or_else(|| {
+                    mentioned
+                        .and_then(|user| user["member"]["nick"].as_str())
+                        .map(str::to_owned)
+                });
+            nick.or_else(|| stores.users.get(id).map(name))
+            .or_else(|| {
+                mentioned.and_then(|user| {
+                    user["global_name"]
+                        .as_str()
+                        .or_else(|| user["username"].as_str())
+                        .map(str::to_owned)
+                })
+            })
+            .map(|name| format!("@{name}"))
+        }
+        Kind::Role(id) => guild
+            .and_then(|guild| stores.guild(guild))
+            .and_then(|guild| guild.roles.get(id))
+            .map(|role| format!("@{role}")),
+        Kind::Channel(id) => stores
+            .guilds
+            .iter()
+            .find_map(|guild| {
+                guild
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == *id)
+                    .map(|channel| channel.name.clone())
+                    .or_else(|| {
+                        guild
+                            .threads
+                            .iter()
+                            .find(|thread| thread.id == *id)
+                            .map(|thread| thread.name.clone())
+                    })
+            })
+            .map(|name| format!("#{name}")),
+        Kind::Emoji { name, .. } => Some(format!(":{name}:")),
+        _ => None,
+    }
+}
+
+/// The notification of a message an account beside the open one heard (`other_accounts`), from the little that is
+/// kept of it: the author's names come with the message.
+pub(crate) fn heard_message(
+    stores: &dc_state::Stores,
+    message: &Value,
+) -> Option<crate::other_accounts::Heard> {
+    let id_of = |key: &str| message[key].as_str().and_then(|id| id.parse::<Id>().ok());
+    let (channel, id) = (id_of("channel_id")?, id_of("id")?);
+    let author = dc_state::User::from_value(&message["author"])?;
+    let private_name = |user: &dc_state::User| {
+        let nickname = stores.relationship_nicknames.get(&user.id);
+        nickname.cloned().unwrap_or_else(|| user.display_name().to_owned())
+    };
+    let guild = stores.guild_of_channel(channel);
+    let starter = message["type"].as_u64() == Some(21);
+    let title = if let Some(guild) = guild {
+        let (channel, parent) = channel_title_parts(guild, channel, starter)?;
+        let nick = message["member"]["nick"].as_str();
+        message_title(nick.unwrap_or(author.display_name()), &channel, parent.as_deref())
+    } else {
+        let name = private_name(&author);
+        let private = stores.private_channels.iter().find(|known| known.id == channel);
+        match private.filter(|known| known.kind == 3) {
+            Some(group) => {
+                let group_name = group.name.clone().unwrap_or_else(|| {
+                    let people = group.recipients.iter().filter_map(|id| stores.users.get(id));
+                    people.map(|user| user.display_name()).collect::<Vec<_>>().join(", ")
+                });
+                format!("\u{2068}{name}\u{2069} (\u{2068}{group_name}\u{2069})")
+            }
+            None => name,
+        }
+    };
+    let body = system_body(stores, message, &|_| Vec::new(), &private_name).unwrap_or_else(|| {
+        let guild = guild.map(|guild| guild.id);
+        fallback_body_with(message, &|span| {
+            span_text(stores, guild, message, span, &private_name).unwrap_or_else(|| match span.kind {
+                // Only the names of the account's own roles are kept.
+                dc_markdown::Kind::Role(_) => format!("@{}", dc_intl::t("YV4F/n")),
+                _ => span.source().to_owned(),
+            })
+        })
+    });
+    Some(crate::other_accounts::Heard {
+        channel,
+        message: id,
+        author: author.id,
+        title,
+        body,
+        icon: match &author.avatar {
+            Some(hash) => super::cdn::user_avatar(author.id, hash, 128, false),
+            None => format!(
+                "https://cdn.discordapp.com/embed/avatars/{}.png",
+                author.default_avatar_index()
+            ),
+        },
+    })
 }
 
 /// Whether the gateway event `name` leaves every unread and mention count as it was, so the badge on the taskbar
@@ -254,6 +409,8 @@ impl Root {
             self.notification_runtime.flash(false);
         } else if action == "preview" {
             self.notification_runtime.show(Notice {
+                account: None,
+                account_line: None,
                 channel: 1568692565136375900,
                 message: 1,
                 title: "Notification preview".to_owned(),
@@ -264,7 +421,7 @@ impl Root {
             self.open_notification_channel(1568692565136375900, cx);
         }
     }
-    fn notification_device(&self) -> DeviceSettings {
+    pub(super) fn notification_device(&self) -> DeviceSettings {
         let user = self.stores.current_user.as_ref().map(|user| user.id);
         let on = |key| crate::notifications::switch_value(key, user).unwrap_or(false);
         let streamer = on("streaming_enable_streamer_mode");
@@ -285,36 +442,14 @@ impl Root {
     /// 411238 `J`: a system message's body is its own line as text ("X started a call."); anything else reads its
     /// content, sticker, poll, embed or file.
     pub(super) fn notification_body(&self, message: &Value) -> String {
-        use dc_state::message_kinds::{LineContext, Part, is_system, system_line};
-        let kind = message["type"].as_u64().unwrap_or(0);
-        if is_system(kind)
-            && let Some(parsed) = dc_state::Message::from_value(message)
-            && let Some(me) = self.stores.current_user.as_ref().map(|user| user.id)
-            && let Some(line) = system_line(
-                &parsed,
-                &LineContext {
-                    in_group_dm: self
-                        .stores
-                        .private_channels
-                        .iter()
-                        .any(|known| known.id == parsed.channel_id && known.kind == 3),
-                    me,
-                    hub_users: self.hub_message_users(&parsed),
-                    ..LineContext::default()
-                },
-            )
-        {
-            return line
-                .parts
-                .iter()
-                .map(|part| match part {
-                    Part::User(user) => self.dm_display_name(user),
-                    Part::Text(text) | Part::Name(text) | Part::Bold(text) | Part::Link(text) => {
-                        text.clone()
-                    }
-                    Part::Winner => String::new(),
-                })
-                .collect();
+        let system = system_body(
+            &self.stores,
+            message,
+            &|message| self.hub_message_users(message),
+            &|user| self.dm_display_name(user),
+        );
+        if let Some(line) = system {
+            return line;
         }
         let guild = message["guild_id"]
             .as_str()
@@ -406,67 +541,10 @@ impl Root {
         message: &Value,
         span: &dc_markdown::Span,
     ) -> String {
-        use dc_markdown::Kind;
-        let in_guild = self.guild_by_id(guild);
-        let named = match &span.kind {
-            Kind::User(id) => {
-                // The message names the users it mentions, with their server nickname: they need not be in the
-                // client's stores.
-                let mentioned = message["mentions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|user| user["id"].as_str() == Some(id.to_string().as_str()));
-                let nick = guild
-                    .and_then(|guild| self.stores.members.get(guild, *id))
-                    .and_then(|member| member.nick.clone())
-                    .or_else(|| {
-                        mentioned
-                            .and_then(|user| user["member"]["nick"].as_str())
-                            .map(str::to_owned)
-                    });
-                nick.or_else(|| {
-                    self.stores
-                        .users
-                        .get(id)
-                        .map(|user| self.guild_display_name_in(guild, user))
-                })
-                .or_else(|| {
-                    mentioned.and_then(|user| {
-                        user["global_name"]
-                            .as_str()
-                            .or_else(|| user["username"].as_str())
-                            .map(str::to_owned)
-                    })
-                })
-                .map(|name| format!("@{name}"))
-            }
-            Kind::Role(id) => in_guild
-                .and_then(|guild| guild.roles.get(id))
-                .map(|role| format!("@{role}")),
-            Kind::Channel(id) => self
-                .stores
-                .guilds
-                .iter()
-                .find_map(|guild| {
-                    guild
-                        .channels
-                        .iter()
-                        .find(|channel| channel.id == *id)
-                        .map(|channel| channel.name.clone())
-                        .or_else(|| {
-                            guild
-                                .threads
-                                .iter()
-                                .find(|thread| thread.id == *id)
-                                .map(|thread| thread.name.clone())
-                        })
-                })
-                .map(|name| format!("#{name}")),
-            Kind::Emoji { name, .. } => Some(format!(":{name}:")),
-            _ => None,
-        };
-        named.unwrap_or_else(|| span.source().to_owned())
+        span_text(&self.stores, guild, message, span, &|user| {
+            self.guild_display_name_in(guild, user)
+        })
+        .unwrap_or_else(|| span.source().to_owned())
     }
 
     /// Returns whether the message was announced: a notification, a sound, a flash or an activity toast.
@@ -475,7 +553,7 @@ impl Root {
         // Keep the message, unread tracking and accessibility independent of
         // the notification. A quiet account also silences plugin toasts and
         // automatic navigation triggered by a notification.
-        let device = self.notification_device();
+        let device = self.own_notification_device();
         if device.quiet_mode {
             return false;
         }
@@ -562,7 +640,7 @@ impl Root {
                 .stores
                 .members
                 .get(guild.id, author.id)
-                .and_then(|member| member.nick.clone());
+                .and_then(|member| member.shown_nick().map(str::to_owned));
             Some(message_title(
                 nick.as_deref().unwrap_or(author.display_name()),
                 &channel_name,
@@ -644,6 +722,8 @@ impl Root {
             });
         self.show_with_icon(
             Notice {
+                account: None,
+                account_line: None,
                 channel,
                 message: id,
                 title,
@@ -665,7 +745,7 @@ impl Root {
         } else {
             self.channel
         };
-        let device = self.notification_device();
+        let device = self.own_notification_device();
         if !dc_state::notifications::forum_post_notifies(
             &self.stores,
             thread,
@@ -702,8 +782,12 @@ impl Root {
     }
 
     /// Shows `notice` once its icon is fetched and cut to a circle, or without one after `ICON_WAIT` or a failed fetch.
-    fn show_with_icon(&mut self, notice: Notice, url: String, cx: &mut Context<Self>) {
-        let key = format!("{ICON_PREFIX}{}", notice.message);
+    pub(super) fn show_with_icon(&mut self, notice: Notice, url: String, cx: &mut Context<Self>) {
+        // Two accounts can hear the same message.
+        let key = match notice.account {
+            Some(account) => format!("{ICON_PREFIX}{}:{account}", notice.message),
+            None => format!("{ICON_PREFIX}{}", notice.message),
+        };
         // One file per avatar: every notification of the same author reuses it.
         let name = {
             use std::hash::{Hash, Hasher};
@@ -764,9 +848,13 @@ impl Root {
     }
 
     pub(super) fn clear_channel_notifications(&mut self, channel: Id) {
+        self.clear_place_notifications((None, channel));
+    }
+
+    pub(super) fn clear_place_notifications(&mut self, place: crate::notifications::Place) {
         self.notify_icons
-            .retain(|_, (notice, _)| notice.channel != channel);
-        self.notification_runtime.clear(channel);
+            .retain(|_, (notice, _)| notice.place() != place);
+        self.notification_runtime.clear_place(place);
     }
 
     pub(super) fn cancel_pending_notifications(&mut self) {
@@ -956,6 +1044,8 @@ mod tests {
                     root.select_home(Some(41));
                     root.notification_focused = false;
                     let notice = |channel, message| Notice {
+                        account: None,
+                        account_line: None,
                         channel,
                         message,
                         title: "test".to_owned(),
@@ -1045,6 +1135,43 @@ mod tests {
         assert_eq!(
             message_title("Ann", "chat", None),
             "\u{2068}Ann\u{2069} (\u{2068}#chat\u{2069})"
+        );
+    }
+    #[test]
+    fn a_message_heard_by_another_account_is_titled_from_what_comes_with_it() {
+        let mut stores = dc_state::Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user":{"id":"1","username":"me"},
+                "users":[{"id":"6","username":"bob"},{"id":"7","username":"cy","global_name":"Cy"}],
+                "guilds":[{"id":"100","name":"g","channels":[
+                    {"id":"1","type":4,"name":"Text"},
+                    {"id":"3","type":0,"name":"chat","parent_id":"1"}
+                ],"roles":[{"id":"50","name":"crew"}]}],
+                "relationships":[{"id":"5","type":1,"nickname":"Addie"}],
+                "private_channels":[
+                    {"id":"40","type":1,"recipient_ids":["5"]},
+                    {"id":"41","type":3,"recipient_ids":["6","7"]}
+                ]
+            }),
+        );
+        let message = |channel: &str, content: &str| {
+            json!({"id":"900","channel_id":channel,"type":0,"content":content,
+                "author":{"id":"5","username":"ada","global_name":"Ada","avatar":"abc"},
+                "mentions":[{"id":"8","username":"dee"}]})
+        };
+        let mut in_server = message("3", "<@8> <@&50> <@&51> <#3>");
+        in_server["member"] = json!({"nick":"Captain","roles":[]});
+        let heard = heard_message(&stores, &in_server).unwrap();
+        assert_eq!(heard.title, message_title("Captain", "chat", Some("Text")));
+        assert_eq!(heard.body, "@dee @crew @unknown-role #chat");
+        assert!(heard.icon.contains("/avatars/5/abc"), "{}", heard.icon);
+        assert_eq!((heard.channel, heard.message, heard.author), (3, 900, 5));
+        assert_eq!(heard_message(&stores, &message("40", "hi")).unwrap().title, "Addie");
+        assert_eq!(
+            heard_message(&stores, &message("41", "hi")).unwrap().title,
+            "\u{2068}Addie\u{2069} (\u{2068}bob, Cy\u{2069})"
         );
     }
     #[test]

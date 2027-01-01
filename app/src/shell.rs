@@ -56,8 +56,15 @@ pub struct Shell {
     switched: bool,
     #[cfg(target_os = "macos")]
     credential_load: Option<Task<()>>,
+    /// The accounts beside the open one that are listened to for notifications.
+    others: crate::other_accounts::Sessions,
+    /// Where the running session's updates go.
+    updates: Option<mpsc::UnboundedSender<Update>>,
     /// Keeps the window's size and place for the next start (`window_state.rs`).
     _bounds: Subscription,
+    /// Mirrors `tray::State::hidden` for the Linux icon's click and first menu item.
+    #[cfg(target_os = "linux")]
+    window_hidden: bool,
 }
 
 impl Shell {
@@ -66,6 +73,7 @@ impl Shell {
         start: Start,
         cached: Option<crate::ui::start_cache::Cached>,
         session: Option<net::Session>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] hidden: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -82,11 +90,16 @@ impl Shell {
             switched: false,
             #[cfg(target_os = "macos")]
             credential_load: None,
+            others: Default::default(),
+            updates: None,
             _bounds: crate::window_state::watch(window, cx),
+            #[cfg(target_os = "linux")]
+            window_hidden: hidden,
         };
         let shell = cx.entity().downgrade();
+        let for_pressure = shell.clone();
         crate::ui::memory_release::watch_pressure(
-            move |cx| shell.upgrade().and_then(|shell| shell.read(cx).root()),
+            move |cx| for_pressure.upgrade().and_then(|shell| shell.read(cx).root()),
             cx,
         );
         // Closing the window hides it to the tray while a tray shows the icon and "Minimize Discord to System Tray" is
@@ -95,17 +108,11 @@ impl Shell {
         // minimizing.
         #[cfg(target_os = "linux")]
         {
-            let hide = |window: &mut Window, _: &mut gpui::App| {
-                if crate::tray::hides_on_close() {
-                    window.hide_window();
-                    return false;
-                }
-                true
-            };
+            let for_close = shell.clone();
             // Plasma logs out only once every Wayland window it closes is gone, so a window that hides would hold the
             // logout, restart or shutdown up. The question goes out off the main thread and the app quits on a yes.
             window.on_window_should_close(cx, move |window, cx| {
-                let closes = hide(window, cx);
+                let closes = hide_to_tray(&for_close, window, cx);
                 if !closes {
                     cx.spawn(async move |cx| {
                         if cx
@@ -119,7 +126,15 @@ impl Shell {
                 }
                 closes
             });
-            window.on_close_request(hide);
+            let for_request = shell.clone();
+            window.on_close_request(move |window, cx| hide_to_tray(&for_request, window, cx));
+            // Restores from the taskbar, notifications or elsewhere clear the tray's hidden state.
+            cx.observe_window_activation(window, |shell: &mut Self, window, cx| {
+                if window.is_window_active() {
+                    shell.set_hidden(false, cx);
+                }
+            })
+            .detach();
         }
         match start {
             Start::Token(token) => {
@@ -137,6 +152,14 @@ impl Shell {
             }
         }
         this
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.window_hidden = hidden;
+        if let Screen::Main(root) = &self.screen {
+            root.update(cx, |root, _| root.set_tray_hidden(hidden));
+        }
     }
 
     /// The main view, while there is one (the capture harness drives it).
@@ -205,8 +228,34 @@ impl Shell {
                 }
             };
         }
+        // The "Hide gravecord" menu item hides the window whatever has focus; the tray icon's click only hides a
+        // focused window (see `tray_toggle_hides`).
+        #[cfg(target_os = "linux")]
+        if let Update::Tray(Action::Hide) = update {
+            window.hide_window();
+            self.set_hidden(true, cx);
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Update::Tray(Action::Toggle) = update {
+            if tray_toggle_hides(
+                self.window_hidden,
+                window.visibility() == gpui::WindowVisibility::Hidden,
+                window.is_window_active(),
+                crate::tray::hides_on_close(),
+            ) {
+                window.hide_window();
+                self.set_hidden(true, cx);
+            } else {
+                window.activate_window();
+                self.set_hidden(false, cx);
+            }
+            return true;
+        }
         if matches!(update, Update::Tray(Action::Show)) {
             window.activate_window();
+            #[cfg(target_os = "linux")]
+            self.set_hidden(false, cx);
             return true;
         }
         // Whether the start cache's key (the account read from the login) is READY's account. Only the answer is
@@ -224,6 +273,9 @@ impl Shell {
             } else {
                 "cache_key_differs"
             });
+        }
+        if let Update::System(event) = &update {
+            self.others.system(*event);
         }
         match (update, &self.screen) {
             (Update::AuthFailed, Screen::Main(root)) => {
@@ -248,7 +300,9 @@ impl Shell {
             (update, Screen::Main(root)) => {
                 if matches!(
                     &update,
-                    Update::NotificationClicked(_) | Update::Rpc(dc_rpc::Event::InviteBrowser { .. })
+                    Update::NotificationClicked(_)
+                        | Update::OtherAccountClicked { .. }
+                        | Update::Rpc(dc_rpc::Event::InviteBrowser { .. })
                 ) {
                     crate::notifications::restore_window(window);
                 }
@@ -283,6 +337,7 @@ impl Shell {
             .or_else(|| crate::ui::start_cache::load(account, |_| {}));
         self.session = Some(task);
         self.token = Some(token);
+        self.updates = Some(hook_tx.clone());
         let mut cached = cached;
         let pictures = cached
             .as_mut()
@@ -327,7 +382,15 @@ impl Shell {
             cx.subscribe_in(&root, window, |this, _, event, window, cx| match event {
                 RootEvent::AccountSeen(id) => this.keep_account_token(*id),
                 RootEvent::AccountRemoved(id) => this.forget_account_token(*id),
-                RootEvent::SwitchAccount(id) => this.switch_account(*id, window, cx),
+                RootEvent::SwitchAccount(id) => {
+                    this.switch_account(*id, None, window, cx);
+                }
+                RootEvent::WatchAccounts { accounts, delay } => {
+                    this.watch_accounts(accounts, *delay);
+                }
+                RootEvent::OpenInAccount { account, channel } => {
+                    this.switch_account(*account, Some(*channel), window, cx);
+                }
                 RootEvent::AddAccount => this.add_account(window, cx),
                 RootEvent::LogOut => {
                     if !crate::inert::skip("log out") {
@@ -344,6 +407,9 @@ impl Shell {
                 }
             }),
         ];
+        // A main view that opens while the window is hidden (a start in the tray, another account) says so in its menu.
+        #[cfg(target_os = "linux")]
+        root.update(cx, |root, _| root.set_tray_hidden(self.window_hidden));
         self.screen = Screen::Main(root);
         self._pump = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = update_rx.recv().await {
@@ -515,9 +581,32 @@ impl Shell {
         self.signed_in(token, window, cx);
     }
 
+    /// Listens to these accounts beside the open one, and to no other. A harness run has no stored logins.
+    fn watch_accounts(&mut self, accounts: &[u64], delay: std::time::Duration) {
+        if !self.persist || crate::inert::on() {
+            info!("would listen to {} other accounts", accounts.len());
+            return;
+        }
+        let Some(updates) = &self.updates else {
+            return;
+        };
+        self.others.keep(accounts, delay, |account, delay| {
+            crate::other_accounts::Session::start(
+                &self.handle,
+                account,
+                self.store.clone(),
+                updates.clone(),
+                delay,
+            )
+        });
+    }
+
     /// The account session of the main view ends (`LOGOUT`): its call ends, its rings and every other looping sound
-    /// stop, and none of them can start again under the next session.
+    /// stop, and none of them can start again under the next session. The accounts beside it are closed too: the next
+    /// session says which it wants, once it is open.
     fn close_account_session(&mut self, cx: &mut Context<Self>) {
+        self.others.end();
+        self.updates = None;
         if let Screen::Main(root) = &self.screen {
             root.update(cx, |root, cx| root.end_account_session(cx));
         }
@@ -553,8 +642,8 @@ impl Shell {
     }
 
     /// Switch Accounts: the session of the account in use ends without retiring its token, and a session opens with
-    /// the chosen account's stored one. A harness run only reports what it would connect to.
-    fn switch_account(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// the chosen account's stored one. Defer a notification's channel until Keychain has finished.
+    fn switch_account(&mut self, id: u64, channel: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.persist || crate::inert::skip("switch account") {
             info!("would connect with account {id}");
             return;
@@ -570,16 +659,17 @@ impl Shell {
                     });
                 }
             } else {
-                this.finish_switch(id, result.ok().flatten(), window, cx);
+                this.finish_switch(id, channel, result.ok().flatten(), window, cx);
             }
         });
         #[cfg(not(target_os = "macos"))]
-        self.finish_switch(id, self.store.load(&entry).ok().flatten(), window, cx);
+        self.finish_switch(id, channel, self.store.load(&entry).ok().flatten(), window, cx);
     }
 
     fn finish_switch(
         &mut self,
         id: u64,
+        channel: Option<u64>,
         token: Option<Token>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -599,6 +689,11 @@ impl Shell {
         crate::ui::start_cache::forget();
         self.switched = true;
         self.signed_in(token, window, cx);
+        if let Some(channel) = channel
+            && let Screen::Main(root) = &self.screen
+        {
+            root.update(cx, |root, _| root.open_when_known(channel));
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -780,6 +875,26 @@ fn quits_from_any_screen(update: &Update) -> bool {
     matches!(update, Update::Tray(Action::Quit))
 }
 
+/// Hides the window to the tray on a close request, returning whether the close should go on.
+#[cfg(target_os = "linux")]
+fn hide_to_tray(shell: &gpui::WeakEntity<Shell>, window: &mut Window, cx: &mut gpui::App) -> bool {
+    if !crate::tray::hides_on_close() {
+        return true;
+    }
+    window.hide_window();
+    let _ = shell.update(cx, |shell, cx| shell.set_hidden(true, cx));
+    false
+}
+
+/// Whether a click on the Linux tray icon should hide the window: only when it is shown, focused and hiding to the
+/// tray is on. A shown but unfocused window (behind another app) is brought to the front instead of being hidden.
+/// The platform's own visibility catches a window minimized outside of gravecord, where `window_hidden` stays
+/// false (X11 does not always report `WM_CHANGE_STATE` as a visibility change).
+#[cfg(target_os = "linux")]
+fn tray_toggle_hides(hidden: bool, platform_hidden: bool, focused: bool, hides_on_close: bool) -> bool {
+    focused && !(hidden || platform_hidden) && hides_on_close
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,6 +914,7 @@ mod tests {
                     Start::Preview("login".into()),
                     None,
                     None,
+                    false,
                     window,
                     cx,
                 )
@@ -808,6 +924,16 @@ mod tests {
             cx.window_title().as_deref(),
             Some(crate::branding::PRODUCT_NAME)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_click_toggles_between_shown_and_hidden() {
+        assert!(tray_toggle_hides(false, false, true, true));
+        assert!(!tray_toggle_hides(false, false, false, true));
+        assert!(!tray_toggle_hides(true, false, true, true));
+        assert!(!tray_toggle_hides(false, true, true, true));
+        assert!(!tray_toggle_hides(false, false, true, false));
     }
 
     #[test]

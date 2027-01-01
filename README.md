@@ -5,7 +5,7 @@
 <img src="docs/media/icon.svg" alt="gravecord icon" width="128" height="128">
 
 **A native macOS Discord client fork of [gravecord](https://github.com/LoreanXavier/gravecord).**<br>
-No Electron and no browser engine behind the interface. It looks and behaves like the official client, and it ships with 328 Vencord and Equicord plugins built in.
+No Electron and no browser engine behind the interface. It looks and behaves like the official client, and it ships with 343 Vencord and Equicord plugins built in.
 
 <a href="https://github.com/MagiqueDeveloper/gravecord-macOS/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20macOS-5865F2?style=for-the-badge&logo=apple&logoColor=white" alt="Download gravecord for macOS"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
@@ -50,7 +50,7 @@ gravecord-macOS is a native Rust Discord client for Apple Silicon Macs, forked f
   NV12 hardware H.264 encode and decode on isolated capture and encode devices, noise suppression and echo cancellation.
 - **Spotify Listen Along.** Launches Spotify if it is closed, stays in sync with clock-skew and drift correction,
   supports podcasts and shared-server listeners, and includes a native status bar with re-sync and device picker controls.
-- **329 plugins built in.** Vencord and Equicord plugins rewritten in Rust and compiled into the client. Nothing is
+- **345 plugins built in.** Vencord and Equicord plugins rewritten in Rust and compiled into the client. Nothing is
   injected and nothing is patched, so a Discord update cannot break them. All of them are off until you turn them on.
 - **Nothing phones home.** There is no gravecord server, account or analytics. It talks to Discord, and to GitHub
   for updates.
@@ -92,7 +92,7 @@ trimming.
 | - | -: | -: |
 | Installer (`.exe`) | ~44.7 MB *(42.6 MiB)* | **19.6 MB** |
 | Unpacked `.exe` *(gravecord includes 7 MiB DeepFilterNet 3 model)* | 146.7 MB *(139.9 MiB)* | **48.5 MB** |
-| Built-in plugins *(counted in source)* | **328** | 22 |
+| Built-in plugins *(counted in source)* | **345** | 22 |
 | First visible window *(warm / cold)* | **0.23 s** / 1.63 s | 0.74 s / **1.18 s** |
 | Child processes on login | **0** *(native login)* | **7** `msedgewebview2.exe` *(266.2 to 268.7 MiB PWS, 365.5 to 367.1 MiB commit)* |
 | Main process Private Working Set (60 s) | 46.5 MiB *(48.8 MB, untrimmed)* | 3.8 to 4.0 MiB *(calls `SetProcessWorkingSetSize(-1, -1)`)* |
@@ -110,7 +110,7 @@ trimming.
 | <img src="docs/media/dm-profile.webp" alt="A direct message with the profile panel open"> | <img src="docs/media/voice-call.webp" alt="A voice channel with several people in a call"> |
 | **Direct messages and profiles** | **Voice and video calls** |
 | <img src="docs/media/go-live.webp" alt="Sharing a screen with Go Live"> | <img src="docs/media/plugins.webp" alt="The built-in plugin list in settings"> |
-| **Go Live** | **328 built-in plugins** |
+| **Go Live** | **345 built-in plugins** |
 | <img src="docs/media/pickers.webp" alt="The emoji picker open over a chat"> | <img src="docs/media/settings.webp" alt="The appearance settings with the theme list"> |
 | **Emoji picker with server emoji** | **Settings and themes** |
 | <img src="docs/media/quick-switcher.webp" alt="The quick switcher listing recent channels, mentions and unread channels"> | <img src="docs/media/hero-light.webp" alt="A server text channel in the light theme"> |
@@ -168,6 +168,7 @@ analytics service, so there is nothing of yours that we receive, keep or could s
 | GitHub API and downloads | Update checks and update downloads (installed copies only) | Yes |
 | Cloudflare and Google DNS-over-HTTPS | Looking up Discord's hosts when the system DNS fails to reach them | Yes, only after that failure |
 | BetterDiscord theme store | The Store tab in Themes settings | Only when you open it |
+| jsDelivr (`cdn.jsdelivr.net`) | Pictures of another emoji style (Settings > Appearance > Emoji Style) | Only when you choose one or look at the list |
 | Spotify (images, embedded player; API only if your Discord account has Spotify connected) | Activities, Spotify link players, Listen Along | Yes, as in the official app |
 | Twitch and YouTube image servers, the GIF provider's image host | Activity pictures and GIF previews | Yes, as in the official app |
 | hCaptcha, Activities (`*.discordsays.com`) | Captcha when Discord asks for one; an Activity you launch | When needed |
@@ -254,12 +255,12 @@ authors and to everyone who contributed to the two projects:
 - [Equicord](https://github.com/Equicord/Equicord): Copyright (c) Equicord contributors (a fork of Vencord),
   GPL-3.0-or-later.
 
-**Coverage:** 338 plugins are ported, and PasscodeLock is one of gravecord-macOS's own. 11 more are things gravecord-macOS already does without a plugin, and 1 is
+**Coverage:** 343 plugins are ported, and PasscodeLock and DontControlMe are gravecord-macOS's own. 10 more are things gravecord-macOS already does without a plugin, and 2 are
 planned and not listed here. [PLUGINS.md](PLUGINS.md) has the full status table, with each plugin's source and settings.
 Plugin names are the ones the Plugins page shows. Plugins marked † can reach a site outside Discord once turned on; [PRIVACY.md](PRIVACY.md) says what each one sends.
 
 <details>
-<summary><b>The 338 ported plugins</b></summary>
+<summary><b>The 343 ported plugins</b></summary>
 
 | Plugin | From | Authors | What it does |
 | - | - | - | - |
@@ -340,12 +341,14 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | DisableCallIdle | Vencord | Nuckyz | Stops a DM call from disconnecting you after three minutes alone. |
 | DisableCameras | Equicord | Joona | Prevents joining or accepting calls from turning your camera on by default. |
 | DiscordDevBanner | Equicord | krystalskullofficial, thororen | Displays a customizable build info banner at the top of the window. |
+| DontControlMe | gravecord | | Takes it back when someone server mutes or deafens you, if you have the permission for that yourself. Moves and disconnects stay. |
 | DontRoundMyTimestamps | Vencord | Lexi | Rounds relative times down, so 7.6 years reads 7 years. |
 | DownloadAllAttachments | Equicord | dhopcs, sprxsheep | A hover bar button that saves every attachment of a message at once. |
 | DraftNavigator | Equicord | rot | Search unsent channel and DM drafts, preview text, and jump directly to them. |
 | DragFavoriteEmotes | Equicord | PWall | Drag favorite emojis inside the Favorites category of the emoji picker to reorder them. |
 | Dragify | Equicord | justjxke | Drop users, channels, DMs, or servers into chat to insert mentions or invites. |
 | DuplicateCategory | Equicord | lethied | Duplicates a channel category along with optional permission overwrites from its context menu. |
+| EditUsers | Vencord | Ven | Changes the name, name color, avatar, banner, pronouns and message tag of anyone, only for you. |
 | EquibopStreamFixes | Equicord | creations | Unlocks Go Live quality and resolution caps, forces configured encoder sizes/fps, and raises bitrates and keyframe intervals. |
 | EquicordToolbox | Equicord | V, AutumnVN | Adds a header toolbox button with quick actions and live plugin toggles. |
 | Equissant † | Equicord | SomeAspy, thororen | Plays a croissant sound every N clicks inside the window. |
@@ -366,6 +369,8 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | FixImagesQuality | Vencord | Nuckyz, V | Loads attachment pictures at their original resolution. |
 | FixSpotifyEmbeds | Vencord | Ven | Sets a custom playback volume for Spotify embeds in chat. |
 | FixYoutubeEmbeds | Vencord | coolelectronics, lillith <3, V, arHSM | Recovers blocked YouTube embeds via youtube-nocookie, strips ad fields from player responses natively in `dc-webhost`, and adds foldable embed descriptions. |
+| FlattenCopyServerInfo | Equicord | thororen | Puts the copy links of the server icon and banner in the server menu, next to Copy Server ID. |
+| FolderNotificationSettings | Equicord | rusk | Mutes a whole server folder and sets the notification level of all its servers at once. |
 | FollowVoiceUser | Equicord | TheArmagan | Right-click a friend to follow their voice channel joins and moves automatically. |
 | FontLoader † | Equicord | vMohammad | Loads any Google Font for the client interface and optionally code blocks. |
 | FrequentQuickSwitcher | Equicord | Samwich | Sorts Quick Switcher results by descending channel usage frequency. |
@@ -421,7 +426,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | LoginWithQR | Equicord | nexpid | Scans or pastes a Discord Remote Auth login QR image and approves logging in another device with hold-to-confirm verification. |
 | MarkdownTables | Equicord | kiniyaku | Renders GitHub-Flavored Markdown and loose pipe tables natively inside messages with a Table/Raw toggle. |
 | MediaPlaybackSpeed | Equicord | D3SOX | Configures default playback speeds and cycles playback rates on voice messages, videos, and audio attachments. |
-| MemberCount | Vencord | V, Commandtechno, Apexo | Shows online, total and in-voice member counts in the member list and server tooltip. |
+| MemberCount | Vencord | V, Commandtechno, Apexo | Shows online, total and in-voice member counts in the member list and server tooltip, and the server's details in the tooltip. |
 | MentionAvatars | Vencord | V, SerStars | Shows user avatars and role icons inside inline chat mentions. |
 | MessageBurst | Equicord | port | Edits your previous message to merge consecutive messages sent within a short time window. |
 | MessageClickActions | Vencord | V, Key, ZcraftElite, omaw | Double-click to edit or reply, and other click and key actions on messages. On by default. |
@@ -437,6 +442,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | MessageTags | Vencord | V, Luny | Saved text snippets you send with your own slash commands. |
 | MessageTranslate † | Equicord | creations | Automatically translates incoming messages to your language with caching and per-channel toggles. |
 | MicLoopbackTester | Equicord | Benjii | Adds a mic loopback toggle icon to the user area panel. |
+| MiddleClickTweaks | Equicord | Etorix, korzi | Keeps a middle click from opening links, pictures or both. |
 | MoreCommands † | Equicord | ArjixWasTaken, Amy, Samu, zyqunix, Shady Goat, thororen, Korbo, verticalsync., Amy, Samwich, Fafa, Jacob.Tm, voidbbg | Fifty extra slash commands: dice, coin flip, text transforms, random pictures and more. |
 | MoreQuickReactions | Vencord | V, Sqaaakoi, i am me | Shows more quick reactions in the hover bar and as a scrolling grid in the message menu. |
 | MoreStickers † | Equicord | Leko, Arjix | Imports LINE Sticker Store and custom URL sticker packs into a `Stickers+` expression picker tab. |
@@ -469,6 +475,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | NoUnblockToJump | Vencord | rini | Jumps to the messages of blocked and ignored people without unblocking them. |
 | OnePingPerDM | Vencord | ProffDea | Plays one sound per DM until you read it, not one per message. |
 | OpenInApp † | Vencord | V, Chloe | Opens Spotify, Steam, Epic, Tidal, Apple Music, VRChat and Telegram links in their apps. |
+| OpenInMpv | Equicord | greyxp1 | Opens videos in the mpv player installed on your computer. |
 | OrbolayBridge | Equicord | SpikeHD | Connects to the Orbolay overlay running on your computer: it shows who is in your call and who speaks, and its buttons mute, deafen and disconnect. |
 | OverrideForumDefaults | Vencord | Inbestigator | Applies configured default layout and sort order to forum channels without a saved override. |
 | PartyMode | Equicord | UwU | Displays combo counters and confetti/shake effects while typing in chat. |

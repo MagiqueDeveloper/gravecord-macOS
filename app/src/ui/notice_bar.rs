@@ -147,19 +147,19 @@ pub(super) fn offline_status_text(
     no_network: bool,
 ) -> String {
     if retrying_now {
-        return "Reconnecting to Discord\u{2026}".to_owned();
+        return dc_intl::tr("Reconnecting to Discord\u{2026}").to_owned();
     }
     let remaining = reconnect_at.saturating_duration_since(now);
     let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
     let what = if no_network {
-        "No internet connection"
+        dc_intl::tr("No internet connection")
     } else {
-        "Can't reach Discord"
+        dc_intl::tr("Can't reach Discord")
     };
     if secs == 0 {
-        format!("{what} \u{2014} reconnecting\u{2026}")
+        dc_intl::msg!("offline.now", what = what)
     } else {
-        format!("{what} \u{2014} reconnecting in {secs}s\u{2026}")
+        dc_intl::msg!("offline.soon", what = what, secs = secs)
     }
 }
 
@@ -417,7 +417,7 @@ impl Root {
                     self.vv.notices.no_network,
                 )
             })
-            .unwrap_or_else(|| "Reconnecting to Discord\u{2026}".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Reconnecting to Discord\u{2026}").to_owned());
         div()
             .id("app-notice-offline")
             .relative()
@@ -458,7 +458,7 @@ impl Root {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.retry_gateway_reconnect(cx);
                     }))
-                    .child("Retry now"),
+                    .child(dc_intl::tr("Retry now")),
             )
             .into_any_element()
     }
@@ -468,7 +468,7 @@ impl Root {
             .stores
             .guild(guild)
             .map(|g| g.name.as_str())
-            .unwrap_or("Server");
+            .unwrap_or(dc_intl::t("5qyruI"));
         let join_label = dc_intl::format("uHN7ny", &[("guild", dc_intl::Arg::Str(name.into()))]);
         let submitting = self
             .lurker_popout

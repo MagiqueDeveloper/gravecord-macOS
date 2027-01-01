@@ -182,10 +182,10 @@ pub(crate) fn activity(
 /// `makeValidator(maxLength, isRequired)`.
 pub(crate) fn length_error(value: &str, max: usize, required: bool) -> Option<String> {
     if required && value.is_empty() {
-        return Some("This field is required.".to_owned());
+        return Some(dc_intl::tr("This field is required.").to_owned());
     }
     (value.encode_utf16().count() > max)
-        .then(|| format!("Must be not longer than {max} characters."))
+        .then(|| dc_intl::msg!("plugin.custom-rpc.must-be-not-longer-than-characters", max = max))
 }
 
 /// `isAppIdValid` (optional in Vencord: empty falls back to `"0"` in `activity`).
@@ -195,17 +195,17 @@ pub(crate) fn app_id_error(value: &str) -> Option<String> {
     }
     let digits = value.len();
     (!(16..=21).contains(&digits) || !value.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| "Must be a valid Discord ID.".to_owned())
+        .then(|| dc_intl::tr("Must be a valid Discord ID.").to_owned())
 }
 
 /// `isStreamLinkValid`.
 pub(crate) fn stream_link_error(value: &str, streaming: bool) -> Option<String> {
     let link = regex::Regex::new(r"https?://(www\.)?(twitch\.tv|youtube\.com)/\w+").ok()?;
     if streaming && !link.is_match(value) {
-        return Some("Streaming link must be a valid URL.".to_owned());
+        return Some(dc_intl::tr("Streaming link must be a valid URL.").to_owned());
     }
     (!value.is_empty() && value.encode_utf16().count() > 512)
-        .then(|| "Streaming link must be not longer than 512 characters.".to_owned())
+        .then(|| dc_intl::tr("Streaming link must be not longer than 512 characters.").to_owned())
 }
 
 /// `parseNumber` with `isNumberValid`: the number, or the message.
@@ -221,27 +221,27 @@ pub(crate) fn number(value: &str) -> Result<u64, String> {
     };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
-        return Err("Must be a number.".to_owned());
+        return Err(dc_intl::tr("Must be a number.").to_owned());
     }
     if negative && !digits.trim_start_matches('0').is_empty() {
-        return Err("Must be a positive number.".to_owned());
+        return Err(dc_intl::tr("Must be a positive number.").to_owned());
     }
     digits
         .parse::<u64>()
-        .map_err(|_| "Must be a number.".to_owned())
+        .map_err(|_| dc_intl::tr("Must be a number.").to_owned())
 }
 
 /// `isUrlValid`.
 pub(crate) fn url_error(value: &str) -> Option<String> {
     let url = regex::Regex::new(r"^https?://.+").ok()?;
-    (!value.is_empty() && !url.is_match(value)).then(|| "Must be a valid URL.".to_owned())
+    (!value.is_empty() && !url.is_match(value)).then(|| dc_intl::tr("Must be a valid URL.").to_owned())
 }
 
 /// `isImageKeyValid`.
 pub(crate) fn image_key_error(value: &str) -> Option<String> {
     let discord = regex::Regex::new(r"https?://(cdn|media)\.discordapp\.(com|net)/").ok()?;
     if discord.is_match(value) {
-        return Some("Don't use a Discord link. Use an Imgur image link instead.".to_owned());
+        return Some(dc_intl::tr("Don't use a Discord link. Use an Imgur image link instead.").to_owned());
     }
     // `(?!i\.)?imgur\.com`: an optional lookahead matches nothing, so only `imgur.com` right after the scheme counts.
     if regex::Regex::new(r"https?://imgur\.com/")

@@ -89,14 +89,14 @@ impl Root {
             Some(CachedMsg::Deleted) => Some(
                 Tip::body(
                     Body::Rich(
-                        "Message unavailable".into(),
-                        "Original message could not be loaded.".into(),
+                        dc_intl::tr("Message unavailable").into(),
+                        dc_intl::tr("Original message could not be loaded.").into(),
                     ),
                     Side::Top,
                 )
                 .after(200),
             ),
-            None => Some(Tip::text("Loading message preview...", Side::Top).after(150)),
+            None => Some(Tip::text(dc_intl::tr("Loading message preview..."), Side::Top).after(150)),
         }
     }
 
@@ -115,9 +115,9 @@ impl Root {
         crate::plugins::note(ID);
         let snippet = preview_snippet(snapshot_content, 0, 0, 0);
         let title = if cfg.display == TooltipDisplay::Compact || author_or_source.is_empty() {
-            "Forwarded message".to_owned()
+            dc_intl::tr("Forwarded message").to_owned()
         } else {
-            format!("Forwarded from {author_or_source}")
+            dc_intl::msg!("plugin.message-link-tooltip.forwarded-from", author_or_source = author_or_source)
         };
         Some(Tip::body(Body::Rich(title.into(), snippet.into()), Side::Top).after(200))
     }

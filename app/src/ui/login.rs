@@ -25,11 +25,10 @@ use dc_webhost::{
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Bounds, Context, Entity, EventEmitter, FocusHandle,
-    Focusable as _, FontWeight, HighlightStyle, Image, ImageFormat, IntoElement, KeyDownEvent,
+    Focusable as _, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent,
     ObjectFit, Pixels, Render, SharedString, StyledText, Window, WindowControlArea, canvas,
     deferred, div, fill, img, prelude::*, px, rgba, size,
 };
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -303,26 +302,26 @@ fn captcha_notice(
     failed: bool,
     no_runtime: bool,
     in_browser: bool,
-) -> Option<(&'static str, &'static [(CaptchaAction, &'static str)])> {
+) -> Option<(&'static str, Vec<(CaptchaAction, &'static str)>)> {
     if in_browser {
         return Some((
-            "Finish the captcha in your browser, then come back.",
-            &[(CaptchaAction::Browser, "Open it again")],
+            dc_intl::tr("Finish the captcha in your browser, then come back."),
+            vec![(CaptchaAction::Browser, dc_intl::tr("Open it again"))],
         ));
     }
     if no_runtime {
         return Some((
-            "This system has no WebView2 Runtime to show the captcha.",
-            &[
-                (CaptchaAction::Browser, "Solve it in your browser"),
-                (CaptchaAction::GetRuntime, "Get WebView2"),
+            dc_intl::tr("This system has no WebView2 Runtime to show the captcha."),
+            vec![
+                (CaptchaAction::Browser, dc_intl::tr("Solve it in your browser")),
+                (CaptchaAction::GetRuntime, dc_intl::tr("Get WebView2")),
             ],
         ));
     }
     if failed {
         return Some((
-            "The captcha could not load here.",
-            &[(CaptchaAction::Browser, "Solve it in your browser")],
+            dc_intl::tr("The captcha could not load here."),
+            vec![(CaptchaAction::Browser, dc_intl::tr("Solve it in your browser"))],
         ));
     }
     None
@@ -375,7 +374,7 @@ impl LoginView {
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::t("hGOODh").to_owned());
+            editor.set_placeholder_key("hGOODh");
             editor
         });
         cx.subscribe(&country_query, |_, _, _: &EditorEvent, cx| cx.notify())
@@ -519,11 +518,11 @@ impl LoginView {
             let mut errors = FormErrors::default();
             errors.fields.insert(
                 "login".to_owned(),
-                "Login or password is invalid.".to_owned(),
+                dc_intl::tr("Login or password is invalid.").to_owned(),
             );
             errors.fields.insert(
                 "password".to_owned(),
-                "Login or password is invalid.".to_owned(),
+                dc_intl::tr("Login or password is invalid.").to_owned(),
             );
             errors
         };
@@ -652,7 +651,7 @@ impl LoginView {
                 fill(self, cx);
                 self.show_password = true;
             }
-            "forgot-empty" => self.login_error = Some(REQUIRED.to_owned()),
+            "forgot-empty" => self.login_error = Some(dc_intl::tr(REQUIRED).to_owned()),
             "forgot-sent" => {
                 self.email
                     .update(cx, |editor, _| editor.set_text("tester@example.invalid"));
@@ -693,7 +692,7 @@ impl LoginView {
             "mfa-totp" => self.apply(Event::Mfa(challenge(all)), cx),
             "mfa-totp-error" => {
                 self.apply(Event::Mfa(challenge(all)), cx);
-                self.apply(Event::MfaFailed("Invalid two-factor code".to_owned()), cx);
+                self.apply(Event::MfaFailed(dc_intl::tr("Invalid two-factor code").to_owned()), cx);
                 // The golden was taken after typing a code and clicking Confirm: filled, and focus left the field.
                 self.code.update(cx, |editor, _| editor.set_text("123456"));
                 self.want_focus = None;
@@ -925,7 +924,7 @@ impl LoginView {
             RemoteEvent::Token(_) => self.qr.clone(),
             // The session starts over; the panel says why under its title until a phone scans the new code.
             RemoteEvent::CaptchaRefused => {
-                self.qr_notice = Some(QR_CAPTCHA_REFUSED);
+                self.qr_notice = Some(dc_intl::tr(QR_CAPTCHA_REFUSED));
                 self.qr.clone()
             }
         };
@@ -986,8 +985,8 @@ impl LoginView {
         }
         let login = self.resolved_login_value(cx);
         let password = Zeroizing::new(self.password.read(cx).text().to_owned());
-        self.login_error = login.is_empty().then(|| REQUIRED.to_owned());
-        self.password_error = password.is_empty().then(|| REQUIRED.to_owned());
+        self.login_error = login.is_empty().then(|| dc_intl::tr(REQUIRED).to_owned());
+        self.password_error = password.is_empty().then(|| dc_intl::tr(REQUIRED).to_owned());
         if login.is_empty() || password.is_empty() {
             cx.notify();
             return;
@@ -1004,7 +1003,7 @@ impl LoginView {
     fn forgot_password(&mut self, cx: &mut Context<Self>) {
         let login = self.resolved_login_value(cx);
         if login.is_empty() {
-            self.login_error = Some(REQUIRED.to_owned());
+            self.login_error = Some(dc_intl::tr(REQUIRED).to_owned());
             cx.notify();
             return;
         }
@@ -1052,7 +1051,7 @@ impl LoginView {
                 _ => None,
             });
         let Some(challenge) = challenge else {
-            mfa.error = Some(WEBAUTHN_FAILED.to_owned());
+            mfa.error = Some(dc_intl::tr(WEBAUTHN_FAILED).to_owned());
             cx.notify();
             return;
         };
@@ -1087,7 +1086,7 @@ impl LoginView {
             }
             Err(_) => {
                 mfa.busy = false;
-                mfa.error = Some(WEBAUTHN_FAILED.to_owned());
+                mfa.error = Some(dc_intl::tr(WEBAUTHN_FAILED).to_owned());
             }
         }
         cx.notify();
@@ -1491,17 +1490,6 @@ pub(super) fn body(text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
-/// A paragraph with one bold run.
-pub(super) fn rich(text: &str, bold: Range<usize>) -> StyledText {
-    StyledText::new(text.to_owned()).with_highlights(vec![(
-        bold,
-        HighlightStyle {
-            font_weight: Some(FontWeight(600.)),
-            ..Default::default()
-        },
-    )])
-}
-
 /// `textButton`: a link-colored 14px button.
 pub(super) fn text_button(id: &'static str, label: &str) -> gpui::Stateful<gpui::Div> {
     div()
@@ -1733,7 +1721,7 @@ impl LoginView {
                 countries
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| fuzzy_country_match(&q, c.name, c.code))
+                    .filter(|(_, c)| fuzzy_country_match(&q, dc_intl::tr(c.name), c.code))
                     .collect();
             let list_el: AnyElement = if matches.is_empty() {
                 div()
@@ -1776,7 +1764,7 @@ impl LoginView {
                                     .text_size(px(13.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-muted"))
-                                    .child(c.name),
+                                    .child(dc_intl::tr(c.name)),
                             )
                             .child(
                                 div()
@@ -1902,7 +1890,7 @@ impl LoginView {
             .flex()
             .flex_col()
             .gap(px(label_gap))
-            .child(label("Email or Phone Number", true))
+            .child(label(dc_intl::tr("Email or Phone Number"), true))
             .child(
                 div()
                     .flex()
@@ -1915,7 +1903,7 @@ impl LoginView {
             .flex()
             .flex_col()
             .gap(px(label_gap))
-            .child(label("Password", true))
+            .child(label(dc_intl::tr("Password"), true))
             .child(
                 div()
                     .flex()
@@ -1982,7 +1970,7 @@ impl LoginView {
             .child(password_field)
             .child(
                 div().mt(px(4.)).child(
-                    text_button("add-account-forgot", "Forgot your password?")
+                    text_button("add-account-forgot", dc_intl::tr("Forgot your password?"))
                         .on_click(cx.listener(|this, _, _, cx| this.forgot_password(cx))),
                 ),
             );
@@ -2002,7 +1990,7 @@ impl LoginView {
             if self.busy {
                 dots()
             } else {
-                "Log In".into_any_element()
+                dc_intl::t("dKhVQN").into_any_element()
             },
             Look::Primary,
         )
@@ -2019,8 +2007,8 @@ impl LoginView {
                     .flex_col()
                     .items_center()
                     .gap(px(8.))
-                    .child(heading("Welcome back!"))
-                    .child(body("We're so excited to see you again!")),
+                    .child(heading(dc_intl::tr("Welcome back!")))
+                    .child(body(dc_intl::tr("We're so excited to see you again!"))),
             )
             .child(
                 div()
@@ -2031,7 +2019,7 @@ impl LoginView {
                     .child(password_field)
                     .child(
                         div().mt(px(4.)).mb(px(20.)).h(px(19.)).flex().child(
-                            text_button("login-forgot", "Forgot your password?")
+                            text_button("login-forgot", dc_intl::tr("Forgot your password?"))
                                 .on_click(cx.listener(|this, _, _, cx| this.forgot_password(cx))),
                         ),
                     )
@@ -2047,10 +2035,10 @@ impl LoginView {
                                     .text_size(px(14.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-muted"))
-                                    .child("Need an account?"),
+                                    .child(dc_intl::tr("Need an account?")),
                             )
                             .child(
-                                text_button("login-register", "Register").on_click(|_, _, cx| {
+                                text_button("login-register", dc_intl::tr("Register")).on_click(|_, _, cx| {
                                     cx.open_url("https://discord.com/register")
                                 }),
                             ),
@@ -2094,14 +2082,14 @@ impl LoginView {
                     .or_else(|| self.art.default_avatar.clone());
                 column
                     .child(self.scanned_avatar(avatar))
-                    .child(div().mt(px(32.)).child(heading("Check your phone!")))
+                    .child(div().mt(px(32.)).child(heading(dc_intl::tr("Check your phone!"))))
                     .child(
                         div()
                             .mt(px(7.))
-                            .child(body(format!("Logging in as {name}"))),
+                            .child(body(dc_intl::msg!("Cbl5JK", username = name))),
                     )
                     .child(div().mt(px(18.)).child(
-                        text_button("login-start-over", "Not me, start over").on_click(
+                        text_button("login-start-over", dc_intl::tr("Not me, start over")).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.qr = QrState::Initializing;
                                 this.send(Command::RestartQr);
@@ -2157,7 +2145,7 @@ impl LoginView {
                     });
                 column
                     .child(code)
-                    .child(div().mt(px(32.)).child(heading("Log in with QR Code")))
+                    .child(div().mt(px(32.)).child(heading(dc_intl::tr("Log in with QR Code"))))
                     .child(
                         div()
                             .mt(px(8.))
@@ -2173,15 +2161,12 @@ impl LoginView {
                             // The panel's `errorMessage` takes the description's place (module 785161).
                             .child(match self.qr_notice {
                                 Some(notice) => notice.into_any_element(),
-                                None => rich(
-                                    "Scan this with the Discord mobile app to log in instantly.",
-                                    19..37,
-                                )
+                                None => super::message_text::bold_message("Qq+A6i", &[])
                                 .into_any_element(),
                             }),
                     )
                     .child(div().w(px(256.)).p(px(8.)).flex().justify_center().child(
-                        text_button("login-passkey", "Or sign in with a passkey").on_click(
+                        text_button("login-passkey", dc_intl::tr("Or sign in with a passkey")).on_click(
                             cx.listener(|this, _, window, cx| {
                                 let parent = crate::webauthn::parent(window);
                                 this.start_passkey(parent, cx)
@@ -2413,10 +2398,10 @@ impl LoginView {
 
     fn mfa_dialog(&self, mfa: &Mfa, cx: &mut Context<Self>) -> AnyElement {
         let has = |wanted: &MfaMethod| mfa.challenge.methods.iter().any(|method| method == wanted);
-        let title = heading("Multi-Factor Authentication");
+        let title = heading(dc_intl::tr("Multi-Factor Authentication"));
         // "Verify with something else" only exists when the account has more than one method (`y` in module 397404).
         let several = mfa.challenge.methods.len() > 1;
-        let verify_else = button("mfa-else", "Verify with something else", Look::Secondary)
+        let verify_else = button("mfa-else", dc_intl::tr("Verify with something else"), Look::Secondary)
             .on_click(cx.listener(|this, _, _, cx| this.goto_step(Step::Select, cx)));
         let code_kind = match mfa.step {
             Step::Sms => MfaKind::Sms,
@@ -2430,7 +2415,7 @@ impl LoginView {
             if mfa.busy {
                 dots()
             } else {
-                "Confirm".into_any_element()
+                dc_intl::tr("Confirm").into_any_element()
             },
             Look::Primary,
         )
@@ -2503,7 +2488,7 @@ impl LoginView {
                     .pt(px(24.))
                     .pb(px(33.))
                     .child(title)
-                    .child(sub("This extra step shows it's really you."))
+                    .child(sub(dc_intl::tr("This extra step shows it's really you.")))
                     .child(
                         div()
                             .mt(px(25.))
@@ -2518,7 +2503,7 @@ impl LoginView {
                                 |this| {
                                     this.child(item(
                                         "mfa-pick-webauthn",
-                                        "Use a passkey or security key",
+                                        dc_intl::tr("Use a passkey or security key"),
                                         Step::WebAuthn,
                                         cx,
                                     ))
@@ -2527,7 +2512,7 @@ impl LoginView {
                             .when(has(&MfaMethod::Totp), |this| {
                                 this.child(item(
                                     "mfa-pick-totp",
-                                    "Use your authenticator app",
+                                    dc_intl::tr("Use your authenticator app"),
                                     Step::Totp,
                                     cx,
                                 ))
@@ -2535,7 +2520,7 @@ impl LoginView {
                             .when(has(&MfaMethod::Backup), |this| {
                                 this.child(item(
                                     "mfa-pick-backup",
-                                    "Use a backup code",
+                                    dc_intl::tr("Use a backup code"),
                                     Step::BackupWarning,
                                     cx,
                                 ))
@@ -2543,7 +2528,7 @@ impl LoginView {
                             .when(has(&MfaMethod::Sms), |this| {
                                 this.child(item(
                                     "mfa-pick-sms",
-                                    "Use a code sent to your phone",
+                                    dc_intl::tr("Use a code sent to your phone"),
                                     Step::Sms,
                                     cx,
                                 ))
@@ -2564,15 +2549,13 @@ impl LoginView {
                         .child(text)
                 };
                 let last = if waiting {
-                    let head = "If you do not have access to any other methods, the button below will activate in ";
-                    let seconds = mfa.countdown.to_string();
-                    rich(
-                        &format!("{head}{seconds} seconds."),
-                        head.len()..head.len() + seconds.len(),
+                    super::message_text::bold_message(
+                        "tsWkAE",
+                        &[("countdown", dc_intl::Arg::shown(&mfa.countdown))],
                     )
                 } else {
                     StyledText::new(
-                        "If you do not have access to any other methods, use the other button below to proceed.",
+                        dc_intl::tr("If you do not have access to any other methods, use the other button below to proceed."),
                     )
                 };
                 let sure = button_with(
@@ -2580,7 +2563,7 @@ impl LoginView {
                     if waiting {
                         dots()
                     } else {
-                        "I'm sure, use a backup code".into_any_element()
+                        dc_intl::tr("I'm sure, use a backup code").into_any_element()
                     },
                     Look::Primary,
                 )
@@ -2590,19 +2573,23 @@ impl LoginView {
                         this.goto_step(Step::Backup, cx);
                     }
                 }));
+                let paragraph = |index: usize| {
+                    let mut paragraphs = super::message_text::paragraphs("Nixbli", &[]).into_iter();
+                    StyledText::new(paragraphs.nth(index).unwrap_or_default())
+                };
                 div()
                     .px(px(24.))
                     .pt(px(24.))
                     .pb(px(24.))
                     .child(title)
-                    .child(sub("Slow down! Are you sure?"))
+                    .child(sub(dc_intl::tr("Slow down! Are you sure?")))
                     .child(para(
-                        StyledText::new("Backup codes can only be used one time each and are for emergency access to your account!"),
+                        paragraph(0),
                         23.,
                         41.,
                     ))
                     .child(para(
-                        StyledText::new("If you have access to any of your other methods, select \u{201c}Verify with something else\u{201d} to go back."),
+                        paragraph(1),
                         13.,
                         40.,
                     ))
@@ -2625,7 +2612,7 @@ impl LoginView {
                     if mfa.busy {
                         dots()
                     } else {
-                        "Authenticate with a passkey or security key".into_any_element()
+                        dc_intl::tr("Authenticate with a passkey or security key").into_any_element()
                     },
                     Look::Primary,
                 )
@@ -2651,15 +2638,15 @@ impl LoginView {
             }
             step => {
                 let (text, placeholder, header) = match step {
-                    Step::Backup => ("Enter Discord Backup Code", "8-digit backup code", None),
+                    Step::Backup => (dc_intl::tr("Enter Discord Backup Code"), dc_intl::tr("8-digit backup code"), None),
                     Step::Sms => (
-                        "Enter Discord SMS Code",
-                        "6-digit authentication code",
+                        dc_intl::tr("Enter Discord SMS Code"),
+                        dc_intl::tr("6-digit authentication code"),
                         Some(mfa.phone.clone()),
                     ),
                     _ => (
-                        "Enter Discord Auth Code",
-                        "6-digit authentication code",
+                        dc_intl::tr("Enter Discord Auth Code"),
+                        dc_intl::tr("6-digit authentication code"),
                         None,
                     ),
                 };
@@ -2692,7 +2679,7 @@ impl LoginView {
                                     "--background-brand",
                                 )))
                                 .child(
-                                    button("mfa-resend", "Resend SMS?", Look::Secondary)
+                                    button("mfa-resend", dc_intl::tr("Resend SMS?"), Look::Secondary)
                                         .w(px(125.62))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.send(Command::SendSms);
@@ -2711,8 +2698,8 @@ impl LoginView {
                             .child(title)
                             .children(header.map(|phone| {
                                 let text = match phone {
-                                    Some(phone) => format!("We've sent a message to {phone}.  Please enter the code you received."),
-                                    None => "Sending a message to your phone.".to_owned(),
+                                    Some(phone) => dc_intl::msg!("8r6h7+", phoneNumber = phone),
+                                    None => dc_intl::tr("Sending a message to your phone.").to_owned(),
                                 };
                                 div()
                                     .mt(px(8.))
@@ -2748,11 +2735,11 @@ impl LoginView {
     /// "Account Disabled" and "Account Scheduled for Deletion": a 480 card with the way back and the way to restore.
     fn account_dialog(&self, disabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let (title, text) = if disabled {
-            ("Account Disabled", "You cannot use it while it's disabled.")
+            (dc_intl::tr("Account Disabled"), dc_intl::tr("You cannot use it while it's disabled."))
         } else {
             (
-                "Account Scheduled for Deletion",
-                "Your account is scheduled to self-destruct soon.",
+                dc_intl::tr("Account Scheduled for Deletion"),
+                dc_intl::tr("Your account is scheduled to self-destruct soon."),
             )
         };
         dialog_box()
@@ -2764,7 +2751,7 @@ impl LoginView {
             .child(div().mt(px(7.)).child(body(text)))
             .child(
                 div().mt(px(20.)).w_full().child(
-                    button("account-return", "Return to Login", Look::Primary)
+                    button("account-return", dc_intl::tr("Return to Login"), Look::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                 ),
             )
@@ -2778,8 +2765,8 @@ impl LoginView {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-muted"))
-                    .child("Change your mind?")
-                    .child(text_button("account-restore", "Restore Account").on_click(
+                    .child(super::message_text::split_message("js2rr5", &[], "$link").0)
+                    .child(text_button("account-restore", dc_intl::tr("Restore Account")).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.dialog = Dialog::None;
                             this.send(Command::RestoreAccount);
@@ -2917,7 +2904,7 @@ impl LoginView {
                     .w_full()
                     .flex()
                     .justify_center()
-                    .child(heading("Wait! Are you human?")),
+                    .child(heading(dc_intl::tr("Wait! Are you human?"))),
             )
             .child(
                 div()
@@ -2929,7 +2916,7 @@ impl LoginView {
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-subtle"))
-                    .child("Please confirm you\u{2019}re not a robot."),
+                    .child(dc_intl::tr("Please confirm you\u{2019}re not a robot.")),
             )
             .child(
                 div()
@@ -2981,7 +2968,7 @@ impl LoginView {
                         .justify_center()
                         .child(action(
                             "captcha-offer-browser",
-                            "Trouble? Solve it in your browser",
+                            dc_intl::tr("Trouble? Solve it in your browser"),
                             CaptchaAction::Browser,
                         )),
                 )
@@ -3024,14 +3011,15 @@ impl Render for LoginView {
             Dialog::Disabled => (self.account_dialog(true, cx), None),
             Dialog::Deletion => (self.account_dialog(false, cx), None),
             Dialog::ForgotSent(login) => {
-                let head = "We sent instructions to change your password to ";
-                let text = format!("{head}{login}, please check both your inbox and spam folder.");
-                let text = div().child(rich(&text, head.len()..head.len() + login.len()));
+                let text = div().child(super::message_text::bold_message(
+                    "6u5hQ9",
+                    &[("email", login.as_str().into())],
+                ));
                 let note = self.notice(
                     "forgot-sent",
-                    "Instructions Sent",
+                    dc_intl::tr("Instructions Sent"),
                     text.into_any_element(),
-                    "Okay",
+                    dc_intl::tr("Okay"),
                     cx,
                 );
                 (self.card(window, cx), Some(note))
@@ -3054,11 +3042,11 @@ impl Render for LoginView {
             Dialog::PhoneVerification => {
                 let note = self.notice(
                     "phone-verification",
-                    "Verify your account",
+                    dc_intl::tr("Verify your account"),
                     div()
-                        .child("This account asks for a phone verification. Sign in with the QR code on the page's right side instead.")
+                        .child(dc_intl::tr("This account asks for a phone verification. Sign in with the QR code on the page's right side instead."))
                         .into_any_element(),
-                    "Okay",
+                    dc_intl::tr("Okay"),
                     cx,
                 );
                 (self.card(window, cx), Some(note))
@@ -3066,11 +3054,11 @@ impl Render for LoginView {
             Dialog::Suspended => {
                 let note = self.notice(
                     "suspended",
-                    "Account Suspended",
+                    dc_intl::tr("Account Suspended"),
                     div()
-                        .child("This account is suspended. Its standing page is on discord.com.")
+                        .child(dc_intl::tr("This account is suspended. Its standing page is on discord.com."))
                         .into_any_element(),
-                    "Okay",
+                    dc_intl::tr("Okay"),
                     cx,
                 );
                 (self.card(window, cx), Some(note))
@@ -3157,6 +3145,7 @@ impl Render for LoginView {
                         .child(div().posed(pose).child(dialog)),
                 )
                 .with_priority(1)
+                .stacked()
             }))
             .child({
                 let bar = div()

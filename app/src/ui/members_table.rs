@@ -10,6 +10,7 @@
 //!
 //! Not drawn: the row of new members, the notice of a running bulk ban and the inviter in the join method's tooltip.
 
+use dc_state::local_time::ToLocal as _;
 use super::member_filters::FilterMenu;
 use super::server_members::{
     JoinFilter, MANAGE_GUILD, MemberSignals, from_now, member_role_summary, member_safety_signals,
@@ -241,9 +242,12 @@ fn seconds(at: Option<&str>) -> Option<i64> {
 fn long_date(at: i64) -> String {
     chrono::DateTime::from_timestamp(at, 0)
         .map(|at| {
-            at.with_timezone(&chrono::Local)
-                .format("%b %-d, %Y, %-I:%M %p")
-                .to_string()
+            let at = at.to_local();
+            format!(
+                "{}, {}",
+                super::timestamps::date_words(at.date_naive(), "yMMMd"),
+                super::timestamps::time_words(at.time())
+            )
         })
         .unwrap_or_default()
 }
@@ -504,7 +508,7 @@ impl Root {
                     |stored| stored.roles.clone(),
                 );
                 let nick = match stored {
-                    Some(stored) => stored.nick.as_deref(),
+                    Some(stored) => stored.shown_nick(),
                     None => member["nick"].as_str(),
                 };
                 let name = nick

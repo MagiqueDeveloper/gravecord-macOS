@@ -26,7 +26,7 @@ fn parse_app_test_mode_error(body: &Value) -> Option<String> {
             .as_str()
             .or_else(|| body["message"].as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Do not have access!");
+            .unwrap_or(dc_intl::tr("Do not have access!"));
         Some(msg.to_owned())
     } else {
         None
@@ -70,7 +70,7 @@ pub fn build_origin_url(
     port: &str,
 ) -> Result<String, &'static str> {
     if app_id.is_empty() || !is_valid_application_id(app_id) {
-        return Err("Invalid application ID");
+        return Err(dc_intl::tr("Invalid application ID"));
     }
     match origin {
         OriginType::Localhost => {
@@ -253,7 +253,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-muted"))
-                                    .child(SharedString::from(dc_intl::t("P6TzgI").to_uppercase()))
+                                    .child(SharedString::from(dc_intl::uppercase(dc_intl::t("P6TzgI"))))
                                     .child(
                                         div()
                                             .text_color(color("--text-feedback-critical"))
@@ -307,7 +307,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-muted"))
-                                    .child(SharedString::from(dc_intl::t("/GTqXG").to_uppercase())),
+                                    .child(SharedString::from(dc_intl::uppercase(dc_intl::t("/GTqXG")))),
                             )
                             .child(
                                 div()
@@ -451,7 +451,7 @@ impl Root {
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--text-muted"))
                                         .child(SharedString::from(
-                                            dc_intl::t("fF4zxq").to_uppercase(),
+                                            dc_intl::uppercase(dc_intl::t("fF4zxq")),
                                         ))
                                         .child(
                                             div()
@@ -557,6 +557,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

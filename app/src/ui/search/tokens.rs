@@ -22,7 +22,7 @@ pub(crate) trait Names {
         true
     }
     fn today(&self) -> NaiveDate {
-        chrono::Local::now().date_naive()
+        dc_state::local_time::local_now().date_naive()
     }
 }
 

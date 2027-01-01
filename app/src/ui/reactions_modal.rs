@@ -213,7 +213,7 @@ impl Root {
             )
         });
         let sub_text = match time_label {
-            Some(ts) => format!("{} at {ts}", user.username),
+            Some(ts) => dc_intl::msg!("HSGxPr", date = user.username, time = ts),
             None => user.username.clone(),
         };
         div()
@@ -576,7 +576,7 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "view-reactions-modal",
-                title: "Reactions".into(),
+                title: dc_intl::tr("Reactions").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: Vec::new(),

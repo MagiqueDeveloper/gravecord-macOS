@@ -92,12 +92,12 @@ pub(crate) fn resolve_badges(
     };
 
     let conditions = [
-        (LOCKED_BADGE_ID, is_locked, "This channel is locked."),
-        (NSFW_BADGE_ID, is_nsfw, "This channel is marked as NSFW."),
+        (LOCKED_BADGE_ID, is_locked, dc_intl::tr("This channel is locked.")),
+        (NSFW_BADGE_ID, is_nsfw, dc_intl::tr("This channel is marked as NSFW.")),
         (
             RULES_BADGE_ID,
             is_rules,
-            "This channel is the server rules channel.",
+            dc_intl::tr("This channel is the server rules channel."),
         ),
     ];
 

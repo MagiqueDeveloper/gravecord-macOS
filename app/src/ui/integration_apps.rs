@@ -5,6 +5,7 @@
 //! result. Not drawn: the Commands tag (it needs the app's command index), the premium ticket, and the app's own page
 //! behind Manage.
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, color, icon};
 use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
@@ -175,7 +176,7 @@ impl Root {
         let editor = cx.new(|cx| {
             let mut editor = crate::editor::Editor::search(super::editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::t("5prvKe").to_owned());
+            editor.set_placeholder_key("5prvKe");
             editor
         });
         let events = cx.subscribe(
@@ -210,9 +211,7 @@ impl Root {
             .and_then(|url| self.images.get(&url).cloned());
         let added = app.added_ms().and_then(|ms| {
             chrono::DateTime::from_timestamp_millis(ms).map(|at| {
-                at.with_timezone(&chrono::Local)
-                    .format("%b %-d, %Y")
-                    .to_string()
+                super::timestamps::date_words(at.to_local().date_naive(), "yMMMd")
             })
         });
         let detail = added.map(|date| match &app.user {
@@ -400,9 +399,7 @@ impl Root {
             .and_then(|url| self.images.get(&url).cloned());
         let added = app.added_ms().and_then(|ms| {
             chrono::DateTime::from_timestamp_millis(ms).map(|at| {
-                at.with_timezone(&chrono::Local)
-                    .format("%b %-d, %Y")
-                    .to_string()
+                super::timestamps::date_words(at.to_local().date_naive(), "yMMMd")
             })
         });
         let mut details: Vec<(&'static str, String)> = Vec::new();
@@ -509,7 +506,7 @@ impl Root {
                             .line_height(px(15.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--white"))
-                            .child(dc_intl::t(tag).to_uppercase()),
+                            .child(dc_intl::uppercase(dc_intl::t(tag))),
                     )
                     .into_any_element()
             } else {
@@ -532,7 +529,7 @@ impl Root {
                     .id("server-app-back")
                     .cursor_pointer()
                     .text_color(color("--text-default"))
-                    .child("Integrations")
+                    .child(dc_intl::t("s69NLF"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(open) = this.server_settings.as_mut() {
                             open.app_open = None;
@@ -738,7 +735,7 @@ impl Root {
                 buttons: vec![
                     super::modal::button(
                         "app-remove-cancel",
-                        "Cancel",
+                        dc_intl::t("xNhj0O"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),

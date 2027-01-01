@@ -444,7 +444,7 @@ impl Root {
                     "Some settings can only be changed if you’re in the adult age group. ",
                     false,
                 ),
-                (dc_intl::tr("Learn more"), true),
+                ("Learn more", true),
             ],
             root,
         )

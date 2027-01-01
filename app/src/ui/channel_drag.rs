@@ -1067,9 +1067,7 @@ impl Root {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(color("--text-muted"))
-                                        .child(format!(
-                                            "Target: {target_name} · Arrows move · Enter drops · Esc cancels"
-                                        )),
+                                        .child(dc_intl::msg!("server.drag", name = target_name)),
                                 )
                             }),
                     )

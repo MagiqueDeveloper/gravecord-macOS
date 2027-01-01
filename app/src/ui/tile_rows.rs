@@ -150,6 +150,35 @@ mod tests {
         }
     }
 
+    /// At 175 % every second line of 22px text lies exactly between two pixels. Wherever its page is scrolled to, it
+    /// takes the same pixel against the first line, or the text shakes while it scrolls.
+    #[gpui::test]
+    fn a_line_between_two_pixels_keeps_its_place_while_scrolling(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Grid {
+            width: 352.,
+            tile: 64.,
+            gap: 8.,
+            columns: 5,
+        });
+        let window = cx.update(|window, _| window.window_handle());
+        for scale in [1.25_f32, 1.375, 1.5, 1.75] {
+            cx.simulate_window_scale_factor_change(window, scale);
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                for line in 0..12 {
+                    let place = |row: u32| {
+                        let top = px(row as f32 / scale) + px(22.) * line as f32;
+                        (f32::from(window.pixel_snap(top)) * scale).round() as i64 - i64::from(row)
+                    };
+                    let first = place(0);
+                    for row in 1..1400 {
+                        assert_eq!(place(row), first, "line {line} at {scale}, row {row}");
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn as_many_columns_as_fit() {
         assert_eq!(columns_in(351., 64., 8.), 4);

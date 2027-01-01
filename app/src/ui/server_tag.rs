@@ -554,7 +554,7 @@ impl Root {
                     }));
                 let tip_text = match badge.pack_name {
                     Some(pack) if !pack.is_empty() => {
-                        dc_intl::t!("ECl8SQ", packName = pack)
+                        dc_intl::t!("ECl8SQ", packName = dc_intl::tr(pack))
                     }
                     _ => badge_label(id).to_owned(),
                 };
@@ -853,7 +853,7 @@ impl Root {
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(color("--text-strong"))
-                                    .child(*text),
+                                    .child(dc_intl::tr(text)),
                             ),
                     )
                     .into_any_element()
@@ -889,29 +889,21 @@ impl Root {
         let error = state.error.clone();
         use super::server_settings::Page;
         // Two links in one sentence: each opens its page.
-        let before = "Create a tag that your server members can display next to their name! Anyone outside your server can view your ";
-        let first = "Server Profile";
-        let middle = " through the Server Tag, and if applications are enabled, they can ";
-        let second = "apply to join";
-        let text = format!("{before}{first}{middle}{second}.");
-        let first_range = before.len()..before.len() + first.len();
-        let second_start = first_range.end + middle.len();
-        let second_range = second_start..second_start + second.len();
-        let link = gpui::HighlightStyle {
-            color: Some(color("--text-link").into()),
-            ..Default::default()
-        };
         let root = cx.entity().downgrade();
-        let description = gpui::InteractiveText::new(
+        let description = super::message_text::linked_message(
             "tag-description",
-            gpui::StyledText::new(text)
-                .with_highlights([(first_range.clone(), link), (second_range.clone(), link)]),
-        )
-        .on_click(vec![first_range, second_range], move |at, _, cx| {
-            let _ = root.update(cx, |this, cx| {
-                this.go_to_page(if at == 0 { Page::Profile } else { Page::Access }, cx);
-            });
-        });
+            "655Uny",
+            &[
+                ("onClickServerProfile", "profile".into()),
+                ("onClickApplyToJoin", "access".into()),
+            ],
+            move |link, _, cx| {
+                let page = if link == "profile" { Page::Profile } else { Page::Access };
+                let _ = root.update(cx, |this, cx| {
+                    this.go_to_page(page, cx);
+                });
+            },
+        );
         let edit_setting = self.text_with_link(
             "tag-edit-setting",
             "Your Server Profile is private. Users will not be able to see it from a Server Tag. ",
@@ -934,7 +926,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Enable Server Tag"),
+                        .child(dc_intl::tr("Enable Server Tag")),
                 )
                 .child(
                     div()
@@ -984,7 +976,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
                         .text_color(gpui::rgb(0x000000))
-                        .child("Unlock with Boosting"),
+                        .child(dc_intl::tr("Unlock with Boosting")),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_perks(super::server_boost::Perks::Vanity, cx);
@@ -1001,7 +993,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Server Tag"),
+                    .child(dc_intl::tr("Server Tag")),
             )
             .child(
                 div()

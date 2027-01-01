@@ -326,7 +326,7 @@ impl Root {
                         .roles
                         .get(&role_id)
                         .cloned()
-                        .unwrap_or_else(|| "Linked Role".to_owned());
+                        .unwrap_or_else(|| dc_intl::tr("Linked Role").to_owned());
                     let role_color = info.color;
                     self.open_role_connection_verify(guild, role_id, role_name, role_color, cx);
                 }
@@ -436,7 +436,7 @@ impl Root {
                 } else if entry == Entry::SecurityActions {
                     (*name, dc_intl::t("EPlEdu"))
                 } else {
-                    (*name, *label)
+                    (*name, dc_intl::tr(label))
                 };
                 let danger = matches!(
                     entry,

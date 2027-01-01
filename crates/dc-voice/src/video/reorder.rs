@@ -18,6 +18,11 @@ const MAX_BYTES: usize = MAX_PACKETS as usize * 1200;
 const MAX_PAYLOAD: usize = 4096;
 const REPAIR_AGE: Duration = Duration::from_millis(120);
 const MAX_REPAIR_AGE: Duration = Duration::from_millis(400);
+/// The same for a slow path: a request and two retries must fit, and at a round trip of 134 ms the second retry comes
+/// 402 ms after the hole. Giving up just before it costs a keyframe and a frozen picture instead.
+const MAX_SLOW_REPAIR_AGE: Duration = Duration::from_millis(600);
+/// And for a path whose ping alone needs more than that.
+const MAX_FAR_REPAIR_AGE: Duration = Duration::from_millis(900);
 const REPAIR_HEADROOM: Duration = Duration::from_millis(40);
 const HISTORY_AGE: Duration = Duration::from_secs(1);
 /// A hole is asked for at once when a packet after it arrives, unless reordering on this path usually fills it; past
@@ -48,6 +53,8 @@ struct Missing {
     seen_at: u64,
     first_sent: Option<Instant>,
     last_sent: Option<Instant>,
+    /// The request before the last one.
+    previous_sent: Option<Instant>,
     attempts: u8,
 }
 
@@ -67,6 +74,10 @@ pub(crate) struct Window {
     reorder: VecDeque<u16>,
     /// Smoothed time from a first request to its repair.
     rtt: Option<Duration>,
+    /// That time came from a repair asked for more than once: the first clear answer replaces it.
+    guessed: bool,
+    /// What a packet takes to the server and back at the least, once a ping has told.
+    pub path: Option<Duration>,
     pub repaired: u64,
     pub expired_packets: u64,
     pub late_packets: u64,
@@ -86,6 +97,7 @@ impl Window {
             late_packets: self.late_packets,
             stale_packets: self.stale_packets,
             response_ms: self.response_ms,
+            path: self.path,
             ..Self::default()
         };
     }
@@ -107,13 +119,18 @@ impl Window {
     /// of them, so a request and two retries fit.
     fn budget(&self) -> Duration {
         let learned = self.repair_age.unwrap_or(REPAIR_AGE);
-        let trips = self.rtt.map_or(Duration::ZERO, |rtt| {
-            (rtt * 3 + REPAIR_HEADROOM).min(MAX_REPAIR_AGE)
+        let path = self.path.unwrap_or(Duration::ZERO);
+        let three = |rtt: Duration| rtt * 3 + REPAIR_HEADROOM;
+        let most = three(path).clamp(MAX_SLOW_REPAIR_AGE, MAX_FAR_REPAIR_AGE);
+        let trips = self.rtt.or(self.path).map_or(Duration::ZERO, |rtt| {
+            three(rtt.max(path)).min(most)
         });
         learned.max(trips)
     }
     pub fn rtt(&self) -> Duration {
-        self.rtt.unwrap_or(DEFAULT_RTT)
+        self.rtt
+            .unwrap_or(DEFAULT_RTT)
+            .max(self.path.unwrap_or(Duration::ZERO))
     }
     /// Later packets a first request waits for: one more than the furthest an unrequested packet has turned up late
     /// recently. `None` until reordering has been seen often enough to know; then only the time grace applies.
@@ -134,12 +151,30 @@ impl Window {
         let Some(requested) = missing.first_sent else {
             return;
         };
+        let since = |at: Instant| now.saturating_duration_since(at).max(MIN_RTT);
         if missing.attempts == 1 {
-            let sample = now.saturating_duration_since(requested).max(MIN_RTT);
+            let sample = since(requested);
+            // Sooner than the path allows: the packet was only late, and the request had nothing to do with it. Learned
+            // as a round trip it made every later request come too soon and the wait end too early.
+            if self.path.is_some_and(|path| sample * 100 < path * 85) {
+                return;
+            }
+            // Down faster than up: a congested link that has drained must not be asked at the pace of its queue.
             self.rtt = Some(match self.rtt {
-                None => sample,
-                Some(rtt) => (rtt * 7 + sample) / 8,
+                Some(rtt) if !self.guessed && sample < rtt => (rtt * 2 + sample) / 3,
+                Some(rtt) if !self.guessed => (rtt * 7 + sample) / 8,
+                _ => sample,
             });
+            self.guessed = false;
+        } else if let (Some(last), Some(previous)) = (missing.last_sent, missing.previous_sent) {
+            // Which request it answers is not known. When the path is slower than the time between requests that is so
+            // for every repair, and waiting for a clear one would keep the first guess for good. But a repair that
+            // comes sooner after the last request than a round trip takes answers one before it.
+            let sample = since(previous);
+            if since(last) * 100 < self.rtt() * 85 && sample > self.rtt() {
+                self.rtt = Some(sample.min(MAX_REPAIR_AGE));
+                self.guessed = true;
+            }
         }
         // This is an observed response to a requested hole, not a proven network RTT:
         // natural reordering and retransmission retries can also fill that hole.
@@ -242,6 +277,7 @@ impl Window {
                     seen_at: newest,
                     first_sent: None,
                     last_sent: None,
+                    previous_sent: None,
                     attempts: 0,
                 });
             }
@@ -277,7 +313,7 @@ impl Window {
     }
 
     /// Ordered packets have no added delay. Holes start with 120 ms and learn from
-    /// requested repairs up to 400 ms. Expiry advances even without new RTP.
+    /// requested repairs, up to 400 ms, or 600 ms on a slow path. Expiry advances even without new RTP.
     pub fn pop(&mut self, now: Instant) -> (Option<Packet>, bool) {
         self.prune_history(now);
         let Some(mut next) = self.next else {
@@ -345,7 +381,7 @@ impl Window {
             }
             requests.push(sequence as u16);
             missing.first_sent.get_or_insert(now);
-            missing.last_sent = Some(now);
+            missing.previous_sent = missing.last_sent.replace(now);
             missing.attempts += 1;
             if requests.len() == MAX_REQUESTS {
                 break;
@@ -394,8 +430,8 @@ mod tests {
         assert!(window.pop(at(190)).0.is_none());
         assert_eq!(
             (window.late_packets, window.response_ms, window.budget_ms()),
-            (1, 170, 400),
-            "a 170 ms round trip: three of them, capped at 400 ms"
+            (1, 170, 550),
+            "a 170 ms round trip: three of them and the headroom"
         );
         assert_eq!(window.rtt(), Duration::from_millis(170));
         window.push(65535, 2, true, &[2], at(191)); // Duplicate late RTX cannot train twice.
@@ -413,6 +449,59 @@ mod tests {
         }
         assert_eq!(window.repaired, 1);
     }
+    /// A path slower than the 100 ms first assumed: every repair comes after a second request, and the round trip has to
+    /// be learned all the same. Without it a repair that was lost itself was given up on after 192 ms, and every one of
+    /// those cost a keyframe and a frozen picture.
+    #[test]
+    fn a_path_slower_than_the_first_guess_is_learned() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        for trip in [134, 180, 220, 330] {
+            let mut window = Window::default();
+            window.push(0, 0, true, &[0], at(0));
+            window.pop(at(0));
+            // A hole every second, repaired a round trip after its first request.
+            for hole in 0..6u64 {
+                let (lost, from) = (1 + hole as u16 * 2, 1000 * (hole + 1));
+                window.push(lost + 1, 0, true, &[0], at(from));
+                let mut asked = None;
+                for ms in from..from + 600 {
+                    if window.nack(7, 9, at(ms)).is_some() {
+                        asked.get_or_insert(ms);
+                    }
+                    if asked.is_some_and(|asked| ms == asked + trip) {
+                        window.push(lost, 0, true, &[0], at(ms));
+                    }
+                    while window.pop(at(ms)).0.is_some() {}
+                }
+            }
+            let learned = window.rtt().as_millis() as u64;
+            assert!(learned.abs_diff(trip) <= 2, "{trip} ms learned as {learned}");
+            assert!(window.budget_ms() >= (trip * 3 + 40).min(600) - 6);
+        }
+    }
+    /// A packet that is merely late can come just after it was asked for. Taken for an answer, it taught a round trip of
+    /// 20 ms on a path of 134.
+    #[test]
+    fn a_late_packet_does_not_teach_a_round_trip_shorter_than_the_path() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let trip = Duration::from_millis(134);
+        let mut window = Window {
+            path: Some(trip),
+            ..Window::default()
+        };
+        assert_eq!((window.rtt(), window.budget_ms()), (trip, 442), "known before any repair");
+        window.push(1, 1, true, &[1], at(0));
+        window.push(3, 3, true, &[3], at(0));
+        assert!(window.nack(7, 9, at(10)).is_some());
+        window.push(2, 2, true, &[2], at(30));
+        assert_eq!((window.rtt(), window.budget_ms()), (trip, 442));
+        window.restart();
+        assert_eq!(window.rtt(), trip);
+        window.path = Some(Duration::from_millis(200));
+        assert_eq!(window.budget_ms(), 640, "three trips of a far path");
+    }
     #[test]
     fn repair_learning_requires_a_request_and_retains_bounded_expiring_metadata() {
         let start = Instant::now();
@@ -428,27 +517,27 @@ mod tests {
         window.nack(7, 9, at(520)).unwrap();
         window.pop(at(620));
         window.push(4, 4, true, &[4], at(1100));
-        assert_eq!((window.response_ms, window.budget_ms()), (580, 400));
+        assert_eq!((window.response_ms, window.budget_ms()), (580, 600));
         // Even an observed longer response cannot make unrecoverable holes wait forever.
         for n in 0..3u16 {
-            let now = at(1200 + u64::from(n) * 401);
+            let now = at(1200 + u64::from(n) * 601);
             let first = 6 + n * 511;
             window.push(first + 510, 6, true, &[6], now);
             window.nack(7, 9, now + REORDER_GRACE).unwrap();
             assert!(
                 window
-                    .pop(now + MAX_REPAIR_AGE - Duration::from_millis(1))
+                    .pop(now + MAX_SLOW_REPAIR_AGE - Duration::from_millis(1))
                     .0
                     .is_none()
             );
-            assert!(window.pop(now + MAX_REPAIR_AGE).1);
+            assert!(window.pop(now + MAX_SLOW_REPAIR_AGE).1);
             assert!(window.expired.len() <= MAX_PACKETS as usize);
             assert_eq!(window.bytes, 0);
         }
         window.pop(at(4000));
         assert!(window.expired.is_empty());
         window.push(10, 1, true, &[1], at(4000));
-        assert_eq!(window.budget_ms(), 400);
+        assert_eq!(window.budget_ms(), 600);
     }
     #[test]
     fn ordering_crosses_timestamps_and_sequence_wrap_without_delaying_intact_packets() {

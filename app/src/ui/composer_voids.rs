@@ -175,17 +175,18 @@ impl Root {
                 }
             }
             RawKind::Emoji(name) => crate::editor_atoms::resolve_emoji_code(name, || {
-                // FakeNitro's emoji bypass: another server's emoji is taken too, and `preSend` links it.
-                let premium = self
-                    .account_premium()
-                    .has(dc_state::premium::Feature::EmojisEverywhere)
-                    || super::plugin_hooks::fake_nitro::emoji_bypass();
-                self.stores
-                    .guilds
-                    .iter()
-                    .filter(|guild| Some(guild.id) == self.guild || premium)
-                    .flat_map(|guild| guild.emojis.iter())
-                    .find(|emoji| emoji.available && emoji.name == *name)
+                // The same emoji the list offers, this server's first.
+                let usable = self.custom_emoji_rule(self.guild, self.channel);
+                let others = self.stores.guilds.iter().filter(|guild| Some(guild.id) != self.guild);
+                self.current_guild()
+                    .into_iter()
+                    .chain(others)
+                    .find_map(|guild| {
+                        guild
+                            .emojis
+                            .iter()
+                            .find(|emoji| emoji.name == *name && usable(guild.id, emoji))
+                    })
                     .map(|emoji| {
                         dc_state::autocomplete::custom_emoji_markup(
                             &emoji.name,

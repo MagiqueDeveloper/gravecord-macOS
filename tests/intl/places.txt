@@ -1,0 +1,612 @@
+# Where a literal is written tells what becomes of it. Read by app/src/intl/scan.rs.
+#
+#   translates X       the text goes through the catalog there: a call, or a place as the list prints it
+#   hidden X           nobody reads the text: a log, a header, a name code compares with
+#   hidden FILE X      the same in one file ("*" is the whole file)
+#   drawn FILE X       the text is looked up where it is drawn, not where it is written
+#   own FILE X        a piece of a text of gravecord's own, even when a message reads like the piece
+#   file PATH          left out: a file, or a folder with a slash at its end
+#
+# X is a call ("tr", ".child", "json!"), one of its arguments ("row#4"), "let NAME", "fn NAME", "const NAME", or a
+# field ("*.location").
+
+translates tr
+translates set_placeholder_message
+translates .set_placeholder_message
+translates .automod_editor#1
+translates parts::parts
+translates parts::linked
+translates text_with_link
+translates text_with_styled_link
+translates .text_with_link
+translates .text_with_styled_link
+translates described
+translates described_linked
+translates runs_text
+translates linked_runs
+translates age_notice
+translates mfa_links
+translates .mfa_links
+translates cj_copy
+translates fc_copy
+translates conjure_intl
+translates sf_copy
+translates av_copy
+translates age_copy
+translates intl_or
+translates gs_copy
+translates hub_copy
+translates clips_coach_intl
+translates super::message_text::filled
+
+# Keys and the names of their values.
+hidden gpui::turns::step
+hidden gpui::turns::part
+hidden ui/memory_trim.rs done
+hidden bug_report.rs fn plugins_on
+hidden log_writer.rs *
+hidden net.rs fn kind
+hidden crash.rs *
+hidden main.rs crash::record
+hidden slow_turns.rs *
+hidden slow_turns/waits.rs *
+hidden slow_turns/watch.rs *
+hidden ui/add_server/templates.rs Template.id
+hidden .set_placeholder_key
+hidden mem_report/linux.rs *
+hidden dc_intl::t
+hidden t!
+hidden msg!
+hidden format_runs
+hidden paragraph_runs
+hidden link_runs
+hidden string
+hidden dc_intl::format
+hidden split_message
+hidden styled_message
+hidden bold_message
+hidden linked_message
+hidden paragraphs
+hidden tagged_texts
+
+# Names, logs and checks.
+hidden .id
+hidden parity
+hidden parity_with_border
+hidden .path
+hidden icon
+hidden mask_icon
+hidden log_effect
+hidden .send_favorites
+hidden .value
+hidden tracing::info!
+hidden tracing::warn!
+hidden tracing::error!
+hidden tracing::debug!
+hidden tracing::trace!
+hidden const ID
+hidden info!
+hidden warn!
+hidden error!
+hidden debug!
+hidden trace!
+hidden unreachable!
+hidden std::env::var
+hidden std::env::var_os
+hidden json!
+hidden serde_json::json!
+hidden panic!
+hidden assert!
+hidden assert_eq!
+hidden debug_assert!
+hidden include_str!
+hidden matches!
+hidden .expect
+hidden .header
+hidden .strip_prefix
+hidden .strip_suffix
+hidden .starts_with
+hidden .ends_with
+hidden .contains
+hidden .replace
+hidden .replacen
+hidden .trim_end_matches
+hidden .trim_start_matches
+hidden .eq_ignore_ascii_case
+hidden .split
+hidden .split_once
+hidden let headers
+
+# The cause of a failure, for the log and the report file. What the interface says about it is written where it is drawn.
+hidden bail!
+hidden anyhow::bail!
+hidden anyhow!
+hidden anyhow::anyhow!
+hidden .context
+hidden .with_context
+hidden io::Error::new
+hidden std::io::Error::new
+
+# Settings pages are named by their English title.
+hidden .open_settings_section
+hidden .open_settings_category
+hidden .settings_goto
+hidden ui/settings/actions.rs fn destination_of
+hidden ui/settings/actions.rs fn link_destination
+hidden ActionKind::OpenSettings
+hidden PaletteAction::OpenSettings
+hidden ui/settings/nitro_page.rs const SUBSCRIPTIONS_PAGE
+
+# What the server is told, not what is drawn.
+hidden *.location
+hidden let location
+hidden const NEW_GROUP_DM
+hidden const ADD_FRIENDS_TO_DM
+hidden ui/relationship_write.rs const ADD_FRIEND
+hidden ui/relationship_write.rs const FRIENDS
+hidden ui/guild_events/menu.rs fn event_calendar_location
+
+# Drawn through the catalog somewhere else in the same file, or by the settings pages.
+drawn plugins/limitless_screenshare.rs fn resolution
+drawn plugins/client_theme.rs const PRESETS
+drawn plugins/experiments_table.rs const DEFINITIONS
+drawn plugins/custom_sounds.rs SoundEntry.name
+hidden plugins/custom_sounds.rs SoundEntry.id
+hidden plugins/custom_sounds.rs SoundEntry.seasonal
+drawn plugins/registry.rs *
+drawn plugins/tags.rs fn label
+drawn plugins/translate_ext.rs const LANGUAGES
+drawn plugins/translate_plus.rs const LANGUAGES
+drawn ui/audit_spec.rs const LOCALES
+drawn ui/billing_address.rs const BILLING_COUNTRIES
+drawn ui/boost_page.rs const FAQ
+drawn ui/boost_page.rs const RECOGNIZED
+drawn ui/boost_page.rs const TABLE
+drawn ui/boost_page.rs const TIERS
+drawn ui/channel_browser.rs const INTRO_DESCRIPTION
+drawn ui/channel_browser.rs const INTRO_TITLE
+drawn ui/channel_settings.rs const ARCHIVE
+drawn ui/channel_settings.rs const FORUM_SORT
+drawn ui/channel_settings.rs const RTC_REGIONS
+drawn ui/channel_settings.rs const VIDEO_QUALITY
+drawn ui/channel_settings_pages.rs const LOCKDOWN_HOURS
+drawn ui/composer_ai.rs fn composer_ai_modal
+drawn ui/composer_plus.rs const DURATIONS
+drawn ui/context_menu.rs const LEVELS
+drawn ui/context_menu.rs const MUTE_FOR
+drawn ui/context_menu.rs const THREAD_LEVELS
+drawn ui/context_menu.rs let unmute
+drawn ui/discover/app_data.rs const PERMISSION_LABELS
+drawn ui/discover/data.rs const LANGUAGES
+drawn ui/ds/combobox.rs const EMPTY
+drawn ui/ds/combobox.rs const PLACEHOLDER
+drawn ui/game_add_to_profile.rs const KINDS
+drawn ui/game_genres.rs const GENRES
+drawn ui/game_time.rs const TERMS
+drawn ui/guild_menu.rs const ENTRIES
+drawn ui/guild_menu.rs const LAST
+drawn ui/interaction_flow.rs const FAILED
+drawn ui/interaction_flow.rs const TOO_FAST
+drawn ui/interaction_modal.rs const REQUIRED
+drawn ui/interaction_modal.rs const SOMETHING_WENT_WRONG
+drawn ui/login.rs const REQUIRED
+drawn ui/login.rs const WEBAUTHN_FAILED
+drawn ui/member_actions.rs const BAN_REASONS
+drawn ui/member_actions.rs const DELETE_HISTORY
+drawn ui/member_actions.rs const TIMEOUTS
+drawn ui/nitro.rs const BEST_OF
+drawn ui/nitro.rs const COMPARE
+drawn ui/nitro.rs const SECTION_TOPS
+drawn ui/nitro.rs const WHATS_NEW
+drawn ui/nitro_purchase.rs const DEFAULT_GIFT_MESSAGE
+drawn ui/nitro_purchase.rs const GIFT_STYLE_OPTIONS
+drawn ui/notify.rs const DURATIONS
+drawn ui/oauth_spec.rs const FAKE
+drawn ui/oauth_spec.rs const SIMPLE
+drawn ui/permission_spec.rs const CATEGORY
+drawn ui/permission_spec.rs const GUILD
+drawn ui/permission_spec.rs const TEXT
+drawn ui/permission_spec.rs const VOICE
+drawn ui/platform_presence.rs const PLATFORMS
+drawn ui/plugin_hooks/permissions_viewer.rs const HIDDEN_SPECS
+drawn ui/plugin_hooks/plugin_commands.rs const COMMANDS
+drawn ui/plugin_hooks/server_info.rs const TABS
+drawn ui/profile_editor/preview.rs const PROMPTS
+drawn ui/profile_editor/widgets.rs const LIST_TITLES
+drawn ui/raid_alerts.rs const DURATION_OPTIONS
+drawn ui/relationship_write.rs const CALL
+drawn ui/running_games.rs const IGDB
+drawn ui/running_games.rs const NO_GAMES
+drawn ui/server_access.rs const EXAMPLE_QUESTIONS
+drawn ui/server_access.rs const EXAMPLE_RULES
+drawn ui/server_access.rs const FIRST_QUESTION
+drawn ui/server_access.rs const TERMS_LABEL
+drawn ui/server_automod.rs const DURATIONS
+drawn ui/server_automod.rs const EXEMPT_HINT
+drawn ui/server_automod.rs const KEYWORD_ERRORS
+drawn ui/server_automod.rs const KEYWORD_HINT
+drawn ui/server_automod.rs const REGEX_ERRORS
+drawn ui/server_automod.rs let placeholder
+drawn send_policy.rs fn explicit_media_notice
+drawn ui/server_boost.rs const ANIMATED_BANNER_PERKS
+drawn ui/server_boost.rs const BANNER_PERKS
+drawn ui/server_boost.rs const INVITE_PERKS
+drawn ui/server_boost.rs const POWERFUL
+drawn ui/server_boost.rs const VANITY_PERKS
+drawn ui/server_community.rs const RISKY
+drawn ui/server_engagement.rs const TIMEOUTS
+drawn ui/server_insights.rs const BROKE
+drawn ui/server_insights.rs const NOT_READY
+drawn ui/server_landing.rs const DESCRIPTION_PLACEHOLDER
+drawn ui/server_landing.rs const PLATFORMS
+drawn ui/server_landing.rs const REASON_PLACEHOLDERS
+drawn ui/server_members.rs const BULK_BAN_DELETE_OPTIONS
+drawn ui/server_members.rs const SORTS
+drawn ui/server_onboarding.rs const DEFAULT_PROMPT_TITLE
+drawn ui/server_onboarding.rs const GUIDE_INVALID
+drawn ui/server_onboarding.rs const GUIDE_SAVE_FAILED
+drawn ui/server_onboarding.rs const LANDING_WELCOME
+drawn ui/server_onboarding.rs const NEEDS_CHANNEL_OR_ROLE
+drawn ui/server_onboarding.rs const ROLE_CONFLICT
+drawn ui/server_onboarding.rs const SAVE_FAILED
+drawn ui/server_onboarding.rs const TESTIMONIALS
+drawn ui/server_onboarding.rs const WELCOME_PLACEHOLDER
+drawn ui/server_safety.rs const COMMUNITY_ONLY
+drawn ui/server_safety_community.rs const MFA_TEXT
+drawn ui/server_safety_community.rs const ON_BY_DEFAULT
+drawn ui/server_safety_community.rs const RISKY
+drawn ui/server_stickers.rs const TITLES
+drawn ui/server_tag.rs const PREVIEW
+drawn ui/server_welcome.rs const CONFIRM
+drawn ui/server_welcome.rs const GONE
+drawn ui/server_welcome.rs const INVALID
+drawn ui/settings.rs const SECTIONS
+drawn ui/settings.rs const STAFF_SECTION
+drawn ui/settings.rs let age_description
+drawn ui/settings.rs let notice_parts
+drawn ui/settings/account_dialogs.rs const REASONS
+drawn ui/settings/account_dialogs.rs const USERNAME_AVAILABLE
+drawn ui/settings/account_dialogs.rs const USERNAME_RATE_LIMIT
+drawn ui/settings/account_dialogs.rs const USERNAME_TAKEN
+drawn ui/settings/account_nested.rs const CARDS
+drawn ui/settings/account_nested.rs const SECTIONS
+drawn ui/settings/account_nested.rs const TABS
+drawn ui/settings/account_nested.rs fn description
+drawn ui/settings/actions.rs const HARVEST_TYPES
+drawn ui/settings/clips.rs const ANCHORS
+drawn ui/settings/clips.rs const ENABLE_DESCRIPTION
+drawn ui/settings/clips.rs const FRAME_RATE_DESCRIPTION
+drawn ui/settings/clips.rs const KEYBIND_DESCRIPTION
+drawn ui/settings/clips.rs const LENGTH_DESCRIPTION
+drawn ui/settings/clips.rs const QUALITY_DESCRIPTION
+drawn ui/settings/clips.rs const QUALITY_NOTE
+drawn ui/settings/clips.rs const REMINDERS_DESCRIPTION
+drawn ui/settings/clips.rs const RESOLUTION_DESCRIPTION
+drawn ui/settings/clips.rs const STORAGE_DESCRIPTION
+drawn ui/settings/connection_card.rs fn connection_upsell
+drawn ui/settings/connection_dialogs.rs Landing.body
+drawn ui/settings/controls.rs const TTS_SAMPLE
+drawn ui/settings/emoji_style.rs const CATEGORY
+drawn ui/settings/emoji_style.rs const TERMS
+drawn ui/settings/gift_inventory_page.rs const TIERS
+drawn ui/settings/keybinds.rs const ACTIONS
+drawn ui/settings/mfa.rs const KEY_DEFAULT_NAME
+drawn ui/settings/mfa.rs const KEY_PROMPT_FAILED
+drawn ui/settings/mfa.rs const KEY_REGISTER_FAILED
+drawn ui/settings/mfa.rs const LAST_KEY_TEXT
+drawn ui/settings/mfa.rs const SKIP_BACKUP_TEXT
+drawn ui/settings/pages.rs *
+drawn ui/settings/pages.rs const NOTIFICATIONS
+drawn ui/settings/phone_countries.rs const COUNTRIES
+drawn ui/settings/privacy.rs const SORTS
+drawn ui/settings/render.rs const SELECT_OPTIONS
+drawn ui/settings/search.rs const ACCOUNT_TITLES
+drawn ui/settings/search.rs const CLIPS_TITLES
+drawn ui/settings/search.rs const GRAVECORD_TITLES
+drawn ui/settings/search.rs const PLUGINS_TITLES
+drawn ui/settings/search_terms.rs const TERMS
+drawn ui/settings/server_boost_page.rs const ANSWERS
+drawn ui/settings/server_boost_page.rs const CARDS
+drawn ui/settings/server_boost_page.rs const FAQ
+drawn ui/settings/server_boost_page.rs const TABLE
+drawn ui/settings/typing_indicator.rs const CATEGORY
+drawn ui/settings/typing_indicator.rs const TERMS
+drawn ui/shop.rs const OFFER_ELIGIBLE
+drawn ui/settings/connection_dialogs.rs Landing.props
+drawn ui/settings/privacy.rs fn messaging_description
+drawn ui/settings/render.rs let runs
+drawn ui/settings/voice.rs let description
+drawn ui/shop.rs fn shop_menu_choose
+drawn ui/shop.rs fn shop_nav_options
+drawn ui/shop.rs fn shop_nav_split
+drawn ui/shop/data.rs const ENTITLEMENTS_LATE
+drawn ui/shop/data.rs const GENERIC
+drawn ui/shop/data.rs const GENERIC_CLAIM_ERROR
+drawn ui/shop/data.rs const NITRO_PERKS
+drawn ui/shop/data.rs const NOT_ENOUGH
+drawn ui/shop/data.rs const OWNED
+drawn ui/shop/featured.rs .insert#1
+drawn ui/slash_rank.rs const FREQUENT_NAME
+drawn ui/status_menu.rs const DURATIONS
+drawn ui/status_menu.rs const STATUS_HINT
+drawn crates/dc-overlay/widgets.rs const ENTRIES
+drawn crates/dc-state/quests.rs const GROUPS
+
+# Names, not texts.
+hidden ui/settings/languages.rs const NAMES
+hidden autostart.rs *
+hidden net.rs fn variant
+hidden net/song_spotlight.rs get_json
+hidden notifications/linux.rs .emit_signal
+hidden plugins/edit_users.rs const CUSTOM_TAG
+hidden plugins/fast_delete_channels.rs const VALID_KEYCODES
+hidden plugins/font_loader.rs const FEATURED_FONTS
+hidden plugins/ingtoninator.rs fn ington_suffix
+hidden plugins/native.rs const PLUMBING
+hidden plugins/questify.rs fn wire
+hidden plugins/replace_google_search.rs const DEFAULT_ENGINES
+hidden plugins/toggle_video_bind.rs fn keystroke_to_code
+hidden themes.rs let author
+hidden themes.rs let entries
+hidden ui/audit_spec.rs const CHANGE_RULES
+hidden ui/copy_combo.rs fn build_version_copy_text
+hidden ui/deep_link_route.rs Outcome::Opened
+hidden ui/full_profile_recent.rs const EMPTY_PLATFORMS
+hidden ui/plugin_hooks.rs const IMAGE_SEARCH_ALL
+hidden ui/plugin_hooks/dialogs.rs Dialog.id
+hidden ui/plugin_hooks/edit_users.rs const TAGS
+hidden ui/plugin_hooks/greet_sticker_picker.rs const NAMES
+hidden ui/plugin_hooks/greet_sticker_picker.rs fn greet_picker_run
+hidden ui/plugin_hooks/remix_revived.rs const SWATCHES
+hidden ui/plugin_hooks/title.rs const ID
+hidden ui/plugin_hooks/translate.rs const ID
+hidden ui/profile_editor/widgets.rs const FEATURED
+hidden ui/profile_editor/widgets.rs const KNOWN_GAMES
+hidden ui/rpc_commands.rs *
+hidden ui/server_discovery.rs const POPULAR_TAGS
+hidden ui/settings/appearance.rs const APP_ICONS
+hidden ui/settings/client_theme.rs const CUSTOM_NAME
+hidden ui/settings/client_theme.rs const PRESET_IDS
+hidden ui/settings/swatches.rs *
+hidden ui/settings/theme_state.rs let defaults
+hidden apply_store_catalog_response#1
+hidden ui/settings/voice.rs fn stored_name
+hidden crates/dc-clips/recorder.rs const UNKNOWN_SOURCE
+hidden crates/dc-state/confusables.rs *
+hidden crates/dc-state/display_name_styles.rs fn face
+hidden crates/dc-state/watch.rs .dispatch
+
+# Gravecord's own texts.
+own ui/voice_panel/rtc_debug.rs *
+
+# Work of its own, in other hands.
+
+# The updater: why nothing is installed, for the log, and what Settings > Gravecord translates.
+hidden updater/launch.rs fn reason
+hidden updater/launch.rs StagedPlan::Discard
+hidden updater/launch.rs StagedPlan::Keep
+hidden updater/launch.rs discard
+hidden updater/notes.rs const SKIPPED_STABLE_HEADINGS
+drawn updater.rs fn failure_in_words
+hidden updater.rs .error
+hidden bug_report.rs *
+hidden bug_report/memory.rs *
+hidden mem_report.rs *
+hidden plugins/i_remember_you.rs *
+hidden plugins/message_logger_enhanced/log.rs *
+hidden date_words#1
+drawn ui/settings/actions.rs fn title
+drawn ui/settings/actions.rs fn parent_label
+drawn ui/settings/mods.rs fn import_file
+drawn ui/settings/mods.rs fn label
+drawn ui/settings/search.rs const PLUGINS_TITLES
+drawn ui/settings.rs entry
+
+# The settings.
+drawn FileFilter.name
+hidden Call.method
+hidden .font_family
+hidden ui/settings/clips/engine.rs .note
+hidden ui/settings/clips/engine.rs let line
+hidden crate::inert::skip
+hidden crate::inert::note
+hidden ui/settings/clips/engine.rs SaveFailure::Error
+hidden premium::format_currency
+hidden ui/settings/connection_card.rs = last_url
+hidden ui/settings/connection_dialogs.rs = last_url
+hidden ui/settings/connection_link.rs = last_url
+hidden ui/settings/account_dialogs.rs = last
+hidden ui/settings/gift_redeem.rs = last
+hidden ui/settings/gift_inventory_page.rs String.match
+hidden ui/settings/emoji_style.rs const TERMS
+hidden ui/settings/search_terms.rs const TERMS
+hidden ui/settings/voice.rs const WINDOWS_KEYS
+hidden ui/settings/voice.rs fn windows_key_name
+hidden ui/settings/voice.rs fn windows_code
+hidden ui/settings/voice.rs fn shortcut_text
+hidden ui/settings/notifications_page.rs const TTS_TYPES
+drawn ui/settings/notifications_page.rs Switch.label
+drawn ui/settings/notifications_page.rs Switch.description
+hidden ui/settings/voice_camera/background/clip.rs *
+hidden ui/settings/voice_camera.rs dc_media::Error::Unsupported
+drawn ui/settings/keybinds.rs fn plugin_action
+drawn ui/settings/clips.rs .switch_row
+drawn ui/settings/render.rs const NOISE_DESCRIPTION
+drawn ui/settings/render.rs Switch.label
+drawn ui/settings/render.rs Switch.description
+drawn ui/settings/voice.rs Switch.label
+drawn ui/settings/clips.rs const DECOUPLED_DESCRIPTION
+drawn ui/settings/clips.rs const DECOUPLED_MIC_DESCRIPTION
+drawn ui/settings/clips.rs const AUTOCLIP_DESCRIPTION
+drawn ui/settings/clips.rs const VOICE_COMMAND_DESCRIPTION
+drawn ui/settings/clips.rs const VOICE_COMMAND_CALL_DESCRIPTION
+
+# Dialogs, menus and toasts.
+drawn ui/av_errors.rs const WINDOW_WAIT_MESSAGE
+drawn ui/guild_menu.rs const PLUGIN_ROWS
+drawn ui/login.rs const QR_CAPTCHA_REFUSED
+drawn ui/rest_captcha.rs const IN_BROWSER
+drawn ui/rest_captcha.rs const OPEN_AGAIN
+drawn ui/rest_captcha.rs const OFFER_BROWSER
+drawn ui/server_automod.rs const ALLOW_HINT
+drawn ui/server_tag.rs const BADGE_PACKS
+drawn ui/voice_video.rs const GO_LIVE_CAMERA_CONFLICT
+drawn ui/destructive.rs const FAKE_NITRO_EMBED_NOTICE
+drawn ui/destructive.rs const FAKE_NITRO_ATTACH_NOTICE
+hidden ui/clips/actions.rs fn clip_date_label
+hidden ui/clips/actions.rs fn file_stem
+hidden ui/clips/actions.rs let stem
+hidden ui/voice_panel.rs fn inbound_audio_label
+hidden ui/voice_alerts.rs fn capture_permission_text
+hidden ui/server_audit.rs fn calendar
+hidden ui/server_audit.rs fn target_type
+hidden ui/server_members.rs fn from_now
+hidden ui/server_members.rs let plural
+hidden ui/audit_spec.rs const HIDDEN_CHANGES
+hidden ui/audit_spec.rs const LOCALES
+hidden ui/audit_spec.rs const TITLES
+hidden ui/audit_spec.rs const MESSAGES
+hidden ui/discover/data.rs const LANGUAGES
+hidden ui/settings/payment_sources.rs const IDEAL_BANKS
+hidden ui/settings/payment_sources.rs const EPS_BANKS
+hidden ui/settings/payment_sources.rs const CARD_TYPES
+hidden ui/nitro_purchase.rs const EURO_CURRENCY_COUNTRIES
+hidden ui/nitro_purchase.rs let brand_pills
+hidden ui/splash.rs const HOOK_KEYS
+hidden ui/splash.rs const MONOSPACE
+hidden ui/guild_join.rs const DESKTOP_INVITE_MODAL
+hidden ui/guild_join.rs const JOIN_GUILD
+hidden ui/guild_join.rs const INVITE_BUTTON_EMBED
+hidden ui/guild_join.rs const CHAT_INPUT_BLOCKER
+hidden ui/guild_join.rs const NOTICE_BAR
+hidden ui/group_dm_create.rs const GROUP_DM_INVITE
+hidden ui/relationship_write.rs const USER_PROFILE_POPOUT
+hidden ui/relationship_write.rs const USER_PROFILE_MODAL_V2
+hidden ui/relationship_write.rs const USER_PROFILE_SIDEBAR
+hidden ui/relationship_write.rs const DM_CHANNEL
+hidden ui/render_health.rs *
+hidden ui/mem_report.rs *
+hidden ui/memory_trim.rs *
+hidden ui/badge_paths.rs *
+hidden ui/image_cache.rs step
+hidden ui/clips/system_shell.rs fn report
+hidden ui/clips/system_shell.rs write!
+hidden ui/favorites.rs const AUTO_ADDED_THREADS_CATEGORY
+drawn ui/mfa_step.rs const UNSUPPORTED
+drawn ui/spotify_card/links.rs fn label
+hidden ui/spotify_card.rs fn clean_title
+hidden ui/settings/theme_state.rs fn save_current_custom_theme_file
+hidden themes.rs = store_error
+hidden ui/checkpoint_data.rs TraitOption.name_en
+hidden ui/checkpoint_data.rs TraitOption.name_tr
+
+# Values of plugin settings as they are saved; their labels are drawn from the registry.
+hidden plugins/keyword_notify.rs fn as_str
+hidden ui/plugin_hooks/moyai.rs Config.quality
+
+# What a plugin computes with, keeps, sends or names; formats and codes, not words.
+hidden plugins/timezones.rs KnownZone.id
+hidden plugins/timezones.rs KnownZone.abbr
+hidden plugins/shiki_codeblocks.rs LanguageBadge.display_name
+hidden plugins/shiki_codeblocks.rs LanguageBadge.short_code
+hidden plugins/custom_timestamps.rs let tokens
+hidden plugins/custom_timestamps.rs let matched
+hidden plugins/more_user_tags.rs fn name
+hidden plugins/voice_message_transcriber.rs const MODELS
+hidden plugins/voice_message_transcriber.rs const LANGUAGES
+# The activity other people see is written in English, as the plugins' own.
+hidden plugins/rich_presence.rs *
+hidden plugins/music_rich_presence.rs *
+# The jokes of the loading screen, which people keep as they are.
+hidden plugins/loading_quotes.rs *
+# English words the plugin rewrites in English messages.
+hidden plugins/polish_wording.rs *
+# Looked up where they are drawn.
+drawn plugins/friendship_ranks.rs RankTier.title
+drawn plugins/friendship_ranks.rs RankTier.description
+drawn plugins/more_user_tags.rs fn default_display
+drawn plugins/native.rs const BUILT_IN
+drawn plugins/tags.rs fn label
+drawn plugins/tone_indicators.rs const DEFAULT_INDICATORS
+drawn plugins/voice_message_transcriber.rs const NO_ENGINE
+drawn plugins/zip_preview.rs const CANCELLED
+drawn plugins/zip_preview.rs const TOO_LARGE
+drawn plugins/zip_preview.rs const NOT_FETCHED
+drawn plugins/zip_preview.rs const INVALID
+drawn plugins/client_theme.rs const PRESETS
+drawn ui/plugin_hooks.rs const CANCEL_FRIEND_REQUEST
+drawn plugins/better_image_editor.rs let label
+hidden plugins/experiments.rs Definition.buckets
+hidden ui/plugin_hooks/better_image_editor.rs fn purpose_kind
+# Names and groups of experiments and of sticker characters, as their sources give them.
+hidden plugins/experiments_table.rs *
+hidden plugins/sekai_stickers_data.rs *
+hidden *.keywords
+hidden plugins/timezones.rs fn resolve_zone
+drawn ui/plugin_hooks/custom_idle.rs const BACK_ONLINE
+drawn ui/plugin_hooks/custom_rpc.rs const FIELDS
+drawn ui/plugin_hooks/custom_rpc.rs const TYPES
+drawn ui/plugin_hooks/custom_rpc.rs const MODES
+drawn ui/plugin_hooks/custom_timestamps.rs const FIELDS
+drawn ui/plugin_hooks/download_all.rs const DOWNLOAD_ALL
+drawn ui/plugin_hooks/friend_tags.rs const HEADER_LABEL
+hidden crates/dc-overlay/layout.rs const VIDEO
+hidden ui/plugin_hooks/global_badges.rs .write_str
+hidden ui/plugin_hooks/userpfp.rs .write_str
+hidden ui/plugin_hooks/usrbg.rs .write_str
+drawn ui/plugin_hooks/keyword_notify.rs const TAB_LABEL
+drawn ui/plugin_hooks/permissions_viewer.rs const HIDDEN_SPECS
+drawn ui/plugin_hooks/relationship_notifier.rs const TITLE
+drawn ui/plugin_hooks/search_fix.rs const NOTE
+drawn ui/plugin_hooks/server_info.rs const TABS
+drawn ui/plugin_hooks/show_badges_in_chat.rs const DISCORD_BADGES
+drawn ui/plugin_hooks/silent_typing.rs const MENU_CHECKS
+drawn ui/plugin_hooks/quick_theme_switcher.rs BuiltIn.name
+drawn ui/plugin_hooks/view_icons.rs const AVATAR
+drawn ui/plugin_hooks/view_icons.rs const SERVER_AVATAR
+drawn ui/plugin_hooks/view_icons.rs const DECORATION
+drawn ui/plugin_hooks/view_icons.rs const ICON
+drawn ui/plugin_hooks/view_icons.rs const BANNER
+hidden super::super::timestamps::long
+hidden plugins/custom_timestamps.rs Self.compact_format
+hidden plugins/custom_timestamps.rs Self.tooltip_format
+hidden plugins/custom_timestamps.rs Self.same_day_format
+hidden plugins/custom_timestamps.rs Self.last_day_format
+hidden plugins/custom_timestamps.rs Self.last_week_format
+hidden plugins/custom_timestamps.rs Self.same_else_format
+hidden plugins/custom_timestamps.rs long
+hidden plugins/custom_timestamps.rs let am_upper
+drawn ui/plugin_hooks/plugin_commands.rs Command.description
+drawn ui/plugin_hooks/more_commands.rs command
+
+# Data: names, codes and ids that stay as they are, and texts written for people outside the client.
+hidden plugins/registry.rs Def.authors
+hidden plugins/registry.rs Def.id
+hidden plugins/registry.rs Def.name
+hidden plugins/registry.rs Lit::Str
+hidden plugins/registry.rs Text.default
+hidden ui/emoji_sets.rs EmojiSet.name
+hidden plugins/registry.rs const SHOWN_WHEN
+hidden ui/settings/phone_countries.rs Country.alpha2
+hidden ui/feedback.rs problem#0
+hidden ui/feedback.rs Problem.value
+hidden intl.rs fn primary_stack
+# Checkpoint's texts stand here in English and Turkish, the official catalog withholds them.
+hidden ui/checkpoint_data.rs fn left_out
+# What a file does wrong: the log.
+hidden crates/dc-clips/mp4.rs bad
+# Patterns of dates, per language.
+hidden ui/timestamps.rs fn calendar
+hidden ui/timestamps.rs fn long_token
+hidden ui/timestamps.rs const ENGLISH
+# Names and codes of places and months, the same in every language or looked up by their code.
+hidden ui/billing_address.rs const US_STATES
+hidden ui/billing_address.rs const CA_PROVINCES
+hidden ui/billing_address.rs const POSTAL_EXEMPT_COUNTRIES
+hidden ui/shop/deals.rs const MONTHS
+# The voice debug panel is for reports, it stays English.
+hidden ui/voice_panel/rtc_debug.rs const STATS_LABELS
+hidden ui/voice_panel/rtc_debug.rs const SCREENSHARE_PAIRED
+hidden ui/voice_panel/rtc_debug.rs const VIDEOHOOK_BACKENDS
+hidden ui/voice_panel/rtc_debug.rs const SIMULCAST_OPTIONS
+hidden ui/voice_panel/rtc_debug.rs const UNITS

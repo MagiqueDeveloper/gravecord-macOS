@@ -538,6 +538,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -552,7 +553,7 @@ impl Root {
         let other_input = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
             ed.set_scrolling_single_line();
-            ed.set_placeholder(dc_intl::t("s6tM8c").to_owned());
+            ed.set_placeholder_key("s6tM8c");
             ed
         });
         let sub = cx.subscribe_in(&other_input, window, |_, _, _: &EditorEvent, _, cx| {

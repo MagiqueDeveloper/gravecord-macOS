@@ -160,12 +160,12 @@ impl Root {
     /// Card section offering Moment.js format inputs, live previews, and a reset button.
     pub(in crate::ui) fn custom_timestamps_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let fmts = formats();
-        let now = Local::now();
+        let now = dc_state::local_time::local_now();
         let samples = [
-            ("Today", now),
-            ("Yesterday", now - Duration::days(1)),
-            ("Last week", now - Duration::days(4)),
-            ("Older", now - Duration::days(31)),
+            (dc_intl::tr("Today"), now),
+            (dc_intl::tr("Yesterday"), now - Duration::days(1)),
+            (dc_intl::tr("Last week"), now - Duration::days(4)),
+            (dc_intl::tr("Older"), now - Duration::days(31)),
         ];
         let preview_rows: Vec<AnyElement> = samples
             .into_iter()
@@ -211,13 +211,13 @@ impl Root {
                             .text_size(px(14.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child(*label),
+                            .child(dc_intl::tr(label)),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(color("--text-muted"))
-                            .child(*desc),
+                            .child(dc_intl::tr(desc)),
                     )
                     .child(
                         div()
@@ -257,7 +257,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Live Preview (supports Moment tokens plus [calendar] and [relative])"),
+                            .child(dc_intl::tr("Live Preview (supports Moment tokens plus [calendar] and [relative])")),
                     )
                     .children(preview_rows),
             )
@@ -277,7 +277,7 @@ impl Root {
                     .text_size(px(13.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-secondary-text-default"))
-                    .child("Reset Formats to Defaults")
+                    .child(dc_intl::tr("Reset Formats to Defaults"))
                     .on_click(cx.listener(|_, _, _, cx| {
                         let defaults = reset_formats();
                         CARD.with(|c| {

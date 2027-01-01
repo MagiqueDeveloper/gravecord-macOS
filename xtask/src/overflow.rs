@@ -6,6 +6,9 @@
 //!   stands in for German, so the two do not go in one run. `--drift` adds the scenes of `drift`.
 //! - `overflow report [dir]`: reads the records and prints what is outside its box, the same fault of many scenes once,
 //!   and what already stands out in `en-US` marked.
+//! - `overflow plain [dir]`: reads the records of `marked`, English with full-width letters
+//!   (`run --locales en-US,marked`), and prints the texts in plain letters that a message reads: they reached the
+//!   screen without the catalog. `--all` adds the rest, which is the client's own texts and what people wrote.
 //!
 //! Every scene leaves `<out>/<locale>/<scene>.png` and `.overflow.json` (default `target/overflow`, which git
 //! ignores). `--setup "<steps>"` runs before the scenes of each launch, for a zoom or another window size.
@@ -29,7 +32,7 @@ const OPENING: u32 = 700;
 const LANGUAGE: u32 = 200;
 /// The longest script of one launch: a Windows command line ends at 32767 characters.
 const SCRIPT: usize = 30_000;
-const USAGE: &str = "usage: cargo xtask overflow [run|report] [--out DIR] [--replay DIR] [--locales en-US,widest,...] [--only a,b] [--setup STEPS] [--drift] [--all]";
+const USAGE: &str = "usage: cargo xtask overflow [run|report|plain] [--out DIR] [--replay DIR] [--locales en-US,widest,...] [--only a,b] [--setup STEPS] [--drift] [--all]";
 
 #[derive(Debug, Default, PartialEq)]
 struct Launch {
@@ -223,7 +226,7 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     let mut setup = "";
     let (mut drift, mut all) = (false, false);
     let (mode, rest) = match args {
-        [mode @ ("run" | "report"), rest @ ..] => (*mode, rest),
+        [mode @ ("run" | "report" | "plain"), rest @ ..] => (*mode, rest),
         rest => ("all", rest),
     };
     let mut rest = rest.iter();
@@ -243,6 +246,15 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     }
     if locales.contains(&"widest") && locales.contains(&"de") {
         bail!("widest stands in for de: record them in two runs");
+    }
+    if mode == "plain" {
+        let text = plain(&out.join("marked"), all)?;
+        fs::write(out.join("plain.txt"), &text)?;
+        println!("{text}");
+        return Ok(());
+    }
+    if locales.contains(&"marked") && (locales.contains(&"widest") || locales.contains(&"de")) {
+        bail!("marked stands in for de too: record it in a run of its own");
     }
     if mode != "report" {
         let mut wanted = launches(&fs::read_to_string(repo.join(SCENES)).context(SCENES)?);
@@ -434,6 +446,50 @@ fn report(out: &Path, all: bool) -> Result<String> {
     Ok(text)
 }
 
+/// The texts of the records in `dir` with words in plain letters: `kind text  source  scenes`.
+fn plain(dir: &Path, all: bool) -> Result<String> {
+    let catalog = crate::literals::scan::Catalog::read();
+    let mut texts: BTreeMap<(char, String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut frames = 0;
+    for file in fs::read_dir(dir).with_context(|| dir.display().to_string())?.flatten().map(|entry| entry.path()) {
+        let Some(scene) = file.file_name().and_then(|name| name.to_str()?.strip_suffix(".overflow.json")) else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&fs::read_to_string(&file)?).with_context(|| file.display().to_string())?;
+        let frame = read_frame(&value).with_context(|| format!("{}: not a record", file.display()))?;
+        frames += 1;
+        for text in &frame.texts {
+            let whole = text.whole.as_deref().unwrap_or(&text.text);
+            if let Some(kind) = crate::literals::on_screen(whole, &catalog)
+                && (all || kind != crate::literals::scan::Kind::Own)
+            {
+                texts
+                    .entry((kind.letter(), whole.to_owned(), source_of(&frame, text)))
+                    .or_default()
+                    .insert(scene.to_owned());
+            }
+        }
+    }
+    let mut out = format!("{frames} records, {} plain texts\n", texts.len());
+    for ((kind, text, source), scenes) in texts {
+        let first = scenes.first().map_or("", String::as_str);
+        let _ = writeln!(out, "{kind}\t{text:?}\t{source}\t{} scenes\t{first}", scenes.len());
+    }
+    Ok(out)
+}
+
+/// Where the nearest box around `text` that knows it was written.
+fn source_of(frame: &Frame, text: &Text) -> String {
+    let mut parent = text.parent;
+    while let Some(element) = parent.and_then(|index| frame.boxes.get(index)) {
+        if !element.source.is_empty() {
+            return element.source.clone();
+        }
+        parent = element.parent;
+    }
+    String::new()
+}
+
 /// The same fault in another language or scene has the same key.
 fn key_of(finding: &check::Finding) -> (String, String, String) {
     (
@@ -576,6 +632,27 @@ mod tests {
             }
         }
         assert!(names.len() > 600, "{}", names.len());
+    }
+
+    /// Only what a message reads is listed without `--all`; full-width letters came from the catalog.
+    #[test]
+    fn plain_letters_on_a_marked_screen_are_listed() {
+        let dir = std::env::temp_dir().join(format!("gravecord-plain-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("a folder");
+        let text = |text: &str| serde_json::json!([1, [[2., 3., 9., 5.]], text, null]);
+        let record = serde_json::json!({
+            "boxes": [
+                [null, [1., 2., 30., 40.], [0., 0., 0., 0.], 1, "a.rs:1"],
+                [0, [2., 3., 4., 5.], [0., 0., 0., 0.], 0, ""],
+            ],
+            "texts": [text("User Settings"), text("\u{ff33}\u{ff41}\u{ff56}\u{ff45}"), text("Words of a person"), text("12:30")],
+            "window": [100., 70.],
+        });
+        fs::write(dir.join("page.overflow.json"), record.to_string()).expect("a record");
+        let listed = |all| plain(&dir, all).expect("a list").lines().skip(1).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(listed(false), ["a\t\"User Settings\"\ta.rs:1\t1 scenes\tpage"]);
+        assert_eq!(listed(true).len(), 2);
+        fs::remove_dir_all(&dir).expect("the folder goes");
     }
 
     /// `a_record_is_written_as_the_report_reads_it` of the app writes the same text.

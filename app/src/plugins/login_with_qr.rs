@@ -41,7 +41,7 @@ pub fn extract_remote_auth_token(decoded: &str) -> Option<String> {
 /// Decodes an encoded image file (PNG/JPEG/WebP/GIF) and extracts a QR payload if present.
 pub fn decode_qr_image_bytes(bytes: &[u8]) -> Result<Option<QrDecoded>, String> {
     let dyn_img =
-        image::load_from_memory(bytes).map_err(|e| format!("Could not decode image: {e}"))?;
+        image::load_from_memory(bytes).map_err(|e| dc_intl::msg!("plugin.login-with-qr.could-not-decode-image", error = e))?;
     let w = dyn_img.width();
     let h = dyn_img.height();
     let scaled = if w.max(h) > 1280 {

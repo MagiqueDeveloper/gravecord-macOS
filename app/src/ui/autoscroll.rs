@@ -123,6 +123,12 @@ pub(super) fn arm(state: &Shared, origin: Point<Pixels>, window: &mut Window, cx
         .detach();
 }
 
+/// The middle press at `origin` is on an element whose middle click opens a link: the layer arms it, where there is one.
+pub(super) fn press_on_link(origin: Point<Pixels>) {
+    TAKEN.set(false);
+    crate::inline::middle_press_is_links(origin);
+}
+
 /// Whether the last middle press became an autoscroll, so its release is no click.
 pub(super) fn press_taken() -> bool {
     TAKEN.get()
@@ -357,7 +363,6 @@ fn listener(state: Shared) -> impl IntoElement {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                crate::inline::forget_link_under_pointer();
                 let mut state = wheel.borrow_mut();
                 if state.as_ref().is_some_and(|auto| !auto.sending) {
                     *state = None;

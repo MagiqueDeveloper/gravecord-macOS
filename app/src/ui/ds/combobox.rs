@@ -299,7 +299,7 @@ pub(in crate::ui) fn empty_text(query: &str) -> String {
     if query.is_empty() {
         dc_intl::tr(EMPTY).to_owned()
     } else {
-        format!("No results for \u{2018}{query}\u{2019}")
+        dc_intl::msg!("bPKiId", query = query)
     }
 }
 

@@ -174,10 +174,10 @@ impl SortMethod {
     /// `Js` of module 651892 (strings `gBfXPZ`, `K6oEu2`, `IB22n3`, `BB+2tX`).
     pub fn label(self) -> &'static str {
         match self {
-            SortMethod::Suggested => "Suggested",
-            SortMethod::MostRecent => "Most Recent",
-            SortMethod::ExpiringSoon => "Expiring Soon",
-            SortMethod::RecentlyEnrolled => "Started",
+            SortMethod::Suggested => dc_intl::t("gBfXPZ"),
+            SortMethod::MostRecent => dc_intl::t("K6oEu2"),
+            SortMethod::ExpiringSoon => dc_intl::t("IB22n3"),
+            SortMethod::RecentlyEnrolled => dc_intl::t("BB+2tX"),
         }
     }
 }
@@ -250,11 +250,11 @@ impl Filter {
     /// `up` of module 651892 (strings `ElYQFS`, `Jg17Ut`, `O/J2kr`, `e0iISA`, `1nJR4p`).
     pub fn label(self) -> &'static str {
         match self {
-            Filter::RewardVirtualCurrency => "Orbs",
-            Filter::RewardCollectible => "Avatar Decoration",
-            Filter::RewardInGame => "In-Game Rewards",
-            Filter::TaskVideo => "Watch",
-            Filter::TaskPlay => "Play",
+            Filter::RewardVirtualCurrency => dc_intl::t("ElYQFS"),
+            Filter::RewardCollectible => dc_intl::t("Jg17Ut"),
+            Filter::RewardInGame => dc_intl::t("O/J2kr"),
+            Filter::TaskVideo => dc_intl::t("e0iISA"),
+            Filter::TaskPlay => dc_intl::t("1nJR4p"),
         }
     }
 }
@@ -445,12 +445,12 @@ pub struct ActivityHeaderProgress {
     pub label: String,
 }
 
-/// `l9` of module 118751 with `roundingMode: "floor"` for the English locale: a whole percent, rounded down. The
+/// `l9` of module 118751 with `roundingMode: "floor"`: a whole percent, rounded down. The
 /// ratio is already floored to four decimals, and Intl formats its shortest decimal text, so the whole percent is
 /// the first two of those four decimals.
 pub fn percent_label_floor(ratio: f64) -> String {
     let basis_points = (ratio * 10_000.).round() as i64;
-    format!("{}%", basis_points.div_euclid(100))
+    dc_intl::percent(basis_points.div_euclid(100) as f64)
 }
 
 /// Decoded third-party / achievement task (`JC` of module 792620).

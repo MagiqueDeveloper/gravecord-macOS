@@ -8,15 +8,17 @@ use crate::color::{eval_numeric, parse_color, split_top_level, split_ws_top_leve
 use crate::loader::{ThemeLoader, derive_loader, parse_keyframes};
 use crate::layout::{
     ChatCard, IconBox, IconPart, IconTints, LABEL_PROPS, LOADER_PROPS, MessageCard, PANEL_PROPS, Panel,
-    PanelLabel, PanelLabelSlot, PanelLabels, ThemeFrame, ThemeLayout, ThemeRadii, ThemeSurfaces,
+    PanelLabel, PanelLabelSlot, PanelLabels, RowState, ThemeFrame, ThemeLayout, ThemeRadii, ThemeSurfaces,
     UserDock, derive_chat_card, derive_frame, derive_icon_tints, derive_layout, derive_message_card,
     derive_radii, derive_surfaces, derive_user_dock, discord_length_default, eval_length,
     expand_box_shorthand, guilds_overlay_top_bar, guilds_rotated_horizontal, icon_box_of_class,
-    panel_of_class, parse_css_content, parse_font_weight,
+    members_over_wallpaper, panel_of_class, parse_css_content, parse_font_weight,
 };
+use crate::old_names;
 use cssparser::{Parser, ParserInput, Token};
 use dc_tokens::Theme;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 fn default_true() -> bool {
@@ -148,6 +150,8 @@ pub struct ResolvedTheme {
     pub top_bar_height: Option<f32>,
     /// The height of the page headers from `--custom-channel-header-height`, when the theme sets it.
     pub channel_header_height: Option<f32>,
+    /// The member list's width from `--custom-member-list-width`, when the theme sets it.
+    pub member_list_width: Option<f32>,
     /// The space round the settings window from `--custom-viewport-padding`, when the theme sets it on the app.
     pub viewport_padding: Option<f32>,
     /// Overridden corner radii from `--radius-*` variables, universal `border-radius`, and avatar/rail masks.
@@ -176,6 +180,8 @@ pub struct ResolvedTheme {
     pub loader: Option<ThemeLoader>,
     /// A theme can style the direct messages tile independently of the window.
     pub home_fill: Option<HomeFill>,
+    /// The other pictures the theme gives Discord's emoji.
+    pub emoji: std::sync::Arc<crate::EmojiRules>,
     /// Diagnostic counts & warnings for the user.
     pub diagnostics: ThemeDiagnostics,
 }
@@ -232,24 +238,28 @@ struct UniversalRadiusDecl {
     excludes_avatars: bool,
 }
 
-/// The boxes official paints the window's background on, bottom to top. `body` (with `html`), `#app-mount`
-/// (`.appMount_gEkNtR`), `.app_QbT-Jy` and `.bg_Fd0FEH` each fill the window with `--background-base-lowest` or the
-/// app frame without a theme; `.app_YRXZu0`, between `#app-mount` and `.app_QbT-Jy`, has no fill of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The boxes under the main window's panels, each inside the one before it (module 596339); `.bg_Fd0FEH` and
+/// `.layers_QbT-Jy` lie beside each other in `.app_QbT-Jy`. `body` (with `html`), `#app-mount` (`.appMount_gEkNtR`),
+/// `.app_QbT-Jy` and `.bg_Fd0FEH` each fill the window with `--background-base-lowest` or the app frame without a
+/// theme; the others have no fill of their own there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum BgLayer {
     Body,
-    /// `body::before`, a box only a theme makes. It counts when it covers the window under the app
-    /// (`body_before_covers`); official sizes `body` and `html` to the window and positions `.appMount_gEkNtR`
-    /// absolutely, so a fixed or absolute `body::before` without a positive `z-index` paints between them (419070).
-    BodyBefore,
     AppMount,
+    /// `.app_YRXZu0`.
     AppWrap,
+    /// `.app_QbT-Jy`.
     App,
     Bg,
+    /// `.layers_QbT-Jy.layers_Fd0FEH`: holds the main window's layer and the ones over it (User Settings).
+    Layers,
+    /// `.layer_Fd0FEH.baseLayer_Fd0FEH`: the main window's.
+    BaseLayer,
 }
 
 impl BgLayer {
-    const ALL: [Self; 6] = [Self::Body, Self::BodyBefore, Self::AppMount, Self::AppWrap, Self::App, Self::Bg];
+    const ALL: [Self; 7] =
+        [Self::Body, Self::AppMount, Self::AppWrap, Self::App, Self::Bg, Self::Layers, Self::BaseLayer];
 
     fn bit(self) -> u8 {
         1 << self as u8
@@ -257,15 +267,25 @@ impl BgLayer {
 
     /// Whether official fills the box without a theme.
     fn filled_by_default(self) -> bool {
-        !matches!(self, Self::BodyBefore | Self::AppWrap)
+        matches!(self, Self::Body | Self::AppMount | Self::App | Self::Bg)
     }
 }
 
-/// A `background`, `background-image` or `background-color` declared on one of the window's background boxes, or on
-/// `body::before` one of the `BODY_BEFORE_PROPS` that decide whether it covers the window.
+/// A box of the window, or one of the two boxes only a theme makes in it. Those count where they cover the window
+/// under the panels (`BoxStyles::covers`, `paint_order`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BoxPart {
+    Itself,
+    Before,
+    After,
+}
+
+type BgBox = (BgLayer, BoxPart);
+
+/// One of the `BOX_PROPS` declared on one of the boxes under the panels.
 #[derive(Clone, Debug)]
 struct BgDecl {
-    layer: BgLayer,
+    of: BgBox,
     decl: RawDecl,
 }
 
@@ -305,6 +325,8 @@ struct ContainerCond {
 
 #[derive(Default)]
 struct CollectState {
+    /// The theme whose sheets are being read is written in the class names of an older build.
+    old_names: bool,
     imports: Vec<String>,
     font_faces: Vec<FontFaceSpec>,
     var_decls: Vec<RawDecl>,
@@ -324,9 +346,16 @@ struct CollectState {
     containers: Vec<ContainerBlock>,
     /// The `background-position` steps of each `@keyframes`, as shares of the way through and of the free space.
     keyframes: HashMap<String, Vec<(f32, f32)>>,
+    emoji: crate::emoji::Collector,
     order_seq: usize,
     /// How many `@media`, `@supports`, `@layer` and `@container` blocks enclose the rules being read.
     depth: usize,
+}
+
+impl CollectState {
+    fn in_todays_names<'a>(&self, selector: &'a str) -> Cow<'a, str> {
+        if self.old_names { old_names::current(selector) } else { Cow::Borrowed(selector) }
+    }
 }
 
 /// Extracts all `@import` URLs in source order from a CSS stylesheet.
@@ -339,9 +368,18 @@ pub fn extract_imports(css: &str) -> Vec<String> {
 /// Compiles one or more CSS stylesheets (in cascade order: imported base first, then theme, then QuickCSS)
 /// against `base_theme` (`Dark`, `Light`, `Darker`, `Midnight`).
 pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme {
+    compile_themes(&[sources], base_theme)
+}
+
+/// [`compile_stylesheets`] for several themes in cascade order, each with all its sheets. Which build's class names a
+/// theme is written in is told from its own sheets.
+pub fn compile_themes(themes: &[&[&str]], base_theme: Theme) -> ResolvedTheme {
     let mut state = CollectState::default();
-    for css in sources {
-        parse_sheet(css, base_theme, &mut state, false);
+    for sheets in themes {
+        state.old_names = old_names::are_in(sheets);
+        for css in *sheets {
+            parse_sheet(css, base_theme, &mut state, false);
+        }
     }
 
     // Pass 1: resolve unconditional custom properties (`--*`) so `@container style(--colors: on)` can be tested.
@@ -424,7 +462,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let code_font = extract_code_font(&resolved_vars);
 
     // Resolve background image / gradient / blur / shading.
-    let background = extract_background(&resolved_vars, &extra_bg, &state.wallpaper_reads);
+    let background = extract_background(&resolved_vars, &extra_bg, &state.wallpaper_reads, base_theme);
 
     // Order `@font-face` subsets so Basic Latin registers ahead of non-Latin subsets
     // (`latin-ext`, `cyrillic`, `greek`, `vietnamese`) without dropping non-Latin scripts.
@@ -444,7 +482,10 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     );
     let radii = derive_radii(&resolved_vars, &resolved_panel_props, universal_radius);
     let panel_labels = derive_panel_labels(&extra_labels, &resolved_vars, base_theme);
-    let surfaces = derive_surfaces(&resolved_panel_props);
+    let mut surfaces = derive_surfaces(&resolved_panel_props);
+    if background.is_active() {
+        surfaces.members_bg = members_over_wallpaper(&resolved_panel_props).or(surfaces.members_bg);
+    }
     let frame = derive_frame(&resolved_panel_props);
     let message_card = derive_message_card(&resolved_panel_props);
     for (prop, token) in
@@ -481,7 +522,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     // midnight and system24 give 12px; a negative one is dropped and the height kept below 96px. When a theme fixes
     // a rotated horizontal rail onto the top bar, `--custom-app-top-bar-height` reserves space for that rail inside
     // Chromium's bar; gravecord keeps the horizontal rail in its own row, so the title bar stays stock height.
-    let own_length = |name: &str| {
+    let own_length = |name: &str, most: f32| {
         raw_vars
             .contains_key(name)
             .then(|| resolved_vars.get(name))
@@ -489,13 +530,17 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
             .map(String::as_str)
             .and_then(eval_length)
             .filter(|length| *length >= 0.)
-            .map(|length| length.min(96.))
+            .map(|length| length.min(most))
     };
     let top_bar_height = (!guilds_overlay_top_bar(&resolved_panel_props))
-        .then(|| own_length("--custom-app-top-bar-height"))
+        .then(|| own_length("--custom-app-top-bar-height", 96.))
         .flatten();
-    let channel_header_height = own_length("--custom-channel-header-height");
-    let viewport_padding = own_length("--custom-viewport-padding");
+    let channel_header_height = own_length("--custom-channel-header-height", 96.);
+    // The rows need 160px; a theme that takes the list away with a width of 0 leaves it at its own.
+    let member_list_width = own_length("--custom-member-list-width", 420.)
+        .filter(|width| *width > 0.)
+        .map(|width| width.max(160.));
+    let viewport_padding = own_length("--custom-viewport-padding", 96.);
 
     let custom_vars_count = resolved_vars.len();
     let resolved_tokens = tokens.len();
@@ -503,6 +548,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
 
     ResolvedTheme {
         home_fill: layout.and_then(|_| home_fill(&resolved_vars)),
+        emoji: std::sync::Arc::new(state.emoji.finish()),
         tokens,
         vars: resolved_vars,
         ui_font,
@@ -514,6 +560,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
         layout,
         top_bar_height,
         channel_header_height,
+        member_list_width,
         viewport_padding,
         radii,
         panel_labels,
@@ -655,7 +702,7 @@ fn parse_rule_list(
                 if !hit_block {
                     continue;
                 }
-                let selector = parser.slice(prelude_start..prelude_end).trim().to_owned();
+                let written = parser.slice(prelude_start..prelude_end).trim();
                 if imports_only {
                     let _ = parser.parse_nested_block(|nested| {
                         skip_block(nested);
@@ -664,6 +711,33 @@ fn parse_rule_list(
                     continue;
                 }
                 state.total_rules += 1;
+                // The text before the block holds the comments written above it as well.
+                let bare = without_comments(written);
+                let emoji = crate::emoji::Collector::names_emoji(&bare);
+                // An emoji goes by its file, and a theme of them has megabytes of selectors.
+                let selector = if emoji { Cow::Borrowed(written) } else { state.in_todays_names(written) };
+                if emoji || crate::emoji::Collector::names_button(&without_comments(&selector)) {
+                    state.matched_rules += 1;
+                    let _ = parser.parse_nested_block(|nested| {
+                        let decls = parse_declaration_block(nested);
+                        // An element shows `content` in place of what it holds and of its background.
+                        let picture = ["content", "background-image", "background"].iter().find_map(|wanted| {
+                            let (_, value, important) = decls.iter().rev().find(|(name, ..)| name == wanted)?;
+                            let url = extract_css_url(value).filter(|url| url.starts_with("https://"))?;
+                            Some((url, *important))
+                        });
+                        // A `@container` block may not hold, which is known only once every sheet is read.
+                        if let Some((url, important)) = picture.filter(|_| active_container.is_none()) {
+                            if emoji {
+                                state.emoji.emoji(&bare, &url, important);
+                            } else {
+                                state.emoji.button(&url, important);
+                            }
+                        }
+                        Ok::<_, cssparser::ParseError<'_, ()>>(())
+                    });
+                    continue;
+                }
                 let scope = match_selector_scope(&selector, base_theme);
                 // A list such as `.appMount_gEkNtR, .chatContent_z_gUBg { … }` styles the panels it names too.
                 let panels = match_panel_selectors(&selector, base_theme);
@@ -672,15 +746,12 @@ fn parse_rule_list(
                 } else {
                     Vec::new()
                 };
-                let body_before = if scope.is_none() && panels.is_empty() && label_targets.is_empty() {
-                    match_body_before(&selector, base_theme)
-                } else {
-                    None
-                };
+                let sheets = match_sheets(&selector, base_theme);
                 let _ = parser.parse_nested_block(|nested| {
                     if let Some(scope) = scope {
                         state.matched_rules += 1;
                         let decls = parse_declaration_block(nested);
+                        push_sheet_decls(&sheets, &decls, state, &mut active_container);
                         if !panels.is_empty() {
                             push_panel_decls(&panels, decls.clone(), state, &mut active_container);
                         }
@@ -701,15 +772,10 @@ fn parse_rule_list(
                                 } else {
                                     state.var_decls.push(d);
                                 }
-                            } else if scope.allow_bg
-                                && matches!(
-                                    name.as_str(),
-                                    "background" | "background-image" | "background-color"
-                                )
-                            {
+                            } else if scope.allow_bg && BOX_PROPS.contains(&name.as_str()) {
                                 for layer in BgLayer::ALL.into_iter().filter(|layer| scope.bg_layers & layer.bit() != 0) {
                                     let d = BgDecl {
-                                        layer,
+                                        of: (layer, BoxPart::Itself),
                                         decl: RawDecl {
                                             scope: VariableScope::Root,
                                             name: name.clone(),
@@ -764,8 +830,10 @@ fn parse_rule_list(
                         state.matched_rules += 1;
                         let (decls, nested_rules) = parse_declaration_block_with_nested(nested);
                         note_wallpaper_reads(&selector, &decls, state);
+                        push_sheet_decls(&sheets, &decls, state, &mut active_container);
                         push_panel_decls(&panels, decls, state, &mut active_container);
                         for (nested_sel, nested_decls) in nested_rules {
+                            let nested_sel = state.in_todays_names(&nested_sel);
                             if let Some(hover) = match_nested_label_pseudo(&nested_sel) {
                                 push_label_decls(
                                     &panels
@@ -799,12 +867,10 @@ fn parse_rule_list(
                     } else {
                         let (decls, nested_rules) = parse_declaration_block_with_nested(nested);
                         note_wallpaper_reads(&selector, &decls, state);
-                        let mut matched = false;
-                        if let Some(specificity) = body_before {
-                            matched = true;
-                            push_body_before_decls(decls, specificity, state, &mut active_container);
-                        }
+                        let mut matched = !sheets.is_empty();
+                        push_sheet_decls(&sheets, &decls, state, &mut active_container);
                         for (nested_sel, nested_decls) in nested_rules {
+                            let nested_sel = state.in_todays_names(&nested_sel);
                             let composed = compose_nested_selector(&selector, &nested_sel);
                             let sub_panels = match_panel_selectors(&composed, base_theme);
                             if !sub_panels.is_empty() {
@@ -832,8 +898,8 @@ fn parse_rule_list(
                             state.matched_rules += 1;
                         } else {
                             state.unsupported_rules += 1;
-                            if state.unsupported_samples.len() < 12 && !selector.is_empty() {
-                                let compact = selector.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if state.unsupported_samples.len() < 12 && !written.is_empty() {
+                                let compact = written.split_whitespace().collect::<Vec<_>>().join(" ");
                                 let clipped = if compact.len() > 72 {
                                     format!("{}...", &compact[..compact.floor_char_boundary(69)])
                                 } else {
@@ -1244,6 +1310,12 @@ fn push_panel_decls(
                     | Panel::TimestampWeak
                     | Panel::TimestampAltWeak
                     | Panel::TimestampCompactWeak => continue,
+                    // Official's own fills: `.wrapper_TNyK-N:hover .link_TNyK-N` and `.modeSelected_TNyK-N
+                    // .link_TNyK-N` (f4b2f93f).
+                    Panel::ChannelLink(RowState::Hover) if specificity < 30 && !important => continue,
+                    Panel::ChannelLink(RowState::Selected) if specificity < 20 && !important => continue,
+                    // Official's `.isUnread_4TfzT5 .content_4TfzT5` has a colour alone (560338).
+                    Panel::DateLabelUnread if longhand == "color" && specificity < 20 && !important => continue,
                     panel => panel,
                 };
                 state.order_seq += 1;
@@ -1254,7 +1326,9 @@ fn push_panel_decls(
                 let name = if longhand == "background" && panel == Panel::LoaderArt {
                     "background-image".to_owned()
                 } else if longhand == "background" {
-                    let frame_fill = matches!(
+                    let row_fill =
+                        matches!(panel, Panel::ChannelRow(_) | Panel::ChannelLink(_) | Panel::ChannelLinkMark);
+                    let frame_fill = row_fill || matches!(
                         panel,
                         Panel::Guilds
                             | Panel::SidebarList
@@ -1279,6 +1353,11 @@ fn push_panel_decls(
                             | Panel::MessageContent
                             | Panel::DmItemSelected
                             | Panel::DmItemSelectedBefore
+                            | Panel::MemberGroupLabel
+                            | Panel::MembersInner
+                            | Panel::CategoryRow
+                            | Panel::DateLabel
+                            | Panel::DateLabelUnread
                     )
                         && !side.to_ascii_lowercase().contains("url(")
                         && !side.to_ascii_lowercase().contains("gradient(");
@@ -1424,6 +1503,10 @@ fn match_nested_label_pseudo(selector_list: &str) -> Option<bool> {
     None
 }
 
+fn without_comments(s: &str) -> Cow<'_, str> {
+    if s.contains("/*") { Cow::Owned(strip_css_comments(s)) } else { Cow::Borrowed(s) }
+}
+
 fn strip_css_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -1567,6 +1650,7 @@ fn interaction_selector(parts: &[&str]) -> Option<(Panel, usize)> {
             ".vc-switch-slider",
             "rect[fill='white']" | "rect[fill=\"white\"]",
         ] => (Panel::PluginThumbOn, 3),
+        [.., ".isUnread_4TfzT5" | ".divider_4TfzT5.isUnread_4TfzT5", ".content_4TfzT5"] => (Panel::DateLabelUnread, 2),
         [.., ".svg_hqZPsU", "mask"] => (Panel::GuildIconMask, 2),
         [.., ".wrapper_XpIUHy", "svg", "foreignObject"] => (Panel::Avatar, 3),
         [.., ".svg_SZ8p4i", "foreignObject"] => (Panel::MaskedArt, 2),
@@ -1876,6 +1960,8 @@ fn is_structural_ancestor(panel: Panel, seg: &str) -> bool {
         return matches!(
             (panel, cls),
             (Panel::Members, "chat_z_gUBg" | "content_z_gUBg" | "membersWrap_86es0b")
+                | (Panel::MembersInner, "container_86es0b" | "membersWrap_86es0b")
+                | (Panel::DateLabel, "divider_4TfzT5")
                 | (Panel::ChatHeader | Panel::ChatContent | Panel::ChatCard, "chat_z_gUBg")
                 | (Panel::SidebarList | Panel::Panels | Panel::UserButtons, "sidebar_pog62O")
                 | (Panel::UserButtons, "panels_pog62O")
@@ -2133,6 +2219,12 @@ fn match_panel_selectors(selector_list: &str, base_theme: Theme) -> Vec<(Panel, 
     let mut out: Vec<(Panel, u16)> = Vec::new();
     for raw_sel in selector_branches(selector_list) {
         let segments = split_selector_segments(&raw_sel);
+        for (panel, specificity) in channel_row_panels(&segments, base_theme) {
+            match out.iter_mut().find(|(p, _)| *p == panel) {
+                Some(entry) => entry.1 = entry.1.max(specificity),
+                None => out.push((panel, specificity)),
+            }
+        }
         if let Some(found) = timestamp_panels(&segments, base_theme) {
             for (panel, specificity) in found {
                 match out.iter_mut().find(|(p, _)| *p == panel) {
@@ -2188,12 +2280,83 @@ fn match_panel_selectors(selector_list: &str, base_theme: Theme) -> Vec<(Panel, 
             panel = Panel::HeaderBar;
         }
         specificity = specificity.saturating_add(scope_specificity);
-        match out.iter_mut().find(|(p, _)| *p == panel) {
-            Some(entry) => entry.1 = entry.1.max(specificity),
-            None => out.push((panel, specificity)),
+        let unread = (panel == Panel::DateLabel).then_some(Panel::DateLabelUnread);
+        for panel in std::iter::once(panel).chain(unread) {
+            match out.iter_mut().find(|(p, _)| *p == panel) {
+                Some(entry) => entry.1 = entry.1.max(specificity),
+                None => out.push((panel, specificity)),
+            }
         }
     }
     out
+}
+
+/// A rule for a channel's row or the link in it: `.containerDefault_Wx6SnQ.selected_Wx6SnQ .wrapper_TNyK-N`,
+/// `.wrapper_TNyK-N:hover .link_TNyK-N`, `.modeSelected_TNyK-N .link_TNyK-N::before`. One for the row at rest reaches
+/// the hovered and the selected row as well; a hovered selected row looks like a selected one.
+fn channel_row_panels(segments: &[&str], base_theme: Theme) -> Vec<(Panel, u16)> {
+    let (mut scopes, mut specificity, mut hovered, mut selected) = (segments, 0u16, false, false);
+    let mut link = None;
+    if let Some((last, above)) = scopes.split_last()
+        && let Some(state) = last.strip_prefix(".link_TNyK-N")
+    {
+        specificity += match state {
+            "" => 10,
+            ":hover" => 20,
+            "::before" | ":before" => 11,
+            _ => return Vec::new(),
+        };
+        hovered = state == ":hover";
+        link = Some(state.ends_with("before"));
+        scopes = above;
+    }
+    let mut boxes = [
+        ["wrapper_TNyK-N", "modeSelected_TNyK-N"],
+        ["containerDefault_Wx6SnQ", "selected_Wx6SnQ"],
+    ]
+    .into_iter()
+    .map(|names| {
+        let Some((last, above)) = scopes.split_last() else {
+            return false;
+        };
+        let (classes, hover) = last.strip_suffix(":hover").map_or((*last, false), |classes| (classes, true));
+        let Some(classes) = classes.strip_prefix('.') else {
+            return false;
+        };
+        if !classes.split('.').all(|class| names.contains(&class)) {
+            return false;
+        }
+        hovered |= hover;
+        selected |= classes.split('.').any(|class| class == names[1]);
+        specificity += 10 * (classes.split('.').count() as u16 + u16::from(hover));
+        scopes = above;
+        true
+    });
+    let row = boxes.next() == Some(true);
+    boxes.next();
+    drop(boxes);
+    if link.is_none() && !row || hovered && selected {
+        return Vec::new();
+    }
+    for seg in scopes {
+        specificity = specificity.saturating_add(match *seg {
+            ".sidebar_pog62O" | ".sidebarList_pog62O" => 10,
+            seg => match match_single_selector(seg, base_theme) {
+                Some(scope) => scope.specificity,
+                None => return Vec::new(),
+            },
+        });
+    }
+    if link == Some(true) {
+        return if selected { vec![(Panel::ChannelLinkMark, specificity)] } else { Vec::new() };
+    }
+    let states: &[RowState] = match (hovered, selected) {
+        (true, _) => &[RowState::Hover],
+        (_, true) => &[RowState::Selected],
+        _ => &[RowState::Rest, RowState::Hover, RowState::Selected],
+    };
+    let panel = |state| if link.is_some() { Panel::ChannelLink(state) } else { Panel::ChannelRow(state) };
+    states.iter().map(|state| (panel(*state), specificity)).collect()
 }
 
 /// A rule for a message's timestamp. Official colours the header's with two classes (`.cozy_2i8Bfm
@@ -2343,11 +2506,15 @@ fn icon_selector(segments: &[&str]) -> Option<(Panel, usize, u16)> {
     None
 }
 
-/// The properties of `body::before` that paint it or decide whether it covers the window.
-const BODY_BEFORE_PROPS: [&str; 14] = [
+/// The properties that paint a box under the panels, or decide whether one a theme makes covers the window there.
+const BOX_PROPS: [&str; 18] = [
     "background",
     "background-image",
     "background-color",
+    "box-shadow",
+    "backdrop-filter",
+    "-webkit-backdrop-filter",
+    "opacity",
     "content",
     "display",
     "position",
@@ -2361,55 +2528,127 @@ const BODY_BEFORE_PROPS: [&str; 14] = [
     "z-index",
 ];
 
-/// The specificity of the strongest branch of a selector list that styles `body::before` (`body::before`,
-/// `html.theme-dark body:before`, `body:has(#app-mount)::before`), if one does.
-fn match_body_before(selector_list: &str, base_theme: Theme) -> Option<u16> {
-    let cleaned = strip_css_comments(selector_list);
-    split_top_level(&cleaned, ',')
-        .into_iter()
-        .filter_map(|branch| {
-            let lower = branch.trim().to_ascii_lowercase();
-            let host = lower.strip_suffix("::before").or_else(|| lower.strip_suffix(":before"))?;
-            // `body` always holds `#app-mount`; `:has()` counts as its argument, an id.
-            let (host, has) = host
-                .strip_suffix(":has(#app-mount)")
-                .map_or((host, 0), |host| (host, 100));
-            let last = host.rsplit(|c: char| c.is_ascii_whitespace() || c == '>').next()?;
-            if !last.starts_with("body") {
-                return None;
+/// The boxes under the panels a rule styles that `match_selector_scope` does not know: `.layers_QbT-Jy`, the base
+/// layer, and the `::before` and `::after` of any (`body:has(#app-mount)::before`, `#app-mount .bg_Fd0FEH::before`).
+fn match_sheets(selector_list: &str, base_theme: Theme) -> Vec<(BgBox, u16)> {
+    let names = |words: &[&str]| words.iter().any(|word| selector_list.contains(word));
+    if !names(&["layer_", "layers_", "Layer_"])
+        && !(names(&["before", "after"]) && names(&["app_", "appMount", "app-mount", "bg_", "body"]))
+    {
+        return Vec::new();
+    }
+    let mut out: Vec<(BgBox, u16)> = Vec::new();
+    for branch in selector_branches(selector_list) {
+        let branch = branch.trim();
+        let (host, part) = [("before", BoxPart::Before), ("after", BoxPart::After)]
+            .into_iter()
+            .find_map(|(name, part)| Some((branch.strip_suffix(name)?.strip_suffix(':')?, part)))
+            .map_or((branch, BoxPart::Itself), |(host, part)| (host.strip_suffix(':').unwrap_or(host), part));
+        // A layer beside another one is not the main window's.
+        if host.is_empty() || host.contains(['~', '+']) {
+            continue;
+        }
+        // `body` always holds `#app-mount`; `:has()` counts as its argument, an id.
+        let (host, has) = host.strip_suffix(":has(#app-mount)").map_or((host, 0), |host| (host, 100));
+        let segments: Vec<&str> =
+            host.split(|c: char| c.is_ascii_whitespace() || c == '>').filter(|seg| !seg.is_empty()).collect();
+        let Some((&last, scopes)) = segments.split_last() else {
+            continue;
+        };
+        let (layer, own) = match layer_of_compound(last) {
+            Some(found) => found,
+            None if part == BoxPart::Itself => continue,
+            None => {
+                let Some(found) = match_single_selector(last, base_theme) else {
+                    continue;
+                };
+                let Some(layer) = BgLayer::ALL.into_iter().find(|layer| found.bg_layers == layer.bit()) else {
+                    continue;
+                };
+                if layer == BgLayer::Body && !last.starts_with("body") {
+                    continue;
+                }
+                (layer, found.specificity)
             }
-            let scope = match_single_selector(host, base_theme)?;
-            (scope.bg_layers == BgLayer::Body.bit()).then_some(scope.specificity.saturating_add(has).saturating_add(1))
-        })
-        .max()
+        };
+        let above = scopes.iter().try_fold(0u16, |sum, seg| {
+            let one = match layer_of_compound(seg) {
+                Some((_, specificity)) => specificity,
+                None if matches!(*seg, ".notAppAsidePanel_YRXZu0" | ".appAsidePanelWrapper_YRXZu0") => 10,
+                None => match_single_selector(seg, base_theme)?.specificity,
+            };
+            Some(sum.saturating_add(one))
+        });
+        let Some(above) = above else {
+            continue;
+        };
+        let specificity = own.saturating_add(above).saturating_add(has + u16::from(part != BoxPart::Itself));
+        match out.iter_mut().find(|(of, _)| *of == (layer, part)) {
+            Some((_, strongest)) => *strongest = (*strongest).max(specificity),
+            None => out.push(((layer, part), specificity)),
+        }
+    }
+    out
 }
 
-fn push_body_before_decls(
-    decls: Vec<(String, String, bool)>,
-    specificity: u16,
+/// The box a compound of nothing but classes of `.layers_QbT-Jy` or of the base layer names, and its specificity.
+fn layer_of_compound(compound: &str) -> Option<(BgLayer, u16)> {
+    let classes = compound.strip_prefix('.')?;
+    let layer = match classes.split('.').next()? {
+        "layers_QbT-Jy" | "layers_Fd0FEH" => BgLayer::Layers,
+        "layer_Fd0FEH" | "baseLayer_Fd0FEH" => BgLayer::BaseLayer,
+        _ => return None,
+    };
+    let mut specificity = 0;
+    for class in classes.split('.') {
+        let same = match class {
+            "layers_QbT-Jy" | "layers_Fd0FEH" => layer == BgLayer::Layers,
+            "layer_Fd0FEH" | "baseLayer_Fd0FEH" => layer == BgLayer::BaseLayer,
+            _ => false,
+        };
+        if !same {
+            return None;
+        }
+        specificity += 10;
+    }
+    Some((layer, specificity))
+}
+
+fn push_sheet_decls(
+    sheets: &[(BgBox, u16)],
+    decls: &[ParsedDecl],
     state: &mut CollectState,
     active_container: &mut Option<&mut ContainerBlock>,
 ) {
+    if sheets.is_empty() {
+        return;
+    }
     for (name, value, important) in decls {
-        if !BODY_BEFORE_PROPS.contains(&name.as_str()) {
+        if !BOX_PROPS.contains(&name.as_str()) {
             continue;
         }
         state.order_seq += 1;
-        let d = BgDecl {
-            layer: BgLayer::BodyBefore,
-            decl: RawDecl {
-                scope: VariableScope::Root,
-                name,
-                value,
-                important,
-                specificity,
-                order: state.order_seq,
-            },
-        };
-        if let Some(cb) = active_container {
-            cb.bg_decls.push(d);
-        } else {
-            state.bg_decls.push(d);
+        for &(of, specificity) in sheets {
+            // Official clears the base layer with `.layer_Fd0FEH.baseLayer_Fd0FEH` (555956), two classes.
+            if of == (BgLayer::BaseLayer, BoxPart::Itself) && specificity < 20 && !important {
+                continue;
+            }
+            let d = BgDecl {
+                of,
+                decl: RawDecl {
+                    scope: VariableScope::Root,
+                    name: name.clone(),
+                    value: value.clone(),
+                    important: *important,
+                    specificity,
+                    order: state.order_seq,
+                },
+            };
+            if let Some(cb) = active_container {
+                cb.bg_decls.push(d);
+            } else {
+                state.bg_decls.push(d);
+            }
         }
     }
 }
@@ -2605,7 +2844,7 @@ fn match_compounds(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
                         saw_root_or_theme = true;
                         specificity = specificity.saturating_add(12);
                     }
-                    // The pinned build's own classes only: a retired hash such as `bg__960e4` matches nothing there.
+                    // The pinned build's own classes; `old_names` has put them in place of the older ones by now.
                     "appmount_gekntr" | "app_yrxzu0" | "app_qbt-jy" | "bg_fd0feh" | "app" => {
                         saw_root_or_theme = true;
                         allow_bg = true;
@@ -3485,8 +3724,8 @@ const WALLPAPER_VARS: [&str; 5] = [
     "--backdrop-image",
 ];
 
-/// Whether `selector` names a class in a hash format the pinned build no longer uses (`bg__960e4`,
-/// `container-2cd8Mz`): such a rule matches nothing on official.
+/// Whether `selector` names a class in a hash format the pinned build no longer uses (`base__01234`,
+/// `card-2cd8Mz`) that `old_names` left as it is: what the rule styles is not known.
 fn names_a_retired_class(selector: &str) -> bool {
     selector.split('.').skip(1).any(|rest| {
         let class: &str = rest
@@ -3547,83 +3786,225 @@ pub(crate) fn shorthand_fill(value: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Whether the `body::before` a theme declares covers the window under the app: it has `content`, is not
-/// `display: none`, is fixed or absolute against all four edges (or as wide and tall as the window from its top
-/// left), and has no positive `z-index` to lift it over `.appMount_gEkNtR`.
-fn body_before_covers(bg_decls: &[BgDecl], vars: &HashMap<String, String>) -> bool {
-    type Prio = (bool, u16, usize);
-    let mut won: HashMap<&str, (Prio, String)> = HashMap::new();
-    let mut cascade = |name: &'static str, value: &str, prio: Prio| {
-        if won.get(name).is_none_or(|(prev, _)| prio >= *prev) {
-            won.insert(name, (prio, value.to_owned()));
-        }
-    };
-    for decl in bg_decls.iter().filter(|d| d.layer == BgLayer::BodyBefore).map(|d| &d.decl) {
-        let Some(&name) = BODY_BEFORE_PROPS.iter().find(|name| **name == decl.name) else {
-            continue;
-        };
-        let prio = (decl.important, decl.specificity, decl.order);
-        let value = expand_var_expr(&decl.value, vars, &mut HashMap::new(), &mut HashSet::new(), Theme::Darker)
-            .trim()
-            .to_ascii_lowercase();
-        if name == "inset" {
-            let parts = split_ws_top_level(&value);
-            let sides = match parts.as_slice() {
-                [all] => [all, all, all, all],
-                [block, inline] => [block, inline, block, inline],
-                [top, inline, bottom] => [top, inline, bottom, inline],
-                [top, right, bottom, left] => [top, right, bottom, left],
-                _ => continue,
+type Prio = (bool, u16, usize);
+
+/// The cascaded values of the `BOX_PROPS` other than the background, by box.
+struct BoxStyles(HashMap<(BgBox, &'static str), (Prio, String)>);
+
+impl BoxStyles {
+    fn new(bg_decls: &[BgDecl], vars: &HashMap<String, String>) -> Self {
+        let mut styles = Self(HashMap::new());
+        for BgDecl { of, decl } in bg_decls {
+            let Some(&name) = BOX_PROPS.iter().find(|name| **name == decl.name && !name.starts_with("background"))
+            else {
+                continue;
             };
-            for (side, value) in ["top", "right", "bottom", "left"].into_iter().zip(sides) {
-                cascade(side, value, prio);
+            let prio = (decl.important, decl.specificity, decl.order);
+            let value = expand_var_expr(&decl.value, vars, &mut HashMap::new(), &mut HashSet::new(), Theme::Darker)
+                .trim()
+                .to_ascii_lowercase();
+            if name == "inset" {
+                let parts = split_ws_top_level(&value);
+                let sides = match parts.as_slice() {
+                    [all] => [all, all, all, all],
+                    [block, inline] => [block, inline, block, inline],
+                    [top, inline, bottom] => [top, inline, bottom, inline],
+                    [top, right, bottom, left] => [top, right, bottom, left],
+                    _ => continue,
+                };
+                for (side, value) in ["top", "right", "bottom", "left"].into_iter().zip(sides) {
+                    styles.put(*of, side, value, prio);
+                }
+            } else {
+                styles.put(*of, name.strip_prefix("-webkit-").unwrap_or(name), &value, prio);
             }
-        } else {
-            cascade(name, &value, prio);
+        }
+        styles
+    }
+
+    fn put(&mut self, of: BgBox, name: &'static str, value: &str, prio: Prio) {
+        if self.0.get(&(of, name)).is_none_or(|(prev, _)| prio >= *prev) {
+            self.0.insert((of, name), (prio, value.to_owned()));
         }
     }
-    let get = |name: &str| won.get(name).map(|(_, value)| value.as_str());
-    let zero = |name: &str| {
-        get(name).is_some_and(|value| {
-            value
-                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
-                .parse::<f32>()
-                .is_ok_and(|n| n.abs() < f32::EPSILON)
+
+    fn get(&self, of: BgBox, name: &'static str) -> Option<&str> {
+        self.0.get(&(of, name)).map(|(_, value)| value.as_str())
+    }
+
+    /// `z-index`, `auto` as 0.
+    fn z(&self, of: BgBox) -> i64 {
+        self.get(of, "z-index").and_then(|z| z.parse().ok()).unwrap_or(0)
+    }
+
+    /// Whether a box a theme makes covers the window: it has `content`, is not `display: none`, and is fixed or
+    /// absolute against all four edges (or as wide and tall as the window from its top left). Some leave a frame of
+    /// a few pixels round the panels (Frosted Glass), and `.bg_Fd0FEH` starts 22px above the window (555956).
+    fn covers(&self, of: BgBox) -> bool {
+        let near = |side: &'static str| {
+            let most = if side == "top" { 46. } else { 24. };
+            self.get(of, side).is_some_and(|value| {
+                eval_numeric(value).is_some_and(|(n, percent)| if percent { n.abs() < 0.01 } else { n.abs() <= most })
+            })
+        };
+        let full = |name: &'static str, unit: &str| self.get(of, name).is_some_and(|v| v == "100%" || v == unit);
+        self.get(of, "content").is_some_and(|content| !matches!(content, "none" | "normal"))
+            && self.get(of, "display") != Some("none")
+            && matches!(self.get(of, "position"), Some("fixed" | "absolute"))
+            && near("left")
+            && (near("right") || full("width", "100vw"))
+            && near("top")
+            && (near("bottom") || full("height", "100vh"))
+    }
+
+    /// The boxes under the panels, bottom to top. `body`'s fill is the window's. None of the boxes makes a stacking
+    /// context on official, so everything with a negative `z-index` comes next, and the rest in the order of the
+    /// document: a `::before` over its box and under what the box holds. An `::after` is over what the box holds, the
+    /// panels in all but `.bg_Fd0FEH`, unless it is moved under them.
+    fn paint_order(&self) -> Vec<BgBox> {
+        use BgLayer::{App, AppMount, AppWrap, BaseLayer, Bg, Body, Layers};
+        use BoxPart::{After, Before, Itself};
+        let shown = |of: &BgBox| of.1 == Itself || self.covers(*of);
+        let mut below: Vec<BgBox> = [
+            (Body, Before),
+            (AppMount, Before),
+            (App, Before),
+            (Bg, Itself),
+            (Bg, Before),
+            (Bg, After),
+            (Layers, Before),
+            (BaseLayer, Before),
+            (BaseLayer, After),
+            (Layers, After),
+            (App, After),
+            (AppMount, After),
+            (Body, After),
+        ]
+        .into_iter()
+        .filter(|of| shown(of) && self.z(*of) < 0)
+        .collect();
+        below.sort_by_key(|of| self.z(*of));
+        let mut order = vec![(Body, Itself)];
+        order.append(&mut below);
+        order.extend(
+            [
+                (Body, Before),
+                (AppMount, Itself),
+                (AppWrap, Itself),
+                (AppMount, Before),
+                (App, Itself),
+                (App, Before),
+                (Bg, Itself),
+                (Bg, Before),
+                (Bg, After),
+                (Layers, Itself),
+                (Layers, Before),
+                (BaseLayer, Itself),
+            ]
+            .into_iter()
+            .filter(|of| shown(of) && if of.1 == Itself { *of != (Bg, Itself) || self.z(*of) >= 0 } else { self.z(*of) == 0 }),
+        );
+        order
+    }
+
+    /// The colour an inset `box-shadow` with a spread that reaches the middle of the window lays over a box.
+    fn flood(&self, of: BgBox) -> Option<u32> {
+        split_top_level(self.get(of, "box-shadow")?, ',').into_iter().find_map(|shadow| {
+            let parts = split_ws_top_level(shadow.trim());
+            let lengths: Vec<&str> =
+                parts.iter().copied().filter(|part| part.starts_with(|c: char| c.is_ascii_digit() || c == '-')).collect();
+            let [x, y, blur, spread] = lengths.as_slice() else {
+                return None;
+            };
+            let zero = |length: &&str| eval_numeric(length).is_some_and(|(n, _)| n.abs() < f32::EPSILON);
+            let far = ["vmax", "vw", "vh"]
+                .into_iter()
+                .find_map(|unit| spread.strip_suffix(unit)?.parse::<f32>().ok())
+                .is_some_and(|share| share >= 50.)
+                || spread.strip_suffix("px").and_then(|n| n.parse::<f32>().ok()).is_some_and(|n| n >= 1000.);
+            (parts.contains(&"inset") && zero(x) && zero(y) && zero(blur) && far)
+                .then(|| parts.iter().find_map(|part| parse_color(part)))
+                .flatten()
         })
-    };
-    let full = |name: &str, unit: &str| get(name).is_some_and(|value| value == "100%" || value == unit);
-    get("content").is_some_and(|content| !matches!(content, "none" | "normal"))
-        && get("display") != Some("none")
-        && matches!(get("position"), Some("fixed" | "absolute"))
-        && zero("left")
-        && (zero("right") || full("width", "100vw"))
-        && zero("top")
-        && (zero("bottom") || full("height", "100vh"))
-        && get("z-index").is_none_or(|z| z == "auto" || z.parse::<i64>().is_ok_and(|z| z <= 0))
+    }
+
+    /// The radius of the blur a box lays over what is under it.
+    fn blur(&self, of: BgBox) -> f32 {
+        self.get(of, "backdrop-filter")
+            .and_then(|filter| crate::color::strip_func(filter.get(filter.find("blur(")?..)?, "blur"))
+            .and_then(eval_numeric)
+            .map_or(0., |(px, _)| px)
+    }
+
+    /// How opaque a box a theme makes, or `.bg_Fd0FEH`, is. The window's other boxes hold the panels and stay as they
+    /// are.
+    fn opacity(&self, of: BgBox) -> f32 {
+        if of.1 == BoxPart::Itself && of.0 != BgLayer::Bg {
+            return 1.;
+        }
+        self.get(of, "opacity")
+            .and_then(eval_numeric)
+            .map_or(1., |(n, percent)| if percent { n / 100. } else { n }.clamp(0., 1.))
+    }
+}
+
+fn faded(color: u32, opacity: f32) -> u32 {
+    (color & !0xff) | ((color & 0xff) as f32 * opacity).round() as u32
+}
+
+/// The one colour a gradient has when all its stops are the same.
+fn flat(gradient: &GradientSpec) -> Option<u32> {
+    let (first, _) = *gradient.stops.first()?;
+    gradient.stops.iter().all(|(color, _)| *color == first).then_some(first)
+}
+
+fn named_blur(vars: &HashMap<String, String>) -> Option<f32> {
+    ["--background-blur", "--bg-blur", "--backdrop-blur"]
+        .into_iter()
+        .find_map(|key| eval_numeric(vars.get(key)?).filter(|(_, percent)| !percent))
+        .map(|(px, _)| px)
+}
+
+/// A colour, or how much black.
+fn named_shading(vars: &HashMap<String, String>) -> Option<u32> {
+    ["--background-shading", "--background-overlay", "--backdrop-overlay", "--bg-overlay"].into_iter().find_map(|key| {
+        let value = vars.get(key)?;
+        parse_color(value).or_else(|| {
+            let (n, percent) = eval_numeric(value)?;
+            Some((if percent { n / 100.0 } else { n }.clamp(0.0, 0.95) * 255.0).round() as u32)
+        })
+    })
 }
 
 fn extract_background(
     vars: &HashMap<String, String>,
     bg_decls: &[BgDecl],
     wallpaper_reads: &HashSet<String>,
+    base_theme: Theme,
 ) -> ThemeBackground {
     let mut bg = ThemeBackground {
         opacity: 1.0,
         ..Default::default()
     };
 
-    // 1. The background boxes, each with its cascaded colour and picture (a `background` shorthand sets both, its
-    //    colour transparent unless it names one). The topmost picture shows when every box above it lets the
+    // 1. The boxes under the panels, each with its cascaded colour and picture (a `background` shorthand sets both,
+    //    its colour transparent unless it names one). The topmost picture shows when every box above it lets the
     //    window through; a box official fills, and a theme leaves alone or fills opaque, hides what is under it:
-    //    Dark Matter's `body` wallpaper stays under `.bg_Fd0FEH` there.
-    type Prio = (bool, u16, usize);
-    let mut fills: HashMap<BgLayer, (Prio, Option<u32>)> = HashMap::new();
-    type Picture = Option<(Option<String>, Option<GradientSpec>)>;
-    let mut pictures: HashMap<BgLayer, (Prio, Picture)> = HashMap::new();
-    let body_before = body_before_covers(bg_decls, vars);
-    for BgDecl { layer, decl } in bg_decls {
-        if !matches!(decl.name.as_str(), "background" | "background-image" | "background-color")
-            || (*layer == BgLayer::BodyBefore && !body_before)
+    //    Dark Matter's `body` wallpaper stays under `.bg_Fd0FEH` there. What the boxes above the picture have of
+    //    colour and blur lies over it; the picture's own box paints its colour under it.
+    let styles = BoxStyles::new(bg_decls, vars);
+    let order = styles.paint_order();
+    let mut fills: HashMap<BgBox, (Prio, Option<u32>)> = HashMap::new();
+    #[derive(Default)]
+    struct Picture {
+        url: Option<String>,
+        gradient: Option<GradientSpec>,
+        /// Gradients of one colour in front of the picture in the same declaration.
+        sheet: u32,
+    }
+    let mut pictures: HashMap<BgBox, (Prio, Option<Picture>)> = HashMap::new();
+    for BgDecl { of, decl } in bg_decls {
+        if !matches!(decl.name.as_str(), "background" | "background-image" | "background-color") || !order.contains(of)
         {
             continue;
         }
@@ -3635,6 +4016,20 @@ fn extract_background(
             Theme::Darker,
         );
         let prio = (decl.important, decl.specificity, decl.order);
+        let picture = || {
+            background_picture(&expanded).map(|(url, gradient)| {
+                let sheet = if url.is_some() {
+                    split_top_level(&expanded, ',')
+                        .into_iter()
+                        .take_while(|layer| !layer.to_ascii_lowercase().contains("url("))
+                        .filter_map(|layer| flat(&parse_linear_gradient(layer)?))
+                        .fold(0, crate::color::over)
+                } else {
+                    0
+                };
+                Picture { url, gradient, sheet }
+            })
+        };
         let (fill, picture) = match decl.name.as_str() {
             // A `var()` that resolves to nothing leaves the initial transparent; a colour this parser cannot read
             // leaves the box as it was.
@@ -3643,49 +4038,102 @@ fn extract_background(
                 None if expanded.trim().is_empty() => (Some(Some(0)), None),
                 None => (None, None),
             },
-            "background-image" => (None, Some(background_picture(&expanded))),
-            _ => (Some(Some(shorthand_fill(&expanded))), Some(background_picture(&expanded))),
+            "background-image" => (None, Some(picture())),
+            _ => (Some(Some(shorthand_fill(&expanded))), Some(picture())),
         };
         if let Some(fill) = fill
-            && fills.get(layer).is_none_or(|(prev, _)| prio >= *prev)
+            && fills.get(of).is_none_or(|(prev, _)| prio >= *prev)
         {
-            fills.insert(*layer, (prio, fill));
+            fills.insert(*of, (prio, fill));
         }
         if let Some(picture) = picture
-            && pictures.get(layer).is_none_or(|(prev, _)| prio >= *prev)
+            && pictures.get(of).is_none_or(|(prev, _)| prio >= *prev)
         {
-            pictures.insert(*layer, (prio, picture));
+            pictures.insert(*of, (prio, picture));
         }
     }
     let any_picture = pictures.values().any(|(_, picture)| picture.is_some());
-    for layer in BgLayer::ALL.into_iter().rev() {
-        if let Some((_, Some((url, gradient)))) = pictures.get(&layer) {
-            bg.image_url = url.clone();
-            bg.gradient = gradient.clone();
-            break;
+    let (mut sheet, mut blur) = (0, 0f32);
+    // A gradient that lets a picture under it through gives way to that picture.
+    let mut veil: Option<(GradientSpec, u32, f32)> = None;
+    let mut found = false;
+    let mut opaque = None;
+    for (at, of) in order.iter().enumerate().rev() {
+        let opacity = styles.opacity(*of);
+        if let Some(shadow) = styles.flood(*of) {
+            sheet = crate::color::over(sheet, faded(shadow, opacity));
         }
-        let opaque = match fills.get(&layer) {
-            Some((_, fill)) => fill.is_some_and(|color| color & 0xff == 0xff),
-            None => layer.filled_by_default(),
+        if let Some((_, Some(picture))) = pictures.get(of) {
+            match &picture.gradient {
+                Some(gradient) if gradient.stops.iter().any(|(color, _)| color & 0xff != 0xff) => {
+                    veil.get_or_insert_with(|| (gradient.clone(), sheet, blur));
+                    if let Some(color) = flat(gradient) {
+                        sheet = crate::color::over(sheet, faded(color, opacity));
+                    }
+                }
+                _ => {
+                    bg.image_url = picture.url.clone();
+                    bg.gradient = picture.gradient.clone();
+                    sheet = crate::color::over(sheet, picture.sheet);
+                    // A picture that lets the boxes under it through looks like one with their colour over it.
+                    if opacity < 1. {
+                        let under = order[..at]
+                            .iter()
+                            .rev()
+                            .filter_map(|of| match fills.get(of) {
+                                Some((_, fill)) => fill.map(|color| faded(color, styles.opacity(*of))),
+                                None => None,
+                            })
+                            .fold(0, crate::color::over);
+                        let window = vars
+                            .get("--background-base-lowest")
+                            .and_then(|value| parse_color(value))
+                            .unwrap_or_else(|| base_theme.color("--background-base-lowest"));
+                        let under = crate::color::over(under, window | 0xff);
+                        sheet = crate::color::over(sheet, faded(under, 1. - opacity));
+                    }
+                    found = true;
+                    break;
+                }
+            }
+        }
+        let fill = match fills.get(of) {
+            Some((_, fill)) => fill.map(|color| faded(color, opacity)),
+            None if of.1 == BoxPart::Itself && of.0.filled_by_default() => break,
+            None => None,
         };
-        if opaque {
+        blur = blur.max(styles.blur(*of));
+        if let Some(color) = fill {
+            sheet = crate::color::over(sheet, color);
+        }
+        if sheet & 0xff == 0xff {
+            opaque = Some(sheet);
             break;
         }
     }
+    if !found && let Some((gradient, over, blurred)) = veil {
+        bg.gradient = Some(gradient);
+        (sheet, blur) = (over, blurred);
+        found = true;
+    }
     // The colour seen in the window's gaps: the topmost box that is not cleared, when a theme's rule filled it.
-    bg.fill = BgLayer::ALL
-        .into_iter()
-        .rev()
-        .find_map(|layer| match fills.get(&layer) {
-            Some((_, Some(color))) if color & 0xff == 0 => None,
-            Some((_, fill)) => Some(*fill),
-            None => layer.filled_by_default().then_some(None),
-        })
-        .flatten()
-        .filter(|color| color & 0xff == 0xff);
+    bg.fill = if found {
+        order
+            .iter()
+            .rev()
+            .find_map(|of| match fills.get(of) {
+                Some((_, Some(color))) if color & 0xff == 0 => None,
+                Some((_, fill)) => Some(*fill),
+                None => (of.1 == BoxPart::Itself && of.0.filled_by_default()).then_some(None),
+            })
+            .flatten()
+            .filter(|color| color & 0xff == 0xff)
+    } else {
+        opaque
+    };
 
-    // 2. A wallpaper variable the boxes never read, when no box carries a picture: it counts only if a live rule
-    //    elsewhere reads it (Frosted Glass's only reader is the retired `.bg__960e4`, so official shows none).
+    // 2. A wallpaper variable the boxes never read, when no box carries a picture: it counts only if a rule
+    //    elsewhere reads it whose classes are all known.
     if !any_picture {
         for key in WALLPAPER_VARS.into_iter().filter(|key| wallpaper_reads.contains(*key)) {
             if let Some((url, gradient)) = vars.get(key).and_then(|value| background_picture(value)) {
@@ -3696,36 +4144,12 @@ fn extract_background(
         }
     }
 
-    // 3. Blur radius (`--background-blur`, `--bg-blur`, `--backdrop-blur`)
-    for key in ["--background-blur", "--bg-blur", "--backdrop-blur"] {
-        if let Some(val) = vars.get(key)
-            && let Some((px, false)) = eval_numeric(val)
-        {
-            bg.blur_px = px.clamp(0.0, 40.0);
-            break;
-        }
-    }
+    // 3. Blur radius: the sheet's own, or a variable's.
+    let blur = if found && blur > 0. { Some(blur) } else { named_blur(vars) };
+    bg.blur_px = blur.map_or(0., |px| px.clamp(0.0, 40.0));
 
-    // 4. Shading / dark overlay (`--background-shading`, `--background-overlay`, `--backdrop-overlay`)
-    for key in [
-        "--background-shading",
-        "--background-overlay",
-        "--backdrop-overlay",
-        "--bg-overlay",
-    ] {
-        if let Some(val) = vars.get(key) {
-            if let Some(c) = parse_color(val) {
-                bg.shading = Some(c);
-                break;
-            }
-            if let Some((num, pct)) = eval_numeric(val) {
-                let alpha = (if pct { num / 100.0 } else { num }).clamp(0.0, 0.95);
-                let a_byte = (alpha * 255.0).round() as u32;
-                bg.shading = Some(a_byte); // black with `a_byte` alpha
-                break;
-            }
-        }
-    }
+    // 4. Shading / dark overlay: what the boxes above the picture add up to, or a variable's.
+    bg.shading = if found && sheet & 0xff != 0 { Some(sheet) } else { named_shading(vars) };
 
     // 5. Background opacity (`--background-opacity`, `--background-brightness`)
     for key in ["--background-opacity", "--background-brightness"] {
@@ -3949,6 +4373,21 @@ body {
         let stock = compile_stylesheets(&["body { --gap: 12px; }"], Theme::Darker);
         assert_eq!(stock.channel_header_height, None);
         assert_eq!(stock.viewport_padding, None);
+    }
+
+    #[test]
+    fn the_member_list_is_as_wide_as_the_theme_says() {
+        let width = |css: &str| compile_stylesheets(&[css], Theme::Darker).member_list_width;
+        assert_eq!(width(":root { --custom-member-list-width: 200px; }"), Some(200.));
+        assert_eq!(
+            width("body { --list: 280px; --custom-member-list-width: calc(var(--list) + var(--space-xs)); }"),
+            Some(288.)
+        );
+        assert_eq!(width("body { --custom-member-list-width: 60px; }"), Some(160.));
+        assert_eq!(width("body { --custom-member-list-width: 900px; }"), Some(420.));
+        assert_eq!(width("body { --custom-member-list-width: 0; }"), None);
+        assert_eq!(width("body { --custom-member-list-width: 20%; }"), None);
+        assert_eq!(width("body { --gap: 12px; }"), None);
     }
 
     #[test]
@@ -4740,9 +5179,9 @@ body {
         );
         assert_eq!(res.frame.guilds.background, Some(0x0000_0080));
 
-        // A wallpaper is not a fill, and a class the pinned build no longer has matches nothing.
+        // A wallpaper is not a fill, and the old name of another part's class matches nothing.
         let css = ".guilds_pog62O { background: url(https://example.com/a.png) center; }
-#app-mount .panels__5e434 { background: red; border: none; }";
+#app-mount .panels_f8dc5f { background: red; border: none; }";
         assert_eq!(compile_stylesheets(&[css], Theme::Darker).frame, ThemeFrame::default());
     }
 
@@ -5093,18 +5532,115 @@ body {
         // ClearVision: on the top box, through the attribute form too.
         assert_eq!(shown(".bg_Fd0FEH { background: url('https://example.com/a.png') center/cover; }"), url);
         assert_eq!(shown("[class*=\"bg_\"] { background-image: url('https://example.com/a.png'); }"), url);
-        // Frosted Glass: its only reader is a retired class, and so are the boxes it clears.
+        // Frosted Glass: its reader and the boxes it clears go by their old names.
         let frosted = ":root { --background-image: url('https://example.com/a.png'); }
             #app-mount .bg__960e4 { background: var(--background-image); }
             .app__160d8, .appMount__51fd7, body { background: transparent; }
             .container-2cd8Mz { background: var(--background-image); }";
-        assert_eq!(shown(frosted), None);
+        assert_eq!(shown(frosted), url);
+        // A reader with an old name no class is known for leaves the wallpaper out.
+        let unknown = ":root { --background-image: url('https://example.com/a.png'); }
+            .chat_z_gUBg .base__01234 { background: var(--background-image); }
+            .card-2cd8Mz { background: var(--background-image); }";
+        assert_eq!(shown(unknown), None);
         // A live rule off the boxes that reads the variable keeps it as the wallpaper.
         let read = ":root { --background-image: url('https://example.com/a.png'); }
             .chat_z_gUBg { background: var(--background-image); }";
         assert_eq!(shown(read), url);
         assert!(!super::names_a_retired_class(".theme-darker .visual-refresh .bg_Fd0FEH .app_QbT-Jy"));
-        assert!(super::names_a_retired_class("body .bg__960e4::before"));
+        assert!(super::names_a_retired_class("body .base__01234::before"));
+    }
+
+    #[test]
+    fn old_names_count_by_theme() {
+        let old = ".chat_f75fb0 { background-color: #102030; & .form_f75fb0 { background-color: #203040; } }";
+        let today = ".guilds_pog62O, .sidebar_pog62O, .panels_pog62O { background-color: #304050; }";
+        let chat = |themes: &[&[&str]]| super::compile_themes(themes, Theme::Darker).surfaces.chat_bg;
+        assert_eq!(chat(&[&[old]]), Some(0x1020_30ff));
+        // In a theme of today the rule is a leftover, whichever of its sheets has it.
+        assert_eq!(chat(&[&[today, old]]), None);
+        // Another theme beside it does not matter.
+        assert_eq!(chat(&[&[today], &[old]]), Some(0x1020_30ff));
+        assert_eq!(chat(&[&[old], &[today, today]]), Some(0x1020_30ff));
+    }
+
+    #[test]
+    fn a_theme_in_old_class_names_compiles_as_one_in_todays() {
+        let theme = |names: [&str; 14]| {
+            let [app, bg, sidebar, chat, content, header, themed, members, ..] = names;
+            let [.., message, text, time, icon, item, column] = names;
+            let css = format!(
+                ".{app} {{ background: url('https://example.com/a.png') center/cover; }}
+                /* the box above */ .visual-refresh .{bg} {{ background-color: transparent; }}
+                #app-mount :is(.visual-refresh, .theme-dark) .{sidebar}, .{chat} {{ background-color: #102030; }}
+                .{chat} .{content}, .{members} {{ background: #203040 !important; }}
+                .{header}.{themed} {{ background-color: #304050; }}
+                .{members} {{ border-radius: 9px; &::before {{ content: \"Members\"; color: #405060; }} }}
+                .theme-dark .{message}.{text} .{time} {{ color: #506070; }}
+                .{icon} svg {{ color: #607080; }}
+                .{column} {{ .{sidebar} {{ border-radius: 5px; }} }}
+                .{item}:hover {{ background-color: #708090; }}"
+            );
+            compile_stylesheets(&[&css], Theme::Darker)
+        };
+        let today = theme([
+            "app_QbT-Jy",
+            "bg_Fd0FEH",
+            "sidebarList_pog62O",
+            "chat_z_gUBg",
+            "chatContent_z_gUBg",
+            "container_ybUK7Z",
+            "themed_ybUK7Z",
+            "container_86es0b",
+            "wrapper_2i8Bfm",
+            "cozy_2i8Bfm",
+            "timestamp_2i8Bfm",
+            "iconWrapper_ybUK7Z",
+            "channel_zln_tS",
+            "sidebar_pog62O",
+        ]);
+        assert_eq!(today.background.image_url.as_deref(), Some("https://example.com/a.png"));
+        assert_eq!(today.surfaces.timestamp_color, Some(0x5060_70ff));
+        assert_eq!(today.icons.header_bar, Some(0x6070_80ff));
+        assert_eq!(today.frame.sidebar_list.radius, Some(5.));
+        assert_eq!(today.diagnostics.unsupported_rules, 0);
+        let old = theme([
+            "app__160d8",
+            "bg__960e4",
+            "sidebarList_c48ade",
+            "chat_f75fb0",
+            "chatContent_f75fb0",
+            "container__9293f",
+            "themed__9293f",
+            "container_c8ffbb",
+            "wrapper_c19a55",
+            "cozy_c19a55",
+            "timestamp_c19a55",
+            "iconWrapper__9293f",
+            "channel__972a0",
+            "sidebar_c48ade",
+        ]);
+        assert_eq!(old, today);
+        // The same words with the hashes of other parts reach none of these.
+        let other = theme([
+            "app__01234",
+            "bg_67c5da",
+            "sidebarList",
+            "chat__01234",
+            "chatContent",
+            "container_a4d4d9",
+            "themed__01234",
+            "container_a4d4d9",
+            "wrapper__01234",
+            "cozy__01234",
+            "timestamp__01234",
+            "iconWrapper__01234",
+            "channel__01234",
+            "sidebar__01234",
+        ]);
+        assert_eq!(other.background.image_url, None);
+        assert_eq!((other.surfaces, other.frame, other.icons), Default::default());
+        assert_eq!(other.diagnostics.matched_rules, 0);
     }
 
     #[test]
@@ -5160,6 +5696,213 @@ body {
         let inset = label.replace("position: absolute; top: 0; left: 52%;", "position: fixed; inset: 0;");
         assert_eq!(shown(&inset), url);
         assert_eq!(shown(&inset.replace("inset: 0;", "inset: 0; z-index: 2;")), None);
+    }
+
+    /// A theme with a picture on `#app-mount` and every box over it cleared, and `more`.
+    fn over_a_picture(more: &str) -> super::ResolvedTheme {
+        let css = format!(
+            "#app-mount {{ background: url('https://example.com/a.png') center/cover; }}
+            body, .app_QbT-Jy, .bg_Fd0FEH {{ background: transparent; }}
+            {more}"
+        );
+        compile_stylesheets(&[&css], Theme::Darker)
+    }
+
+    #[test]
+    fn fills_between_a_picture_and_the_panels_lie_over_the_picture() {
+        let shading = |more: &str| {
+            let background = over_a_picture(more).background;
+            assert_eq!(background.image_url.as_deref(), Some("https://example.com/a.png"), "{more}");
+            background.shading
+        };
+        assert_eq!(shading(""), None);
+        // New Rem: a sheet on `.layers_QbT-Jy` and one on the base layer, stronger than official's two classes.
+        assert_eq!(shading(".layers_QbT-Jy { background: rgba(0, 0, 0, 0.65); }"), Some(0x0000_00a6));
+        assert_eq!(
+            shading(
+                ".layers_QbT-Jy { background: rgba(0, 0, 0, 0.65); }
+                #app-mount .layer_Fd0FEH { background-color: rgba(0, 0, 0, 0.15); }"
+            ),
+            Some(0x0000_00b3)
+        );
+        // The upper box's colour comes out over the lower one's.
+        assert_eq!(
+            shading(
+                ".app_QbT-Jy { background: rgba(255, 0, 0, 0.5) !important; }
+                .bg_Fd0FEH { background: rgba(0, 0, 255, 0.5) !important; }"
+            ),
+            Some(0x5500_aac0)
+        );
+        // Official clears the base layer with two classes, so one is not enough without `!important`.
+        assert_eq!(shading(".layer_Fd0FEH { background: #000; }"), None);
+        assert_eq!(shading(".layer_Fd0FEH { background: rgba(0, 0, 0, 0.5) !important; }"), Some(0x0000_0080));
+        // The cascade and the variables decide which fill a box has.
+        assert_eq!(
+            shading(
+                ":root { --sheet: rgba(0, 0, 0, 0.3); }
+                #app-mount .layers_Fd0FEH { background: var(--sheet); }
+                .layers_QbT-Jy { background: rgba(255, 255, 255, 0.9); }"
+            ),
+            Some(0x0000_004d)
+        );
+        // `body` is under the picture, and so is the colour of the picture's own box.
+        assert_eq!(shading("body { background: rgba(0, 0, 0, 0.6) !important; }"), None);
+        assert_eq!(shading("#app-mount { background-color: rgba(0, 0, 0, 0.6); }"), None);
+        // New Rem as it is written, in the names of an older build.
+        let old = "#app-mount .bg__960e4 { background: url('https://example.com/a.png'); }
+            .app__160d8 { background: transparent; }
+            .layers__160d8 { background: rgba(0, 0, 0, 0.65); }
+            #app-mount .layer__960e4 { background-color: rgba(0, 0, 0, 0.15); }";
+        assert_eq!(compile_stylesheets(&[old], Theme::Darker).background.shading, Some(0x0000_00b3));
+        // An opaque fill hides the picture, and the window has its colour.
+        let solid = over_a_picture(".layers_QbT-Jy { background: #191919; }").background;
+        assert_eq!((solid.image_url, solid.fill), (None, Some(0x1919_19ff)));
+        // A layer next to another one is not the main window's.
+        assert_eq!(shading(".layer_Fd0FEH + .layer_Fd0FEH { background: rgba(0, 0, 0, 0.8); }"), None);
+        // A flat gradient in front of the picture is a sheet too.
+        let flat = "linear-gradient(rgba(0, 0, 0, 0.4), rgba(0, 0, 0, 0.4)), url('https://example.com/a.png')";
+        assert_eq!(shading(&format!("#app-mount {{ background: {flat}; }}")), Some(0x0000_0066));
+    }
+
+    #[test]
+    fn a_box_a_theme_makes_over_the_picture_counts_when_it_covers_the_window() {
+        let shading = |more: &str| over_a_picture(more).background.shading;
+        let frosted = "#app-mount .app_QbT-Jy::before { content: ''; position: absolute; inset: 20px;
+            background: rgba(0, 0, 0, 0.5); }";
+        assert_eq!(shading(frosted), Some(0x0000_0080));
+        assert_eq!(shading(&frosted.replace("content: '';", "")), None);
+        assert_eq!(shading(&frosted.replace("inset: 20px", "inset: 0 50% 0 0")), None);
+        assert_eq!(shading(&frosted.replace("inset: 20px", "inset: 0; opacity: 0.5")), Some(0x0000_0040));
+        // An `::after` lies over the panels, unless it is moved under them.
+        let after = frosted.replace("::before", "::after");
+        assert_eq!(shading(&after), None);
+        // ClearVision floods the box with an inset shadow; a plain inset shadow only darkens its edges.
+        let flood = "#app-mount .app_QbT-Jy { box-shadow: inset 0 0 0 100vmax rgba(0, 0, 0, 0.6); }";
+        assert_eq!(shading(flood), Some(0x0000_0099));
+        assert_eq!(shading(&flood.replace("100vmax", "2px")), None);
+    }
+
+    #[test]
+    fn a_blur_over_the_picture_blurs_it() {
+        let blur = |more: &str| over_a_picture(more).background.blur_px;
+        let glass = "#app-mount .app_QbT-Jy::before { content: ''; position: absolute; inset: 0;
+            backdrop-filter: blur(5px); }";
+        assert_eq!(blur(glass), 5.);
+        assert_eq!(blur(&glass.replace("backdrop-filter: ", "-webkit-backdrop-filter: saturate(2) ")), 5.);
+        assert_eq!(blur(&glass.replace("inset: 0", "top: 0; left: 0; width: 50px; height: 50px")), 0.);
+        // Under the picture it blurs nothing.
+        assert_eq!(blur("body { backdrop-filter: blur(5px); }"), 0.);
+    }
+
+    #[test]
+    fn a_picture_on_a_translucent_box_shows_what_is_under_it() {
+        // Neutron: the picture at half on `.bg_Fd0FEH`, over a dark `body`.
+        let shading = |body: &str| {
+            let css = format!(
+                "body {{ background: {body}; }} #app-mount, .app_QbT-Jy {{ background: transparent; }}
+                .bg_Fd0FEH {{ background: url('https://example.com/a.png'); opacity: .5; }}"
+            );
+            compile_stylesheets(&[&css], Theme::Darker).background.shading
+        };
+        assert_eq!(shading("#200000"), Some(0x2000_0080));
+        let window = Theme::Darker.color("--background-base-lowest");
+        assert_eq!(shading("transparent"), Some((window & !0xff) | 0x80));
+    }
+
+    #[test]
+    fn channel_rows_take_the_fills_a_theme_gives_them() {
+        let fills = |css: &str| {
+            let surfaces = compile_stylesheets(&[css], Theme::Darker).surfaces;
+            let of = |fills: crate::layout::RowFills| [fills.rest, fills.hover, fills.selected];
+            (of(surfaces.channel_link), of(surfaces.channel_row))
+        };
+        let none = [None; 3];
+        // New Rem: as strong as official's own rules (f4b2f93f).
+        assert_eq!(
+            fills(
+                ".wrapper_TNyK-N:hover .link_TNyK-N { background-color: rgba(0, 0, 0, 0.5); }
+                .modeSelected_TNyK-N .link_TNyK-N, .modeSelected_TNyK-N:hover .link_TNyK-N { background: #61a5d8; }"
+            ),
+            ([None, Some(0x0000_0080), Some(0x61a5_d8ff)], none)
+        );
+        // GGO Kirito: the row behind the link is filled, and the link cleared in every state.
+        assert_eq!(
+            fills(
+                "#app-mount .containerDefault_Wx6SnQ .wrapper_TNyK-N { background-color: #111111; }
+                #app-mount .containerDefault_Wx6SnQ .wrapper_TNyK-N .link_TNyK-N { background-color: transparent; }
+                #app-mount .containerDefault_Wx6SnQ .wrapper_TNyK-N:hover,
+                #app-mount .containerDefault_Wx6SnQ.selected_Wx6SnQ .wrapper_TNyK-N { background-color: #222222; }"
+            ),
+            ([Some(0); 3], [Some(0x1111_11ff), Some(0x2222_22ff), Some(0x2222_22ff)])
+        );
+        // A rule weaker than official's reaches only the row at rest.
+        assert_eq!(fills(".link_TNyK-N { background: #333333; }"), ([Some(0x3333_33ff), None, None], none));
+        assert_eq!(fills(".link_TNyK-N { background: #333333 !important; }"), ([Some(0x3333_33ff); 3], none));
+        // A selection painted on the link's `::before` or with a gradient is not drawn, so the stock fill stays.
+        let mark = ".modeSelected_TNyK-N .link_TNyK-N { background: transparent; }
+            .modeSelected_TNyK-N .link_TNyK-N::before { background: #ff0000; }";
+        assert_eq!(fills(mark), (none, none));
+        assert_eq!(fills(&mark.replace("transparent", "#444444")), ([None, None, Some(0x4444_44ff)], none));
+        let gradient = ":root { --fill: linear-gradient(#000000, #ffffff); }
+            .modeSelected_TNyK-N .link_TNyK-N { background: var(--fill); }";
+        assert_eq!(fills(gradient), (none, none));
+        // Threads, muted rows and rows somewhere else are no channel's row.
+        assert_eq!(
+            fills(
+                ".typeThread_TNyK-N .link_TNyK-N, .modeMuted_TNyK-N .link_TNyK-N, .menu_M3qk4j .link_TNyK-N,
+                .wrapper_TNyK-N .link_TNyK-N:active { background: #ff0000 !important; }"
+            ),
+            (none, none)
+        );
+    }
+
+    #[test]
+    fn headings_and_dates_take_the_box_a_theme_fills() {
+        let surfaces = compile_stylesheets(
+            &["#app-mount .membersGroup_86es0b { background-color: #640000; border-radius: 8px; height: 20px;
+                padding: 0 0 0 10px; margin: 15px 8px 0 16px; }
+            #app-mount .containerDefault_yOdhm_ { background: #640000; border-radius: 10px; }
+            #app-mount .divider_4TfzT5 .content_4TfzT5 { padding: 5px 8px; color: white; background: #61a5d8; }"],
+            Theme::Darker,
+        )
+        .surfaces;
+        let group = surfaces.member_group_box.unwrap();
+        assert_eq!((group.background, group.radius, group.height), (0x6400_00ff, Some(8.), Some(20.)));
+        assert_eq!((group.margin, group.padding), ([15., 8., 16.], [Some(0.), Some(10.)]));
+        let category = surfaces.category_box.unwrap();
+        assert_eq!((category.background, category.radius), (0x6400_00ff, Some(10.)));
+        let date = surfaces.date_box.unwrap();
+        assert_eq!((date.background, date.color, date.padding), (0x61a5_d8ff, Some(0xffff_ffff), [Some(5.), Some(8.)]));
+        assert_eq!(surfaces.date_box_unread, Some(date));
+        // Official's colour for the date over unread messages is stronger than one class.
+        let dates = |css: &str| {
+            let surfaces = compile_stylesheets(&[css], Theme::Darker).surfaces;
+            [surfaces.date_box, surfaces.date_box_unread].map(|date| date.map(|date| (date.background, date.color)))
+        };
+        let label = ".content_4TfzT5 { color: white; background: #61a5d8; }";
+        assert_eq!(dates(label), [Some((0x61a5_d8ff, Some(0xffff_ffff))), Some((0x61a5_d8ff, None))]);
+        // Old Akame: a box of its own.
+        assert_eq!(
+            dates(&format!("{label} .isUnread_4TfzT5 .content_4TfzT5 {{ color: black; background: #9b2742; }}")),
+            [Some((0x61a5_d8ff, Some(0xffff_ffff))), Some((0x9b27_42ff, Some(0x0000_00ff)))]
+        );
+        // A cleared box keeps the stock look.
+        let clear = compile_stylesheets(&[".content_4TfzT5 { background: transparent; }"], Theme::Darker).surfaces;
+        assert_eq!(clear, Default::default());
+    }
+
+    #[test]
+    fn a_cleared_member_list_lets_a_wallpaper_through() {
+        let members = |css: &str| over_a_picture(css).surfaces.members_bg;
+        let cleared = ".container_86es0b, .members_86es0b { background: transparent; }";
+        assert_eq!(members(cleared), Some(0));
+        // Without a wallpaper the stock colour stays.
+        assert_eq!(compile_stylesheets(&[cleared], Theme::Darker).surfaces.members_bg, None);
+        // Official fills `.members_86es0b` as well, so clearing the outer box alone shows nothing new.
+        assert_eq!(members(".container_86es0b { background: transparent; }"), None);
+        // ClearVision: the outer box is clear, the inner one tinted.
+        let tinted = ".container_86es0b { background: none; } .members_86es0b { background: rgba(0, 0, 0, 0.3); }";
+        assert_eq!(members(tinted), Some(0x0000_004d));
     }
 
     #[test]

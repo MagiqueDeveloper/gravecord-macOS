@@ -1,7 +1,10 @@
 //! Declutter (Equicord `src/equicordplugins/declutter`, GPL-3.0-or-later):
 //! removes optional cosmetic and non-essential UI chrome when enabled.
 
+use crate::parity::Parity;
 use crate::plugins::State;
+use dc_state::User;
+use gpui::{AnyElement, div, prelude::*, px, relative};
 use serde_json::Value;
 
 const ID: &str = "Declutter";
@@ -15,6 +18,8 @@ pub(in crate::ui) struct Settings {
     pub remove_clan_tag: bool,
     pub remove_display_name_styles: bool,
     pub always_show_username: bool,
+    // Not Equicord's: the username and the status together.
+    pub username_with_status: bool,
     pub remove_shop_above_dms: bool,
     pub remove_quests_above_dms: bool,
     pub remove_library_above_dms: bool,
@@ -49,6 +54,7 @@ pub(in crate::ui) fn read_in(state: &State) -> Option<Settings> {
         remove_clan_tag: state.value(ID, "removeClanTag") == Value::Bool(true),
         remove_display_name_styles: state.value(ID, "removeDisplayNameStyles") == Value::Bool(true),
         always_show_username: state.value(ID, "alwaysShowUsername") == Value::Bool(true),
+        username_with_status: state.value(ID, "usernameWithStatus") == Value::Bool(true),
         remove_shop_above_dms: state.value(ID, "removeShopAboveDms") == Value::Bool(true),
         remove_quests_above_dms: state.value(ID, "removeQuestsAboveDms") == Value::Bool(true),
         remove_library_above_dms: state.value(ID, "removeLibraryAboveDms") == Value::Bool(true),
@@ -107,6 +113,45 @@ pub(in crate::ui) fn hides_display_name_styles() -> bool {
 
 pub(in crate::ui) fn always_shows_username() -> bool {
     check(|s| s.always_show_username)
+}
+
+/// The account panel shows the username and the status together, and nothing changes under the pointer. It goes before
+/// [`always_shows_username`].
+pub(in crate::ui) fn shows_username_with_status() -> bool {
+    check(|s| s.username_with_status)
+}
+
+/// The most of the line the username takes: a longer one is cut, so a part of the status is always there.
+const USERNAME_SHARE: f32 = 0.65;
+
+/// Whether the username says what the name above it says already; usernames have no capitals.
+fn same_name(name: &str, username: &str) -> bool {
+    name.trim().to_lowercase() == username.to_lowercase()
+}
+
+/// `username · status` on one line, which the account panel has under the name. Only the status where the username is
+/// the name.
+pub(in crate::ui) fn username_with_status(user: &User, status: AnyElement) -> gpui::Div {
+    let status = div()
+        .parity("panel-status")
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .child(status);
+    let line = div().min_w_0().flex().items_center();
+    if same_name(user.display_name(), &user.username) {
+        return line.child(status);
+    }
+    line.child(
+        div()
+            .parity("panel-username")
+            .flex_none()
+            .max_w(relative(USERNAME_SHARE))
+            .truncate()
+            .child(user.username.clone()),
+    )
+    .child(div().flex_none().mx(px(4.)).child("·"))
+    .child(status)
 }
 
 pub(in crate::ui) fn hides_home_link(link_id: &str) -> bool {
@@ -193,5 +238,14 @@ mod tests {
         assert!(!settings.remove_server_call_icons);
         assert!(!settings.remove_avatar_decoration);
         assert!(!settings.remove_button_tooltips);
+        assert!(!settings.username_with_status);
+    }
+
+    #[test]
+    fn a_name_that_is_the_username_is_not_said_twice() {
+        assert!(same_name("river", "river"));
+        assert!(same_name("River", "river"));
+        assert!(!same_name("River Song", "river"));
+        assert!(!same_name("River", "river.song"));
     }
 }

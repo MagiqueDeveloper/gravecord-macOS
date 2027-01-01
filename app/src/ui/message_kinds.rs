@@ -241,19 +241,16 @@ impl Root {
             message_kinds::PREMIUM_REFERRAL => Some(self.premium_dm_card(
                 format!("premium-referral-{}", message.id),
                 "gift",
-                content_or(format!(
-                    "{} invited you to try Discord Nitro",
-                    self.guild_display_name(&message.author)
-                )),
+                content_or(dc_intl::msg!("nitro.trial-from", name = self.guild_display_name(&message.author))),
                 "gift",
-                "Redeem Trial",
+                dc_intl::tr("Redeem Trial"),
                 |this, _, cx| this.open_nitro(cx),
                 cx,
             )),
             message_kinds::GIFTING_PROMPT => Some(self.premium_dm_card(
                 format!("gifting-prompt-{}", message.id),
                 "gift",
-                content_or("Celebrate with a Nitro gift!".to_owned()),
+                content_or(dc_intl::tr("Celebrate with a Nitro gift!").to_owned()),
                 "gift",
                 dc_intl::tr("Send Gift"),
                 |this, _, cx| this.open_purchase(true, cx),
@@ -262,12 +259,9 @@ impl Root {
             message_kinds::PREMIUM_GROUP_INVITE => Some(self.premium_dm_card(
                 format!("premium-group-invite-{}", message.id),
                 "nitro_wheel",
-                content_or(format!(
-                    "{} invited you to a Nitro Family Plan",
-                    self.guild_display_name(&message.author)
-                )),
+                content_or(dc_intl::msg!("nitro.family-from", name = self.guild_display_name(&message.author))),
                 "nitro_wheel",
-                "View Plan",
+                dc_intl::tr("View Plan"),
                 |this, _, cx| this.open_nitro(cx),
                 cx,
             )),
@@ -593,7 +587,7 @@ impl Root {
                         this.opacity(0.)
                             .group_hover(system_row_group(message.id), |style| style.opacity(1.))
                     })
-                    .child(header_time(message.local_time(), chrono::Local::now())),
+                    .child(header_time(message.local_time(), dc_state::local_time::local_now())),
             )
             .into_any_element()
     }
@@ -612,8 +606,7 @@ impl Root {
         }
         let avatar = self.images.get(&self.guild_avatar_source(user).0).cloned();
         let (margin_left, spine_left, spine_width) = self.reply_spine_geometry(compact);
-        let hide_avatar = compact || self.is_blocked(user.id) || self.stores.is_ignored(user.id);
-        let lead: AnyElement = if hide_avatar {
+        let lead: AnyElement = if self.interaction_avatar_hidden(message, user.id, compact) {
             command_slash_badge()
         } else {
             self.profile_trigger(
@@ -731,7 +724,35 @@ impl Root {
         )
     }
 
-    /// `rg7U+C`'s runs: the name (`userHook`), the words, the command (`commandHook`), each 4px after a space.
+    /// `et`: whether the bar has the slash badge in place of the picture of `user`. A launched activity's line keeps the
+    /// picture in the compact view.
+    pub(super) fn interaction_avatar_hidden(
+        &self,
+        message: &Message,
+        user: dc_state::Id,
+        compact: bool,
+    ) -> bool {
+        (compact && !message.extra.activity_instance)
+            || self.is_blocked(user)
+            || self.stores.is_ignored(user)
+    }
+
+    /// The words of the bar: "{user} used {command}". For an activity another command than the entry point launched,
+    /// "{user} started an activity", whose last word opens the shelf in a channel this account can start one in.
+    pub(super) fn interaction_message(&self, message: &Message) -> &'static str {
+        let entry_point = Some(dc_state::message_kinds::COMMAND_TYPE_PRIMARY_ENTRY_POINT);
+        if !message.extra.activity_instance || message.extra.interaction_command_type == entry_point
+        {
+            "rg7U+C"
+        } else if self.activity_startable(message.channel_id) {
+            "kfV8WM"
+        } else {
+            "6FeSyT"
+        }
+    }
+
+    /// The runs of the bar's words: the name (`userHook`), the command (`commandHook`) or the word that opens the shelf
+    /// (`activityHook`), and the text between them, each 4px after a space.
     fn interaction_words(
         &self,
         message: &Message,
@@ -742,10 +763,11 @@ impl Root {
         let message_id = message.id;
         let channel_id = message.channel_id;
         let runs = dc_intl::format_runs(
-            "rg7U+C",
+            self.interaction_message(message),
             &[
                 ("userHook", dc_intl::Arg::from("user")),
                 ("commandHook", dc_intl::Arg::from("command")),
+                ("activityHook", dc_intl::Arg::from("activity")),
             ],
         );
         let mut gap = true;
@@ -771,6 +793,21 @@ impl Root {
                         self.channel,
                         cx,
                     ),
+                ),
+                Some("activityHook") => out.push(
+                    piece
+                        .id(SharedString::from(format!("activity-shelf-{message_id}")))
+                        .when(gap, |this| this.ml(px(4.)))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-link"))
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .child(dc_intl::t("YTgRvn"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_activity_shelf(window, cx);
+                        }))
+                        .into_any_element(),
                 ),
                 Some("commandHook") => match super::command_popout::trigger_kind(message) {
                     super::command_popout::CommandTriggerKind::DataPopout => {
@@ -1075,6 +1112,81 @@ impl Root {
             made.push(value);
         };
         match *set {
+            // Launched activities: ended, running, running with what it tells of, and this session's own. Of
+            // `activities-refused` none can be joined: the channel is the server's AFK channel.
+            "activities" | "activities-refused" => {
+                let me = self.stores.current_user.as_ref().map_or(0, |user| user.id);
+                let session = self.stores.session_id.clone().unwrap_or_default();
+                let guild = self.guild;
+                // Nothing is asked of the server: its refusal would end this session's own activity.
+                let (nowhere, _) = crate::net::request_channel();
+                let requests = std::mem::replace(&mut self.requests, nowhere);
+                let mut launched = |app: u64, name: &str, users: &[u64], activity: serde_json::Value| {
+                    push(
+                        20,
+                        "",
+                        json!({
+                            "author": {"id": (app + 1).to_string(), "username": name, "bot": true},
+                            "application_id": app.to_string(),
+                            "application": {"id": app.to_string(), "name": name},
+                            "activity_instance": {"id": format!("i-{app}")},
+                            "interaction": {
+                                "id": "8", "type": 2, "name": "launch", "user": author(900, "ada")
+                            },
+                            "interaction_metadata": {"id": "8", "type": 2, "command_type": 4},
+                        }),
+                    );
+                    self.activities.names.insert(app.to_string(), name.to_owned());
+                    let people: Vec<_> = users
+                        .iter()
+                        .map(|user| json!({"user_id": user.to_string(), "session_id": session}))
+                        .collect();
+                    for user in users.iter().filter(|user| **user != me) {
+                        let name = format!("player {}", user - 900);
+                        if let Some(user) = dc_state::User::from_value(&author(*user, &name)) {
+                            self.stores.users.insert(user.id, user);
+                        }
+                    }
+                    if let Some(first) = users.first().filter(|_| activity.is_object()) {
+                        self.stores.dispatch(
+                            "PRESENCE_UPDATE",
+                            &json!({
+                                "user": {"id": first.to_string()}, "status": "online",
+                                "guild_id": guild.map(|guild| guild.to_string()),
+                                "activities": [activity],
+                            }),
+                        );
+                    }
+                    let event = json!({
+                        "application_id": app.to_string(), "launch_id": format!("L-{app}"),
+                        "location": {
+                            "id": format!("loc-{app}"), "channel_id": channel.to_string(),
+                            "guild_id": guild.map(|guild| guild.to_string()),
+                        },
+                        "participants": people,
+                    });
+                    self.activity_dispatched("EMBEDDED_ACTIVITY_UPDATE_V2", &event, cx);
+                };
+                let start = now.timestamp_millis() - 754_000;
+                launched(8801, "Garden Chess", &[], json!(null));
+                launched(8803, "Card Table", &[901, 902, 903], json!(null));
+                launched(
+                    8805,
+                    "Paper Racers",
+                    &[911, 912, 913, 914, 915, 916, 917, 918],
+                    json!({
+                        "type": 0, "name": "Paper Racers", "application_id": "8805",
+                        "details": "Lap 3 of 5 on the long way round the harbour",
+                        "timestamps": {"start": start},
+                    }),
+                );
+                launched(8807, "Quiet Quiz", &[me], json!(null));
+                self.requests = requests;
+                self.activities.text_stage_minimized = true;
+                if let Some(guild) = guild.filter(|_| *set == "activities-refused") {
+                    self.stores.afk_channels.insert(guild, channel);
+                }
+            }
             "calls" => {
                 let me = self.stores.current_user.as_ref().map_or(0, |user| user.id);
                 let ended = (now - chrono::Duration::seconds(10)).to_rfc3339();

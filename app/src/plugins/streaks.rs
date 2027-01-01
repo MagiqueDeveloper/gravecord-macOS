@@ -1,6 +1,7 @@
 //! Streaks (Equicord `src/equicordplugins/streaks`, GPL-3.0-or-later): the service's answers and the rules of a
 //! streak's day. The badge and the sign-in are in `ui/plugin_hooks/streaks.rs`. Not part of the pinned client.
 
+use dc_state::local_time::ToLocal as _;
 use dc_state::Id;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -101,7 +102,7 @@ impl Today {
         Self {
             zone: zone.to_owned(),
             local: now
-                .with_timezone(&chrono::Local)
+                .to_local()
                 .format("%Y-%m-%d")
                 .to_string(),
             utc: now.format("%Y-%m-%d").to_string(),

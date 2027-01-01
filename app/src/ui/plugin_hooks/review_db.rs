@@ -71,6 +71,10 @@ thread_local! {
     static STATE: RefCell<RdbState> = RefCell::new(RdbState::default());
 }
 
+pub(super) fn is_open() -> bool {
+    STATE.with_borrow(|state| state.modal.is_some() || state.confirm_delete_id.is_some())
+}
+
 fn read_in(state: &State) -> Option<Cfg> {
     if !state.is_on(ID) {
         return None;
@@ -123,7 +127,7 @@ fn ensure_input_editor(cx: &mut Context<Root>, target_name: &str) -> Entity<Edit
         if let Some((ed, _)) = st.input.as_ref() {
             return ed.clone();
         }
-        let ph = format!("Review @{target_name}...");
+        let ph = dc_intl::msg!("plugin.review-db.review", target_name = target_name);
         let ed = cx.new(|cx| {
             let mut e = Editor::new(editor_style(), cx);
             e.set_keeps_text(true);
@@ -291,11 +295,11 @@ impl Root {
                 self.service_token_set(SERVICE, me, token.to_owned());
                 STATE.with(|c| c.borrow_mut().me_loaded_for = None);
                 self.review_db_token_ready(cx);
-                self.show_success_toast("Successfully logged in to ReviewDB!".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Successfully logged in to ReviewDB!").to_owned(), cx);
             } else {
                 let msg = body["body"]["message"]
                     .as_str()
-                    .unwrap_or("Failed to authorize ReviewDB.")
+                    .unwrap_or(dc_intl::tr("Failed to authorize ReviewDB."))
                     .to_owned();
                 self.put_app_toast(msg, false, cx);
             }
@@ -366,7 +370,7 @@ impl Root {
                 if !msg.is_empty() {
                     self.show_success_toast(msg.to_owned(), cx);
                 } else {
-                    self.show_success_toast("Submitted review.".to_owned(), cx);
+                    self.show_success_toast(dc_intl::tr("Submitted review.").to_owned(), cx);
                 }
                 if let Some(ed) =
                     STATE.with(|c| c.borrow().input.as_ref().map(|(ed, _)| ed.clone()))
@@ -382,7 +386,7 @@ impl Root {
                 }
             } else {
                 let err = if msg.is_empty() {
-                    "Failed to post review."
+                    dc_intl::tr("Failed to post review.")
                 } else {
                     msg
                 };
@@ -393,22 +397,22 @@ impl Root {
         }
         if key.starts_with(KEY_DEL) {
             if body["ok"].as_bool() == Some(true) {
-                self.show_success_toast("Review deleted.".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Review deleted.").to_owned(), cx);
                 if let Some(uid) = STATE.with(|c| c.borrow().modal.as_ref().map(|m| m.target_id)) {
                     STATE.with(|c| c.borrow_mut().pages.retain(|(u, _), _| *u != uid));
                     self.request_reviews_page(uid, 1, cx);
                 }
             } else {
-                self.put_app_toast("Failed to delete review.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Failed to delete review.").to_owned(), false, cx);
             }
             cx.notify();
             return true;
         }
         if key.starts_with(KEY_REPORT) {
             if body["ok"].as_bool() == Some(true) {
-                self.show_success_toast("Reported review.".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Reported review.").to_owned(), cx);
             } else {
-                self.put_app_toast("Failed to report review.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Failed to report review.").to_owned(), false, cx);
             }
             return true;
         }
@@ -441,7 +445,11 @@ impl Root {
                         bl.retain(|(id, _)| id != did);
                     }
                 });
-                self.show_success_toast(format!("Successfully {action}ed user."), cx);
+                self.show_success_toast(if action == "block" {
+                        dc_intl::tr("Successfully blocked user.").to_owned()
+                    } else {
+                        dc_intl::tr("Successfully unblocked user.").to_owned()
+                    }, cx);
             }
             cx.notify();
             return true;
@@ -455,7 +463,7 @@ impl Root {
                     .filter_map(|u| {
                         Some((
                             u["discordID"].as_str()?.to_owned(),
-                            u["username"].as_str().unwrap_or("Unknown").to_owned(),
+                            u["username"].as_str().unwrap_or(dc_intl::t("yWkgeO")).to_owned(),
                         ))
                     })
                     .collect();
@@ -469,7 +477,7 @@ impl Root {
 
     pub(in crate::ui) fn review_db_submit(&mut self, target_id: Id, cx: &mut Context<Self>) {
         let Some(tok) = token_for(self) else {
-            self.put_app_toast("Please authorize ReviewDB first.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("Please authorize ReviewDB first.").to_owned(), false, cx);
             self.review_db_authorize(cx);
             return;
         };
@@ -503,7 +511,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let Some(tok) = token_for(self) else {
-            self.put_app_toast("Please authorize ReviewDB to vote.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("Please authorize ReviewDB to vote.").to_owned(), false, cx);
             self.review_db_authorize(cx);
             return;
         };
@@ -586,7 +594,7 @@ impl Root {
                                         .text_size(px(10.))
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--white"))
-                                        .child("SYSTEM"),
+                                        .child(dc_intl::tr("SYSTEM")),
                                 )
                             })
                             .when(!cfg.hide_timestamps && review.timestamp > 0, |row| {
@@ -681,7 +689,7 @@ impl Root {
                                         .text_size(px(11.))
                                         .text_color(color("--text-muted"))
                                         .hover(|s| s.bg(color("--background-mod-subtle")))
-                                        .child(if is_blocked { "Unblock" } else { "Block" })
+                                        .child(if is_blocked { dc_intl::tr("Unblock") } else { dc_intl::tr("Block") })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(tok) = token_for(this) {
                                                 let act = if is_blocked { "unblock" } else { "block" };
@@ -762,8 +770,8 @@ impl Root {
         }
         let count_text = page_opt
             .as_ref()
-            .map(|p| format!("Reviews ({})", p.review_count))
-            .unwrap_or_else(|| "Reviews".to_owned());
+            .map(|p| dc_intl::msg!("plugin.review-db.reviews", review_count = p.review_count))
+            .unwrap_or_else(|| dc_intl::tr("Reviews").to_owned());
         let me_rdb = STATE.with(|c| c.borrow().me.clone());
         let votes = STATE.with(|c| {
             c.borrow()
@@ -812,7 +820,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .text_color(color("--text-link"))
                                 .hover(|s| s.underline())
-                                .child("View / Add Reviews")
+                                .child(dc_intl::tr("View / Add Reviews"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_review_db_modal(target_id, name_owned.clone(), cx);
                                 })),
@@ -823,7 +831,7 @@ impl Root {
                         div()
                             .text_size(px(12.))
                             .text_color(color("--text-muted"))
-                            .child("No reviews yet."),
+                            .child(dc_intl::tr("No reviews yet.")),
                     )
                 })
                 .children(preview_reviews.into_iter().map(|rev| {
@@ -875,9 +883,9 @@ impl Root {
 
         let card = plugin_modal::shell("reviewdb-modal", 620.)
             .child(plugin_modal::header(
-                format!("{}'s Reviews", modal.target_name),
+                dc_intl::msg!("plugin.review-db.s-reviews", target_name = modal.target_name),
                 page.as_ref()
-                    .map(|p| format!("{} review(s) · Page {page_num}", p.review_count)),
+                    .map(|p| dc_intl::msg!("plugin.review-db.review-s-page", review_count = p.review_count, page_num = page_num)),
                 cx.listener(|_, _, _, cx| {
                     STATE.with(|c| c.borrow_mut().modal = None);
                     cx.notify();
@@ -902,7 +910,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .text_color(color("--text-muted"))
                                 .child(
-                                    "Please follow the ReviewDB rules and keep reviews respectful.",
+                                    dc_intl::tr("Please follow the ReviewDB rules and keep reviews respectful."),
                                 ),
                         )
                     })
@@ -912,7 +920,7 @@ impl Root {
                                 .py(px(16.))
                                 .text_size(px(13.))
                                 .text_color(color("--text-muted"))
-                                .child("No reviews to display."),
+                                .child(dc_intl::tr("No reviews to display.")),
                         )
                     })
                     .children(reviews.iter().map(|rev| {
@@ -942,7 +950,7 @@ impl Root {
                             .child(editor),
                     )
                     .child(
-                        action_chip("rdb-send-btn", "Post Review", true, false).on_click(
+                        action_chip("rdb-send-btn", dc_intl::tr("Post Review"), true, false).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.review_db_submit(target_id, cx);
                             }),
@@ -952,7 +960,7 @@ impl Root {
             .child(plugin_modal::footer(vec![
                 plugin_modal::secondary_button(
                     "rdb-prev",
-                    "Prev",
+                    dc_intl::tr("Prev"),
                     cx.listener(move |this, _, _, cx| {
                         if page_num > 1 {
                             let next = page_num - 1;
@@ -968,7 +976,7 @@ impl Root {
                 ),
                 plugin_modal::secondary_button(
                     "rdb-next",
-                    "Next",
+                    dc_intl::t("PDTjLN"),
                     cx.listener(move |this, _, _, cx| {
                         if has_next {
                             let next = page_num + 1;
@@ -984,7 +992,7 @@ impl Root {
                 ),
                 plugin_modal::primary_button(
                     "rdb-done",
-                    "Close",
+                    dc_intl::tr("Close"),
                     cx.listener(|_, _, _, cx| {
                         STATE.with(|c| c.borrow_mut().modal = None);
                         cx.notify();
@@ -1018,9 +1026,9 @@ impl Root {
                         action_chip(
                             "rdb-auth-btn",
                             if tok.is_some() {
-                                "Reauthorize ReviewDB"
+                                dc_intl::tr("Reauthorize ReviewDB")
                             } else {
-                                "Authorize ReviewDB"
+                                dc_intl::tr("Authorize ReviewDB")
                             },
                             true,
                             false,
@@ -1031,7 +1039,7 @@ impl Root {
                     )
                     .when(tok.is_some(), |row| {
                         row.child(
-                            action_chip("rdb-logout-btn", "Log Out", false, false).on_click(
+                            action_chip("rdb-logout-btn", dc_intl::tr("Log Out"), false, false).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(me) =
                                         this.stores.current_user.as_ref().map(|u| u.id)
@@ -1049,7 +1057,7 @@ impl Root {
                             ),
                         )
                         .child(
-                            action_chip("rdb-load-blocks-btn", "Blocked Users", false, false)
+                            action_chip("rdb-load-blocks-btn", dc_intl::tr("Blocked Users"), false, false)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(t) = token_for(this) {
                                         let _ = this.requests.send(Request::PluginRawService {
@@ -1082,7 +1090,7 @@ impl Root {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
-                                    .child("No blocked ReviewDB users."),
+                                    .child(dc_intl::tr("No blocked ReviewDB users.")),
                             )
                         })
                         .children(users.into_iter().map(|(uid, uname)| {
@@ -1103,7 +1111,7 @@ impl Root {
                                         .cursor_pointer()
                                         .text_size(px(12.))
                                         .text_color(color("--text-link"))
-                                        .child("Unblock")
+                                        .child(dc_intl::tr("Unblock"))
                                         .on_click(cx.listener(move |this, _, _, _| {
                                             if let Some(t) = token_for(this) {
                                                 let _ =

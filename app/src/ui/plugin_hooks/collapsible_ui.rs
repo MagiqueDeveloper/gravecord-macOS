@@ -150,9 +150,9 @@ impl Root {
                 "plugin_server",
                 cfg.guild_bar_collapsed,
                 if cfg.guild_bar_collapsed {
-                    "Show Server Rail"
+                    dc_intl::tr("Show Server Rail")
                 } else {
-                    "Hide Server Rail"
+                    dc_intl::tr("Hide Server Rail")
                 },
                 "guildBarCollapsed",
             ),
@@ -161,9 +161,9 @@ impl Root {
                 "header_hash",
                 cfg.channel_list_collapsed,
                 if cfg.channel_list_collapsed {
-                    "Show Channel List"
+                    dc_intl::tr("Show Channel List")
                 } else {
-                    "Hide Channel List"
+                    dc_intl::tr("Hide Channel List")
                 },
                 "channelListCollapsed",
             ),
@@ -172,9 +172,9 @@ impl Root {
                 "members",
                 cfg.members_list_collapsed,
                 if cfg.members_list_collapsed {
-                    "Show Members List"
+                    dc_intl::tr("Show Members List")
                 } else {
-                    "Hide Members List"
+                    dc_intl::tr("Hide Members List")
                 },
                 "membersListCollapsed",
             ),
@@ -183,9 +183,9 @@ impl Root {
                 "app_page_user",
                 cfg.user_area_collapsed,
                 if cfg.user_area_collapsed {
-                    "Expand User Area"
+                    dc_intl::tr("Expand User Area")
                 } else {
-                    "Collapse User Area"
+                    dc_intl::tr("Collapse User Area")
                 },
                 "userAreaCollapsed",
             ),
@@ -219,7 +219,7 @@ impl Root {
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-muted"))
-                    .child("Show User Panel"),
+                    .child(dc_intl::tr("Show User Panel")),
             )
             .child(icon("clips_chevron_up", 14., "--interactive-icon-default"))
             .on_click(cx.listener(|_, _, _, cx| {
@@ -361,7 +361,7 @@ impl Root {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(color("--text-muted"))
-                                    .child("User Area (Drag)"),
+                                    .child(dc_intl::tr("User Area (Drag)")),
                             )
                             .child(
                                 div()
@@ -369,7 +369,7 @@ impl Root {
                                     .cursor_pointer()
                                     .text_size(px(10.))
                                     .text_color(color("--text-link"))
-                                    .child("Dock")
+                                    .child(dc_intl::tr("Dock"))
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         toggle_setting("detachUserArea");
                                         cx.notify();
@@ -394,7 +394,7 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
                                     .truncate()
-                                    .child(user.display_name().to_owned()),
+                                    .child(crate::emoji_font::name(user.display_name().to_owned())),
                             )
                             .child(
                                 div()
@@ -485,7 +485,7 @@ impl Root {
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(color("--text-link"))
-                            .child("Show Titlebar")
+                            .child(dc_intl::tr("Show Titlebar"))
                             .on_click(cx.listener(|_, _, _, cx| {
                                 toggle_setting("titleBarCollapsed");
                                 cx.notify();
@@ -499,7 +499,7 @@ impl Root {
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(color("--text-link"))
-                            .child("Show Header")
+                            .child(dc_intl::tr("Show Header"))
                             .on_click(cx.listener(|_, _, _, cx| {
                                 toggle_setting("headerBarCollapsed");
                                 cx.notify();

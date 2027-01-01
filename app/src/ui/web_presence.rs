@@ -189,6 +189,7 @@ impl Root {
                     .child(content),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -963,7 +964,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-muted"))
-                                    .child(dc_intl::t("WSGINd").to_uppercase()),
+                                    .child(dc_intl::uppercase(dc_intl::t("WSGINd"))),
                             )
                             .child(if modal.summaries.is_empty() {
                                 div()
@@ -1043,7 +1044,7 @@ impl Root {
                                                             .flex_none()
                                                             .text_size(px(11.))
                                                             .text_color(color("--text-muted"))
-                                                            .child(format!("#{}", s.channel_name)),
+                                                            .child(crate::emoji_font::name(format!("#{}", s.channel_name))),
                                                     ),
                                             )
                                             .child(

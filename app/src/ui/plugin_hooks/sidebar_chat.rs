@@ -210,7 +210,7 @@ impl Root {
                 return name.to_owned();
             }
         }
-        format!("Channel {channel_id}")
+        dc_intl::msg!("plugin.scheduled-messages.channel", channel_id = channel_id)
     }
 
     /// Whether the plugin is on and `channel` can be open in one of its chats: it is known, can be seen and has
@@ -753,7 +753,7 @@ impl Root {
                     self,
                     "sidebar-chat-swap",
                     "plugin_switch_channels",
-                    "Switch channels",
+                    dc_intl::tr("Switch channels"),
                     false,
                     |this, _, cx| this.sidebar_chat_swap_with_main(cx),
                     cx,
@@ -775,7 +775,7 @@ impl Root {
                     self,
                     "sidebar-chat-close",
                     "modal_close",
-                    "Close Sidebar Chat",
+                    dc_intl::tr("Close Sidebar Chat"),
                     false,
                     |this, _, cx| this.sidebar_chat_close(cx),
                     cx,
@@ -838,11 +838,11 @@ impl Root {
         let previous = !open && has_previous();
         let (channel, guild) = (self.channel, self.guild);
         let label = if open {
-            "Close Sidebar Chat"
+            dc_intl::tr("Close Sidebar Chat")
         } else if previous {
-            "Open Previous Chat"
+            dc_intl::tr("Open Previous Chat")
         } else {
-            "Open Sidebar Chat"
+            dc_intl::tr("Open Sidebar Chat")
         };
         let glyph = if open {
             "modal_close"
@@ -875,9 +875,9 @@ impl Root {
 /// `getPopoutMenuLabel`, for the panel's button and the context menus.
 pub(in crate::ui) fn popout_label(open: bool) -> &'static str {
     if open {
-        "Close popout chat"
+        dc_intl::tr("Close popout chat")
     } else {
-        "Popout chat"
+        dc_intl::tr("Popout chat")
     }
 }
 

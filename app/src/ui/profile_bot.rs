@@ -733,7 +733,7 @@ impl Root {
         second.push(
             self.profile_row(
                 "bot-block",
-                if blocked { "Unblock" } else { "Block" }.into(),
+                if blocked { dc_intl::tr("Unblock") } else { dc_intl::tr("Block") }.into(),
                 !blocked,
                 false,
                 cx,
@@ -1026,29 +1026,30 @@ pub(super) fn bot_data_access_tab(
         .when(intents.members, |this| {
             this.child(row("discover_intent_members", "WuKeSJ", "wOBmtV"))
         })
-        .child(
+        .child({
             // `b6nqk0` in `body-xs/normal`: "All apps can access a set of baseline data. Please visit the Help
             // Center to learn more."
+            let (before, help, after) = super::message_text::split_message("b6nqk0", &[], "$link");
             div()
                 .flex()
                 .flex_wrap()
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(default)
-                .child("All apps can access a set of baseline data. Please visit the\u{a0}")
+                .child(before)
                 .child(
                     div()
                         .id("bot-modal-help-center")
                         .cursor_pointer()
                         .text_color(link)
                         .hover(|style| style.underline())
-                        .child("Help Center")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.follow_link(DATA_ACCESS_HELP, "Help Center", cx);
+                        .child(help.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.follow_link(DATA_ACCESS_HELP, &help, cx);
                         })),
                 )
-                .child("\u{a0}to learn more."),
-        )
+                .child(after)
+        })
         .into_any_element()
 }
 
@@ -1300,6 +1301,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

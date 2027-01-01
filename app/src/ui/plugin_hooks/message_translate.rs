@@ -301,7 +301,7 @@ impl Root {
                         .mt(px(2.))
                         .text_size(px(11.))
                         .text_color(color("--text-muted"))
-                        .child(format!("(translated from {})", hit.src_lang))
+                        .child(dc_intl::msg!("plugin.message-translate.translated-from", src_lang = hit.src_lang))
                         .into_any_element(),
                 )
             }
@@ -310,7 +310,7 @@ impl Root {
                     .mt(px(2.))
                     .text_size(px(11.))
                     .text_color(color("--text-muted"))
-                    .child(format!("Original ({}): {}", hit.src_lang, hit.original))
+                    .child(dc_intl::msg!("plugin.message-translate.original", src_lang = hit.src_lang, original = hit.original))
                     .into_any_element(),
             ),
             ShowOriginalMode::TransInSubtext => Some(
@@ -318,10 +318,7 @@ impl Root {
                     .mt(px(2.))
                     .text_size(px(12.))
                     .text_color(color("--text-muted"))
-                    .child(format!(
-                        "Translation ({}): {}",
-                        hit.src_lang, hit.translated
-                    ))
+                    .child(dc_intl::msg!("plugin.message-translate.translation", src_lang = hit.src_lang, translated = hit.translated))
                     .into_any_element(),
             ),
         }

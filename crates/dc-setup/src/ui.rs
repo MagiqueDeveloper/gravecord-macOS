@@ -7,6 +7,7 @@ use crate::draw::{self, ButtonView, CheckView, Face, Fonts, Palette, Scale};
 use crate::install::{self, Plan};
 use crate::paths::{self, ShotButton, ShotMode, ShotPage};
 use crate::payload::Archive;
+use crate::words::{Failure, fill, tr};
 use crate::{dialog, elide, winsys, wording};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ enum Button {
 struct Shared {
     permille: AtomicU32,
     status: Mutex<String>,
-    result: Mutex<Option<Result<(), String>>>,
+    result: Mutex<Option<Result<(), Failure>>>,
 }
 
 struct App {
@@ -75,7 +76,7 @@ struct App {
     tracking: bool,
     /// After Copy details: whether the clipboard took the text. Cleared by a timer.
     copied: Option<bool>,
-    error: String,
+    error: Failure,
     archive: Option<Arc<Archive>>,
     stub: Arc<Vec<u8>>,
     shared: Arc<Shared>,
@@ -113,11 +114,28 @@ impl App {
                 list.push((Button::Launch, self.rect(328, 298, 488, 336)));
             }
             Page::Failed => {
-                list.push((Button::Copy, self.rect(268, 298, 392, 336)));
+                let right = self.px(392);
+                let copy = self.rect(268, 298, 392, 336);
+                list.push((Button::Copy, RECT { left: copy.left.min(right - self.copy_width()), ..copy }));
                 list.push((Button::Close, self.rect(400, 298, 488, 336)));
             }
         }
         list
+    }
+
+    /// What the longest word of the Copy details button asks for; the button grows to the left for it.
+    fn copy_width(&self) -> i32 {
+        // SAFETY: the screen's device context is only measured with and given back.
+        unsafe {
+            let screen = GetDC(None);
+            let widest = ["Copy details", "Copied", "Could not copy"]
+                .iter()
+                .map(|text| draw::text_width(screen, self.fonts.strong, tr(text)))
+                .max()
+                .unwrap_or_default();
+            ReleaseDC(None, screen);
+            widest + self.px(16)
+        }
     }
 
     fn rect_of(&self, id: Button) -> Option<RECT> {
@@ -206,7 +224,11 @@ impl App {
                             self.dir = dir;
                         }
                         Err(message) => {
-                            dialog::error(Some(self.hwnd), "Choose another folder", &message);
+                            dialog::error(
+                                Some(self.hwnd),
+                                tr("Choose another folder"),
+                                &crate::words::said(&message),
+                            );
                         }
                     }
                     self.repaint();
@@ -235,7 +257,7 @@ impl App {
                 let details = format!(
                     "gravecord-macOS setup{version}\nInstall folder: {}\n\n{}",
                     self.dir.display(),
-                    self.error
+                    self.error.english
                 );
                 self.copied = Some(winsys::copy_text(self.hwnd, &details));
                 unsafe {
@@ -255,14 +277,13 @@ impl App {
 
     fn start_install(&mut self) {
         let Some(archive) = self.archive.clone() else {
-            self.fail(
-                "This setup file has no program attached. Download gravecord-setup.exe again."
-                    .into(),
-            );
+            self.fail(Failure::new(
+                "This setup file has no program attached. Download gravecord-setup.exe again.",
+            ));
             return;
         };
         if let Err(message) = paths::check_install_dir(&self.dir) {
-            self.fail(message);
+            self.fail(Failure::new(&message));
             return;
         }
         self.set_page(Page::Installing);
@@ -282,15 +303,15 @@ impl App {
         std::thread::spawn(move || {
             let hwnd = HWND(window as *mut c_void);
             let result = run_install(&archive, &stub, &plan, &shared, hwnd);
-            *shared.result.lock().unwrap() = Some(result.map_err(|error| format!("{error:#}")));
+            *shared.result.lock().unwrap() = Some(result.map_err(|error| Failure::of(&error)));
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_FINISHED, WPARAM(0), LPARAM(0));
             }
         });
     }
 
-    fn fail(&mut self, message: String) {
-        self.error = message;
+    fn fail(&mut self, failure: Failure) {
+        self.error = failure;
         self.set_page(Page::Failed);
         self.repaint();
     }
@@ -310,10 +331,8 @@ impl App {
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             let subtitle = match &self.version {
-                Some(version) => {
-                    format!("Native Discord client · macOS fork  \u{b7}  version {version}")
-                }
-                None => "Native Discord client · macOS fork".to_owned(),
+                Some(version) => fill("Native Discord client  \u{b7}  version {}", &[version]),
+                None => tr("Native Discord client").to_owned(),
             };
             draw::text(
                 hdc,
@@ -359,7 +378,7 @@ impl App {
                 fonts.caption,
                 colors.muted,
                 self.rect(32, 108, 488, 128),
-                "Install location",
+                tr("Install location"),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             let field = self.rect(32, 134, 396, 170);
@@ -382,7 +401,7 @@ impl App {
                 &shown,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
-            self.push(hdc, colors, Button::Change, "Change", false);
+            self.push(hdc, colors, Button::Change, tr("Change"), false);
 
             if let Some(rect) = self.rect_of(Button::Desktop) {
                 draw::checkbox(
@@ -392,7 +411,7 @@ impl App {
                     self.scale,
                     &CheckView {
                         rect,
-                        label: "Create a desktop shortcut",
+                        label: tr("Create a desktop shortcut"),
                         on: self.desktop,
                         face: self.face(Button::Desktop),
                     },
@@ -401,7 +420,7 @@ impl App {
             self.paint_webview(hdc, colors);
 
             let note = if self.updating {
-                "gravecord-macOS is already installed here. Setup updates it and keeps your settings."
+                "gravecord is already installed here. Setup updates it and keeps your settings."
             } else {
                 "Installs for your user only. No administrator rights needed."
             };
@@ -410,13 +429,13 @@ impl App {
                 fonts.caption,
                 colors.muted,
                 self.rect(32, 298, 352, 336),
-                note,
+                tr(note),
             );
             self.push(
                 hdc,
                 colors,
                 Button::Install,
-                if self.updating { "Update" } else { "Install" },
+                tr(if self.updating { "Update" } else { "Install" }),
                 true,
             );
         }
@@ -432,11 +451,11 @@ impl App {
                 fonts.title,
                 colors.text,
                 self.rect(32, 110, 488, 146),
-                if self.updating {
-                    "Updating gravecord-macOS"
+                tr(if self.updating {
+                    "Updating gravecord"
                 } else {
-                    "Installing gravecord-macOS"
-                },
+                    "Installing gravecord"
+                }),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             draw::text(
@@ -444,7 +463,7 @@ impl App {
                 fonts.body,
                 colors.text,
                 self.rect(32, 168, 400, 192),
-                wording::step_words(&status),
+                tr(wording::step_words(&status)),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             draw::text(
@@ -452,7 +471,7 @@ impl App {
                 fonts.body,
                 colors.muted,
                 self.rect(400, 168, 488, 192),
-                &format!("{}%", permille / 10),
+                &fill("{}%", &[&(permille / 10).to_string()]),
                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             let bar = self.rect(32, 200, 488, 208);
@@ -475,7 +494,7 @@ impl App {
                 fonts.caption,
                 colors.muted,
                 self.rect(32, 224, 488, 244),
-                "Please keep this window open.",
+                tr("Please keep this window open."),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
         }
@@ -492,11 +511,11 @@ impl App {
                 fonts.title,
                 colors.text,
                 self.rect(80, 110, 488, 146),
-                if self.updating {
-                    "gravecord-macOS is updated."
+                tr(if self.updating {
+                    "gravecord is updated."
                 } else {
-                    "gravecord-macOS is installed."
-                },
+                    "gravecord is installed."
+                }),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             draw::text(
@@ -504,12 +523,12 @@ impl App {
                 fonts.body,
                 colors.muted,
                 self.rect(80, 150, 488, 174),
-                "Start it now, or open it later from the Start menu.",
+                tr("Start it now, or open it later from the Start menu."),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             self.paint_webview(hdc, colors);
-            self.push(hdc, colors, Button::Close, "Close", false);
-            self.push(hdc, colors, Button::Launch, "Launch gravecord-macOS", true);
+            self.push(hdc, colors, Button::Close, tr("Close"), false);
+            self.push(hdc, colors, Button::Launch, tr("Launch gravecord"), true);
         }
     }
 
@@ -531,7 +550,7 @@ impl App {
                 fonts.title,
                 colors.text,
                 self.rect(80, 110, 488, 146),
-                "Setup could not finish",
+                tr("Setup could not finish"),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             let panel = self.rect(32, 160, 488, 252);
@@ -545,11 +564,11 @@ impl App {
             // The full text always goes to the clipboard; on screen a very long one drops to the smaller size, and
             // past that ends in an ellipsis.
             let width = inner.right - inner.left;
-            let needed = draw::wrapped_height(hdc, fonts.body, width, &self.error);
+            let needed = draw::wrapped_height(hdc, fonts.body, width, &self.error.shown);
             let room = inner.bottom - inner.top;
             let (font, ends) = if needed <= room {
                 (fonts.body, DRAW_TEXT_FORMAT(0))
-            } else if draw::wrapped_height(hdc, fonts.caption, width, &self.error) <= room {
+            } else if draw::wrapped_height(hdc, fonts.caption, width, &self.error.shown) <= room {
                 (fonts.caption, DRAW_TEXT_FORMAT(0))
             } else {
                 (fonts.caption, DT_END_ELLIPSIS)
@@ -559,7 +578,7 @@ impl App {
                 font,
                 colors.text,
                 inner,
-                &self.error,
+                &self.error.shown,
                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | ends,
             );
             draw::wrapped_centered(
@@ -567,15 +586,15 @@ impl App {
                 fonts.caption,
                 colors.muted,
                 self.rect(32, 258, 488, 292),
-                "Close any program that may be using gravecord-macOS, then run setup again. If it still fails, copy the details and send them with your report.",
+                tr("Close any program that may be using gravecord, then run setup again. If it still fails, copy the details and send them with your report."),
             );
             let label = match self.copied {
                 None => "Copy details",
                 Some(true) => "Copied",
                 Some(false) => "Could not copy",
             };
-            self.push(hdc, colors, Button::Copy, label, false);
-            self.push(hdc, colors, Button::Close, "Close", true);
+            self.push(hdc, colors, Button::Copy, tr(label), false);
+            self.push(hdc, colors, Button::Close, tr("Close"), true);
         }
     }
 
@@ -592,14 +611,14 @@ impl App {
                 fonts.caption,
                 colors.muted,
                 self.rect(46, 228, 474, 246),
-                "The WebView2 Runtime is not installed. Captcha and activities need it.",
+                tr("The WebView2 Runtime is not installed. Captcha and activities need it."),
                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
             );
             let Some(rect) = self.rect_of(Button::Link) else {
                 return;
             };
             let face = self.face(Button::Link);
-            let label = "Open the Microsoft download page";
+            let label = tr("Open the Microsoft download page");
             let shown = RECT {
                 right: rect.left + draw::text_width(hdc, fonts.link, label),
                 ..rect
@@ -791,7 +810,7 @@ unsafe extern "system" fn window_proc(
                         app.set_page(Page::Done);
                         app.repaint();
                     }
-                    Some(Err(message)) => app.fail(message),
+                    Some(Err(failure)) => app.fail(failure),
                     None => {}
                 }
                 LRESULT(0)
@@ -960,7 +979,7 @@ pub fn run(start: Start) -> i32 {
         keyboard: false,
         tracking: false,
         copied: None,
-        error: String::new(),
+        error: Failure::default(),
         version,
         archive: start.archive.map(Arc::new),
         stub: Arc::new(start.stub),
@@ -977,9 +996,9 @@ pub fn run(start: Start) -> i32 {
             ShotPage::Done | ShotPage::UpdateDone => app.page = Page::Done,
             ShotPage::Error => {
                 app.page = Page::Failed;
-                app.error =
-                    "Could not replace C:\\Users\\example\\AppData\\Local\\Programs\\gravecord\\gravecord.exe: Access is denied. (os error 5)"
-                        .into();
+                app.error = Failure::new(
+                    "Could not replace C:\\Users\\example\\AppData\\Local\\Programs\\gravecord\\gravecord.exe: Access is denied. (os error 5). Nothing was changed; close gravecord and run setup again.",
+                );
             }
             _ => {}
         }
@@ -1011,10 +1030,15 @@ pub fn run(start: Start) -> i32 {
         }
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let app_ptr = Box::into_raw(app);
+        let title: Vec<u16> = tr("gravecord setup")
+            .replace("gravecord", "gravecord-macOS")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("gravecord-macOS setup"),
+            PCWSTR(title.as_ptr()),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1177,5 +1201,89 @@ pub(crate) unsafe fn capture(hwnd: HWND, path: &Path) -> anyhow::Result<()> {
             crate::icon_gen::png(width as u32, height as u32, &rgba),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::words::{filled, versions};
+
+    /// Every single-line text and every wrapped one stays inside its box in every language, at 100 and 150 percent.
+    #[test]
+    fn every_text_fits_its_box_in_every_language() {
+        for dpi in [96, 144] {
+            let scale = Scale(dpi);
+            let fonts = Fonts::new(scale);
+            // The width of the box in layout pixels, less what the control draws beside or around the text.
+            let lines = [
+                (fonts.strong, 84 - 12, &["Change"][..]),
+                (fonts.strong, 120 - 12, &["Install", "Update"]),
+                (fonts.strong, 160 - 12, &["Launch gravecord"]),
+                // This one grows with its words, up to the left margin.
+                (fonts.strong, 360 - 24, &["Copy details", "Copied", "Could not copy"]),
+                (fonts.strong, 88 - 12, &["Close"]),
+                (fonts.body, 288 - 28, &["Create a desktop shortcut"]),
+                (fonts.body, 368, &["Preparing", "Copying files", "Creating shortcuts", "Finishing"]),
+                (fonts.body, 408, &["Start it now, or open it later from the Start menu."]),
+                (fonts.title, 456, &["Updating gravecord", "Installing gravecord"]),
+                (
+                    fonts.title,
+                    408,
+                    &["gravecord is updated.", "gravecord is installed.", "Setup could not finish"],
+                ),
+                (fonts.caption, 456, &["Install location", "Please keep this window open."]),
+                (
+                    fonts.caption,
+                    428,
+                    &["The WebView2 Runtime is not installed. Captcha and activities need it."],
+                ),
+                (fonts.link, 224, &["Open the Microsoft download page"]),
+                (fonts.caption, 396, &["Native Discord client  \u{b7}  version {}"]),
+            ];
+            let wrapped = [
+                (320, 38, "gravecord is already installed here. Setup updates it and keeps your settings."),
+                (320, 38, "Installs for your user only. No administrator rights needed."),
+                (
+                    456,
+                    34,
+                    "Close any program that may be using gravecord, then run setup again. If it still fails, copy the details and send them with your report.",
+                ),
+            ];
+            let mut cut = Vec::new();
+            for text in ["Copy details", "Copied", "Could not copy"] {
+                // SAFETY: as below.
+                let width = unsafe {
+                    let screen = GetDC(None);
+                    let width = draw::text_width(screen, fonts.strong, text);
+                    ReleaseDC(None, screen);
+                    width
+                };
+                assert!(width + scale.px(16) <= scale.px(124), "English keeps the button's place: {text}");
+            }
+            // SAFETY: the screen's device context is only measured with and given back.
+            unsafe {
+                let screen = GetDC(None);
+                for (font, room, texts) in lines {
+                    for text in texts.iter().flat_map(|text| versions(text)) {
+                        let text = filled(text, &["0.7.1-nightly.202612221404"]);
+                        let width = draw::text_width(screen, font, &text);
+                        if width > scale.px(room) {
+                            cut.push(format!("{dpi} dpi: {text:?} is {width} wide, has {}", scale.px(room)));
+                        }
+                    }
+                }
+                for (width, room, text) in wrapped {
+                    for text in versions(text) {
+                        let height = draw::wrapped_height(screen, fonts.caption, scale.px(width), text);
+                        if height > scale.px(room) {
+                            cut.push(format!("{dpi} dpi: {text:?} is {height} high, has {}", scale.px(room)));
+                        }
+                    }
+                }
+                ReleaseDC(None, screen);
+            }
+            assert!(cut.is_empty(), "{}", cut.join("\n"));
+        }
     }
 }

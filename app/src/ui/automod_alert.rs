@@ -19,6 +19,7 @@
 //!   then the resolved reason (`Oj` of module 233444, Mark as resolved while none), which opens "What happened?"
 //!   (module 580812).
 //!
+use dc_state::local_time::ToLocal as _;
 use super::chat_notices::{Alert, AlertButton, Content, Then};
 use super::modal::Tone;
 use super::{Root, color, icon};
@@ -304,23 +305,7 @@ pub(super) fn feedback_alert(guild: Id, channel: Id, message: Id) -> Alert {
 
 /// `fromNow` of moment (its `en` relative time words and default thresholds: 45 s, 45 min, 22 h, 26 d, 11 months).
 fn from_now(at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> String {
-    let seconds = (now - at).num_seconds().max(0);
-    let minutes = (seconds as f64 / 60.).round() as i64;
-    let hours = (seconds as f64 / 3600.).round() as i64;
-    let days = (seconds as f64 / 86_400.).round() as i64;
-    match seconds {
-        0..45 => "a few seconds ago".to_owned(),
-        45..90 => "a minute ago".to_owned(),
-        _ if minutes < 45 => format!("{minutes} minutes ago"),
-        _ if minutes < 90 => "an hour ago".to_owned(),
-        _ if hours < 22 => format!("{hours} hours ago"),
-        _ if hours < 36 => "a day ago".to_owned(),
-        _ if days < 26 => format!("{days} days ago"),
-        _ if days < 46 => "a month ago".to_owned(),
-        _ if days < 320 => format!("{} months ago", (days as f64 / 30.4).round() as i64),
-        _ if days < 548 => "a year ago".to_owned(),
-        _ => format!("{} years ago", (days as f64 / 365.).round() as i64),
-    }
+    dc_intl::humanize((at - now).num_milliseconds().min(0), true)
 }
 
 fn dot() -> gpui::Div {
@@ -384,7 +369,7 @@ impl Root {
         let content = fields.raid_datetime.map(|at| {
             // `toLocaleString(currentLocale, yc)` with `yc` of module 903093: `{month: "numeric", day: "numeric",
             // hour: "numeric", minute: "2-digit"}`, in en-US "11/19, 2:51 AM".
-            let local = at.with_timezone(&chrono::Local);
+            let local = at.to_local();
             let date_time = local.format("%-m/%-d, %-I:%M %p").to_string();
             div()
                 .text_size(px(16.))
@@ -574,7 +559,7 @@ impl Root {
                             this.select(guild_id, Some(channel));
                             cx.notify();
                         }))
-                        .child(channel_label),
+                        .child(crate::emoji_font::name(channel_label)),
                 )
                 .child(after.trim_start().to_owned());
         } else {
@@ -854,7 +839,7 @@ impl Root {
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .child(format!("@{}", self.guild_display_name(user))),
+                                        .child(crate::emoji_font::name(format!("@{}", self.guild_display_name(user)))),
                                 ),
                             cx,
                         ),
@@ -902,8 +887,8 @@ impl Root {
             .get(if animated { AVATAR_ANIMATED } else { AVATAR })
             .or_else(|| self.images.get(AVATAR))
             .cloned();
-        let local = message.timestamp.with_timezone(&chrono::Local);
-        let time = super::header_time(local, chrono::Local::now());
+        let local = message.timestamp.to_local();
+        let time = super::header_time(local, dc_state::local_time::local_now());
         let alert_msg_id = message.id;
         let alert_channel = message.channel_id;
         let alert_guild = self.guild_of_channel(alert_channel);
@@ -1004,7 +989,7 @@ impl Root {
             style.line_height = 21.;
             let mut input = crate::editor::Editor::new(style, cx);
             input.set_keeps_text(true);
-            input.set_placeholder(dc_intl::t("PAM+JR").to_owned());
+            input.set_placeholder_key("PAM+JR");
             input
         });
         self.chat_extra.lockdown_other = Some(input);

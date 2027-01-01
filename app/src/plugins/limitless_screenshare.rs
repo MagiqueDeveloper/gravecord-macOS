@@ -33,6 +33,7 @@ impl Preset {
     pub(crate) fn resolution(value: u32) -> Self {
         Self {
             label: if value == 0 {
+                // Compared and saved by this name; the dialog draws it in the interface language.
                 "Source".to_owned()
             } else {
                 format!("{value}p")
@@ -148,7 +149,7 @@ impl Presets {
 /// `errorString` of the add box: `Must be >3` / `Must be >1`.
 pub(crate) fn add_error(resolution: bool, value: u32) -> Option<String> {
     let minimum = if resolution { MIN_RESOLUTION } else { MIN_FPS };
-    (value < minimum).then(|| format!("Must be >{minimum}"))
+    (value < minimum).then(|| dc_intl::msg!("plugin.limitless-screenshare.must-be", minimum = minimum))
 }
 
 /// A slider's range in its own units and the step a unit is worth: Round Resolution moves the resolution in 10p

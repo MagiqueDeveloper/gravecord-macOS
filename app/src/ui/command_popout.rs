@@ -683,6 +683,7 @@ impl Root {
                         radius: px(3.),
                         text_line_height: px(20.),
                         text_top: px(0.),
+                        name: true,
                         ..BoxStyle::default()
                     });
                     let hover = user_id.map(|_| (hsla("--brand-500"), hsla("--white")));

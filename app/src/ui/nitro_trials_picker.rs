@@ -209,11 +209,10 @@ impl Root {
         {
             return ed;
         }
-        let placeholder = dc_intl::t("Kd5RaI").to_owned();
         let editor = cx.new(|cx| {
             let mut ed = crate::editor::Editor::new(editor_style(), cx);
             ed.set_scrolling_single_line();
-            ed.set_placeholder(placeholder);
+            ed.set_placeholder_key("Kd5RaI");
             ed
         });
         if let Some(m) = self.nitro_trials_picker.as_mut() {
@@ -294,7 +293,7 @@ impl Root {
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| {
                             if username.is_empty() {
-                                format!("User {uid}")
+                                dc_intl::msg!("cards.user", id = uid)
                             } else {
                                 username.clone()
                             }
@@ -338,7 +337,7 @@ impl Root {
                         c.status == RecipientTrialStatus::Eligible,
                     )
                 })
-                .unwrap_or_else(|| (format!("User {uid}"), None, true));
+                .unwrap_or_else(|| (dc_intl::msg!("cards.user", id = uid), None, true));
             modal.results.push(TrialShareResult {
                 user_id: uid,
                 display_name,
@@ -1034,6 +1033,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1383,6 +1383,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

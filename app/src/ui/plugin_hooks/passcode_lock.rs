@@ -116,6 +116,14 @@ pub(in crate::ui) struct State {
     ticking: bool,
 }
 
+/// The dialog that sets, changes or asks for the PIN over the app; the lock screen is not one.
+pub(super) fn is_open(root: &Root) -> bool {
+    root.passcode
+        .entry
+        .as_ref()
+        .is_some_and(|entry| !matches!(entry.purpose, Purpose::Unlock))
+}
+
 /// `m:ss`, rounded up, so the last second reads 0:01.
 fn clock(ms: u64) -> String {
     let seconds = ms.div_ceil(1000);
@@ -156,7 +164,7 @@ pub(in crate::ui) fn cover() -> AnyElement {
             div()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("gravecord is locked"),
+                .child(dc_intl::tr("gravecord is locked")),
         )
         .into_any_element()
 }
@@ -346,7 +354,9 @@ impl Root {
         if locked()
             && matches!(
                 &update,
-                Update::NotificationClicked(_) | Update::Rpc(dc_rpc::Event::InviteBrowser { .. })
+                Update::NotificationClicked(_)
+                    | Update::OtherAccountClicked { .. }
+                    | Update::Rpc(dc_rpc::Event::InviteBrowser { .. })
             )
         {
             self.passcode.held = Some(Held::Update(Box::new(update)));
@@ -423,7 +433,7 @@ impl Root {
             Purpose::New => entry.purpose = Purpose::Repeat(typed),
             Purpose::Repeat(first) if *first != *typed => {
                 entry.purpose = Purpose::New;
-                entry.error = Some("The two PINs were not the same. Choose one again.");
+                entry.error = Some(dc_intl::tr("The two PINs were not the same. Choose one again."));
             }
             Purpose::Repeat(_) => {
                 entry.busy = true;
@@ -472,9 +482,9 @@ impl Root {
         match record {
             Some(record) => {
                 pin::keep(&record);
-                self.put_app_toast("PIN set".to_owned(), true, cx);
+                self.put_app_toast(dc_intl::tr("PIN set").to_owned(), true, cx);
             }
-            None => self.put_app_toast("The PIN could not be set".to_owned(), false, cx),
+            None => self.put_app_toast(dc_intl::tr("The PIN could not be set").to_owned(), false, cx),
         }
     }
 
@@ -496,7 +506,7 @@ impl Root {
         };
         if !right {
             entry.busy = false;
-            entry.error = Some("Wrong PIN");
+            entry.error = Some(dc_intl::tr("Wrong PIN"));
             self.passcode_tick(cx);
             cx.notify();
             return;
@@ -553,7 +563,7 @@ impl Root {
     fn passcode_field(&self, entry: &Entry) -> AnyElement {
         let wait = self.passcode_wait();
         let line: SharedString = if wait > 0 {
-            format!("Too many wrong tries. Try again in {}.", clock(wait)).into()
+            dc_intl::msg!("plugin.passcode-lock.too-many-wrong-tries-try-again", clock = clock(wait)).into()
         } else {
             entry.error.unwrap_or_default().into()
         };
@@ -682,13 +692,13 @@ impl Root {
                     .line_height(px(30.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("gravecord is locked"),
+                    .child(dc_intl::tr("gravecord is locked")),
             )
             .child(
                 div()
                     .mb(px(16.))
                     .text_color(color("--text-muted"))
-                    .child("Type your 6 digit PIN"),
+                    .child(dc_intl::tr("Type your 6 digit PIN")),
             )
             .children(
                 self.passcode
@@ -704,7 +714,7 @@ impl Root {
                     .text_color(color("--text-link"))
                     .cursor_pointer()
                     .hover(|style| style.underline())
-                    .child("Forgot your PIN?")
+                    .child(dc_intl::tr("Forgot your PIN?"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.passcode.sign_out = true;
                         cx.notify();
@@ -716,7 +726,7 @@ impl Root {
     fn passcode_sign_out_card(&self, cx: &mut Context<Self>) -> AnyElement {
         plugin_modal::shell("passcode-sign-out", 440.)
             .child(plugin_modal::header(
-                "Sign out to remove the PIN?",
+                dc_intl::tr("Sign out to remove the PIN?"),
                 None,
                 cx.listener(|this, _, _, cx| {
                     this.passcode.sign_out = false;
@@ -731,13 +741,13 @@ impl Root {
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
                     .child(
-                        "A forgotten PIN cannot be shown or reset. Signing out removes it, together with every account saved in gravecord on this PC. You then sign in again as usual. A running call ends.",
+                        dc_intl::tr("A forgotten PIN cannot be shown or reset. Signing out removes it, together with every account saved in gravecord on this PC. You then sign in again as usual. A running call ends."),
                     ),
             )
             .child(plugin_modal::footer(vec![
                 plugin_modal::secondary_button(
                     "passcode-stay",
-                    "Cancel",
+                    dc_intl::tr("Cancel"),
                     cx.listener(|this, _, _, cx| {
                         this.passcode.sign_out = false;
                         cx.notify();
@@ -759,15 +769,11 @@ impl Root {
                     .text_size(px(13.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--white"))
-                    .child("Sign Out")
+                    .child(dc_intl::tr("Sign Out"))
                     .on_click(cx.listener(|this, _, _, cx| this.passcode_sign_out(cx)))
                     .into_any_element(),
             ]))
             .into_any_element()
-    }
-
-    pub(in crate::ui) fn passcode_dialog_open(&self) -> bool {
-        self.passcode.entry.is_some()
     }
 
     /// The dialog that sets, changes or asks for the PIN over the app.
@@ -776,16 +782,16 @@ impl Root {
         let focus = self.passcode.focus.as_ref()?;
         let (title, line) = match &entry.purpose {
             Purpose::Unlock => return None,
-            Purpose::Old => ("Change PIN", "Type your current PIN."),
-            Purpose::New => ("Set PIN", "Choose 6 digits."),
-            Purpose::Repeat(_) => ("Set PIN", "Type the same 6 digits again."),
+            Purpose::Old => (dc_intl::tr("Change PIN"), dc_intl::tr("Type your current PIN.")),
+            Purpose::New => (dc_intl::tr("Set PIN"), dc_intl::tr("Choose 6 digits.")),
+            Purpose::Repeat(_) => (dc_intl::tr("Set PIN"), dc_intl::tr("Type the same 6 digits again.")),
             Purpose::TurnOff(TurnOff { plugin: true, .. }) => (
-                "Turn off PasscodeLock",
-                "Type your PIN to turn the lock off. The PIN is removed.",
+                dc_intl::tr("Turn off PasscodeLock"),
+                dc_intl::tr("Type your PIN to turn the lock off. The PIN is removed."),
             ),
             Purpose::TurnOff(_) => (
-                "Turn off all plugins",
-                "Type your PIN to turn the plugins off, the lock with them.",
+                dc_intl::tr("Turn off all plugins"),
+                dc_intl::tr("Type your PIN to turn the plugins off, the lock with them."),
             ),
         };
         let card = plugin_modal::shell("passcode-dialog", 400.)
@@ -827,7 +833,7 @@ impl Root {
         Some(
             self.with_tip(
                 "title-passcode",
-                Tip::text("Lock gravecord", Side::Bottom),
+                Tip::text(dc_intl::tr("Lock gravecord"), Side::Bottom),
                 button,
                 cx,
             )
@@ -850,9 +856,9 @@ impl Root {
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
                     .child(if set {
-                        "A PIN is set. Turning the plugin off asks for it."
+                        dc_intl::tr("A PIN is set. Turning the plugin off asks for it.")
                     } else {
-                        "No PIN is set, so nothing locks yet."
+                        dc_intl::tr("No PIN is set, so nothing locks yet.")
                     }),
             )
             .child(
@@ -863,7 +869,7 @@ impl Root {
                     .child(
                         super::action_chip(
                             "passcode-set",
-                            if set { "Change PIN" } else { "Set PIN" },
+                            if set { dc_intl::tr("Change PIN") } else { dc_intl::tr("Set PIN") },
                             !set,
                             false,
                         )
@@ -871,7 +877,7 @@ impl Root {
                     )
                     .when(set && settings().is_some(), |row| {
                         row.child(
-                            super::action_chip("passcode-lock-now", "Lock Now", true, false)
+                            super::action_chip("passcode-lock-now", dc_intl::tr("Lock Now"), true, false)
                                 .on_click(cx.listener(|this, _, _, cx| this.passcode_lock_now(cx))),
                         )
                     }),

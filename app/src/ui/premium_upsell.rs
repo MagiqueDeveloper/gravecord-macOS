@@ -84,7 +84,7 @@ pub(super) const TRY_IT_OUT_GRAPHIC: Graphic = Graphic {
 pub(super) fn resolve_upsell_offer(
     offer: Option<&serde_json::Value>,
     tier_sku: u64,
-) -> (SharedString, Option<&'static str>) {
+) -> (SharedString, Option<String>) {
     let tier_str = tier_sku.to_string();
     if let Some(offer) = offer {
         let trial = &offer["user_trial_offer"]["subscription_trial"];
@@ -108,7 +108,7 @@ pub(super) fn resolve_upsell_offer(
                     &[("months", count.into()), ("price", price.into())],
                 ),
             };
-            return (SharedString::from(label), Some("FREE TRIAL"));
+            return (SharedString::from(label), Some(dc_intl::uppercase(dc_intl::t("IBYG5U"))));
         }
         let discount = &offer["user_discount_offer"]["discount"];
         if let Some(amount) = discount["amount"].as_u64().filter(|&n| n > 0) {
@@ -327,6 +327,7 @@ impl Root {
             );
         deferred(layer)
             .with_priority(spec.priority)
+            .stacked_as("premium-upsell")
             .into_any_element()
     }
 
@@ -453,7 +454,7 @@ impl Root {
             "sWnv5M",
             &[
                 ("numGuildSubscriptions", dc_intl::Arg::Num(2.)),
-                ("discountPercent", "30%".into()),
+                ("discountPercent", dc_intl::percent(30.).into()),
             ],
         );
         let perk_row = |glyph: &'static str, text: String| {
@@ -644,6 +645,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -654,7 +656,7 @@ impl Root {
         if !self.nitro_upload_badge_upsell {
             return None;
         }
-        let max_size = "500MB";
+        let max_size = dc_intl::t("EaBfeq");
         let subtitle = video_upload_upsell_subtitle(self.premium(), max_size);
         Some(self.premium_upsell(
             Spec {
@@ -880,7 +882,7 @@ impl Root {
                             ),
                     ),
             );
-        Some(deferred(layer).with_priority(3).into_any_element())
+        Some(deferred(layer).with_priority(3).stacked_as("nitro-required").into_any_element())
     }
 
     #[cfg(feature = "capture")]
@@ -997,7 +999,7 @@ mod tests {
         });
         let (t_label, t_badge) = resolve_upsell_offer(Some(&trial), tier);
         assert!(t_label.contains("1 month"), "got {t_label}");
-        assert_eq!(t_badge, Some("FREE TRIAL"));
+        assert_eq!(t_badge.as_deref(), Some("FREE TRIAL"));
 
         let disc = serde_json::json!({
             "user_discount_offer": {

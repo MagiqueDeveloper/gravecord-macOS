@@ -175,7 +175,7 @@ impl Root {
             self.stores
                 .members
                 .get(guild, state.user_id)
-                .and_then(|member| member.nick.clone())
+                .and_then(|member| member.shown_nick().map(str::to_owned))
                 .unwrap_or_else(|| self.user_of(state.user_id).display_name().to_owned())
         });
         if mark.is_none() && name.is_none() {

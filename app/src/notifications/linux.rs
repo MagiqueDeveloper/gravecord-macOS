@@ -9,9 +9,8 @@
 //! task manager and most docks (Dash to Dock, Plank, Latte) read for gravecord.desktop: the count, and urgency while a
 //! mention waits. Capture runs never construct this worker.
 
-use super::{Command, Notice};
+use super::{Command, Notice, Place};
 use crate::net::Update;
-use dc_state::Id;
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -24,32 +23,32 @@ const MAX_SHOWN_PER_CHANNEL: usize = 32;
 
 /// The server's ids of the notifications shown for each channel, until the channel is read.
 #[derive(Default)]
-struct Shown(Mutex<HashMap<Id, Vec<u32>>>);
+struct Shown(Mutex<HashMap<Place, Vec<u32>>>);
 
 impl Shown {
-    fn add(&self, channel: Id, id: u32) {
+    fn add(&self, place: Place, id: u32) {
         let mut shown = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let ids = shown.entry(channel).or_default();
+        let ids = shown.entry(place).or_default();
         if ids.len() == MAX_SHOWN_PER_CHANNEL {
             ids.remove(0);
         }
         ids.push(id);
     }
 
-    /// The channel a notification of ours was shown for.
-    fn channel_of(&self, id: u32) -> Option<Id> {
+    /// The channel a notification of ours was shown for, and its account.
+    fn place_of(&self, id: u32) -> Option<Place> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find_map(|(channel, ids)| ids.contains(&id).then_some(*channel))
+            .find_map(|(place, ids)| ids.contains(&id).then_some(*place))
     }
 
-    fn take(&self, channel: Id) -> Vec<u32> {
+    fn take(&self, place: Place) -> Vec<u32> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel)
+            .remove(&place)
             .unwrap_or_default()
     }
 
@@ -95,6 +94,10 @@ fn show(
     let icon = icon
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let body = match &notice.account_line {
+        Some(line) => format!("{}\n{line}", notice.body),
+        None => notice.body.clone(),
+    };
     let reply = bus.call_method(
         Some(SERVICE),
         PATH,
@@ -105,14 +108,14 @@ fn show(
             0u32,
             icon.as_str(),
             notice.title.as_str(),
-            notice.body.as_str(),
+            body.as_str(),
             vec![DEFAULT_ACTION, DEFAULT_ACTION],
             hints,
             -1i32,
         ),
     );
     match reply.and_then(|reply| reply.body().deserialize::<u32>()) {
-        Ok(id) => shown.add(notice.channel, id),
+        Ok(id) => shown.add(notice.place(), id),
         Err(error) => tracing::warn!(%error, "desktop notification failed"),
     }
 }
@@ -171,15 +174,15 @@ fn listen(
         };
         match signal(member.as_str(), &message.body()) {
             Signal::Token(id, token) => {
-                if shown.channel_of(id).is_some() {
+                if shown.place_of(id).is_some() {
                     tokens.insert(id, token);
                 }
             }
             Signal::Clicked(id) => {
-                if let Some(channel) = shown.channel_of(id) {
+                if let Some((account, channel)) = shown.place_of(id) {
                     *ACTIVATION_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) =
                         tokens.remove(&id);
-                    let _ = updates.send(Update::NotificationClicked(channel));
+                    let _ = updates.send(Update::clicked(account, channel));
                 }
             }
             Signal::Other => {}
@@ -264,9 +267,9 @@ pub(super) fn run(commands: Receiver<Command>, updates: UnboundedSender<Update>)
                     show(bus, notice, icon.as_deref(), &shown);
                 }
             }
-            Command::Clear(channel) => {
+            Command::Clear(place) => {
                 if let Some(bus) = &bus {
-                    close(bus, &shown.take(channel));
+                    close(bus, &shown.take(place));
                 }
             }
             Command::ClearAll => {
@@ -292,28 +295,33 @@ mod tests {
     fn a_channel_s_notifications_are_taken_once_and_bounded() {
         let shown = Shown::default();
         for id in 0..40 {
-            shown.add(7, id);
+            shown.add((None, 7), id);
         }
-        shown.add(8, 100);
-        let taken = shown.take(7);
+        shown.add((None, 8), 100);
+        let taken = shown.take((None, 7));
         assert_eq!(taken.len(), MAX_SHOWN_PER_CHANNEL);
         assert_eq!(taken.first(), Some(&8), "the oldest are forgotten");
-        shown.add(9, 101);
+        shown.add((None, 9), 101);
         let mut rest = shown.take_all();
         rest.sort_unstable();
         assert_eq!(rest, [100, 101]);
-        shown.add(8, 100);
-        assert!(shown.take(7).is_empty());
-        assert_eq!(shown.take(8), [100]);
+        shown.add((None, 8), 100);
+        assert!(shown.take((None, 7)).is_empty());
+        assert_eq!(shown.take((None, 8)), [100]);
     }
 
     #[test]
     fn a_notification_is_found_by_its_id() {
         let shown = Shown::default();
-        shown.add(7, 1);
-        shown.add(8, 2);
-        assert_eq!(shown.channel_of(2), Some(8));
-        assert_eq!(shown.channel_of(3), None, "another app's notification");
+        shown.add((None, 7), 1);
+        shown.add((None, 8), 2);
+        assert_eq!(shown.place_of(2), Some((None, 8)));
+        assert_eq!(shown.place_of(3), None, "another app's notification");
+        // The same channel, heard by another account.
+        shown.add((Some(5), 8), 4);
+        assert_eq!(shown.place_of(4), Some((Some(5), 8)));
+        assert_eq!(shown.take((None, 8)), [2]);
+        assert_eq!(shown.take((Some(5), 8)), [4]);
     }
 
     #[test]

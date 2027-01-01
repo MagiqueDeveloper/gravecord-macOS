@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 fn cooldown_label(millis: u64, bypass: bool) -> String {
     if bypass {
-        return "Slowmode Immune".to_owned();
+        return dc_intl::tr("Slowmode Immune").to_owned();
     }
     if millis == 0 {
-        return "Slowmode is enabled.".to_owned();
+        return dc_intl::tr("Slowmode is enabled.").to_owned();
     }
     let seconds = millis / 1000;
     if seconds >= 3600 {
@@ -25,39 +25,20 @@ fn cooldown_label(millis: u64, bypass: bool) -> String {
     }
 }
 
+/// `IWntYg` under a minute, `sY3wlG` under an hour, `3hz51F` from there on.
 fn interval_text(seconds: u64) -> String {
-    let unit =
-        |count: u64, name: &str| format!("{count} {name}{}", if count == 1 { "" } else { "s" });
-    let duration = if seconds < 60 {
-        format!("{}.", unit(seconds, "second"))
+    if seconds < 60 {
+        dc_intl::msg!("IWntYg", seconds = seconds)
     } else if seconds < 3600 {
-        format!(
-            "{} {}",
-            unit(seconds / 60, "minute"),
-            if seconds.is_multiple_of(60) {
-                String::new()
-            } else {
-                unit(seconds % 60, "second")
-            }
-        )
+        dc_intl::msg!("sY3wlG", minutes = seconds / 60, seconds = seconds % 60)
     } else {
-        let minutes = (seconds % 3600) / 60;
-        format!(
-            "{} {} {}",
-            unit(seconds / 3600, "hour"),
-            if minutes == 0 {
-                String::new()
-            } else {
-                unit(minutes, "minute")
-            },
-            if seconds.is_multiple_of(60) {
-                String::new()
-            } else {
-                unit(seconds % 60, "second")
-            }
+        dc_intl::msg!(
+            "3hz51F",
+            hours = seconds / 3600,
+            minutes = (seconds % 3600) / 60,
+            seconds = seconds % 60
         )
-    };
-    format!("Slowmode is enabled. Members can send one message every {duration}")
+    }
 }
 
 impl Root {
@@ -350,7 +331,7 @@ pub(super) fn typing_row_layout(
 
 /// The typing sentence as one run of text (`.text_U9Tvvz > strong`: `--text-default`, semibold), so the ellipsis
 /// comes at the end of the whole line.
-pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> gpui::StyledText {
+pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> AnyElement {
     let mut text = String::new();
     let mut bold = Vec::new();
     for (run, tag) in runs {
@@ -360,7 +341,7 @@ pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> gpui::Styled
             bold.push(start..text.len());
         }
     }
-    gpui::StyledText::new(text).with_highlights(bold.into_iter().map(|range| {
+    let bold = bold.into_iter().map(|range| {
         (
             range,
             gpui::HighlightStyle {
@@ -369,7 +350,8 @@ pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> gpui::Styled
                 ..Default::default()
             },
         )
-    }))
+    });
+    crate::emoji_font::name_with(text, bold.collect())
 }
 
 /// Module 620014 `X`: the typing sentence's string for `count` people. One, two and three name them (`lJ9sZX`,

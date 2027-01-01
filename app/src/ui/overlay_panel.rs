@@ -878,7 +878,7 @@ impl Root {
             // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
             style.line_height = 21.;
             let mut editor = Editor::new(style, cx);
-            editor.set_placeholder(dc_intl::t("68mJXW").to_owned());
+            editor.set_placeholder_key("68mJXW");
             editor
         });
         let game = self.overlay_current_game().and_then(|game| game.name);

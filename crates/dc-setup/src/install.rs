@@ -465,6 +465,8 @@ fn prune_empty(root: &Path, files: &[String]) {
 pub struct Removal {
     pub purge_data: bool,
     pub data_dir: PathBuf,
+    /// With the data, also the logins kept in Windows' credential store.
+    pub logins: bool,
 }
 
 /// Removes what the record lists. The running uninstaller itself is left for `winsys::delete_self_later`.
@@ -517,10 +519,17 @@ fn uninstall_as(dir: &Path, removal: &Removal, me: Option<&Path>) -> Result<()> 
     }
     if removal.purge_data {
         remove_data(&removal.data_dir)?;
+        if removal.logins {
+            winsys::forget_logins(&LOGINS);
+        }
     }
     let _ = std::fs::remove_file(dir.join(MANIFEST));
     Ok(())
 }
+
+/// The services gravecord keeps logins under (`dc_auth::credentials::SERVICE` and the plugins' own); a
+/// `GRAVECORD_PROFILE` has its own folder and its own services, and keeps both.
+const LOGINS: [&str; 2] = ["gravecord", "gravecord-plugins"];
 
 fn remove_data(dir: &Path) -> Result<()> {
     if dir.file_name().is_some_and(|name| name == "gravecord") && dir.is_dir() {
@@ -612,6 +621,7 @@ mod tests {
         let removal = Removal {
             purge_data: false,
             data_dir: scratch("data").join("gravecord"),
+            logins: false,
         };
         uninstall(&dir, &removal).unwrap();
         // The test binary is not in the folder, so even the uninstaller copy is removed here.
@@ -774,6 +784,7 @@ mod tests {
         let removal = Removal {
             purge_data: true,
             data_dir: dir.join("gravecord"),
+            logins: false,
         };
         assert!(uninstall(&dir, &removal).is_err());
         assert!(dir.join("a.txt").exists());
@@ -1030,6 +1041,7 @@ mod tests {
         let removal = || Removal {
             purge_data: false,
             data_dir: base.join("data").join("gravecord"),
+            logins: false,
         };
         let upper = PathBuf::from(dir.join(UNINSTALLER).to_string_lossy().to_uppercase());
         uninstall_as(&dir, &removal(), Some(&upper)).unwrap();

@@ -234,7 +234,7 @@ impl Root {
                                                         task_description.clone(),
                                                     )),
                                             )
-                                            .child(SharedString::from(format!("{percent}%"))),
+                                            .child(SharedString::from(dc_intl::percent(f64::from(*percent)))),
                                     )
                                     .child(
                                         div()
@@ -639,6 +639,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

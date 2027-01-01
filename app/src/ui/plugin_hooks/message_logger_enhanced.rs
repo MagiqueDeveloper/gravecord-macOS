@@ -44,6 +44,7 @@ use super::super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::plugins::message_logger_enhanced::{
     self as rules, IgnoreSettings, Place, Record, SAVED_SCHEME, Seen, Status,
+    log::{self, Found, Log},
 };
 use chrono::{DateTime, Utc};
 use dc_state::{Id, Message};
@@ -55,9 +56,10 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::rc::Rc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const ID: &str = "MessageLoggerEnhanced";
@@ -175,43 +177,16 @@ fn writes() -> bool {
             || std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1"))
 }
 
-/// Writes a file beside and renames it over, off the UI thread; the newest content wins.
-fn write_file(path: PathBuf, bytes: Vec<u8>) {
-    static PENDING: Mutex<Option<(PathBuf, Vec<u8>)>> = Mutex::new(None);
-    static WRITER: Mutex<()> = Mutex::new(());
-    if !writes() {
-        return;
-    }
-    if let Ok(mut pending) = PENDING.lock() {
-        *pending = Some((path, bytes));
-    }
-    std::thread::spawn(|| {
-        let Ok(_writing) = WRITER.lock() else {
-            return;
-        };
-        let Some((path, bytes)) = PENDING.lock().ok().and_then(|mut pending| pending.take()) else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let temporary = path.with_extension("json.tmp");
-        if std::fs::write(&temporary, bytes).is_ok() {
-            let _ = std::fs::rename(&temporary, &path);
-        }
-    });
-}
-
-/// A message seen, as JSON (`cacheSentMessages`), and whether only this cache saw it (`ourCache`).
+/// A message seen, as compact JSON (`cacheSentMessages`), and whether only this cache saw it (`ourCache`).
 #[derive(Default)]
 struct Cache {
     order: VecDeque<Id>,
-    messages: HashMap<Id, (Value, bool)>,
+    messages: HashMap<Id, (Box<str>, bool)>,
 }
 
 impl Cache {
     /// `LimitedMap.set`: past `cacheLimit` the oldest entry goes.
-    fn set(&mut self, id: Id, message: Value, ours: bool, limit: usize) {
+    fn set(&mut self, id: Id, message: &Value, ours: bool, limit: usize) {
         if !self.messages.contains_key(&id) {
             if limit > 0
                 && self.messages.len() >= limit
@@ -221,8 +196,29 @@ impl Cache {
             }
             self.order.push_back(id);
         }
-        self.messages.insert(id, (message, ours));
+        self.messages.insert(id, (message.to_string().into(), ours));
     }
+
+    fn get(&self, id: Id) -> Option<(Value, bool)> {
+        let (text, ours) = self.messages.get(&id)?;
+        Some((serde_json::from_str(text).ok()?, *ours))
+    }
+
+    fn size(&self) -> (usize, usize) {
+        let each = size_of::<Id>() + size_of::<(Id, (Box<str>, bool))>();
+        let text: usize = self.messages.values().map(|(text, _)| text.len()).sum();
+        (self.messages.len(), text + self.messages.len() * each)
+    }
+}
+
+/// What the view's list was made for: it is made again when one of these is another.
+#[derive(Clone, Debug, PartialEq)]
+struct Asked {
+    tab: Status,
+    sort_newest: bool,
+    shown: usize,
+    query: String,
+    revision: u64,
 }
 
 /// The open log view.
@@ -236,12 +232,24 @@ struct View {
     confirm: Option<Option<usize>>,
     /// The right-click menu: the record and where it opened, in window coordinates.
     menu: Option<(Id, gpui::Point<gpui::Pixels>)>,
+    /// The list that was asked for last, and the one there is: until a search is through, the one before it.
+    asked: Option<Asked>,
+    found: Option<Rc<Found>>,
+    search: Option<gpui::Task<()>>,
 }
 
 #[derive(Default)]
 struct Kept {
-    /// The log once read (`MessageLoggerIDB`), by message id.
-    records: Option<HashMap<Id, Record>>,
+    /// The log once the plugin is on (`MessageLoggerIDB`).
+    log: Option<Log>,
+    /// The log was open before in this run, so `clearLogsOnRestart` is done.
+    started: bool,
+    /// The thread that still writes the log that was closed last.
+    last: Option<JoinHandle<()>>,
+    /// Channels whose page came before the log was read: their logged messages join it then.
+    late: BTreeSet<Id>,
+    /// The view is told when the log is read.
+    waits: bool,
     cache: Cache,
     /// The deletes `shouldIgnore` let go, for MessageLogger's keep decision of the same dispatch.
     ignored: HashSet<Id>,
@@ -257,56 +265,53 @@ thread_local! {
     static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
 }
 
-/// `initIDB` and the start: the log read from its file once (emptied with `clearLogsOnRestart`).
-fn with_records<R>(run: impl FnOnce(&mut HashMap<Id, Record>) -> R) -> R {
-    KEPT.with(|kept| {
-        let mut kept = kept.borrow_mut();
-        let records = kept.records.get_or_insert_with(|| {
-            let clear = current().is_some_and(|settings| settings.clear_on_restart);
-            if cfg!(test) || clear {
-                if clear {
-                    write_records(&HashMap::new());
-                }
-                return HashMap::new();
-            }
-            data_dir()
-                .and_then(|dir| std::fs::read(dir.join(LOG_FILE)).ok())
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .map(|value| read_records(&value))
-                .unwrap_or_default()
-        });
-        run(records)
+/// Whether the plugin is on, asked each frame: unlike [`on`] it counts as no effect of the plugin.
+fn is_on() -> bool {
+    !crate::plugins::bypassed() && crate::plugins::with(|state| state.master && state.enabled(ID))
+}
+
+/// `initIDB` and the start: the log, whose file starts being read when the plugin comes on (emptied with
+/// `clearLogsOnRestart`). `None` while the plugin is off.
+fn opened() -> Option<Log> {
+    if !is_on() {
+        return None;
+    }
+    if let Some(log) = KEPT.with_borrow(|kept| kept.log.clone()) {
+        return Some(log);
+    }
+    let clear = current()?.clear_on_restart;
+    KEPT.with_borrow_mut(|kept| {
+        let first = !std::mem::replace(&mut kept.started, true);
+        let path = data_dir().filter(|_| !cfg!(test)).map(|dir| dir.join(LOG_FILE));
+        let log = Log::open(path, writes(), clear && first, kept.last.take());
+        kept.log = Some(log.clone());
+        Some(log)
     })
 }
 
-/// Records from a log file or an export (`{"messages": [...]}`, or a list).
-fn read_records(value: &Value) -> HashMap<Id, Record> {
-    value
-        .get("messages")
-        .unwrap_or(value)
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Record::from_value)
-        .map(|record| (record.id, record))
-        .collect()
+/// The plugin is off: the log is saved, and what it kept is let go.
+fn release() {
+    let held = KEPT.with_borrow_mut(|kept| {
+        let old = std::mem::take(kept);
+        kept.started = old.started;
+        kept.last = match &old.log {
+            Some(log) => log.close(),
+            None => old.last,
+        };
+        (old.log, old.cache, old.view)
+    });
+    drop(held);
+    crate::heap_trim::wake();
 }
 
-fn records_json(records: &HashMap<Id, Record>) -> Vec<u8> {
-    let mut list: Vec<&Record> = records.values().collect();
-    list.sort_by_key(|record| record.id);
-    let messages: Vec<Value> = list.iter().map(|record| record.to_value()).collect();
-    serde_json::to_vec_pretty(&json!({ "messages": messages })).unwrap_or_default()
-}
-
-fn write_records(records: &HashMap<Id, Record>) {
-    if let Some(dir) = data_dir() {
-        write_file(dir.join(LOG_FILE), records_json(records));
-    }
-}
-
-fn save() {
-    with_records(|records| write_records(records));
+/// What the log and the seen messages hold, for the memory report: their number and about how many bytes.
+pub(in crate::ui) fn message_logger_enhanced_size() -> [(usize, usize); 2] {
+    KEPT.with_borrow(|kept| {
+        [
+            kept.log.as_ref().map(Log::size).unwrap_or_default(),
+            kept.cache.size(),
+        ]
+    })
 }
 
 /// A deleted message the plugin ignored in this dispatch: MessageLogger lets it go too.
@@ -351,6 +356,25 @@ fn readded(record: &Record) -> Value {
         }
     }
     message
+}
+
+/// Tells MessageLogger what a record says of its message: deleted with its attachments, and its logged edits.
+fn restore(record: &Record) {
+    let deleted = record.status != Status::Edited;
+    let attachments: Vec<Id> = record.message["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| deleted)
+        .filter_map(|attachment| rules::id_of(&attachment["id"]))
+        .collect();
+    super::message_logger::message_logger_restore(
+        record.id,
+        record.channel,
+        deleted,
+        &attachments,
+        edits_of(&record.message),
+    );
 }
 
 /// A message the stores hold, as the JSON the log keeps, for one the cache did not see (the original falls back on
@@ -485,14 +509,14 @@ impl Root {
                 KEPT.with(|kept| {
                     kept.borrow_mut()
                         .cache
-                        .set(id, data.clone(), !open, settings.cache_limit)
+                        .set(id, data, !open, settings.cache_limit)
                 });
             }
             "MESSAGE_UPDATE" => {
                 let (Some(channel), Some(id)) = (channel, rules::id_of(&data["id"])) else {
                     return;
                 };
-                let known = KEPT.with(|kept| kept.borrow().cache.messages.get(&id).cloned());
+                let known = KEPT.with(|kept| kept.borrow().cache.get(id));
                 let Some((known, ours)) = known.or_else(|| {
                     self.message_logger_find(channel, id)
                         .map(|found| (message_json(found), false))
@@ -512,7 +536,7 @@ impl Root {
                 KEPT.with(|kept| {
                     kept.borrow_mut()
                         .cache
-                        .set(id, message.clone(), ours, settings.cache_limit)
+                        .set(id, &message, ours, settings.cache_limit)
                 });
                 let seen = self.mle_seen(&message, channel, ours, me);
                 if rules::should_ignore(&settings.ignore, &seen)
@@ -543,7 +567,7 @@ impl Root {
                     return;
                 }
                 for id in ids {
-                    let known = KEPT.with(|kept| kept.borrow().cache.messages.get(&id).cloned());
+                    let known = KEPT.with(|kept| kept.borrow().cache.get(id));
                     let Some((mut message, _)) = known.or_else(|| {
                         self.message_logger_find(channel, id)
                             .map(|found| (message_json(found), false))
@@ -595,13 +619,9 @@ impl Root {
         if message["channel_id"].is_null() {
             message["channel_id"] = Value::from(channel.to_string());
         }
-        let current = self.channel;
-        let guild_channels: HashSet<Id> = self
-            .stores
-            .guilds
-            .iter()
-            .flat_map(|guild| guild.channels.iter().map(|known| known.id))
-            .collect();
+        let Some(log) = opened() else {
+            return;
+        };
         let cleanup = settings.cleanup_minutes > 0.
             && KEPT.with(|kept| {
                 let mut kept = kept.borrow_mut();
@@ -613,43 +633,26 @@ impl Root {
                 }
                 due
             });
-        let limit = settings.message_limit;
-        let preserve = settings.preserve_current;
-        let minutes = settings.cleanup_minutes;
-        with_records(|records| {
-            records.insert(
-                id,
-                Record {
-                    id,
-                    channel,
-                    status,
-                    message,
-                },
-            );
-            if cleanup {
-                let cutoff = (Utc::now() - chrono::Duration::seconds((minutes * 60.) as i64))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                records.retain(|_, record| {
-                    !(record.timestamp() <= cutoff.as_str()
-                        && guild_channels.contains(&record.channel)
-                        && !(preserve && Some(record.channel) == current))
-                });
-            }
-            if limit > 0 && records.len() > limit {
-                let over = records.len() - limit;
-                if over < limit {
-                    let mut oldest: Vec<(String, Id)> = records
-                        .values()
-                        .map(|record| (record.timestamp().to_owned(), record.id))
-                        .collect();
-                    oldest.sort();
-                    for (_, id) in oldest.into_iter().take(over) {
-                        records.remove(&id);
-                    }
-                }
-            }
-        });
-        save();
+        let current = self.channel.filter(|_| settings.preserve_current);
+        let guild_channels: HashSet<Id> = if cleanup {
+            let guilds = self.stores.guilds.iter();
+            guilds.flat_map(|guild| guild.channels.iter().map(|known| known.id)).collect()
+        } else {
+            HashSet::new()
+        };
+        let until = Utc::now() - chrono::Duration::seconds((settings.cleanup_minutes * 60.) as i64);
+        let goes = |channel: Id| guild_channels.contains(&channel) && Some(channel) != current;
+        let record = Record {
+            id,
+            channel,
+            status,
+            message,
+        };
+        log.add(
+            &record,
+            settings.message_limit,
+            cleanup.then_some((until.timestamp_micros(), &goes as &dyn Fn(Id) -> bool)),
+        );
     }
 
     /// `cacheMessageImages`: each attachment fit to save is fetched (the proxy address first, as it lasts longer).
@@ -713,15 +716,13 @@ impl Root {
         let Some(bytes) = bytes else {
             // `useOldUrl`: the address the message had, once.
             if !tried_old
-                && let Some(url) = with_records(|records| {
-                    records.get(&message).and_then(|record| {
-                        record.message["attachments"]
-                            .as_array()?
-                            .iter()
-                            .find(|known| rules::id_of(&known["id"]) == Some(attachment))?["url"]
-                            .as_str()
-                            .map(str::to_owned)
-                    })
+                && let Some(url) = opened().and_then(|log| log.get(message)).and_then(|record| {
+                    record.message["attachments"]
+                        .as_array()?
+                        .iter()
+                        .find(|known| rules::id_of(&known["id"]) == Some(attachment))?["url"]
+                        .as_str()
+                        .map(str::to_owned)
                 })
             {
                 KEPT.with(|kept| {
@@ -746,11 +747,11 @@ impl Root {
                 let _ = std::fs::write(path, bytes);
             });
         }
-        let changed = with_records(|records| {
-            let Some(record) = records.get_mut(&message) else {
-                return false;
-            };
-            let Some(list) = record.message["attachments"].as_array_mut() else {
+        let Some(log) = opened() else {
+            return;
+        };
+        log.edit(message, |message| {
+            let Some(list) = message["attachments"].as_array_mut() else {
                 return false;
             };
             for known in list {
@@ -765,9 +766,6 @@ impl Root {
             }
             false
         });
-        if changed {
-            save();
-        }
     }
 
     /// A loaded page (`LOAD_MESSAGES_SUCCESS`): its messages join the cache; with MessageLogger on, the logged
@@ -790,8 +788,7 @@ impl Root {
             let mut kept = kept.borrow_mut();
             for message in list.iter() {
                 if let Some(id) = rules::id_of(&message["id"]) {
-                    kept.cache
-                        .set(id, message.clone(), false, settings.cache_limit);
+                    kept.cache.set(id, message, false, settings.cache_limit);
                 }
             }
         });
@@ -801,15 +798,24 @@ impl Root {
         if let Some(dir) = images_dir(&settings) {
             rules::set_images_dir(dir);
         }
-        let (deleted, edited): (Vec<Record>, Vec<Record>) = with_records(|records| {
-            records
-                .values()
-                .filter(|record| record.channel == channel)
-                .cloned()
-                .partition(|record| record.status != Status::Edited)
-        });
-        let back: Vec<Value> = deleted.iter().map(readded).collect();
+        let Some(log) = opened() else {
+            return page;
+        };
+        if !log.is_read() {
+            KEPT.with_borrow_mut(|kept| kept.late.insert(channel));
+        }
         let before: HashSet<Id> = list.iter().filter_map(|m| rules::id_of(&m["id"])).collect();
+        let (Some(lowest), Some(highest)) = (before.iter().min(), before.iter().max()) else {
+            return page;
+        };
+        // The stretch `reAddDeletedMessages` takes; only its messages are read.
+        let deleted = log.deleted_between(
+            channel,
+            if end { 0 } else { *lowest },
+            if start { Id::MAX } else { *highest },
+        );
+        let edited = log.edited(before.iter().copied());
+        let back: Vec<Value> = deleted.iter().map(readded).collect();
         rules::re_add(list, &back, start, end);
         for record in &deleted {
             if !before.contains(&record.id)
@@ -817,33 +823,74 @@ impl Root {
                     .iter()
                     .any(|m| rules::id_of(&m["id"]) == Some(record.id))
             {
-                let attachments: Vec<Id> = record.message["attachments"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|attachment| rules::id_of(&attachment["id"]))
-                    .collect();
-                super::message_logger::message_logger_restore(
-                    record.id,
-                    channel,
-                    true,
-                    &attachments,
-                    edits_of(&record.message),
-                );
+                restore(record);
             }
         }
-        for record in &edited {
-            if before.contains(&record.id) {
-                super::message_logger::message_logger_restore(
-                    record.id,
-                    channel,
-                    false,
-                    &[],
-                    edits_of(&record.message),
-                );
-            }
-        }
+        edited.iter().for_each(restore);
         page
+    }
+
+    /// Each frame: with the plugin on its log is open; the pages that came before it was read get their logged
+    /// messages, and the view its list, once it is. With the plugin off, what it kept is let go.
+    pub(in crate::ui) fn message_logger_enhanced_prepare(&mut self, cx: &mut Context<Self>) {
+        let Some(log) = opened() else {
+            let holds = KEPT.with_borrow(|kept| {
+                kept.log.is_some() || kept.view.is_some() || !kept.cache.messages.is_empty()
+            });
+            if holds {
+                release();
+            }
+            return;
+        };
+        let (late, view, waits) =
+            KEPT.with_borrow(|kept| (!kept.late.is_empty(), kept.view.is_some(), kept.waits));
+        if late && log.is_read() {
+            self.mle_late_pages(&log);
+        } else if (late || view)
+            && !waits
+            && let Some(reading) = log.reading()
+        {
+            KEPT.with_borrow_mut(|kept| kept.waits = true);
+            cx.spawn(async move |this, cx| {
+                let _ = reading.await;
+                KEPT.with_borrow_mut(|kept| kept.waits = false);
+                // The next frame does the rest.
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+    }
+
+    /// The channels whose page came before the log was read: what [`Self::message_logger_enhanced_page`] would have
+    /// put into it.
+    fn mle_late_pages(&mut self, log: &Log) {
+        let channels = KEPT.with_borrow_mut(|kept| std::mem::take(&mut kept.late));
+        if !super::message_logger_on() {
+            return;
+        }
+        for channel in channels {
+            let Some(list) = self.stores.messages.get(&channel) else {
+                continue;
+            };
+            let (Some(first), Some(last)) = (list.first(), list.last()) else {
+                continue;
+            };
+            let window = self.stores.window(channel);
+            let deleted = log.deleted_between(
+                channel,
+                if window.has_more_before { first.id } else { 0 },
+                if window.has_more_after { last.id } else { Id::MAX },
+            );
+            let edited = log.edited(list.iter().map(|message| message.id));
+            if deleted.is_empty() && edited.is_empty() {
+                continue;
+            }
+            let anchors = self.window_anchors(channel);
+            deleted.iter().chain(&edited).for_each(restore);
+            let back = deleted.iter().filter_map(|record| Message::from_value(&readded(record)));
+            self.stores.put_back_deleted(channel, back.collect());
+            self.after_window_change(channel, anchors);
+        }
     }
 
     /// MessageLogger's Clear Message History with `permanentlyRemoveLogByDefault`, and the menu's Remove Message:
@@ -852,8 +899,8 @@ impl Root {
         if !always && !current().is_some_and(|settings| settings.permanently_remove) {
             return;
         }
-        if with_records(|records| records.remove(&message).is_some()) {
-            save();
+        if let Some(log) = opened() {
+            log.remove(&[message]);
         }
     }
 
@@ -889,7 +936,7 @@ impl Root {
         Some(
             self.with_tip(
                 "mle-open-logs-tip",
-                super::super::tooltip::Tip::text("Open Logs", super::super::tooltip::Side::Bottom),
+                super::super::tooltip::Tip::text(dc_intl::tr("Open Logs"), super::super::tooltip::Side::Bottom),
                 button,
                 cx,
             )
@@ -931,21 +978,13 @@ impl Root {
                 shown: settings.at_once,
                 confirm: None,
                 menu: None,
+                asked: None,
+                found: None,
+                search: None,
             })
         });
         self.menu = None;
         self.context.open = None;
-        // The logged messages' pictures (saved files where there are any), as the chat asks for its own.
-        let wanted: Vec<(String, String)> = with_records(|records| {
-            records
-                .values()
-                .filter_map(|record| Message::from_value(&readded(record)))
-                .flat_map(|message| super::super::media_image::wanted(&message, false, false, false))
-                .collect()
-        });
-        for (key, url) in wanted {
-            self.request_image(key, url);
-        }
         cx.notify();
     }
 
@@ -968,41 +1007,97 @@ impl Root {
         }
     }
 
-    /// The records the view shows: the tab's, filtered, sorted, at most `shown` without a filter.
-    fn mle_visible(&self, view: &Shown, query: &str) -> (Vec<Record>, usize) {
-        let (filters, words) = rules::query(query);
-        let mut list: Vec<Record> = with_records(|records| {
-            records
-                .values()
-                .filter(|record| record.status == view.tab)
-                .cloned()
-                .collect()
-        });
-        list.sort_by(|a, b| {
-            let order = a.timestamp().cmp(b.timestamp()).then(a.id.cmp(&b.id));
-            if view.sort_newest {
-                order.reverse()
-            } else {
-                order
+    /// The records the view shows: the tab's, sorted, those that pass the filter. The list is made again only when
+    /// something about it changed; a filter reads every message, so it runs off the UI thread. `None` until there is
+    /// a first list.
+    fn mle_found(&self, asked: Asked, log: &Log, cx: &mut Context<Self>) -> Option<Rc<Found>> {
+        let (known, found) = KEPT.with_borrow(|kept| {
+            let view = kept.view.as_ref()?;
+            Some((view.asked.as_ref() == Some(&asked), view.found.clone()))
+        })?;
+        if known {
+            return found;
+        }
+        let Asked {
+            tab,
+            sort_newest,
+            shown,
+            query,
+            ..
+        } = asked.clone();
+        let (found, search) = if query.is_empty() {
+            let found = Rc::new(log.list(tab, sort_newest, shown, None));
+            (Some(found), None)
+        } else {
+            let (filters, words) = rules::query(&query);
+            let places = self.mle_places(log);
+            let log = log.clone();
+            let search = cx.spawn(async move |this, cx| {
+                // The next key typed drops this search before it starts.
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let found = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let passes = |message: &Value| {
+                            rules::passes_query(&filters, &words, message, &places.of(message))
+                        };
+                        log.list(tab, sort_newest, shown, Some(&passes))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.mle_pictures(&found);
+                    KEPT.with_borrow_mut(|kept| {
+                        if let Some(view) = kept.view.as_mut() {
+                            view.found = Some(Rc::new(found));
+                        }
+                    });
+                    cx.notify();
+                });
+            });
+            (found, Some(search))
+        };
+        if let (Some(found), None) = (&found, &search) {
+            // This runs while the view is drawn; the pictures are asked for after it.
+            let found = found.clone();
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, _| this.mle_pictures(&found));
+            })
+            .detach();
+        }
+        KEPT.with_borrow_mut(|kept| {
+            if let Some(view) = kept.view.as_mut() {
+                view.asked = Some(asked);
+                view.found = found.clone();
+                view.search = search;
             }
         });
-        let total = list.len();
-        if query.is_empty() {
-            list.truncate(view.shown);
-            (list, total)
-        } else {
-            list.retain(|record| {
-                rules::passes_query(
-                    &filters,
-                    &words,
-                    &record.message,
-                    &self.mle_place(&record.message),
-                )
-            });
-            // `statusTotal: Number.MAX_SAFE_INTEGER` while filtering: no Load More.
-            let shown = list.len();
-            (list, shown)
+        found
+    }
+
+    /// The listed messages' pictures (saved files where there are any), as the chat asks for its own.
+    fn mle_pictures(&mut self, found: &Found) {
+        let wanted: Vec<(String, String)> = found
+            .records
+            .iter()
+            .filter_map(|record| Message::from_value(&readded(record)))
+            .flat_map(|message| super::super::media_image::wanted(&message, false, false, false))
+            .collect();
+        for (key, url) in wanted {
+            self.request_image(key, url);
         }
+    }
+
+    /// The names the filter compares, of the servers and of the channels that have a record.
+    fn mle_places(&self, log: &Log) -> Places {
+        let logged = log.channels();
+        let mut places = Places::default();
+        for guild in &self.stores.guilds {
+            places.guilds.insert(guild.id, guild.name.clone());
+            for channel in guild.channels.iter().filter(|channel| logged.contains(&channel.id)) {
+                places.channels.insert(channel.id, (guild.id, channel.name.clone()));
+            }
+        }
+        places
     }
 
     /// "From …" (`ShowWhereMessageIsFrom`).
@@ -1018,18 +1113,15 @@ impl Root {
                 private
                     .name
                     .clone()
-                    .map(|name| format!("From {name} Group DM"))
+                    .map(|name| dc_intl::msg!("plugin.message-logger-enhanced.from-group-dm", name = name))
             } else {
                 message["author"]["username"]
                     .as_str()
-                    .map(|name| format!("From {name}'s DMs"))
+                    .map(|name| dc_intl::msg!("plugin.message-logger-enhanced.from-s-dms", name = name))
             };
         }
         let place = self.mle_place(message);
-        Some(format!(
-            "From {} in {}",
-            place.channel_name?, place.guild_name?
-        ))
+        Some(dc_intl::msg!("plugin.message-logger-enhanced.from-in", channel_name = place.channel_name?, guild_name = place.guild_name?))
     }
 
     /// One logged message as the log draws it (`LMessage`, `MessagePreview`): the head on a group's first one, the
@@ -1112,14 +1204,19 @@ impl Root {
         let Some(settings) = current() else {
             return Vec::new();
         };
+        let Some(log) = opened() else {
+            return Vec::new();
+        };
         let Some((shown, filter, confirm, menu)) = KEPT.with(|kept| {
             let kept = kept.borrow();
             let view = kept.view.as_ref()?;
             Some((
-                Shown {
+                Asked {
                     tab: view.tab,
                     sort_newest: view.sort_newest,
                     shown: view.shown,
+                    query: String::new(),
+                    revision: log.revision(),
                 },
                 view.filter.clone(),
                 view.confirm,
@@ -1130,8 +1227,15 @@ impl Root {
         };
         let (tab, sort_newest) = (shown.tab, shown.sort_newest);
         let query = filter.read(cx).text().to_owned();
-        let (visible, status_total) = self.mle_visible(&shown, &query);
-        let total = with_records(|records| records.len());
+        let asked = Asked {
+            query: query.clone(),
+            ..shown
+        };
+        let found = self.mle_found(asked, &log, cx);
+        let empty = Rc::default();
+        let listed: &Found = found.as_ref().unwrap_or(&empty);
+        let (visible, status_total) = (&listed.records, listed.total);
+        let total = log.len();
         let tab_item = |status: Status, label: &'static str, cx: &mut Context<Self>| {
             let selected = status == tab;
             div()
@@ -1175,9 +1279,9 @@ impl Root {
                     .flex()
                     .border_b_1()
                     .border_color(color("--border-subtle"))
-                    .child(tab_item(Status::Deleted, "Deleted", cx))
-                    .child(tab_item(Status::Edited, "Edited", cx))
-                    .child(tab_item(Status::GhostPinged, "Ghost Pinged", cx)),
+                    .child(tab_item(Status::Deleted, dc_intl::tr("Deleted"), cx))
+                    .child(tab_item(Status::Edited, dc_intl::tr("Edited"), cx))
+                    .child(tab_item(Status::GhostPinged, dc_intl::tr("Ghost Pinged"), cx)),
             )
             .child(
                 div()
@@ -1199,14 +1303,14 @@ impl Root {
                                 .absolute()
                                 .left(px(12.))
                                 .text_color(color("--input-placeholder-text-default"))
-                                .child("Filter Messages"),
+                                .child(dc_intl::tr("Filter Messages")),
                         )
                     }),
             );
         let tab_name = match tab {
-            Status::Deleted => "Deleted",
-            Status::Edited => "Edited",
-            Status::GhostPinged => "Ghost Pinged",
+            Status::Deleted => dc_intl::tr("Deleted"),
+            Status::Edited => dc_intl::tr("Edited"),
+            Status::GhostPinged => dc_intl::tr("Ghost Pinged"),
         };
         let text = |line: String| {
             div()
@@ -1216,33 +1320,35 @@ impl Root {
                 .child(line)
         };
         let mut content = div().flex().flex_col().py(px(16.));
-        if total == 0 {
+        if visible.is_empty() && (found.is_none() || log.reading().is_some()) {
+            // Nothing is said about an empty list before the log was read and searched.
+        } else if total == 0 {
             // `EmptyLogs`.
             content = content
                 .items_center()
                 .gap(px(12.))
-                .child(text("Empty eh".to_owned()));
+                .child(text(dc_intl::tr("Empty eh").to_owned()));
             if query.is_empty() {
                 content = content.child(
                     div()
                         .text_size(px(14.))
                         .text_color(color("--text-muted"))
-                        .child("Logs are kept on this computer. Import Logs reads a log file; importing replaces the current log."),
-                ).child(small_button("mle-empty-import", "Import Logs", Tone::Primary, cx, |this, _, cx| {
+                        .child(dc_intl::tr("Logs are kept on this computer. Import Logs reads a log file; importing replaces the current log.")),
+                ).child(small_button("mle-empty-import", dc_intl::tr("Import Logs"), Tone::Primary, cx, |this, _, cx| {
                     this.message_logger_enhanced_import(cx);
                 }));
             }
         } else if visible.is_empty() {
             // `NoResults`.
             let (next, last) = match tab {
-                Status::Deleted => ("Edited", "Ghost Pinged"),
-                Status::Edited => ("Ghost Pinged", "Deleted"),
-                Status::GhostPinged => ("Deleted", "Edited"),
+                Status::Deleted => (dc_intl::tr("Edited"), dc_intl::tr("Ghost Pinged")),
+                Status::Edited => (dc_intl::tr("Ghost Pinged"), dc_intl::tr("Deleted")),
+                Status::GhostPinged => (dc_intl::tr("Deleted"), dc_intl::tr("Edited")),
             };
             content = content
                 .items_center()
-                .child(text(format!("No results in {tab_name}.")))
-                .child(text(format!("Maybe try {next} or {last}")));
+                .child(text(dc_intl::msg!("plugin.message-logger-enhanced.no-results-in", tab_name = tab_name)))
+                .child(text(dc_intl::msg!("plugin.message-logger-enhanced.maybe-try-or", next = next, last = last)));
         } else {
             for (index, record) in visible.iter().enumerate() {
                 let head = rules::is_group_start(
@@ -1254,7 +1360,7 @@ impl Root {
             if visible.len() < status_total && visible.len() >= settings.at_once {
                 content = content.child(div().mt(px(16.)).child(small_button(
                     "mle-load-more",
-                    "Load More",
+                    dc_intl::tr("Load More"),
                     Tone::Primary,
                     cx,
                     |_, _, cx| {
@@ -1268,7 +1374,7 @@ impl Root {
                 )));
             }
         }
-        let visible_ids: Vec<Id> = visible.iter().map(|record| record.id).collect();
+        let visible_ids = &listed.ids;
         let count = visible_ids.len();
         let body = div()
             .flex()
@@ -1284,7 +1390,7 @@ impl Root {
             .into_any_element();
         let clear_visible = modal::button(
             "mle-clear-visible",
-            "Clear Visible Logs",
+            dc_intl::tr("Clear Visible Logs"),
             Tone::CriticalSecondary,
             move |_, _, cx| {
                 if count > 0 {
@@ -1299,16 +1405,16 @@ impl Root {
         );
         let spec = modal::Spec {
             id: "mle-logs",
-            title: "Message Logger".into(),
+            title: dc_intl::tr("Message Logger").into(),
             subtitle: None,
             body: Some(body),
             buttons: vec![
                 modal::button(
                     "mle-sort",
                     if sort_newest {
-                        "Sort Oldest First"
+                        dc_intl::tr("Sort Oldest First")
                     } else {
-                        "Sort Newest First"
+                        dc_intl::tr("Sort Newest First")
                     },
                     Tone::Secondary,
                     |_, _, cx| {
@@ -1329,7 +1435,7 @@ impl Root {
                 clear_visible,
                 modal::button(
                     "mle-clear-all",
-                    "Clear All Logs",
+                    dc_intl::tr("Clear All Logs"),
                     Tone::Critical,
                     |_, _, cx| {
                         KEPT.with(|kept| {
@@ -1354,20 +1460,20 @@ impl Root {
             let ids = visible_ids.clone();
             let spec = modal::Spec {
                 id: "mle-clear-confirm",
-                title: "Clear Logs".into(),
+                title: dc_intl::tr("Clear Logs").into(),
                 subtitle: None,
                 body: Some(
                     div()
                         .text_size(px(16.))
                         .text_color(color("--text-default"))
                         .child(match which {
-                            Some(count) => format!("Are you sure you want to clear {count} logs"),
-                            None => "Are you sure you want to clear all the logs".to_owned(),
+                            Some(count) => dc_intl::msg!("plugin.message-logger-enhanced.are-you-sure-you-want-to", count = count),
+                            None => dc_intl::tr("Are you sure you want to clear all the logs").to_owned(),
                         })
                         .into_any_element(),
                 ),
                 buttons: vec![
-                    modal::button("mle-clear-cancel", "Cancel", Tone::Secondary, |_, _, cx| {
+                    modal::button("mle-clear-cancel", dc_intl::tr("Cancel"), Tone::Secondary, |_, _, cx| {
                         KEPT.with(|kept| {
                             if let Some(view) = kept.borrow_mut().view.as_mut() {
                                 view.confirm = None;
@@ -1377,17 +1483,14 @@ impl Root {
                     }),
                     modal::button(
                         "mle-clear-yes",
-                        "Clear",
+                        dc_intl::tr("Clear"),
                         Tone::Critical,
                         move |this, _, cx| {
                             match which {
                                 Some(_) => {
-                                    with_records(|records| {
-                                        for id in &ids {
-                                            records.remove(id);
-                                        }
-                                    });
-                                    save();
+                                    if let Some(log) = opened() {
+                                        log.remove(&ids);
+                                    }
                                 }
                                 None => this.message_logger_enhanced_clear_all(true, cx),
                             }
@@ -1421,9 +1524,10 @@ impl Root {
         at: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let message =
-            with_records(|records| records.get(&record).map(|record| record.message.clone()))
-                .unwrap_or_default();
+        let message = opened()
+            .and_then(|log| log.get(record))
+            .map(|record| record.message)
+            .unwrap_or_default();
         let text = |key: &str| message[key].as_str().unwrap_or_default().to_owned();
         let channel = text("channel_id");
         let author = message["author"]["id"]
@@ -1432,29 +1536,29 @@ impl Root {
             .to_owned();
         let guild = message["guildId"].as_str().map(str::to_owned);
         let mut rows: Vec<(&'static str, &'static str, MenuRun)> = vec![
-            ("mle-menu-jump", "Jump To Message", MenuRun::Jump),
-            ("mle-menu-profile", "Open user profile", MenuRun::Profile),
+            ("mle-menu-jump", dc_intl::tr("Jump To Message"), MenuRun::Jump),
+            ("mle-menu-profile", dc_intl::tr("Open user profile"), MenuRun::Profile),
             (
                 "mle-menu-content",
-                "Copy Content",
+                dc_intl::tr("Copy Content"),
                 MenuRun::Copy(text("content")),
             ),
-            ("mle-menu-user", "Copy User ID", MenuRun::Copy(author)),
+            ("mle-menu-user", dc_intl::tr("Copy User ID"), MenuRun::Copy(author)),
             (
                 "mle-menu-message",
-                "Copy Message ID",
+                dc_intl::tr("Copy Message ID"),
                 MenuRun::Copy(text("id")),
             ),
             (
                 "mle-menu-channel",
-                "Copy Channel ID",
+                dc_intl::tr("Copy Channel ID"),
                 MenuRun::Copy(channel),
             ),
         ];
         if let Some(guild) = guild {
-            rows.push(("mle-menu-guild", "Copy Server ID", MenuRun::Copy(guild)));
+            rows.push(("mle-menu-guild", dc_intl::tr("Copy Server ID"), MenuRun::Copy(guild)));
         }
-        rows.push(("mle-menu-delete", "Delete Log", MenuRun::Delete));
+        rows.push(("mle-menu-delete", dc_intl::tr("Delete Log"), MenuRun::Delete));
         let mut menu = div()
             .id("mle-row-menu")
             .occlude()
@@ -1505,11 +1609,11 @@ impl Root {
                         match &run {
                             MenuRun::Copy(text) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                this.show_success_toast("Copied to clipboard!".to_owned(), cx);
+                                this.show_success_toast(dc_intl::tr("Copied to clipboard!").to_owned(), cx);
                             }
                             MenuRun::Delete => {
-                                if with_records(|records| records.remove(&record).is_some()) {
-                                    save();
+                                if let Some(log) = opened() {
+                                    log.remove(&[record]);
                                 }
                             }
                             MenuRun::Jump | MenuRun::Profile => {
@@ -1535,11 +1639,12 @@ impl Root {
 
     /// `clearLogs`: the log and the cache, with the toast.
     fn message_logger_enhanced_clear_all(&mut self, toast: bool, cx: &mut Context<Self>) {
-        with_records(HashMap::clear);
+        if let Some(log) = opened() {
+            log.clear();
+        }
         KEPT.with(|kept| kept.borrow_mut().cache = Cache::default());
-        save();
         if toast {
-            self.show_success_toast("Cleared message log database and cache.".to_owned(), cx);
+            self.show_success_toast(dc_intl::tr("Cleared message log database and cache.").to_owned(), cx);
         }
     }
 
@@ -1553,7 +1658,7 @@ impl Root {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import Logs".into()),
+            prompt: Some(dc_intl::tr("Import Logs").into()),
         };
         let picked = super::super::native_dialog::open_paths(
             options,
@@ -1569,22 +1674,16 @@ impl Root {
             };
             let read = cx
                 .background_executor()
-                .spawn(async move {
-                    std::fs::read(path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                        .map(|value| read_records(&value))
-                })
+                .spawn(async move { log::import(&path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match read {
-                    Some(records) if !records.is_empty() => {
+                match read.zip(opened()) {
+                    Some((records, log)) => {
                         let count = records.len();
-                        with_records(|known| *known = records);
-                        save();
-                        this.show_success_toast(format!("Successfully imported {count} logs"), cx);
+                        log.replace(records);
+                        this.show_success_toast(dc_intl::msg!("plugin.message-logger-enhanced.successfully-imported-logs", count = count), cx);
                     }
-                    _ => this.put_app_toast("No messages found in log file".to_owned(), false, cx),
+                    None => this.put_app_toast(dc_intl::tr("No messages found in log file").to_owned(), false, cx),
                 }
                 cx.notify();
             });
@@ -1594,7 +1693,9 @@ impl Root {
 
     /// `exportLogs`: every record into `message-logger-logs-idb.json` where the save dialog says.
     fn message_logger_enhanced_export(&mut self, cx: &mut Context<Self>) {
-        let bytes = with_records(|records| records_json(records));
+        let Some(log) = opened() else {
+            return;
+        };
         let directory = current()
             .filter(|settings| !settings.logs_dir.is_empty())
             .map(|settings| PathBuf::from(settings.logs_dir))
@@ -1610,16 +1711,19 @@ impl Root {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
+            if let Some(reading) = log.reading() {
+                let _ = reading.await;
+            }
             let written = cx
                 .background_executor()
-                .spawn(async move { std::fs::write(path, bytes).is_ok() })
+                .spawn(async move { log.export(&path).is_ok() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if written {
-                    this.show_success_toast("Successfully exported logs".to_owned(), cx);
+                    this.show_success_toast(dc_intl::tr("Successfully exported logs").to_owned(), cx);
                 } else {
                     this.put_app_toast(
-                        "Error exporting logs. Check the console for more information".to_owned(),
+                        dc_intl::tr("Error exporting logs. Check the console for more information").to_owned(),
                         false,
                         cx,
                     );
@@ -1635,7 +1739,7 @@ impl Root {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select".into()),
+            prompt: Some(dc_intl::tr("Select").into()),
         };
         let picked = super::super::native_dialog::open_paths(
             options,
@@ -1654,9 +1758,9 @@ impl Root {
                     state.set_value(ID, key, &Value::from(dir.to_string_lossy().into_owned()));
                 });
                 let message = if key == "imageCacheDir" {
-                    "Successfully updated Image Cache Dir"
+                    dc_intl::tr("Successfully updated Image Cache Dir")
                 } else {
-                    "Successfully updated Logs Dir"
+                    dc_intl::tr("Successfully updated Logs Dir")
                 };
                 this.show_success_toast(message.to_owned(), cx);
                 cx.notify();
@@ -1675,7 +1779,7 @@ impl Root {
             return div()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("Turn the plugin on to open, clear, import or export its logs.")
+                .child(dc_intl::tr("Turn the plugin on to open, clear, import or export its logs."))
                 .into_any_element();
         };
         let folder = |key: &'static str,
@@ -1690,7 +1794,7 @@ impl Root {
                         .collect();
                     parts[parts.len().saturating_sub(2)..].join("\\")
                 })
-                .unwrap_or_else(|| "Choose Folder".to_owned());
+                .unwrap_or_else(|| dc_intl::tr("Choose Folder").to_owned());
             div()
                 .flex()
                 .flex_col()
@@ -1724,7 +1828,7 @@ impl Root {
                             } else {
                                 "mle-browse-logs"
                             },
-                            "Browse",
+                            dc_intl::tr("Browse"),
                             Tone::Primary,
                             cx,
                             move |this, _, cx| this.message_logger_enhanced_choose_dir(key, cx),
@@ -1745,11 +1849,11 @@ impl Root {
             .gap(px(16.))
             .child(folder(
                 "imageCacheDir",
-                "Select saved images directory",
+                dc_intl::tr("Select saved images directory"),
                 images,
                 cx,
             ))
-            .child(folder("logsDir", "Select logs directory", logs, cx))
+            .child(folder("logsDir", dc_intl::tr("Select logs directory"), logs, cx))
             .child(
                 div()
                     .flex()
@@ -1757,7 +1861,7 @@ impl Root {
                     .gap(px(8.))
                     .child(small_button(
                         "mle-open-logs-card",
-                        "Open Logs",
+                        dc_intl::tr("Open Logs"),
                         Tone::Primary,
                         cx,
                         |this, _, cx| {
@@ -1766,7 +1870,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-import",
-                        "Import Logs",
+                        dc_intl::tr("Import Logs"),
                         Tone::Primary,
                         cx,
                         |this, _, cx| {
@@ -1775,7 +1879,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-export",
-                        "Export Logs",
+                        dc_intl::tr("Export Logs"),
                         Tone::Primary,
                         cx,
                         |this, _, cx| {
@@ -1784,7 +1888,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-open-folder",
-                        "Open Image Cache Folder",
+                        dc_intl::tr("Open Image Cache Folder"),
                         Tone::Primary,
                         cx,
                         move |_, _, cx| {
@@ -1799,7 +1903,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-clear-logs",
-                        "Clear Logs",
+                        dc_intl::tr("Clear Logs"),
                         Tone::Critical,
                         cx,
                         |_, _, cx| {
@@ -1818,11 +1922,11 @@ impl Root {
                             div()
                                 .flex_1()
                                 .text_color(color("--text-default"))
-                                .child("Are you sure you want to clear all logs?"),
+                                .child(dc_intl::tr("Are you sure you want to clear all logs?")),
                         )
                         .child(small_button(
                             "mle-clear-logs-cancel",
-                            "Cancel",
+                            dc_intl::tr("Cancel"),
                             Tone::Secondary,
                             cx,
                             |_, _, cx| {
@@ -1832,13 +1936,13 @@ impl Root {
                         ))
                         .child(small_button(
                             "mle-clear-logs-yes",
-                            "Clear",
+                            dc_intl::tr("Clear"),
                             Tone::Critical,
                             cx,
                             |this, _, cx| {
                                 KEPT.with(|kept| kept.borrow_mut().clear_question = false);
                                 this.message_logger_enhanced_clear_all(false, cx);
-                                this.show_success_toast("Cleared Logs".to_owned(), cx);
+                                this.show_success_toast(dc_intl::tr("Cleared Logs").to_owned(), cx);
                             },
                         )),
                 )
@@ -1879,13 +1983,13 @@ impl Root {
         let Some(settings) = current() else {
             return Vec::new();
         };
-        let mut rows = vec![("Open Logs".to_owned(), SubAct::Open(None))];
+        let mut rows = vec![(dc_intl::tr("Open Logs").to_owned(), SubAct::Open(None))];
         let ids = self.mle_menu_ids(user, channel, guild);
         for (kind, list) in &ids {
             if let [one] = list.as_slice() {
                 rows.push((
-                    format!("Open Logs For {}", kind.name()),
-                    SubAct::Open(Some(format!("{}:{one}", kind.name().to_lowercase()))),
+                    dc_intl::msg!("plugin.message-logger-enhanced.open-for", kind = kind.id()),
+                    SubAct::Open(Some(format!("{}:{one}", kind.id()))),
                 ));
             }
         }
@@ -1897,29 +2001,30 @@ impl Root {
                 } else {
                     (&settings.ignore.whitelisted, &settings.ignore.blacklisted)
                 };
-                let name = if black { "Blacklist" } else { "Whitelist" };
+                let name = if black { "black" } else { "white" };
+                let kind = kind.id();
                 let blocked = list.iter().all(|id| listed(own, *id));
                 let opposite = list.iter().any(|id| listed(other, *id));
                 let label = if opposite {
-                    format!("Move {} to {name}", kind.name())
+                    dc_intl::msg!("plugin.message-logger-enhanced.move", kind = kind, list = name)
                 } else if blocked {
-                    format!("Remove {} From {name}", kind.name())
+                    dc_intl::msg!("plugin.message-logger-enhanced.remove", kind = kind, list = name)
                 } else {
-                    format!("{name} {}", kind.name())
+                    dc_intl::msg!("plugin.message-logger-enhanced.add", kind = kind, list = name)
                 };
                 rows.push((label, SubAct::List(black, blocked, list.clone())));
             }
         }
         if let Some(message) = logged {
             let deleted = super::message_logger_deleted(message);
-            let has_history = with_records(|records| records.contains_key(&message))
+            let has_history = opened().is_some_and(|log| log.contains(message))
                 || !super::message_logger::message_logger_edits(message).is_empty();
             if deleted || has_history {
                 rows.push((
                     if deleted {
-                        "Remove Message (Permanent)".to_owned()
+                        dc_intl::tr("Remove Message (Permanent)").to_owned()
                     } else {
-                        "Remove Message History (Permanent)".to_owned()
+                        dc_intl::tr("Remove Message History (Permanent)").to_owned()
                     },
                     SubAct::Remove(message),
                 ));
@@ -2017,7 +2122,7 @@ impl Root {
         if !on() || self.mle_target(target).is_none() {
             return items;
         }
-        let mut row = Row::new(Act::PluginMessageLogger, "Message Logger");
+        let mut row = Row::new(Act::PluginMessageLogger, dc_intl::tr("Message Logger"));
         row.caret = true;
         if !items.is_empty() {
             items.push(Entry::Separator);
@@ -2105,36 +2210,44 @@ pub(in crate::ui) fn message_logger_enhanced_on() -> bool {
     on()
 }
 
-/// The log view is open (a modal for the key layer).
-pub(in crate::ui) fn message_logger_enhanced_view_open() -> bool {
-    KEPT.with(|kept| kept.borrow().view.is_some()) && on()
+pub(super) fn is_open() -> bool {
+    KEPT.with_borrow(|kept| kept.view.is_some())
 }
 
-impl Root {
-    /// Escape closes what the log view has open on top first: the row menu, the question, then the view.
-    pub(in crate::ui) fn message_logger_enhanced_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        let closed = KEPT.with(|kept| {
-            let mut kept = kept.borrow_mut();
-            let Some(view) = kept.view.as_mut() else {
-                return false;
-            };
-            if view.menu.take().is_none() && view.confirm.take().is_none() {
-                kept.view = None;
-            }
-            true
-        });
-        if closed {
-            cx.notify();
+/// Closes the row menu, else the question, else the view.
+pub(super) fn close() {
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(view) = kept.view.as_mut()
+            && view.menu.take().is_none()
+            && view.confirm.take().is_none()
+        {
+            kept.view = None;
         }
-        closed
-    }
+    });
 }
 
-/// What the view's list is drawn from.
-struct Shown {
-    tab: Status,
-    sort_newest: bool,
-    shown: usize,
+/// The names the view's filter compares: the servers', and each channel's with its server.
+#[derive(Default)]
+struct Places {
+    guilds: HashMap<Id, String>,
+    channels: HashMap<Id, (Id, String)>,
+}
+
+impl Places {
+    /// [`Root::mle_place`] without the stores.
+    fn of(&self, message: &Value) -> Place {
+        let channel = rules::id_of(&message["channel_id"]).and_then(|id| self.channels.get(&id));
+        let guild = rules::id_of(&message["guildId"])
+            .or_else(|| rules::id_of(&message["guild_id"]))
+            .or_else(|| channel.map(|(guild, _)| *guild));
+        Place {
+            channel_name: channel
+                .filter(|(known, _)| Some(*known) == guild)
+                .map(|(_, name)| name.clone()),
+            guild,
+            guild_name: guild.and_then(|guild| self.guilds.get(&guild).cloned()),
+        }
+    }
 }
 
 /// What a row of the view's menu does.
@@ -2153,11 +2266,12 @@ enum MenuKind {
 }
 
 impl MenuKind {
-    fn name(self) -> &'static str {
+    /// What the search and the messages of the submenu call it.
+    fn id(self) -> &'static str {
         match self {
-            MenuKind::Server => "Server",
-            MenuKind::User => "User",
-            MenuKind::Channel => "Channel",
+            MenuKind::Server => "server",
+            MenuKind::User => "user",
+            MenuKind::Channel => "channel",
         }
     }
 }
@@ -2217,4 +2331,97 @@ fn small_button(
             cx.notify();
         }))
         .into_any_element()
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::super::test_root;
+    use super::*;
+
+    const CHANNEL: Id = 30;
+
+    fn message(id: Id, content: &str) -> Value {
+        json!({
+            "id": id.to_string(), "channel_id": CHANNEL.to_string(), "type": 0, "content": content,
+            "timestamp": "2026-11-19T00:00:00+00:00",
+            "author": {"id": "20", "username": "ivy", "discriminator": "0"},
+        })
+    }
+
+    fn shown(root: &Root) -> Vec<Id> {
+        root.stores.messages[&CHANNEL].iter().map(|message| message.id).collect()
+    }
+
+    #[test]
+    fn a_page_that_came_before_the_log_was_read_gets_its_logged_messages_after() {
+        test_root::run(ID, |root, cx| {
+            crate::plugins::update_on_this_thread(|state| state.set_enabled("MessageLogger", true));
+            let dir = std::env::temp_dir().join(format!("gravecord-late-page-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(LOG_FILE);
+            let logged = json!({"messages": [{
+                "message_id": "100", "channel_id": CHANNEL.to_string(), "status": "DELETED",
+                "message": message(100, "gone"),
+            }]});
+            std::fs::write(&file, logged.to_string()).unwrap();
+            // The log waits for the thread before it: its file is read once the test says so.
+            let (read_now, wait) = std::sync::mpsc::channel::<()>();
+            let before = std::thread::spawn(move || {
+                let _ = wait.recv();
+            });
+            let log = Log::open(Some(file), false, false, Some(before));
+            KEPT.with_borrow_mut(|kept| kept.log = Some(log.clone()));
+
+            let page = json!([message(101, "here")]);
+            let hooked = root.message_logger_enhanced_page(CHANNEL, true, true, page);
+            assert_eq!(hooked.as_array().unwrap().len(), 1);
+            root.stores.load_messages_since(CHANNEL, &hooked, 0);
+            root.message_logger_enhanced_prepare(cx);
+            assert_eq!(shown(root), [101]);
+
+            let reading = log.reading().unwrap();
+            read_now.send(()).unwrap();
+            reading.blocking_recv().unwrap();
+            root.message_logger_enhanced_prepare(cx);
+            assert_eq!(shown(root), [100, 101]);
+            assert!(super::super::message_logger::message_logger_deleted(100));
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn the_report_counts_the_log_the_servers_and_the_plugins() {
+        test_root::run(ID, |root, cx| {
+            root.message_logger_enhanced_before("MESSAGE_CREATE", &message(100, "soon gone"));
+            root.message_logger_enhanced_before(
+                "MESSAGE_DELETE",
+                &json!({"id": "100", "channel_id": CHANNEL.to_string()}),
+            );
+            let held = root.held_memory(cx);
+            let counts = held.counts;
+            assert_eq!((counts.logged_messages, counts.servers, counts.channels), (1, 1, 0));
+            assert!(counts.plugins > 0 && !counts.plugins_held_off);
+            let log = held.rows.iter().find(|row| row.name == "plugins.message_log").unwrap();
+            assert!(log.size.items == 1 && log.size.bytes > 0);
+            assert!(held.rows.iter().any(|row| row.name == "sounds.decoded"));
+        });
+    }
+
+    #[test]
+    fn turned_off_it_lets_go_of_the_log_and_of_the_seen_messages() {
+        test_root::run(ID, |root, cx| {
+            root.message_logger_enhanced_prepare(cx);
+            root.message_logger_enhanced_before("MESSAGE_CREATE", &message(100, "soon gone"));
+            root.message_logger_enhanced_before(
+                "MESSAGE_DELETE",
+                &json!({"id": "100", "channel_id": CHANNEL.to_string()}),
+            );
+            let [log, seen] = message_logger_enhanced_size();
+            assert_eq!((log.0, seen.0), (1, 1));
+            assert!(log.1 > 0 && seen.1 > 0);
+            crate::plugins::update_on_this_thread(|state| state.set_enabled(ID, false));
+            root.message_logger_enhanced_prepare(cx);
+            assert_eq!(message_logger_enhanced_size(), [(0, 0); 2]);
+        });
+    }
 }

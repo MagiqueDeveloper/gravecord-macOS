@@ -592,22 +592,23 @@ impl Root {
         self.guild_events.is_some(),
         self.keys.help.is_some(),
         self.keys.explainer.open,
-        // Not in the pinned client: MessageLoggerEnhanced's log view
-        // (`plugin_hooks/message_logger_enhanced.rs`).
-        super::super::plugin_hooks::message_logger_enhanced_view_open(),
-        // PasscodeLock's dialog has no field: its digits must not reach the composer behind it.
-        self.passcode_dialog_open(),
+        // The lock screen draws nothing of the app, the message box included.
+        super::super::plugin_hooks::passcode_lock::locked(),
     ]);
 
     /// Dialogs and menus: what a key goes to before the global table.
     pub(in crate::ui) fn modal_open(&self) -> usize {
-        usize::from(self.layers_open()) + self.dialog_count() + self.overlay_modal_count()
+        usize::from(self.layers_open())
+            + self.dialog_count()
+            + self.plugin_dialog_count()
+            + self.overlay_modal_count()
     }
 
     /// Names in the log what keeps typing from the message box, once for each set of names: a layer that is open and
     /// not on screen shows nowhere else.
     fn note_typing_blocked(&mut self, why: &'static str) {
         let mut names = self.dialog_names();
+        names.extend(self.plugin_dialog_names());
         names.extend(self.overlay_modal_names());
         names.extend(self.popout_names());
         if self.layers_open() {

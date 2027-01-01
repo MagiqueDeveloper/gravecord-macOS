@@ -1,5 +1,7 @@
-//! The report file of Settings > Gravecord > Report a Bug: the logs that say what went wrong, the crash log and the
-//! version, in one zip.
+//! The report file of Settings > Gravecord > Report a Bug: the logs that say what went wrong, the crash log, the
+//! version and what holds the memory, in one zip.
+
+pub(crate) mod memory;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -177,9 +179,15 @@ impl<W: Write> Zip<W> {
     }
 }
 
-/// Writes a report of the logs in `data` into `folder`, with the lines of `slow_turns` in `slow`. A file that cannot be
-/// read is named in it and left out.
-fn write(data: &Path, folder: &Path, slow: Option<String>) -> io::Result<Saved> {
+/// Writes a report of the logs in `data` into `folder`, with the lines of `slow_turns` in `slow`, the text of
+/// [`memory`] and the `crashes` Windows noted. A file that cannot be read is named in it and left out.
+fn write(
+    data: &Path,
+    folder: &Path,
+    slow: Option<String>,
+    memory: String,
+    crashes: Option<String>,
+) -> io::Result<Saved> {
     let now = chrono::Local::now();
     let mut about = about(now);
     let mut files = Vec::new();
@@ -196,6 +204,10 @@ fn write(data: &Path, folder: &Path, slow: Option<String>) -> io::Result<Saved> 
     if let Some(lines) = slow {
         files.push(("slow.txt".to_owned(), lines.into_bytes()));
     }
+    files.push(("memory.txt".to_owned(), memory.into_bytes()));
+    if let Some(lines) = crashes {
+        files.push(("crashes.txt".to_owned(), lines.into_bytes()));
+    }
     std::fs::create_dir_all(folder)?;
     let path = folder.join(format!("gravecord-report-{}.zip", now.format("%Y-%m-%d-%H%M%S")));
     let mut zip = Zip::new(Vec::new(), now);
@@ -211,14 +223,22 @@ fn write(data: &Path, folder: &Path, slow: Option<String>) -> io::Result<Saved> 
     })
 }
 
-/// Saves a report to the Downloads folder, or next to the logs when there is none.
-pub fn save() -> Result<Saved, String> {
+/// Saves a report to the Downloads folder, or next to the logs when there is none. `held`: what the main view holds.
+pub(crate) fn save(held: &memory::Held) -> Result<Saved, String> {
+    crate::logging::drain();
     let data = crate::storage::data_dir().ok_or("there is no data folder")?;
+    // Before the logs are in memory.
+    let memory = memory::text(held, &data);
     let folder = crate::storage::home_dir()
         .map(|home| home.join("Downloads"))
         .filter(|folder| folder.is_dir() && !crate::storage::is_capture_run())
         .unwrap_or_else(|| data.join("reports"));
-    write(&data, &folder, crate::slow_turns::kept()).map_err(|error| error.to_string())
+    #[cfg(windows)]
+    let crashes = crate::crash::noted_by_windows();
+    #[cfg(not(windows))]
+    let crashes = None;
+    write(&data, &folder, crate::slow_turns::kept(), memory, crashes)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -282,7 +302,9 @@ mod tests {
         std::fs::write(data.join("panic.log"), "it fell over").unwrap();
         std::fs::write(data.join("settings.json"), "not for a report").unwrap();
         let slow = Some("busy for 80 ms\n".to_owned());
-        let saved = write(&data, &data.join("out"), slow).unwrap();
+        let memory = memory::text(&memory::tests::held(), &data);
+        let crashes = Some("a crash\n".to_owned());
+        let saved = write(&data, &data.join("out"), slow, memory, crashes).unwrap();
         let zip = std::fs::read(&saved.path).unwrap();
         assert_eq!(zip.len() as u64, saved.bytes);
         let found = entries(&zip);
@@ -295,13 +317,18 @@ mod tests {
                 "logs/gravecord-3.log",
                 "logs/gravecord-2.log",
                 "panic.log",
-                "slow.txt"
+                "slow.txt",
+                "memory.txt",
+                "crashes.txt"
             ]
         );
         assert!(String::from_utf8_lossy(&found[0].1).contains(&build()));
         assert_eq!(found[1].1, b"run 4\n");
         assert_eq!(found[4].1, b"it fell over");
         assert_eq!(found[5].1, b"busy for 80 ms\n");
+        let memory = String::from_utf8_lossy(&found[6].1);
+        assert!(memory.contains("images.decoded") && memory.contains("== data folder"), "{memory}");
+        assert_eq!(found[7].1, b"a crash\n");
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -324,9 +351,9 @@ mod tests {
     #[test]
     fn a_report_without_logs_says_so() {
         let data = scratch("empty");
-        let saved = write(&data, &data.join("out"), None).unwrap();
+        let saved = write(&data, &data.join("out"), None, String::new(), None).unwrap();
         let found = entries(&std::fs::read(&saved.path).unwrap());
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), 2);
         assert!(String::from_utf8_lossy(&found[0].1).contains("no log"));
         std::fs::remove_dir_all(&data).unwrap();
     }

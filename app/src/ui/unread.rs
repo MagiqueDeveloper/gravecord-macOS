@@ -659,7 +659,7 @@ impl Root {
         let first = list.iter().find(|message| message.id > since)?;
         let local = first.local_time();
         // Module 5377 `ro`: at most a day apart and the same day of the month.
-        let now = chrono::Local::now();
+        let now = dc_state::local_time::local_now();
         let same_day = (now - local).num_milliseconds().abs() <= 86_400_000
             && chrono::Datelike::day(&now) == chrono::Datelike::day(&local);
         let label = bar_text(

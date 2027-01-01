@@ -14,6 +14,7 @@
 //! experiment is off), `sD` (the All Quests list with its sort and filter popouts), `sM` (its empty states), `sZ`/`sX`
 //! (Claimed Quests) and `H` of module 863705 (the balance pill).
 
+use dc_state::local_time::ToLocal as _;
 use super::discover::{gutter_scrollbar, text};
 use super::motion::{PopKind, PopSide, Popout as _};
 use super::quest_bar::{QuestBarState, progress_badge};
@@ -273,9 +274,9 @@ impl State {
 /// The text of the Filters button (`CEfkXl`): the count shows once something is chosen.
 fn filters_label(selected: usize) -> String {
     if selected == 0 {
-        "Filters".to_owned()
+        dc_intl::tr("Filters").to_owned()
     } else {
-        format!("Filters: {selected}")
+        dc_intl::msg!("JbyR1U", count = selected)
     }
 }
 
@@ -452,6 +453,7 @@ impl Root {
         self.guild_guide_open = false;
         self.guild_space_open = false;
         self.channel_browser_open = false;
+        self.note_reading_place();
         self.guild = None;
         self.channel = None;
         self.unread_from = None;
@@ -769,7 +771,7 @@ impl Root {
                         }
                         let msg = super::rest_captcha::extract_rest_error_message(
                             &body,
-                            "Failed to accept quest.",
+                            dc_intl::tr("Failed to accept quest."),
                         );
                         self.put_app_toast(msg, false, cx);
                     }
@@ -837,7 +839,7 @@ impl Root {
                             );
                             let msg = super::rest_captcha::extract_rest_error_message(
                                 &body,
-                                "Failed to claim quest reward.",
+                                dc_intl::tr("Failed to claim quest reward."),
                             );
                             rollback_quest_claim(
                                 &mut self.quests.store.quests,
@@ -953,7 +955,7 @@ impl Root {
                         );
                         let msg = super::rest_captcha::extract_rest_error_message(
                             &body,
-                            "Failed to claim quest reward.",
+                            dc_intl::tr("Failed to claim quest reward."),
                         );
                         rollback_quest_claim(
                             &mut self.quests.store.quests,
@@ -2837,10 +2839,10 @@ impl Root {
                     // `.tabs_fgRQ5j`: "All Quests" ends at 529.8 and "Claimed Quests" starts at 561.8.
                     .gap(px(32.))
                     .h(px(48.))
-                    .child(tab("quests-tab-all", "All Quests", Tab::All, cx))
+                    .child(tab("quests-tab-all", dc_intl::tr("All Quests"), Tab::All, cx))
                     .child(tab(
                         "quests-tab-claimed",
-                        "Claimed Quests",
+                        dc_intl::tr("Claimed Quests"),
                         Tab::Claimed,
                         cx,
                     )),
@@ -2910,14 +2912,14 @@ impl Root {
                     .items_center()
                     .justify_between()
                     .gap(px(16.))
-                    .child(text(20., 24., 500., "--text-strong").child("Available Quests"))
+                    .child(text(20., 24., 500., "--text-strong").child(dc_intl::tr("Available Quests")))
                     .child(controls),
             )
             .when(empty, |this| {
                 let title = if filtered {
-                    "There is nothing to see here"
+                    dc_intl::tr("There is nothing to see here")
                 } else {
-                    "Sorry adventurer, there are no Quests for you right now"
+                    dc_intl::tr("Sorry adventurer, there are no Quests for you right now")
                 };
                 this.child(
                     div()
@@ -2939,7 +2941,7 @@ impl Root {
                                 .flex()
                                 .flex_wrap()
                                 .justify_center()
-                                .child("No results found.\u{a0}")
+                                .child(super::message_text::split_message("LdYS1H", &[], "$link").0)
                                 .child(
                                     div()
                                         .id("quests-clear-filters")
@@ -2950,11 +2952,11 @@ impl Root {
                                             this.quests.filters.clear();
                                             cx.notify();
                                         }))
-                                        .child("See all Quests"),
+                                        .child(dc_intl::tr("See all Quests")),
                                 )
                         } else {
                             text(16., 20., 400., "--text-subtle").child(
-                                "We couldn't find any Quests that are a good fit for you. Some Quests are only available in certain regions or to users of certain ages. Try checking back later!",
+                                dc_intl::tr("We couldn't find any Quests that are a good fit for you. Some Quests are only available in certain regions or to users of certain ages. Try checking back later!"),
                             )
                         }),
                 )
@@ -3064,17 +3066,17 @@ impl Root {
             .top(px(-4.))
             .w_full()
             .font_family(super::nitro::NITRO_FONT)
-            .child("INTRODUCING DISCORD ORBS");
+            .child(dc_intl::uppercase(dc_intl::t("BCBIlp")));
         let subtitle = text(16., 20., 400., "--text-strong")
             .text_color(rgba(0xdcdcdfcc))
-            .child("Reward Your Play. Earn through Quests. Spend in the Shop.");
+            .child(dc_intl::tr("Reward Your Play. Earn through Quests. Spend in the Shop."));
         // The overlay buttons (`overlay-primary`, `overlay-secondary`), measured in the midnight scope the hero sets.
         let primary = div()
             .id("quests-hero-shop")
             .parity_with_border("quests-hero-shop", 1.)
             .flex_none()
             // 159.7 wide in the dump (`overlay-primary`); the face here measures a little narrower.
-            .w(px(159.7))
+            .min_w(px(159.7))
             .h(px(40.))
             .px(px(16.))
             .rounded(px(8.))
@@ -3089,15 +3091,15 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.quests_open_orbs_shop(cx)))
             .child(
                 text(16., 20., 500., "--control-overlay-primary-text-default")
-                    .child("Explore Orbs Shop"),
+                    .child(dc_intl::tr("Explore Orbs Shop")),
             );
         let secondary = div()
             .id("quests-hero-terms")
             .flex_none()
             // 166.7 wide in the dump (`overlay-secondary`).
-            .w(px(166.7))
+            .min_w(px(166.7))
             .h(px(40.))
-            .px(px(16.))
+            .px(px(12.))
             .rounded(px(8.))
             .border_1()
             .border_color(rgba(0x97979f29))
@@ -3110,7 +3112,7 @@ impl Root {
             .on_click(cx.listener(|_, _, _, cx| cx.open_url(ORBS_TERMS)))
             .child(
                 text(16., 20., 500., "--control-overlay-secondary-text-default")
-                    .child("Discord Orbs Terms"),
+                    .child(dc_intl::tr("Discord Orbs Terms")),
             );
         div()
             .parity_with_border("quests-hero", 1.)
@@ -3315,7 +3317,7 @@ impl Root {
                 below,
                 cx,
             )
-            .child(text(14., 18., 600., "--text-subtle").child("Sort by"))
+            .child(text(14., 18., 600., "--text-subtle").child(dc_intl::tr("Sort by")))
             .child(
                 div()
                     .mt(px(16.))
@@ -3400,7 +3402,7 @@ impl Root {
                 );
             }
             menu = menu
-                .child(text(14., 18., 600., "--text-subtle").child(*heading))
+                .child(text(14., 18., 600., "--text-subtle").child(dc_intl::tr(heading)))
                 .child(
                     div()
                         .mt(px(16.))
@@ -3488,7 +3490,7 @@ impl Root {
                             }))
                             .child(
                                 text(14., 18., 500., "--control-secondary-text-default")
-                                    .child("Clear"),
+                                    .child(dc_intl::t("VkKicb")),
                             ),
                     ),
             ),
@@ -3520,7 +3522,7 @@ impl Root {
                 .as_ref()
                 .and_then(|s| s.orb_quantity_claimed),
         ) {
-            (Some(4), Some(orbs)) => format!("{orbs} Orbs"),
+            (Some(4), Some(orbs)) => dc_intl::msg!("8xDISf", balance = orbs),
             _ => reward["messages"]["name"]
                 .as_str()
                 .or_else(|| reward["name"].as_str())
@@ -3533,7 +3535,7 @@ impl Root {
             .and_then(|s| s.claimed_at.as_deref())
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .map(|at| {
-                let at = at.with_timezone(&chrono::Local);
+                let at = at.to_local();
                 format!(
                     "{}/{}",
                     chrono::Datelike::month(&at),
@@ -3616,7 +3618,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(gpui::FontWeight(600.))
                             .text_color(color("--text-overlay-light"))
-                            .child(format!("{} Quest", quest.quest_name)),
+                            .child(dc_intl::msg!("EQa7os", questName = quest.quest_name)),
                     )
                     .child(
                         div()
@@ -3625,7 +3627,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(gpui::FontWeight(500.))
                             .text_color(color("--text-overlay-light"))
-                            .child(format!("{reward_name} claimed on {date}")),
+                            .child(dc_intl::msg!("kXVcV+", reward = reward_name, claimedDate = date)),
                     ),
             )
             .into_any_element()
@@ -3685,7 +3687,7 @@ impl Root {
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .text_color(color("--text-muted"))
-                                .child("You haven't completed any Quests yet!\u{a0}")
+                                .child(super::message_text::split_message("Pv8u2u", &[], "$link").0)
                                 .child(
                                     div()
                                         .id("quests-see-all")
@@ -3695,7 +3697,7 @@ impl Root {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.select_quests_tab(Tab::All, cx)
                                         }))
-                                        .child("See all Quests"),
+                                        .child(dc_intl::tr("See all Quests")),
                                 ),
                         ),
                 )
@@ -4412,7 +4414,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .font_weight(gpui::FontWeight(700.))
                                 .text_color(color("--white"))
-                                .child(format!("{remaining}s"))
+                                .child(dc_intl::format("pyvjRp", &[("seconds", dc_intl::Arg::Num(remaining as f64))]))
                                 .into_any_element()
                         })
                         .child(
@@ -4979,7 +4981,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(gpui::FontWeight(500.))
                                 .text_color(color("--white"))
-                                .child(format!("{pct_int}%")),
+                                .child(dc_intl::percent(pct_int as f64)),
                         )
                     }),
                 cx,
@@ -5124,6 +5126,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -5517,7 +5520,7 @@ pub(super) fn quest_reward_tile_label(
 pub(super) fn quest_reward_learn_more_text() -> String {
     let raw = dc_intl::t("DYAleT");
     if raw.trim().is_empty() {
-        "Learn\nMore".to_owned()
+        dc_intl::t("M6yuI2").to_owned()
     } else {
         raw.replace("<p>", "")
             .replace("</p>", "\n")

@@ -25,6 +25,19 @@ thread_local! {
     static MODAL_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
+pub(super) fn is_open() -> bool {
+    MODAL_OPEN.get()
+}
+
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn show() {
+    MODAL_OPEN.set(true);
+}
+
+pub(super) fn close() {
+    MODAL_OPEN.set(false);
+}
+
 pub(super) fn read_show_indicator(state: &State) -> Option<bool> {
     state
         .is_on(ID)
@@ -115,7 +128,7 @@ impl Root {
             return items;
         }
         crate::plugins::note(ID);
-        let row = Row::new(Act::PluginHideServer, "Hide Server").icon("eye_slash");
+        let row = Row::new(Act::PluginHideServer, dc_intl::tr("Hide Server")).icon("eye_slash");
         let at = items
             .iter()
             .rposition(|entry| matches!(entry, Entry::Separator))
@@ -181,7 +194,7 @@ impl Root {
             .child(
                 self.with_tip(
                     "hidden-servers",
-                    Tip::rail(Body::Heading("Hidden Servers".into())),
+                    Tip::rail(Body::Heading(dc_intl::tr("Hidden Servers").into())),
                     tile,
                     cx,
                 )
@@ -201,7 +214,7 @@ impl Root {
             return div()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("No hidden servers.")
+                .child(dc_intl::tr("No hidden servers."))
                 .into_any_element();
         }
         let mut rows = div().flex().flex_col().gap(px(8.));
@@ -225,7 +238,7 @@ impl Root {
                             .justify_center()
                             .text_size(px(12.))
                             .text_color(color("--text-strong"))
-                            .child(guild.acronym())
+                            .child(crate::emoji_font::name(guild.acronym()))
                             .into_any_element()
                     },
                     |image| img(image).size(px(28.)).rounded(px(8.)).into_any_element(),
@@ -256,7 +269,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child(guild.name.clone()),
+                                    .child(crate::emoji_font::name(guild.name.clone())),
                             ),
                     )
                     .child(
@@ -273,7 +286,7 @@ impl Root {
                             .text_size(px(12.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Unhide")
+                            .child(dc_intl::tr("Unhide"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 remove_guild(guild_id, folder_id);
                                 cx.notify();
@@ -297,7 +310,7 @@ impl Root {
         if has_hidden {
             buttons.push(modal::button(
                 "hidden-servers-reset-all",
-                "Remove All",
+                dc_intl::tr("Remove All"),
                 modal::Tone::Secondary,
                 |_, _, cx| {
                     clear_all();
@@ -307,7 +320,7 @@ impl Root {
         }
         buttons.push(modal::button(
             "hidden-servers-close",
-            "Close",
+            dc_intl::tr("Close"),
             modal::Tone::Primary,
             |_, _, cx| {
                 MODAL_OPEN.with(|open| open.set(false));
@@ -317,11 +330,11 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "hidden-servers-modal",
-                title: "Hidden Servers".into(),
+                title: dc_intl::tr("Hidden Servers").into(),
                 subtitle: Some(
                     div()
                         .child(
-                            "Servers and folders hidden from your server list and quick switcher.",
+                            dc_intl::tr("Servers and folders hidden from your server list and quick switcher."),
                         )
                         .into_any_element(),
                 ),
@@ -348,7 +361,7 @@ impl Root {
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Hidden Servers"),
+                    .child(dc_intl::tr("Hidden Servers")),
             )
             .child(self.hidden_servers_list_ui("hs-card", cx))
             .when(count > 0, |this| {
@@ -367,7 +380,7 @@ impl Root {
                         .text_size(px(13.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-feedback-critical"))
-                        .child("Reset Hidden Servers")
+                        .child(dc_intl::tr("Reset Hidden Servers"))
                         .on_click(cx.listener(|_, _, _, cx| {
                             clear_all();
                             cx.notify();

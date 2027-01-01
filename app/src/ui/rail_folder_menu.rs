@@ -5,6 +5,7 @@
 
 use super::{Root, color, editor_style, icon, modal};
 use crate::editor::{Editor, EditorEvent};
+use crate::parity::Parity as _;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FontWeight, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, SharedString, Subscription, Window, anchored, canvas, deferred,
@@ -19,6 +20,8 @@ pub(super) struct FolderMenu {
     pub folder: u64,
     pub at: Point<Pixels>,
     pub sub: bool,
+    /// Not in the pinned client: FolderNotificationSettings' submenu is out instead.
+    pub notifications: bool,
 }
 
 /// `Folder Name` is capped at 32 characters (`maxLength` of the input, module 672551).
@@ -103,6 +106,58 @@ fn text_line(text: &'static str, weight: f32, tint: &'static str) -> gpui::Div {
         .child(text)
 }
 
+/// Tells where the submenu it fills is drawn.
+pub(super) fn submenu_bounds(bounds: super::keyboard::Beside) -> impl IntoElement {
+    canvas(move |drawn, _, _| bounds.set(Some(drawn)), |_, (), _, _| {})
+        .absolute()
+        .inset_0()
+}
+
+/// One row: 34 high with 8px of padding, 14/18 medium text; hover is the interactive wash.
+pub(super) fn menu_row(
+    id: &'static str,
+    label: &'static str,
+    disabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    empty_row(id, disabled).child(div().min_w_0().truncate().child(label))
+}
+
+/// [`menu_row`] without its text.
+pub(super) fn empty_row(id: &'static str, disabled: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(34.))
+        .flex_none()
+        .p(px(8.))
+        .rounded(px(2.))
+        .flex()
+        .items_center()
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(500.))
+        .whitespace_nowrap()
+        .text_color(color(if disabled {
+            "--text-muted"
+        } else {
+            "--text-strong"
+        }))
+        .when(!disabled, |this| {
+            this.cursor_pointer().hover(|style| {
+                style
+                    .bg(color("--interactive-background-hover"))
+                    .rounded(px(4.))
+            })
+        })
+}
+
+pub(super) fn menu_separator() -> gpui::Div {
+    div()
+        .my(px(8.))
+        .h(px(1.))
+        .flex_none()
+        .bg(color("--border-subtle"))
+}
+
 impl Root {
     /// Right click on a folder header: the menu opens with its corner at the pointer (capture: 36,113).
     pub(super) fn open_folder_menu(
@@ -116,6 +171,7 @@ impl Root {
             folder,
             at,
             sub: false,
+            notifications: false,
         });
         cx.notify();
     }
@@ -151,41 +207,7 @@ impl Root {
         let placements = (self.stores.folders.roots().len() > 1)
             .then(|| self.stores.folders.placement_disabled(folder))
             .flatten();
-        // One row: 34 high with 8px of padding, 14/18 medium text; hover is the interactive wash.
-        let row = |id: &'static str, label: &'static str, disabled: bool| {
-            div()
-                .id(id)
-                .h(px(34.))
-                .flex_none()
-                .p(px(8.))
-                .rounded(px(2.))
-                .flex()
-                .items_center()
-                .text_size(px(14.))
-                .line_height(px(18.))
-                .font_weight(FontWeight(500.))
-                .whitespace_nowrap()
-                .text_color(color(if disabled {
-                    "--text-muted"
-                } else {
-                    "--text-strong"
-                }))
-                .when(!disabled, |this| {
-                    this.cursor_pointer().hover(|style| {
-                        style
-                            .bg(color("--interactive-background-hover"))
-                            .rounded(px(4.))
-                    })
-                })
-                .child(div().min_w_0().truncate().child(label))
-        };
-        let separator = || {
-            div()
-                .my(px(8.))
-                .h(px(1.))
-                .flex_none()
-                .bg(color("--border-subtle"))
-        };
+        let (row, separator) = (menu_row, menu_separator);
         let mut rows: Vec<AnyElement> = vec![
             row(
                 "folder-menu-read",
@@ -202,10 +224,12 @@ impl Root {
             .into_any_element(),
             separator().into_any_element(),
         ];
+        let beside = self.rail_folders.submenu.clone();
+        beside.set(None);
         if let Some((first_disabled, last_disabled)) = placements {
             let submenu = open.sub;
             let sub_row = |id: &'static str, label: &'static str, disabled: bool, place| {
-                row(id, label, disabled).when(!disabled, |this| {
+                row(id, label, disabled).parity(id).when(!disabled, |this| {
                     this.on_click(cx.listener(move |this, _, _, cx| {
                         let patch = this.stores.move_guild(folder, place);
                         this.send_rail_patch(patch);
@@ -216,11 +240,13 @@ impl Root {
             };
             rows.push(
                 row("folder-menu-move", dc_intl::tr("Move to..."), false)
+                    .parity("folder-menu-move")
                     .relative()
                     .justify_between()
                     .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                         if *inside && let Some(menu) = this.rail_folders.menu.as_mut() {
                             menu.sub = true;
+                            menu.notifications = false;
                             cx.notify();
                         }
                     }))
@@ -228,10 +254,12 @@ impl Root {
                     .when(submenu, |this| {
                         this.child(
                             div()
+                                .occlude()
                                 .absolute()
                                 .left(gpui::relative(1.))
                                 .top(px(-9.))
                                 .ml(px(8.))
+                                .child(submenu_bounds(beside.clone()))
                                 .rounded(px(8.))
                                 .bg(color("--background-surface-higher"))
                                 .border_1()
@@ -288,7 +316,7 @@ impl Root {
             rows.push(
                 row(
                     "folder-menu-new-guild-settings",
-                    "Apply NewGuildSettings to Folder",
+                    dc_intl::tr("Apply NewGuildSettings to Folder"),
                     false,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -302,7 +330,7 @@ impl Root {
         // Not in the pinned client: HideServers' Hide Folder row (`plugin_hooks/hide_servers.rs`).
         if super::plugin_hooks::hide_servers::hide_servers_on() {
             rows.push(
-                row("folder-menu-hide-folder", "Hide Folder", false)
+                row("folder-menu-hide-folder", dc_intl::tr("Hide Folder"), false)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.rail_folders.menu = None;
                         this.hide_folder_action(folder, cx);
@@ -321,6 +349,8 @@ impl Root {
                     .into_any_element(),
             );
         }
+        // Not in the pinned client: FolderNotificationSettings' rows (`plugin_hooks/folder_notification_settings.rs`).
+        rows.extend(self.folder_notification_rows(open, cx));
         let frame = div()
             .id("folder-menu")
             .occlude()
@@ -342,8 +372,9 @@ impl Root {
                             .anchor(gpui::Anchor::TopLeft)
                             .position(open.at)
                             .snap_to_window_with_margin(px(8.))
-                            .child(super::keyboard::outside(
+                            .child(super::keyboard::outside_both(
                                 frame,
+                                beside,
                                 super::keyboard::Layer::FolderMenu,
                                 cx,
                             )),
@@ -698,13 +729,13 @@ impl Root {
             Some(_) if editing => (
                 dc_intl::tr("Edit Category"),
                 dc_intl::tr("Name"),
-                dc_intl::tr("Color"),
+                dc_intl::t("word.color"),
                 dc_intl::tr("Save"),
             ),
             Some(_) => (
                 dc_intl::tr("New Category"),
                 dc_intl::tr("Name"),
-                dc_intl::tr("Color"),
+                dc_intl::t("word.color"),
                 dc_intl::tr("Create"),
             ),
         };

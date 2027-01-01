@@ -225,7 +225,11 @@ pub(crate) fn parse_date(text: &str) -> Option<NaiveDate> {
         .ok()
 }
 
+/// The picker's format in English, else the numbers, which [`parse_date`] reads in every language.
 fn date_text(date: NaiveDate) -> String {
+    if dc_intl::locale() != dc_intl::DEFAULT_LOCALE {
+        return date.format("%Y-%m-%d").to_string();
+    }
     date.format("%b %-d, %Y").to_string()
 }
 
@@ -553,7 +557,7 @@ impl Root {
         {
             let field = Field::Calendar(index);
             filters.open = (filters.open != Some(field)).then_some(field);
-            row.month = calendar_month(row.date, Local::now().date_naive());
+            row.month = calendar_month(row.date, dc_state::local_time::local_now().date_naive());
             cx.notify();
         }
     }
@@ -1325,7 +1329,7 @@ impl Root {
                 row.month,
                 row.date,
                 SEARCH_START,
-                Local::now().date_naive(),
+                dc_state::local_time::local_now().date_naive(),
                 move |this, day, _, cx| {
                     if let Some(filters) = this.search_filters.as_mut()
                         && filters.open == Some(field)
@@ -1350,7 +1354,7 @@ impl Root {
                             row.month.checked_add_months(Months::new(1))
                         };
                         if let Some(month) = month {
-                            row.month = calendar_month(month, Local::now().date_naive());
+                            row.month = calendar_month(month, dc_state::local_time::local_now().date_naive());
                         }
                     }
                 },

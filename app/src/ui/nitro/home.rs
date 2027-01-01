@@ -853,7 +853,7 @@ impl Root {
     fn nitro_greeting(&self, container: f32) -> AnyElement {
         let user = self.stores.current_user.clone().unwrap_or_default();
         let avatar = self.images.get(&avatar_source(&user).0).cloned();
-        let hour = chrono::Timelike::hour(&chrono::Local::now());
+        let hour = chrono::Timelike::hour(&dc_state::local_time::local_now());
         let scroll = -f32::from(self.nitro.scroll.offset().y);
         // `eg`: how much of the hero's row is on screen. The row starts 81px down (the bar's 1px, the 80px padding);
         // its height is the heading (34), the 12px gap and the 67.2px avatar box.

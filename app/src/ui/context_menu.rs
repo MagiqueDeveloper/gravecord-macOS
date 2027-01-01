@@ -4,6 +4,7 @@
 //! `member-other-context`, `member-self-context`, `message-user-*-context`); which entries show for the account is
 //! decided by `*_items`, from plain facts, so the rules are unit tested.
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -475,6 +476,11 @@ pub(super) enum Act {
     PluginPinDeleteCategory,
     /// Not in the pinned client: NewGuildSettings' row (`plugin_hooks/new_guild_settings.rs`).
     PluginApplyNewGuildSettings,
+    /// Not in the pinned client: FlattenCopyServerInfo's rows (`plugin_hooks/flatten_copy_server_info.rs`).
+    PluginCopyServerIcon,
+    PluginCopyServerBanner,
+    /// Not in the pinned client: EditUsers' row (`plugin_hooks/edit_users.rs`).
+    PluginEditUser,
     /// Not in the pinned client: GreetStickerPicker's rows: Message mode (true) or Greet, and a sticker by its place
     /// (`plugin_hooks/greet_sticker_picker.rs`).
     PluginGreetMode(bool),
@@ -659,6 +665,8 @@ pub(super) enum Act {
     PluginRemixImage,
     /// Not in the pinned client: FileUpload (`plugin_hooks/file_upload.rs`).
     PluginFileUpload,
+    /// Not in the pinned client: OpenInMpv (`plugin_hooks/open_in_mpv.rs`).
+    PluginOpenInMpv,
     /// Open a thread or forum post in Full View (`IxVmZi`).
     OpenThreadFullView,
     /// Open a thread or forum post in Split View (`bX7EaG`).
@@ -693,7 +701,7 @@ impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 282] = [
+    pub(super) const ALL: [Act; 286] = [
         Act::InventoryAbout,
         Act::CopyApplicationId,
         Act::InventoryHide,
@@ -851,6 +859,9 @@ impl Act {
         Act::PluginPinCategoryDown,
         Act::PluginPinDeleteCategory,
         Act::PluginApplyNewGuildSettings,
+        Act::PluginCopyServerIcon,
+        Act::PluginCopyServerBanner,
+        Act::PluginEditUser,
         Act::PluginGreetMode(false),
         Act::PluginGreetSticker(0),
         Act::PluginStatusBypass,
@@ -953,6 +964,7 @@ impl Act {
         Act::PluginSidebarChatPopout,
         Act::PluginRemixImage,
         Act::PluginFileUpload,
+        Act::PluginOpenInMpv,
         Act::OpenThreadFullView,
         Act::OpenThreadSplitView,
         Act::ThreadSearch,
@@ -1133,6 +1145,9 @@ impl Act {
             Act::PluginPinCategoryDown => 149,
             Act::PluginPinDeleteCategory => 150,
             Act::PluginApplyNewGuildSettings => 151,
+            Act::PluginCopyServerIcon => 282,
+            Act::PluginCopyServerBanner => 283,
+            Act::PluginEditUser => 284,
             Act::PluginGreetMode(_) => 152,
             Act::PluginGreetSticker(_) => 153,
             Act::PluginStatusBypass => 154,
@@ -1239,6 +1254,7 @@ impl Act {
             Act::PluginSidebarChatPopout => 251,
             Act::PluginRemixImage => 252,
             Act::PluginFileUpload => 253,
+            Act::PluginOpenInMpv => 285,
             Act::OpenThreadFullView => 254,
             Act::OpenThreadSplitView => 255,
             Act::ThreadSearch => 256,
@@ -1346,6 +1362,9 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginPinCategoryDown
         | Act::PluginPinDeleteCategory
         | Act::PluginApplyNewGuildSettings
+        | Act::PluginCopyServerIcon
+        | Act::PluginCopyServerBanner
+        | Act::PluginEditUser
         | Act::PluginGreetMode(_)
         | Act::PluginGreetSticker(_)
         | Act::PluginStatusBypass
@@ -1422,7 +1441,8 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginSidebarChatOpen
         | Act::PluginSidebarChatPopout
         | Act::PluginRemixImage
-        | Act::PluginFileUpload => Wired,
+        | Act::PluginFileUpload
+        | Act::PluginOpenInMpv => Wired,
         Act::InventoryAbout
         | Act::InventoryHide
         | Act::CopyApplicationId
@@ -2256,7 +2276,7 @@ pub(super) fn composer_items(menu: &ComposerMenu) -> Vec<Entry> {
     spelling.push(Row::new(Act::Spellcheck, dc_intl::tr("Spellcheck")).check(menu.enabled));
     // Not in the pinned client: EquiTweaks' `enableAutoCorrect`, right below Spellcheck.
     if let Some(on) = super::plugin_hooks::equi_tweaks::auto_correct_row() {
-        spelling.push(Row::new(Act::PluginAutoCorrect, "Enable Autocorrect").check(on));
+        spelling.push(Row::new(Act::PluginAutoCorrect, dc_intl::tr("Enable Autocorrect")).check(on));
     }
     if menu.enabled {
         spelling.push(Row::new(Act::SpellLanguages, dc_intl::tr("Languages")));
@@ -2892,11 +2912,7 @@ pub(super) fn report_to_mod_channel_items(
 pub(super) fn activity_popout_overflow_items(show_device_permissions: bool) -> Vec<Entry> {
     let mut out = Vec::new();
     if show_device_permissions {
-        let label = if dc_intl::has_key("wum6n2") {
-            dc_intl::t("wum6n2")
-        } else {
-            dc_intl::tr("Device Permissions")
-        };
+        let label = dc_intl::t("wum6n2");
         group(
             &mut out,
             vec![Row::new(Act::DevicePermissions, label).icon("role_shield")],
@@ -4184,7 +4200,7 @@ pub(super) fn overlay_user_items(facts: &UserFacts, has_guild_channel: bool) -> 
         if let Some(voice) = facts.server_voice {
             if voice.can_mute {
                 moderation.push(
-                    Row::new(Act::ServerMute, dc_intl::tr("Server Mute"))
+                    Row::new(Act::ServerMute, dc_intl::t("e9e9Ua"))
                         .check(voice.mute)
                         .danger(),
                 );
@@ -4436,7 +4452,7 @@ pub(super) fn user_items(facts: &UserFacts) -> Vec<Entry> {
             if let Some(voice) = facts.server_voice {
                 if voice.can_mute {
                     moderation.push(
-                        Row::new(Act::ServerMute, dc_intl::tr("Server Mute"))
+                        Row::new(Act::ServerMute, dc_intl::t("e9e9Ua"))
                             .check(voice.mute)
                             .danger(),
                     );
@@ -5605,7 +5621,7 @@ impl Root {
                         dc_intl::t!(
                             "j7h4AJ",
                             endTime = end
-                                .with_timezone(&chrono::Local)
+                                .to_local()
                                 .format("%-m/%-d, %-I:%M %p")
                                 .to_string()
                         )
@@ -6029,9 +6045,9 @@ impl Root {
                         Row::new(
                             Act::PluginBlockSticker,
                             if blocked {
-                                "Unblock Sticker"
+                                dc_intl::tr("Unblock Sticker")
                             } else {
-                                "Block Sticker"
+                                dc_intl::tr("Block Sticker")
                             },
                         )
                         .icon(if blocked {
@@ -6199,7 +6215,7 @@ impl Root {
                             pos,
                             Entry::Row(Row::new(
                                 Act::PluginDuplicateCategory,
-                                "Duplicate Category",
+                                dc_intl::tr("Duplicate Category"),
                             )),
                         );
                     }
@@ -6408,7 +6424,7 @@ impl Root {
                                 crate::plugins::replace_google_search::SearchMenuMode::Submenu(
                                     _,
                                 ) => {
-                                    *row = Row::new(Act::PluginReplaceGoogleSearch, "Search Text")
+                                    *row = Row::new(Act::PluginReplaceGoogleSearch, dc_intl::tr("Search Text"))
                                         .icon("search")
                                         .caret();
                                 }
@@ -6725,7 +6741,7 @@ impl Root {
                 }
                 if super::plugin_hooks::custom_user_colors::is_enabled() {
                     items.push(Entry::Separator);
-                    items.push(Entry::Row(Row::new(Act::PluginSetCustomColor, "Set Color")));
+                    items.push(Entry::Row(Row::new(Act::PluginSetCustomColor, dc_intl::tr("Set Color"))));
                 }
                 if super::plugin_hooks::silence_users::is_enabled()
                     && let Some(uid) = self.dm_user(channel)
@@ -6740,9 +6756,9 @@ impl Root {
                         Row::new(
                             Act::PluginSilenceUser,
                             if silenced {
-                                "Unsilence User"
+                                dc_intl::tr("Unsilence User")
                             } else {
-                                "Silence User"
+                                dc_intl::tr("Silence User")
                             },
                         )
                         .check(silenced),
@@ -6751,7 +6767,7 @@ impl Root {
                 if super::plugin_hooks::timezones::on() {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSetTimezone,
-                        "Set Local Timezone",
+                        dc_intl::tr("Set Local Timezone"),
                     )));
                 }
                 items
@@ -6960,7 +6976,7 @@ impl Root {
                 if show_color || show_silence {
                     rows.push(Entry::Separator);
                     if show_color {
-                        rows.push(Entry::Row(Row::new(Act::PluginSetCustomColor, "Set Color")));
+                        rows.push(Entry::Row(Row::new(Act::PluginSetCustomColor, dc_intl::tr("Set Color"))));
                     }
                     if show_silence {
                         let silenced = super::plugin_hooks::silence_users::is_silenced(user);
@@ -6968,9 +6984,9 @@ impl Root {
                             Row::new(
                                 Act::PluginSilenceUser,
                                 if silenced {
-                                    "Unsilence User"
+                                    dc_intl::tr("Unsilence User")
                                 } else {
-                                    "Silence User"
+                                    dc_intl::tr("Silence User")
                                 },
                             )
                             .check(silenced),
@@ -6979,7 +6995,7 @@ impl Root {
                     if super::plugin_hooks::timezones::on() {
                         rows.push(Entry::Row(Row::new(
                             Act::PluginSetTimezone,
-                            "Set Local Timezone",
+                            dc_intl::tr("Set Local Timezone"),
                         )));
                     }
                 }
@@ -7040,6 +7056,8 @@ impl Root {
         let items = self.with_server_info_row(items, target);
         // Not in the pinned client: NewGuildSettings' row, before ServerInfo's (`plugin_hooks/new_guild_settings.rs`).
         let items = self.with_new_guild_settings_row(items, target);
+        // Not in the pinned client: FlattenCopyServerInfo's links (`plugin_hooks/flatten_copy_server_info.rs`).
+        let items = self.with_server_links(items, target);
         // Not in the pinned client: BiggerStreamPreview's row (`plugin_hooks/bigger_stream_preview.rs`).
         let items = self.with_stream_preview_row(items, target);
         // Not in the pinned client: PinDMs' "Pin DMs" row (`plugin_hooks/pin_dms.rs`).
@@ -7048,6 +7066,8 @@ impl Root {
         let items = self.with_bypass_status_row(items, target);
         // Not in the pinned client: UserPFP's Set Avatar, last (`plugin_hooks/userpfp.rs`).
         let items = self.with_userpfp_row(items, target);
+        // Not in the pinned client: EditUsers' Edit User, last (`plugin_hooks/edit_users.rs`).
+        let items = self.with_edit_user_row(items, target);
         // Not in the pinned client: PermissionsViewer's View Permissions (`plugin_hooks/permissions_viewer.rs`).
         let items = self.with_permissions_viewer_row(items, target);
         // Not in the pinned client: MessageLogger's Clear Message Log (`plugin_hooks/message_logger.rs`).
@@ -7443,6 +7463,12 @@ impl Root {
                 self.apply_new_guild_settings(guild);
                 cx.notify();
             }
+            // Not in the pinned client: FlattenCopyServerInfo (`plugin_hooks/flatten_copy_server_info.rs`).
+            (Act::PluginCopyServerIcon | Act::PluginCopyServerBanner, Target::Guild(guild)) => {
+                if let Some(link) = self.server_link(act, guild) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(link));
+                }
+            }
             (Act::PluginServerInfo, Target::Guild(guild)) => {
                 self.server_info_open(guild, cx);
             }
@@ -7450,6 +7476,8 @@ impl Root {
             (Act::PluginStatusBypass, target) => self.bypass_status_toggle(target, cx),
             // Not in the pinned client: UserPFP (`plugin_hooks/userpfp.rs`).
             (Act::PluginSetAvatar, Target::User { user, .. }) => self.userpfp_open(user, cx),
+            // Not in the pinned client: EditUsers (`plugin_hooks/edit_users.rs`).
+            (Act::PluginEditUser, Target::User { user, .. }) => self.edit_user_open(user, cx),
             // Not in the pinned client: GlobalBadges (`plugin_hooks/global_badges.rs`).
             (Act::PluginCopyBadgeName, Target::PluginBadge) => self.global_badge_copy(false, cx),
             // Not in the pinned client: Decor (`plugin_hooks/decor.rs`).
@@ -7696,7 +7724,7 @@ impl Root {
                         .iter()
                         .find(|dm| dm.id == channel)
                         .and_then(|dm| dm.name.clone())
-                        .unwrap_or_else(|| "Group DM".to_owned());
+                        .unwrap_or_else(|| dc_intl::tr("Group DM").to_owned());
                     self.open_set_custom_color(channel, label, window, cx);
                 }
             }
@@ -7883,8 +7911,8 @@ impl Root {
                     self.dismiss_hover_popout();
                     self.close_full_profile(cx);
                     self.open_settings_category(
-                        dc_intl::tr("Connected Apps"),
-                        dc_intl::tr("Connections"),
+                        "Connected Apps",
+                        "Connections",
                         cx,
                     );
                 }
@@ -7924,7 +7952,7 @@ impl Root {
                     && let Some(text) = super::plugin_hooks::emoji_markdown(&item)
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.put_app_toast("Success! Copied emoji markdown.".to_owned(), true, cx);
+                    self.put_app_toast(dc_intl::tr("Success! Copied emoji markdown.").to_owned(), true, cx);
                 }
             }
             (Act::PluginToggleWhitelistEmoji, Target::PickerEmoji) => {
@@ -8023,8 +8051,8 @@ impl Root {
                 self.context.recent_entry = None;
                 self.close_full_profile(cx);
                 self.open_settings_category(
-                    dc_intl::tr("Connected Apps"),
-                    dc_intl::tr("Connections"),
+                    "Connected Apps",
+                    "Connections",
                     cx,
                 );
             }
@@ -8082,8 +8110,8 @@ impl Root {
                     self.open_settings_page("activity_privacy", cx);
                 } else {
                     self.open_settings_category(
-                        dc_intl::tr("Connected Apps"),
-                        dc_intl::tr("Connections"),
+                        "Connected Apps",
+                        "Connections",
                         cx,
                     );
                 }
@@ -8120,7 +8148,7 @@ impl Root {
                     .stores
                     .members
                     .get(guild, user)
-                    .and_then(|m| m.nick.clone());
+                    .and_then(|m| m.shown_nick().map(str::to_owned));
                 self.open_transfer_ownership_modal(guild, target_user, nick, cx);
             }
             (Act::ViewBadgeDetails, Target::BadgeCustomization { badge_id }) => {
@@ -8409,7 +8437,7 @@ impl Root {
                 self.open_server_settings_at(guild, super::server_settings::Page::Soundboard, cx);
             }
             (Act::PrivacySettings, Target::Guild(_)) => {
-                self.open_settings_section(dc_intl::tr("Data & Privacy"), cx)
+                self.open_settings_section("Data & Privacy", cx)
             }
             (
                 Act::EditProfile,
@@ -8467,6 +8495,11 @@ impl Root {
             (Act::PluginFileUpload, Target::Image) => {
                 if let Some((url, _)) = self.context.image_target.take() {
                     self.file_upload_start_url(url, cx);
+                }
+            }
+            (Act::PluginOpenInMpv, Target::Image) => {
+                if let Some((url, _)) = self.context.image_target.take() {
+                    self.open_in_mpv(&url, cx);
                 }
             }
             (Act::PluginFileUpload, Target::AttachmentLink) => {
@@ -8887,7 +8920,7 @@ impl Root {
                     .stores
                     .guild(guild)
                     .map(|g| g.name.clone())
-                    .unwrap_or_else(|| format!("Server {guild}"));
+                    .unwrap_or_else(|| dc_intl::msg!("boosts.server", id = guild));
                 let subtitle = if started {
                     dc_intl::t("fJwWVt").to_owned()
                 } else {
@@ -9883,7 +9916,7 @@ impl Root {
                     .into_iter()
                     .map(|t| SubRow {
                         label: if busy.as_deref() == Some(t.name.as_str()) {
-                            format!("Applying {}", t.name)
+                            dc_intl::msg!("menu.applying", name = t.name)
                         } else {
                             t.name
                         },
@@ -10740,6 +10773,7 @@ impl Root {
                 .child(menu_body),
         )
         .with_priority(menu_priority)
+        .stacked_as("context-menu")
         .into_any_element();
         let sub = open.sub.and_then(|(act, row)| {
             if act == Act::Apps
@@ -11145,6 +11179,7 @@ impl Root {
                 .children(rows),
         )
         .with_priority(priority)
+        .stacked()
         .into_any_element()
     }
 
@@ -11551,7 +11586,7 @@ impl super::Root {
                     items.push(Entry::Separator);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSetExitSound,
-                        "Set as global exit sound",
+                        dc_intl::tr("Set as global exit sound"),
                     )));
                 }
             }
@@ -11567,12 +11602,12 @@ impl super::Root {
                     items.push(Entry::Separator);
                 }
                 if rdb {
-                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, "View Reviews")));
+                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, dc_intl::tr("View Reviews"))));
                 }
                 if sc {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let existing_dm = self.dm_channel_for_user(user);
                     let open =
@@ -11597,12 +11632,12 @@ impl super::Root {
                     )));
                 }
                 if rdb_on {
-                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, "View Reviews")));
+                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, dc_intl::tr("View Reviews"))));
                 }
                 if sc_on {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
@@ -11621,21 +11656,21 @@ impl super::Root {
                 if dump_on {
                     items.push(Entry::Row(Row::new(
                         Act::PluginDumpGuildEmojis,
-                        "Download Emojis",
+                        dc_intl::tr("Download Emojis"),
                     )));
                     items.push(Entry::Row(Row::new(
                         Act::PluginDumpGuildStickers,
-                        "Download Stickers",
+                        dc_intl::tr("Download Stickers"),
                     )));
                 }
                 if wl_on {
                     items.push(Entry::Row(Row::new(
                         Act::PluginWhitelistGuildEmojis,
-                        "Whitelist Server Emojis",
+                        dc_intl::tr("Whitelist Server Emojis"),
                     )));
                 }
                 if rdb_on {
-                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, "View Reviews")));
+                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, dc_intl::tr("View Reviews"))));
                 }
             }
             Target::PickerEmoji => {
@@ -11646,9 +11681,9 @@ impl super::Root {
                         super::plugin_hooks::whitelisted_emojis::entry_for_picker_item(item);
                     let label =
                         if super::plugin_hooks::whitelisted_emojis::is_whitelisted(&entry.id) {
-                            "Remove from Emoji Whitelist"
+                            dc_intl::tr("Remove from Emoji Whitelist")
                         } else {
-                            "Whitelist Emoji"
+                            dc_intl::tr("Whitelist Emoji")
                         };
                     items.push(Entry::Separator);
                     items.push(Entry::Row(Row::new(Act::PluginToggleWhitelistEmoji, label)));
@@ -11677,19 +11712,19 @@ impl super::Root {
                 if vcl {
                     items.push(Entry::Row(Row::new(
                         Act::PluginVoiceChannelLog,
-                        "View Voice Channel Logs",
+                        dc_intl::tr("View Voice Channel Logs"),
                     )));
                 }
                 if ct {
                     items.push(Entry::Row(Row::new(
                         Act::PluginBookmarkChannel,
-                        "Open in Tab",
+                        dc_intl::tr("Open in Tab"),
                     )));
                 }
                 if sc {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
@@ -11703,7 +11738,7 @@ impl super::Root {
                     items.push(Entry::Separator);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
@@ -11717,16 +11752,28 @@ impl super::Root {
                 if super::plugin_hooks::remix_revived::on() {
                     items.push(Entry::Separator);
                     added_sep = true;
-                    items.push(Entry::Row(Row::new(Act::PluginRemixImage, "Remix")));
+                    items.push(Entry::Row(Row::new(Act::PluginRemixImage, dc_intl::tr("Remix"))));
                 }
                 if super::plugin_hooks::file_upload::on() && self.context.image_target.is_some() {
                     if !added_sep {
                         items.push(Entry::Separator);
+                        added_sep = true;
                     }
                     items.push(Entry::Row(Row::new(
                         Act::PluginFileUpload,
-                        "Re-Upload File",
+                        dc_intl::tr("Re-Upload File"),
                     )));
+                }
+                if let Some((url, _)) = self.context.image_target.as_ref()
+                    && super::plugin_hooks::open_in_mpv::for_picture(url)
+                {
+                    if !added_sep {
+                        items.push(Entry::Separator);
+                    }
+                    let label = dc_intl::t("plugin.open-in-mpv.open");
+                    items.push(Entry::Row(
+                        Row::new(Act::PluginOpenInMpv, label).icon("plugin_play_external"),
+                    ));
                 }
             }
             Target::AttachmentLink => {
@@ -11735,9 +11782,9 @@ impl super::Root {
                     && let Some((url, _)) = self.context.attachment_link.as_ref()
                 {
                     let label = if crate::plugins::favorite_anything::is_favorited(url) {
-                        "Unfavorite File"
+                        dc_intl::tr("Unfavorite File")
                     } else {
-                        "Favorite File"
+                        dc_intl::tr("Favorite File")
                     };
                     items.push(Entry::Separator);
                     added_sep = true;
@@ -11750,7 +11797,7 @@ impl super::Root {
                     }
                     items.push(Entry::Row(Row::new(
                         Act::PluginFileUpload,
-                        "Re-Upload File",
+                        dc_intl::tr("Re-Upload File"),
                     )));
                 }
             }

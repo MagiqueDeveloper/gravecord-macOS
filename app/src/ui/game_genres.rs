@@ -78,5 +78,5 @@ pub(super) fn genre_name(id: u64) -> Option<&'static str> {
     GENRES
         .iter()
         .find(|(known, _)| *known == id)
-        .map(|(_, name)| *name)
+        .map(|(_, name)| dc_intl::tr(name))
 }

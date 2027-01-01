@@ -31,7 +31,12 @@ pub(super) fn banner_source_at(
         .and_then(|id| id.parse::<Id>().ok());
     let scoped = guild
         .filter(|guild| Some(*guild) == member_guild)
-        .zip(member["banner"].as_str());
+        .zip(member["banner"].as_str())
+        .filter(|_| !crate::plugins::edit_users::hides_server_banner(user));
+    // Not in the pinned client: EditUsers' banner (`plugin_hooks/edit_users.rs`).
+    if let Some(url) = crate::plugins::edit_users::banner(user, scoped.is_some()) {
+        return Some((format!("profile-banner:{url}"), url));
+    }
     let own = if let Some((guild, hash)) = scoped {
         Some(format!(
             "https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.png?size={side}"
@@ -61,7 +66,13 @@ pub(super) fn live_banner_source(
         .and_then(|id| id.parse::<Id>().ok());
     let scoped = guild
         .filter(|guild| Some(*guild) == member_guild)
-        .zip(member["banner"].as_str());
+        .zip(member["banner"].as_str())
+        .filter(|_| !crate::plugins::edit_users::hides_server_banner(user));
+    // Not in the pinned client: EditUsers' banner, still or moving (`plugin_hooks/edit_users.rs`).
+    if let Some(url) = crate::plugins::edit_users::banner(user, scoped.is_some()) {
+        return crate::plugins::edit_users::moves(&url)
+            .then(|| (format!("banner-live:{url}"), url));
+    }
     let (base, hash) = if let Some((guild, hash)) = scoped {
         (
             format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}"),

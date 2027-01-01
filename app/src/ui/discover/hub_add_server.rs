@@ -138,7 +138,7 @@ impl Root {
             // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
             style.line_height = 21.;
             let mut ed = Editor::new(style, cx);
-            ed.set_placeholder(dc_intl::t("VzuITC").to_owned());
+            ed.set_placeholder_key("VzuITC");
             ed.set_max_utf16(200);
             // A `textarea`: Enter is a new line.
             ed.set_enter_inserts_newline(true);
@@ -379,7 +379,7 @@ impl Root {
                             .text_size(px((size * 0.35).max(12.)))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(guild_acronym(&entry.name)),
+                            .child(crate::emoji_font::name(guild_acronym(&entry.name))),
                     )
                 },
             )
@@ -490,7 +490,7 @@ impl Root {
                                                     .text_size(px(15.))
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(color("--text-strong"))
-                                                    .child(g.name.clone()),
+                                                    .child(crate::emoji_font::name(g.name.clone())),
                                             )
                                             .child(icon(
                                                 "plugin_chevron_right",
@@ -548,7 +548,7 @@ impl Root {
                                                 .min_w(px(0.))
                                                 .text_size(px(15.))
                                                 .text_color(color("--text-default"))
-                                                .child(g.name.clone()),
+                                                .child(crate::emoji_font::name(g.name.clone())),
                                         )
                                         .child(icon(
                                             "more_horizontal",
@@ -723,7 +723,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-muted"))
-                                    .child(dc_intl::t("JGDkfg").to_uppercase()),
+                                    .child(dc_intl::uppercase(dc_intl::t("JGDkfg"))),
                             )
                             .children((1..HUB_TEMPLATES.len()).map(tpl_row)),
                     )
@@ -1295,6 +1295,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

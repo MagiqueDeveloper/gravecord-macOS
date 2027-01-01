@@ -351,7 +351,7 @@ pub(crate) fn parse_kagi_answer(body: &Value) -> Option<(String, String)> {
     let src = body["detected_language"]["label"]
         .as_str()
         .or_else(|| body["detected_language"].as_str())
-        .unwrap_or("Detected")
+        .unwrap_or(dc_intl::tr("Detected"))
         .to_owned();
     Some((src, text))
 }

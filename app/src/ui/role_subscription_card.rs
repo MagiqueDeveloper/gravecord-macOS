@@ -207,10 +207,10 @@ pub(crate) fn format_welcome_benefits(
     let joined = match parts.len() {
         0 => return None,
         1 => parts.remove(0),
-        2 => format!("{} and {}", parts[0], parts[1]),
+        2 => dc_intl::msg!("t1DyC1", user1 = parts[0], user2 = parts[1]),
         _ => {
             let last = parts.pop().unwrap_or_default();
-            format!("{}, and {last}", parts.join(", "))
+            dc_intl::msg!("PIMweg", items = parts.join(", "), last = last)
         }
     };
     Some(dc_intl::format(
@@ -262,7 +262,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-muted"))
-                        .child(dc_intl::t(header).to_uppercase()),
+                        .child(dc_intl::uppercase(dc_intl::t(header))),
                 )
                 .children(shown.iter().map(|b| {
                     let guild_id = self.role_subscription_modal.as_ref().map(|m| m.guild_id);
@@ -565,7 +565,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-muted"))
-                        .child(dc_intl::t("FJZmYx").to_uppercase()),
+                        .child(dc_intl::uppercase(dc_intl::t("FJZmYx"))),
                 )
                 .child(
                     div()
@@ -604,7 +604,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-muted"))
-                        .child(header.to_uppercase()),
+                        .child(dc_intl::uppercase(&header)),
                 )
                 .child(
                     div()
@@ -1001,6 +1001,7 @@ impl Root {
                     .child(body),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

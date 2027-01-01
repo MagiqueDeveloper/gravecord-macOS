@@ -90,7 +90,7 @@ pub(super) fn discord_flag_badges(flags: u64) -> Vec<(&'static str, &'static str
     DISCORD_BADGES
         .iter()
         .filter(|(bit, _, _)| (flags & (1u64 << bit)) != 0)
-        .map(|(_, label, hash)| (*label, *hash))
+        .map(|(_, label, hash)| (dc_intl::tr(label), *hash))
         .collect()
 }
 
@@ -115,7 +115,7 @@ fn badges_of(flags: u64, profile: Option<&Value>, guild: Option<Id>) -> Vec<(Str
         })
         .filter_map(|badge| {
             Some((
-                badge["description"].as_str().unwrap_or("Badge").to_owned(),
+                badge["description"].as_str().unwrap_or(dc_intl::tr("Badge")).to_owned(),
                 badge["icon"].as_str()?.to_owned(),
             ))
         })
@@ -233,7 +233,7 @@ impl Root {
                         .truncate()
                         .text_size(px(14.))
                         .text_color(color("--text-strong"))
-                        .child(format!("{title} (order {pos})")),
+                        .child(dc_intl::msg!("plugin.show-badges-in-chat.order", title = title, pos = pos)),
                 )
                 .child(
                     div()
@@ -249,7 +249,7 @@ impl Root {
                         .text_size(px(12.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--control-secondary-text-default"))
-                        .child(if on { "Enabled" } else { "Hidden" })
+                        .child(if on { dc_intl::t("5IF76e") } else { dc_intl::tr("Hidden") })
                         .on_click(cx.listener(move |_, _, _, cx| {
                             crate::plugins::update(|state| {
                                 state.set_value(ID, key, &Value::Bool(!on));
@@ -265,14 +265,14 @@ impl Root {
             .gap(px(8.))
             .child(row(
                 "sbic-toggle-profile",
-                "Discord Profile Badges",
+                dc_intl::tr("Discord Profile Badges"),
                 "showDiscordProfile",
                 profile_on,
                 p_pos,
             ))
             .child(row(
                 "sbic-toggle-nitro",
-                "Discord Nitro Badge (when profile cached)",
+                dc_intl::tr("Discord Nitro Badge (when profile cached)"),
                 "showDiscordNitro",
                 nitro_on,
                 n_pos,

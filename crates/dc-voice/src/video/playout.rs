@@ -12,7 +12,7 @@
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
-/// The most a picture is held back (the receive window's longest repair wait is 400 ms; the common case is far
+/// The most a picture is held back (the receive window's longest repair wait is 600 ms; the common case is far
 /// shorter).
 pub(crate) const MAX_DELAY: Duration = Duration::from_millis(300);
 /// Pictures whose arrival sets the earliest-arrival line (about four seconds at 60 fps).

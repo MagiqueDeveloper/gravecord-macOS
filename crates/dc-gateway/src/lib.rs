@@ -139,6 +139,9 @@ pub struct Config {
     pub state: IdentifyState,
 }
 
+/// The part of an event's data a watching session reads, by the event's name; `None` for one it has no use for.
+pub type Reads = fn(&str) -> Option<etf::Part>;
+
 #[derive(Debug, PartialEq)]
 enum Next {
     Reconnect,
@@ -173,6 +176,8 @@ struct Session {
     voice: Option<serde_json::Value>,
     socket_json: bool,
     compression: Compression,
+    /// Set for a session that only watches ([`spawn_watching`]).
+    reads: Option<Reads>,
 }
 
 fn gateway_url_for(base: &str, json: bool, compression: Compression) -> String {
@@ -386,7 +391,40 @@ pub fn spawn(
     (command_tx, event_rx)
 }
 
+/// As [`spawn`], for a session that is open beside the one on screen and only listens. It hands on what `reads` asks
+/// for and steps over everything else as it lies in the frame, and it holds little between frames: `zlib-stream`
+/// keeps a window of 32 KiB where `zstd-stream` keeps megabytes, and the buffers are small. It takes no part in the
+/// recording and the start times of the app, which are the main session's.
+pub fn spawn_watching(
+    config: Config,
+    reads: Reads,
+) -> (
+    mpsc::UnboundedSender<Command>,
+    mpsc::UnboundedReceiver<Event>,
+) {
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    tokio::spawn(Session::watching(config, event_tx, command_rx, reads).run());
+    (command_tx, event_rx)
+}
+
+/// The socket's read buffer in a watching session.
+const WATCHING_READ_BUFFER: usize = 8 * 1024;
+
 impl Session {
+    fn watching(
+        config: Config,
+        events: mpsc::UnboundedSender<Event>,
+        commands: mpsc::UnboundedReceiver<Command>,
+        reads: Reads,
+    ) -> Self {
+        Self {
+            reads: Some(reads),
+            compression: Compression::ZlibStream,
+            ..Self::new(config, events, commands)
+        }
+    }
+
     fn new(
         config: Config,
         events: mpsc::UnboundedSender<Event>,
@@ -412,6 +450,7 @@ impl Session {
             voice: None,
             socket_json: false,
             compression: Compression::ZstdStream,
+            reads: None,
         }
     }
 
@@ -509,15 +548,21 @@ impl Session {
     /// the page's origin, with its user agent and language.
     async fn connect(&mut self) -> Result<Socket, dc_http::chromium::SocketError> {
         let base = self.resume_url.as_deref().unwrap_or(pin::GATEWAY_ENDPOINT);
-        let json = JSON_ENCODING.load(Ordering::Relaxed);
+        let json = self.reads.is_none() && JSON_ENCODING.load(Ordering::Relaxed);
         self.socket_json = json;
         let url = gateway_url_for(base, json, self.compression);
         info!("gateway connecting to {base}");
-        dc_proto::replay::record_gateway_send("connect", None, &Value::Null);
+        if self.reads.is_none() {
+            dc_proto::replay::record_gateway_send("connect", None, &Value::Null);
+        }
         let url = dc_proto::replay::rewrite(&url);
         let config = WebSocketConfig::default()
             .max_message_size(None)
             .max_frame_size(None);
+        let config = match self.reads {
+            Some(_) => config.read_buffer_size(WATCHING_READ_BUFFER).write_buffer_size(0),
+            None => config,
+        };
         dc_http::chromium::websocket(
             url.as_ref(),
             pin::WEBAPP_ORIGIN,
@@ -540,11 +585,11 @@ impl Session {
         } else {
             Message::Binary(etf::pack(&body).into())
         };
-        if dc_proto::replay::recording() {
+        if self.reads.is_none() && dc_proto::replay::recording() {
             dc_proto::replay::record_gateway_send("send", Some(op as u64), &data);
         }
         let sent = socket.send(msg).await;
-        if op == Op::Identify {
+        if op == Op::Identify && self.reads.is_none() {
             dc_proto::replay::stage("gw_identify_sent", Duration::ZERO);
         }
         sent
@@ -652,7 +697,11 @@ impl Session {
         self.established = false;
         self.resuming = false;
         self.immediate = false;
-        let mut inflater = match Inflater::new(self.compression) {
+        let inflater = match self.reads {
+            Some(_) => Inflater::small(self.compression),
+            None => Inflater::new(self.compression),
+        };
+        let mut inflater = match inflater {
             Ok(inflater) => inflater,
             Err(error) => {
                 let _ = close(&mut socket, CLOSE_RECONNECT).await;
@@ -698,7 +747,7 @@ impl Session {
                     let _ = close(&mut socket, CLOSE_RECONNECT).await;
                     return Next::Reconnect;
                 }
-                () = &mut minute => {
+                () = &mut minute, if self.reads.is_none() => {
                     let report = self.pulse.roll(Instant::now());
                     debug!("gateway minute: {report}");
                     if report.stalled() {
@@ -815,6 +864,8 @@ impl Session {
                             let parsed = scratch::scope_for(raw.len(), || {
                                 if self.socket_json {
                                     serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())
+                                } else if let Some(reads) = self.reads {
+                                    read_frame(&raw, reads).map_err(|e| e.to_string())
                                 } else {
                                     etf::unpack(&raw).map_err(|e| e.to_string())
                                 }
@@ -848,9 +899,11 @@ impl Session {
                         }
                         None => return self.on_close(1006, "stream ended".to_owned()),
                     };
-                    dc_proto::replay::record_gateway_recv(decoding, &payload);
+                    if self.reads.is_none() {
+                        dc_proto::replay::record_gateway_recv(decoding, &payload);
+                    }
                     self.pulse.frame(decoding, payload["op"].as_u64() == Some(Op::Dispatch as u64));
-                    if payload["t"] == "READY" {
+                    if payload["t"] == "READY" && self.reads.is_none() {
                         // Where the READY frame's time went: read off the socket, inflated, unpacked (`start_trace`).
                         dc_proto::replay::stage("gw_ready_read", decoding.elapsed());
                         if let Some(inflated) = inflated {
@@ -918,6 +971,7 @@ impl Session {
                                 self.seq = seq;
                             }
                             let name = payload["t"].as_str().unwrap_or_default().to_owned();
+                            let read = self.reads.is_none() || payload.get("d").is_some();
                             let data = take_data(&mut payload);
                             let decode_ms = decoding.elapsed().as_millis();
                             if decode_ms >= 5 {
@@ -927,7 +981,9 @@ impl Session {
                             }
                             self.on_dispatch(&name, &data);
                             let ready = name == "READY";
-                            self.emit(Event::Dispatch { name, data });
+                            if read {
+                                self.emit(Event::Dispatch { name, data });
+                            }
                             // `CONNECTION_OPEN` -> `handleUpdateTimeSpentSessionId` (modules 903063, 890662): a
                             // heartbeat as the session is established, so a state reported before READY goes out now
                             // and not a whole interval later. It leaves the ack flag and the timer alone.
@@ -961,6 +1017,16 @@ async fn close(socket: &mut Socket, code: u16) -> Result<(), tungstenite::Error>
             reason: "".into(),
         }))
         .await
+}
+
+/// A frame as a watching session reads it: the payload with no `d` when `reads` has no use for the event.
+fn read_frame(raw: &[u8], reads: Reads) -> Result<Value, etf::EtfError> {
+    let frame = etf::unpack_frame(raw, reads)?;
+    let mut payload = json!({"op": frame.op, "s": frame.seq, "t": frame.name});
+    if let Some(data) = frame.data {
+        payload["d"] = data;
+    }
+    Ok(payload)
 }
 
 /// The `d` of a payload, moved out of it: a READY is tens of megabytes as a tree, so it is never held twice.

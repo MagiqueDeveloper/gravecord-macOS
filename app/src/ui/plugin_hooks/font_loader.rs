@@ -116,7 +116,7 @@ impl Root {
                         Ok(entries) => {
                             let n = entries.len();
                             set_catalog(entries);
-                            self.show_success_toast(format!("Loaded {n} Google Fonts"), cx);
+                            self.show_success_toast(dc_intl::msg!("plugin.font-loader.loaded-google-fonts", n = n), cx);
                         }
                         Err(err) => {
                             set_last_error(Some(err.clone()));
@@ -125,7 +125,7 @@ impl Root {
                     }
                 }
             } else {
-                set_last_error(Some("Failed to fetch Google Fonts catalog.".to_owned()));
+                set_last_error(Some(dc_intl::tr("Failed to fetch Google Fonts catalog.").to_owned()));
             }
             cx.notify();
             return true;
@@ -133,11 +133,11 @@ impl Root {
         if let Some(family) = key.strip_prefix("font-loader:load:") {
             if body["ok"].as_bool() == Some(true) {
                 mark_family_loaded(family);
-                self.show_success_toast(format!("Loaded font: {family}"), cx);
+                self.show_success_toast(dc_intl::msg!("plugin.font-loader.loaded-font", name = family), cx);
             } else {
                 let err = body["error"]
                     .as_str()
-                    .unwrap_or("Failed to load font from Google Fonts.")
+                    .unwrap_or(dc_intl::tr("Failed to load font from Google Fonts."))
                     .to_owned();
                 set_last_error(Some(err.clone()));
                 self.put_app_toast(err, false, cx);
@@ -179,7 +179,7 @@ impl Root {
             });
             ed.update(cx, |ed, _| {
                 ed.set_placeholder(
-                    "Search Google Fonts (e.g. Inter, JetBrains Mono, Comic Neue)...".to_owned(),
+                    dc_intl::tr("Search Google Fonts (e.g. Inter, JetBrains Mono, Comic Neue)...").to_owned(),
                 );
             });
             cx.subscribe(&ed, |this, _, event: &EditorEvent, cx| {
@@ -228,10 +228,10 @@ impl Root {
                         div()
                             .text_size(px(13.))
                             .text_color(color("--text-default"))
-                            .child(format!("Load \"{typed}\" directly from Google Fonts")),
+                            .child(dc_intl::msg!("plugin.font-loader.load-directly-from-google-fonts", name = typed)),
                     )
                     .child(
-                        super::action_chip("font-loader-load-direct", "Load Font", true, false)
+                        super::action_chip("font-loader-load-direct", dc_intl::tr("Load Font"), true, false)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.apply_google_font(&typed_click, cx);
                             })),
@@ -244,11 +244,11 @@ impl Root {
                 is_family_loaded(&entry.family) || is_family_cached(&entry.family);
             let fam_click = entry.family.clone();
             let status_text = if is_loading.as_deref() == Some(entry.family.as_str()) {
-                "Loading...".to_owned()
+                dc_intl::tr("Loading...").to_owned()
             } else if is_selected {
-                "Active".to_owned()
+                dc_intl::t("word.active").to_owned()
             } else if loaded {
-                "Cached".to_owned()
+                dc_intl::tr("Cached").to_owned()
             } else {
                 entry.category.clone()
             };
@@ -312,9 +312,9 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
                             .child(if active.is_empty() {
-                                "Active Font: Default (gg sans)".to_owned()
+                                dc_intl::tr("Active Font: Default (gg sans)").to_owned()
                             } else {
-                                format!("Active Font: {active}")
+                                dc_intl::msg!("plugin.font-loader.active-font", name = active)
                             }),
                     )
                     .child(
@@ -324,7 +324,7 @@ impl Root {
                             .child(
                                 super::action_chip(
                                     "font-loader-refresh-catalog",
-                                    format!("Sync Catalog ({catalog_len})"),
+                                    dc_intl::msg!("plugin.font-loader.sync-catalog", count = catalog_len),
                                     false,
                                     false,
                                 )
@@ -335,7 +335,7 @@ impl Root {
                                             url: METADATA_URL.to_owned(),
                                         });
                                         this.put_app_toast(
-                                            "Fetching Google Fonts catalog...".to_owned(),
+                                            dc_intl::tr("Fetching Google Fonts catalog...").to_owned(),
                                             false,
                                             cx,
                                         );
@@ -346,7 +346,7 @@ impl Root {
                                 row.child(
                                     super::action_chip(
                                         "font-loader-reset",
-                                        "Reset Default",
+                                        dc_intl::tr("Reset Default"),
                                         false,
                                         false,
                                     )

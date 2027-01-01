@@ -248,13 +248,12 @@ impl Root {
             .as_ref()
             .map(|m| m.free_text.clone())
             .unwrap_or_default();
-        let placeholder = dc_intl::t("bQrZIN").to_owned();
         let editor = cx.new(|cx| {
             let mut style = editor_style();
             // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
             style.line_height = 21.;
             let mut ed = crate::editor::Editor::new(style, cx);
-            ed.set_placeholder(placeholder);
+            ed.set_placeholder_key("bQrZIN");
             if !initial.is_empty() {
                 ed.set_text(&initial);
             }
@@ -1146,6 +1145,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

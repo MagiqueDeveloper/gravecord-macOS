@@ -70,7 +70,7 @@ impl Root {
             return;
         };
         if guild.emojis.is_empty() {
-            self.put_app_toast("This server has no custom emojis.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("This server has no custom emojis.").to_owned(), false, cx);
             return;
         }
         let files: Vec<(Vec<String>, String)> = guild
@@ -80,10 +80,7 @@ impl Root {
             .collect();
         let archive = format!("{}-emojis.zip", sanitize_filename(&guild.name));
         self.put_app_toast(
-            format!(
-                "Downloading {} emojis into Downloads/{archive}...",
-                files.len()
-            ),
+            dc_intl::msg!("plugin.guild-picker-dumper.downloading-emojis-into-downloads", files = files.len(), archive = archive),
             true,
             cx,
         );
@@ -100,7 +97,7 @@ impl Root {
         };
         let stickers = self.stores.stickers.guild_stickers(guild_id);
         if stickers.is_empty() {
-            self.put_app_toast("This server has no custom stickers.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("This server has no custom stickers.").to_owned(), false, cx);
             return;
         }
         let files: Vec<(Vec<String>, String)> = stickers
@@ -109,10 +106,7 @@ impl Root {
             .collect();
         let archive = format!("{}-stickers.zip", sanitize_filename(&guild.name));
         self.put_app_toast(
-            format!(
-                "Downloading {} stickers into Downloads/{archive}...",
-                files.len()
-            ),
+            dc_intl::msg!("plugin.guild-picker-dumper.downloading-stickers-into-downloads", files = files.len(), archive = archive),
             true,
             cx,
         );
@@ -136,12 +130,12 @@ impl Root {
         let total = body["total"].as_u64().unwrap_or(0);
         if saved > 0 {
             self.put_app_toast(
-                format!("Saved {saved} of {total} assets to Downloads."),
+                dc_intl::msg!("plugin.guild-picker-dumper.saved-of-assets-to-downloads", saved = saved, total = total),
                 true,
                 cx,
             );
         } else {
-            self.put_app_toast("Failed to download server assets.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("Failed to download server assets.").to_owned(), false, cx);
         }
         true
     }

@@ -170,7 +170,7 @@ impl Root {
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
                                             .whitespace_nowrap()
-                                            .child(acronym)
+                                            .child(crate::emoji_font::name(acronym))
                                             .into_any_element()
                                     }),
                             )
@@ -190,7 +190,7 @@ impl Root {
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .whitespace_nowrap()
-                                            .child(name),
+                                            .child(crate::emoji_font::name(name)),
                                     )
                                     .when_some(member_text, |col, m| {
                                         col.child(
@@ -289,6 +289,7 @@ impl Root {
                         .child(dialog),
                 )
                 .with_priority(96)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -372,7 +373,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .text_color(color("--text-strong"))
                                     .truncate()
-                                    .child(name.clone()),
+                                    .child(crate::emoji_font::name(name.clone())),
                             )
                             .when(is_sel, |row| {
                                 row.child(icon(
@@ -594,6 +595,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

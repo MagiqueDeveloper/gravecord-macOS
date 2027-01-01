@@ -135,6 +135,14 @@ thread_local! {
     static RECORDER: RefCell<RecorderUi> = RefCell::new(RecorderUi::default());
 }
 
+pub(super) fn is_open() -> bool {
+    RECORDER.with_borrow(|recorder| recorder.picker.is_some())
+}
+
+pub(super) fn close() {
+    RECORDER.with_borrow_mut(|recorder| recorder.picker = None);
+}
+
 fn on_in(state: &State) -> bool {
     state.is_on(ID)
 }
@@ -148,9 +156,9 @@ pub(super) fn plus_label_in(state: &State, recording: bool) -> Option<&'static s
         return None;
     }
     Some(if recording {
-        "Stop Recording"
+        dc_intl::t("word.stop-recording")
     } else {
-        "Start Recording"
+        dc_intl::tr("Start Recording")
     })
 }
 
@@ -234,8 +242,8 @@ impl Root {
         });
         if let Some(rec) = finished {
             let toast = rec.worker.error().map_or_else(
-                || "Screen recording attached to composer.".to_owned(),
-                |err| format!("{err}; screen recording attached to composer."),
+                || dc_intl::tr("Screen recording attached to composer.").to_owned(),
+                |err| dc_intl::msg!("plugin.screen-recorder.screen-recording-attached-to-composer-2", err = err),
             );
             self.screen_recorder_finish(rec, &toast, cx);
             return false;
@@ -255,7 +263,7 @@ impl Root {
         crate::plugins::note(ID);
         let active = RECORDER.with(|r| r.borrow_mut().active.take());
         if let Some(rec) = active {
-            self.screen_recorder_finish(rec, "Screen recording attached to composer.", cx);
+            self.screen_recorder_finish(rec, dc_intl::tr("Screen recording attached to composer."), cx);
             return;
         }
 
@@ -289,14 +297,6 @@ impl Root {
         cx.notify();
     }
 
-    pub(in crate::ui) fn screen_recorder_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        let closed = RECORDER.with(|r| r.borrow_mut().picker.take().is_some());
-        if closed {
-            cx.notify();
-        }
-        closed
-    }
-
     fn screen_recorder_start_source(
         &mut self,
         source: Source,
@@ -317,7 +317,7 @@ impl Root {
         else {
             RECORDER.with(|r| {
                 if let Some(picker) = r.borrow_mut().picker.as_mut() {
-                    picker.error = Some("This source cannot be recorded.".to_owned());
+                    picker.error = Some(dc_intl::tr("This source cannot be recorded.").to_owned());
                 }
             });
             cx.notify();
@@ -363,7 +363,7 @@ impl Root {
                                 true
                             }
                             Some(Err(err)) => {
-                                picker.error = Some(format!("Could not start recording: {err}"));
+                                picker.error = Some(dc_intl::msg!("plugin.screen-recorder.could-not-start-recording", err = err));
                                 false
                             }
                             None => false,
@@ -371,7 +371,7 @@ impl Root {
                     });
                     if started {
                         root.put_app_toast(
-                            "Recording started. Use + → Stop Recording when finished.".to_owned(),
+                            dc_intl::tr("Recording started. Use + → Stop Recording when finished.").to_owned(),
                             true,
                             cx,
                         );
@@ -434,21 +434,21 @@ impl Root {
                 div()
                     .text_size(px(14.))
                     .text_color(color("--text-muted"))
-                    .child("Starting recording…"),
+                    .child(dc_intl::tr("Starting recording…")),
             );
         } else if loading {
             list = list.child(
                 div()
                     .text_size(px(14.))
                     .text_color(color("--text-muted"))
-                    .child("Finding screens and windows..."),
+                    .child(dc_intl::tr("Finding screens and windows...")),
             );
         } else if sources.is_empty() {
             list = list.child(
                 div()
                     .text_size(px(14.))
                     .text_color(color("--text-muted"))
-                    .child("No capture sources available."),
+                    .child(dc_intl::tr("No capture sources available.")),
             );
         } else {
             for (idx, source) in sources.into_iter().enumerate() {
@@ -497,7 +497,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
-                                .child("Include system audio"),
+                                .child(dc_intl::tr("Include system audio")),
                         )
                         .child(
                             div()
@@ -508,7 +508,7 @@ impl Root {
                                 } else {
                                     "--text-muted"
                                 }))
-                                .child(if include_audio { "On" } else { "Off" }),
+                                .child(if include_audio { dc_intl::tr("On") } else { dc_intl::t("nrUzFL") }),
                         )
                         .on_click(cx.listener(|_, _, _, cx| {
                             RECORDER.with(|r| {
@@ -535,16 +535,16 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "screen-recorder-modal",
-                title: "Screen Recording".into(),
+                title: dc_intl::tr("Screen Recording").into(),
                 subtitle: Some(
                     div()
-                        .child("Choose a screen or window to record to MP4.")
+                        .child(dc_intl::tr("Choose a screen or window to record to MP4."))
                         .into_any_element(),
                 ),
                 body: Some(content.into_any_element()),
                 buttons: vec![modal::button(
                     "screen-recorder-cancel",
-                    "Cancel",
+                    dc_intl::tr("Cancel"),
                     modal::Tone::Secondary,
                     |_, _, cx| {
                         RECORDER.with(|r| r.borrow_mut().picker = None);

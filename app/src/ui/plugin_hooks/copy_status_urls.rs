@@ -34,10 +34,10 @@ impl Root {
         if let Some(metadata) = activity["metadata"].as_object().filter(|m| !m.is_empty()) {
             if let Some(url) = button_url(&Value::Object(metadata.clone()), index) {
                 cx.write_to_clipboard(ClipboardItem::new_string(url));
-                self.show_success_toast("Copied URL".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Copied URL").to_owned(), cx);
             } else {
                 self.put_app_toast(
-                    "Error copying URL, check console for more info".to_owned(),
+                    dc_intl::tr("Error copying URL, check console for more info").to_owned(),
                     false,
                     cx,
                 );
@@ -46,7 +46,7 @@ impl Root {
         }
         let Some(route) = metadata_route(user, activity) else {
             self.put_app_toast(
-                "Error copying URL, check console for more info".to_owned(),
+                dc_intl::tr("Error copying URL, check console for more info").to_owned(),
                 false,
                 cx,
             );
@@ -56,10 +56,10 @@ impl Root {
         if let Some(metadata) = self.fetched.get(&cache_key) {
             if let Some(url) = button_url(metadata, index) {
                 cx.write_to_clipboard(ClipboardItem::new_string(url));
-                self.show_success_toast("Copied URL".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Copied URL").to_owned(), cx);
             } else {
                 self.put_app_toast(
-                    "Error copying URL, check console for more info".to_owned(),
+                    dc_intl::tr("Error copying URL, check console for more info").to_owned(),
                     false,
                     cx,
                 );
@@ -89,10 +89,10 @@ impl Root {
                 .insert(format!("presence-button:{index}:{route}"), body.clone());
             if let Some(url) = button_url(&body, index) {
                 cx.write_to_clipboard(ClipboardItem::new_string(url));
-                self.show_success_toast("Copied URL".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Copied URL").to_owned(), cx);
             } else {
                 self.put_app_toast(
-                    "Error copying URL, check console for more info".to_owned(),
+                    dc_intl::tr("Error copying URL, check console for more info").to_owned(),
                     false,
                     cx,
                 );

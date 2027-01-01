@@ -180,18 +180,18 @@ impl Root {
                 let mut parsed = Vec::new();
                 for (i, raw) in arr.iter().enumerate() {
                     let id = raw["id"].as_str().unwrap_or("0").to_owned();
-                    let ts = raw["timestamp"].as_str().unwrap_or("Just now").to_owned();
-                    let excerpt = raw["content"].as_str().unwrap_or("New activity").to_owned();
+                    let ts = raw["timestamp"].as_str().unwrap_or(dc_intl::tr("Just now")).to_owned();
+                    let excerpt = raw["content"].as_str().unwrap_or(dc_intl::tr("New activity")).to_owned();
                     parsed.push(IcymiItem {
                         id: if id == "0" { format!("item-{i}") } else { id },
                         timestamp: ts,
                         kind: IcymiCardKind::Message {
-                            guild_name: raw["guild_name"].as_str().unwrap_or("Server").to_owned(),
+                            guild_name: raw["guild_name"].as_str().unwrap_or(dc_intl::t("5qyruI")).to_owned(),
                             channel_name: raw["channel_name"]
                                 .as_str()
                                 .unwrap_or("general")
                                 .to_owned(),
-                            author: raw["author"].as_str().unwrap_or("Member").to_owned(),
+                            author: raw["author"].as_str().unwrap_or(dc_intl::tr("Member")).to_owned(),
                             excerpt,
                         },
                     });
@@ -337,7 +337,7 @@ impl Root {
                                         let _ = this.requests.send(fetch_feed_request(true));
                                         cx.notify();
                                     }))
-                                    .child("New content available"),
+                                    .child(dc_intl::tr("New content available")),
                             ),
                         )
                     })
@@ -348,7 +348,7 @@ impl Root {
                                 .text_center()
                                 .text_size(px(14.))
                                 .text_color(color("--text-muted"))
-                                .child("Loading ICYMI feed..."),
+                                .child(dc_intl::tr("Loading ICYMI feed...")),
                         )
                     })
                     .children(self.icymi.items.iter().map(|item| {
@@ -575,7 +575,7 @@ impl Root {
                                 .text_center()
                                 .text_size(px(12.))
                                 .text_color(color("--text-muted"))
-                                .child("You're all caught up!"),
+                                .child(dc_intl::tr("You're all caught up!")),
                         )
                     }),
             );
@@ -601,6 +601,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

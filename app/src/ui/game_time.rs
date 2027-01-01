@@ -1,16 +1,19 @@
 //! "Report game time to Discord" (Settings > Activity Privacy). Not in the pinned client, which always reports: it
 //! sends `running_game_heartbeat` through its analytics (`RunningGameHeartbeatManager`, module 398767), and gravecord
 //! sends no analytics. With this switch on, that one event goes out, with only what says which game was played and for
-//! how long (`dc_state::game_time`). Off, which it is until it is turned on, nothing is made or sent.
+//! how long (`dc_state::game_time`) and what every event has to be told apart by (`mark`). Off, which it is until it is turned on, nothing is made or sent.
 //!
 //! Module 613412 sends nothing without the analytics token of READY. It keeps its events until it has one; here a
 //! session starts once the token is there. The token stays in this struct: it is in no log, recording or file.
 
 use super::Root;
 use crate::net::Request;
+use base64::Engine as _;
 use dc_state::game_time::{self, Beat, GameTime};
 use dc_state::running_games::Game;
 use gpui::Context;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// The switch, kept on this machine (`settings::prefs::LOCAL`).
@@ -42,6 +45,30 @@ impl Reporter {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
+}
+
+/// What every event of module 613412 has besides its properties: `client_uuid` (module 187207: the account, a random
+/// number and the time of the launch, and the number of the event from 0, as little-endian bytes in base64) and
+/// `event_sequence_number`, which counts from 1. Both go on over a change of the account.
+fn mark(account: Option<dc_state::Id>) -> (Option<String>, u32) {
+    static LAUNCH: OnceLock<(u32, u64)> = OnceLock::new();
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    let (random, at_ms) = *LAUNCH.get_or_init(|| {
+        let now = chrono::Utc::now().timestamp_millis();
+        (rand::random(), u64::try_from(now).unwrap_or(0))
+    });
+    let number = SENT.fetch_add(1, Ordering::Relaxed);
+    let uuid = account.map(|account| event_uuid(account, random, at_ms, number));
+    (uuid, number.wrapping_add(1))
+}
+
+fn event_uuid(account: dc_state::Id, random: u32, launched_ms: u64, number: u32) -> String {
+    let mut bytes = [0; 24];
+    bytes[..8].copy_from_slice(&account.to_le_bytes());
+    bytes[8..12].copy_from_slice(&random.to_le_bytes());
+    bytes[12..20].copy_from_slice(&launched_ms.to_le_bytes());
+    bytes[20..].copy_from_slice(&number.to_le_bytes());
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 impl Root {
@@ -135,6 +162,7 @@ impl Root {
             return;
         };
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let account = self.stores.me().map(|me| me.id);
         let body = game_time::science_body(
             token,
             beats,
@@ -144,6 +172,7 @@ impl Root {
                     .or_else(|| self.detect.runtime.find_game_id(game))
             },
             now,
+            || mark(account),
         );
         tracing::debug!("game time: {} reported", beats.len());
         let _ = self.requests.send(Request::Rest {
@@ -251,6 +280,35 @@ mod tests {
         });
         cx.executor().advance_clock(time);
         cx.run_until_parked();
+    }
+
+    /// The bytes are what module 187207 gives in Node for the same numbers.
+    #[test]
+    fn an_events_uuid_has_the_account_the_launch_and_the_number() {
+        assert_eq!(
+            event_uuid(1_234_567_890_123_456_789, 0x89ab_cdef, 1_798_700_000_000, 7),
+            "FYHpffQQIhHvzauJAOPfyqIBAAAHAAAA"
+        );
+    }
+
+    #[gpui::test]
+    fn every_event_has_a_uuid_and_the_next_number(cx: &mut TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        switch(&root, cx, SETTING, true);
+        run(&root, cx, vec![game(Some("1"), "Hades", 10), game(Some("2"), "Celeste", 20)]);
+        let sent = bodies(&mut queue);
+        let of = |at: usize| &sent[0]["events"][at]["properties"];
+        let number = |at: usize| of(at)["event_sequence_number"].as_u64().unwrap_or(0);
+        // Another test of the process may send one in between.
+        assert!(number(0) > 0 && number(1) > number(0));
+        let uuid = |at: usize| {
+            let text = of(at)["client_uuid"].as_str().unwrap_or("");
+            base64::engine::general_purpose::STANDARD.decode(text).unwrap()
+        };
+        assert_eq!(uuid(0).len(), 24);
+        assert_eq!(uuid(0)[..8], 1_u64.to_le_bytes());
+        assert_eq!(uuid(0)[..20], uuid(1)[..20]);
+        assert_ne!(uuid(0), uuid(1));
     }
 
     #[gpui::test]

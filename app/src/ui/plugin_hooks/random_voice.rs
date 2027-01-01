@@ -157,7 +157,7 @@ impl Root {
         let filtered = filter_candidates(&candidates, &cfg.criteria);
         if filtered.is_empty() {
             self.put_app_toast(
-                "No voice channels matched RandomVoice criteria.".to_owned(),
+                dc_intl::tr("No voice channels matched RandomVoice criteria.").to_owned(),
                 false,
                 cx,
             );
@@ -194,7 +194,7 @@ impl Root {
         }
         if cfg.auto_stream {
             self.put_app_toast(
-                "Joined random voice channel (stream preference set).".to_owned(),
+                dc_intl::tr("Joined random voice channel (stream preference set).").to_owned(),
                 true,
                 cx,
             );
@@ -223,7 +223,7 @@ impl Root {
         Some(
             self.with_tip(
                 "random-voice-btn",
-                Tip::text("Join Random Voice Channel", Side::Top),
+                Tip::text(dc_intl::tr("Join Random Voice Channel"), Side::Top),
                 btn,
                 cx,
             )

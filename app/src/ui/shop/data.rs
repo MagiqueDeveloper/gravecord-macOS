@@ -109,36 +109,14 @@ pub struct Price {
 }
 
 impl Price {
-    /// The amount the way `$g` of module 993408 writes it: `TRY 329`, `TRY 94.99`; Orbs print as the bare number.
+    /// `RS` of module 580630, the price on a card: `TRY 329`, `$94.99`, `94,99 €`; Orbs print as the bare number.
     pub fn text(&self) -> String {
-        if self.currency == ORB {
-            return self.amount.to_string();
-        }
-        let divisor = 10_i64.pow(self.exponent);
-        let (whole, part) = (self.amount / divisor, self.amount % divisor);
-        let number = if part == 0 {
-            whole.to_string()
-        } else {
-            format!("{whole}.{part:0width$}", width = self.exponent as usize)
-        };
-        format!("{} {number}", self.currency.to_uppercase())
+        dc_state::premium::format_currency_short(self.amount, self.exponent, &self.currency)
     }
-}
 
-impl Price {
-    /// The amount with every decimal the currency has, as the Buy button writes it: `TRY 329.00`.
+    /// `$g` of module 580630, the price with every decimal the currency has, as the Buy button writes it: `TRY 329.00`.
     pub fn text_exact(&self) -> String {
-        if self.currency == ORB {
-            return self.amount.to_string();
-        }
-        let divisor = 10_i64.pow(self.exponent);
-        format!(
-            "{} {}.{:0width$}",
-            self.currency.to_uppercase(),
-            self.amount / divisor,
-            self.amount % divisor,
-            width = self.exponent as usize
-        )
+        dc_state::premium::format_currency(self.amount, self.exponent, &self.currency)
     }
 }
 
@@ -1702,8 +1680,8 @@ impl OrbButton {
     pub fn modal_tip(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
-            Self::NotEnough => Some("Not enough Orbs"),
-            Self::NotRedeemable => Some("Not available"),
+            Self::NotEnough => Some(dc_intl::tr("Not enough Orbs")),
+            Self::NotRedeemable => Some(dc_intl::t("cTdr3x")),
         }
     }
 
@@ -1711,8 +1689,8 @@ impl OrbButton {
     pub fn checkout_tip(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
-            Self::NotEnough => Some("Not enough Orbs."),
-            Self::NotRedeemable => Some("This item is not redeemable with Orbs."),
+            Self::NotEnough => Some(dc_intl::tr("Not enough Orbs.")),
+            Self::NotRedeemable => Some(dc_intl::tr("This item is not redeemable with Orbs.")),
         }
     }
 }
@@ -1802,7 +1780,7 @@ pub fn claim_next(key: &str, body: &serde_json::Value, reads: usize) -> ClaimNex
                 order: id.to_owned(),
                 revision: answer["revision"].as_i64(),
             },
-            _ => ClaimNext::Fail(sign_failure_text(answer).unwrap_or(GENERIC_CLAIM_ERROR)),
+            _ => ClaimNext::Fail(sign_failure_text(answer).unwrap_or(dc_intl::tr(GENERIC_CLAIM_ERROR))),
         },
         "shop:order:sign" => {
             if !failed && answer["status"].as_i64() == Some(ORDER_SIGNING_IN_PROGRESS) {
@@ -1810,7 +1788,7 @@ pub fn claim_next(key: &str, body: &serde_json::Value, reads: usize) -> ClaimNex
             } else {
                 match sign_failure_text(answer) {
                     Some(text) => ClaimNext::Fail(text),
-                    None if failed => ClaimNext::Fail(GENERIC_CLAIM_ERROR),
+                    None if failed => ClaimNext::Fail(dc_intl::tr(GENERIC_CLAIM_ERROR)),
                     None => ClaimNext::Entitlements { attempt: 0 },
                 }
             }
@@ -1820,12 +1798,12 @@ pub fn claim_next(key: &str, body: &serde_json::Value, reads: usize) -> ClaimNex
                 if reads + 1 < ORDER_SIGN_POLL_DELAYS_MS.len() {
                     ClaimNext::PollSign { attempt: reads + 1 }
                 } else {
-                    ClaimNext::Fail(GENERIC_CLAIM_ERROR)
+                    ClaimNext::Fail(dc_intl::tr(GENERIC_CLAIM_ERROR))
                 }
             } else {
                 match sign_failure_text(answer) {
                     Some(text) => ClaimNext::Fail(text),
-                    None if failed => ClaimNext::Fail(GENERIC_CLAIM_ERROR),
+                    None if failed => ClaimNext::Fail(dc_intl::tr(GENERIC_CLAIM_ERROR)),
                     None => ClaimNext::Entitlements { attempt: 0 },
                 }
             }
@@ -1837,7 +1815,7 @@ pub fn claim_next(key: &str, body: &serde_json::Value, reads: usize) -> ClaimNex
             _ if reads < ENTITLEMENT_DELAYS_MS.len() => {
                 ClaimNext::Entitlements { attempt: reads + 1 }
             }
-            _ => ClaimNext::Fail(ENTITLEMENTS_LATE),
+            _ => ClaimNext::Fail(dc_intl::tr(ENTITLEMENTS_LATE)),
         },
         _ => ClaimNext::Ignore,
     }
@@ -1851,10 +1829,10 @@ pub fn sign_failure_text(answer: &serde_json::Value) -> Option<&'static str> {
     const OWNED: &str = "Item already owned.";
     const GENERIC: &str = "There was an error claiming this item. Please try again later.";
     let by_code = |code: i64| match code {
-        590001 => NOT_ENOUGH,
-        100011 | 100096 => OWNED,
-        100152 => "Your checkout session expired. Reopen checkout to continue.",
-        _ => GENERIC,
+        590001 => dc_intl::tr(NOT_ENOUGH),
+        100011 | 100096 => dc_intl::tr(OWNED),
+        100152 => dc_intl::t("ZHgEG7"),
+        _ => dc_intl::tr(GENERIC),
     };
     if answer["id"].is_string() && answer["status"].is_number() {
         let reason = answer["unsatisfied_constraints"][0]["reason_code"].as_i64();
@@ -1862,19 +1840,19 @@ pub fn sign_failure_text(answer: &serde_json::Value) -> Option<&'static str> {
             return None;
         }
         return Some(match reason {
-            Some(1000) => NOT_ENOUGH,
-            Some(1003) => OWNED,
-            Some(1010) => "You already own one or more items in this bundle.",
-            Some(_) => GENERIC,
+            Some(1000) => dc_intl::tr(NOT_ENOUGH),
+            Some(1003) => dc_intl::tr(OWNED),
+            Some(1010) => dc_intl::tr("You already own one or more items in this bundle."),
+            Some(_) => dc_intl::tr(GENERIC),
             None => match answer["error"]["billing_error_code"].as_i64() {
                 Some(code) if answer["error"]["code"].as_i64() != Some(9999) => by_code(code),
-                _ => GENERIC,
+                _ => dc_intl::tr(GENERIC),
             },
         });
     }
     Some(match answer["code"].as_i64() {
         Some(code) => by_code(code),
-        None => GENERIC,
+        None => dc_intl::tr(GENERIC),
     })
 }
 
@@ -1891,10 +1869,10 @@ pub fn external_art_url(sku: &str) -> Option<String> {
 /// The type label after an item's name in a bundle (`Dm` of module 993408).
 pub fn item_type_label(kind: i64) -> Option<&'static str> {
     match kind {
-        KIND_AVATAR_DECORATION => Some("Avatar Decoration"),
-        KIND_PROFILE_EFFECT => Some("Profile Effect"),
-        KIND_NAMEPLATE => Some("Nameplate"),
-        KIND_PROFILE_FRAME => Some("Profile Frame"),
+        KIND_AVATAR_DECORATION => Some(dc_intl::tr("Avatar Decoration")),
+        KIND_PROFILE_EFFECT => Some(dc_intl::t("wR5wOo")),
+        KIND_NAMEPLATE => Some(dc_intl::t("x5CoXR")),
+        KIND_PROFILE_FRAME => Some(dc_intl::t("GWrZOd")),
         _ => None,
     }
 }
@@ -1919,7 +1897,9 @@ pub const GENERIC_CLAIM_ERROR: &str =
     "There was an error claiming this item. Please try again later.";
 
 /// The legal line of the Orbs checkout (`IP93kX` of module 854461, `OrbsRedemption`).
-pub const ORB_LEGAL: &str = "By clicking 'Claim with Orbs', you agree to the Paid Services Terms. Claiming an item from the Shop means you're claiming a limited license to use this item on Discord, learn more here. Orbs redemptions are non-refundable.";
+pub fn orb_legal() -> String {
+    dc_intl::msg!("IP93kX", purchaseButtonText = dc_intl::t("wmcDyu"))
+}
 
 /// "Bundle includes: ..." (`q` of module 355735): a decoration, a profile effect and a nameplate by name with their type
 /// as the label, profile frames left out; joined with " & ", or with commas and a last " & " once a nameplate is in.
@@ -1928,10 +1908,10 @@ pub fn bundle_includes(bundled: &[Product]) -> String {
     let mut nameplate = false;
     for part in bundled {
         match part.kind {
-            KIND_AVATAR_DECORATION => parts.push(format!("{} Decoration", part.name)),
-            KIND_PROFILE_EFFECT => parts.push(format!("{} Profile Effect", part.name)),
+            KIND_AVATAR_DECORATION => parts.push(dc_intl::msg!("Ntv9Jt", itemName = part.name)),
+            KIND_PROFILE_EFFECT => parts.push(dc_intl::msg!("3Y8q7a", itemName = part.name)),
             KIND_NAMEPLATE => {
-                parts.push(format!("{} Nameplate", part.name));
+                parts.push(dc_intl::msg!("2keXky", itemName = part.name));
                 nameplate = true;
             }
             _ => {}
@@ -1946,7 +1926,7 @@ pub fn bundle_includes(bundled: &[Product]) -> String {
     } else {
         parts.join(" & ")
     };
-    format!("Bundle includes: {joined}")
+    dc_intl::msg!("Ofrqj6", joinedItems = joined)
 }
 
 /// The line under a product's name (`Z` of module 355735): the server's summary, a bundle's `{joinedItems}` replaced by
@@ -1963,10 +1943,10 @@ pub fn product_summary(product: &Product) -> String {
         return product.summary.clone();
     }
     match product.kind {
-        KIND_AVATAR_DECORATION => "Give your avatar a new look.".to_owned(),
-        KIND_PROFILE_EFFECT => "Show this effect when others view your profile.".to_owned(),
-        KIND_NAMEPLATE => "Make your name stand out in servers and chats.".to_owned(),
-        KIND_PROFILE_FRAME => "Elevate and wrap your profile with a frame.".to_owned(),
+        KIND_AVATAR_DECORATION => dc_intl::tr("Give your avatar a new look.").to_owned(),
+        KIND_PROFILE_EFFECT => dc_intl::tr("Show this effect when others view your profile.").to_owned(),
+        KIND_NAMEPLATE => dc_intl::tr("Make your name stand out in servers and chats.").to_owned(),
+        KIND_PROFILE_FRAME => dc_intl::tr("Elevate and wrap your profile with a frame.").to_owned(),
         KIND_BUNDLE => bundle_includes(&product.bundled),
         _ => String::new(),
     }
@@ -2031,11 +2011,11 @@ pub fn collected_copy(product: &Product, consumed: bool) -> Collected {
     let credit = sku == NITRO_3_DAY || sku == NITRO_1_DAY;
     if sku == ORB_BADGE {
         return Collected {
-            title: "You Collected the Orbs Profile Badge!".to_owned(),
-            subtitle: "The badge has been added to your profile.".to_owned(),
+            title: dc_intl::tr("You Collected the Orbs Profile Badge!").to_owned(),
+            subtitle: dc_intl::tr("The badge has been added to your profile.").to_owned(),
             buttons: vec![
-                ("Earn More Orbs", false, CollectedAction::EarnMoreOrbs),
-                ("View My Badge", true, CollectedAction::ViewBadge),
+                (dc_intl::tr("Earn More Orbs"), false, CollectedAction::EarnMoreOrbs),
+                (dc_intl::tr("View My Badge"), true, CollectedAction::ViewBadge),
             ],
         };
     }
@@ -2043,36 +2023,32 @@ pub fn collected_copy(product: &Product, consumed: bool) -> Collected {
         let days = if sku == NITRO_1_DAY { 1 } else { 3 };
         return if consumed {
             Collected {
-                title: "Nitro Activated".to_owned(),
-                subtitle: format!(
-                    "Your {days}-day Nitro credit begins now! Enjoy your premium perks. Learn more."
-                ),
+                title: dc_intl::tr("Nitro Activated").to_owned(),
+                subtitle: dc_intl::msg!("nitro.credit", days = days),
                 buttons: vec![
-                    ("Close", false, CollectedAction::Close),
-                    ("Explore Perks", true, CollectedAction::ExplorePerks),
+                    (dc_intl::tr("Close"), false, CollectedAction::Close),
+                    (dc_intl::tr("Explore Perks"), true, CollectedAction::ExplorePerks),
                 ],
             }
         } else {
             Collected {
-                title: "Nitro Credit Acquired".to_owned(),
-                subtitle: format!(
-                    "Your {days}-day Nitro credit will be used automatically at the end of your current billing cycle. Learn more."
-                ),
+                title: dc_intl::tr("Nitro Credit Acquired").to_owned(),
+                subtitle: dc_intl::msg!("fI1nL2", duration = dc_intl::format("Cz1G97", &[("days", dc_intl::Arg::Num(f64::from(days)))])),
                 buttons: vec![
-                    ("Close", false, CollectedAction::Close),
-                    ("View Credits", true, CollectedAction::ViewCredits),
+                    (dc_intl::tr("Close"), false, CollectedAction::Close),
+                    (dc_intl::tr("View Credits"), true, CollectedAction::ViewCredits),
                 ],
             }
         };
     }
     let can_use = can_use_now(product);
-    let mut buttons = vec![("Edit User Profile", !can_use, CollectedAction::EditProfile)];
+    let mut buttons = vec![(dc_intl::tr("Edit User Profile"), !can_use, CollectedAction::EditProfile)];
     if can_use {
-        buttons.push(("Use Now", true, CollectedAction::UseNow));
+        buttons.push((dc_intl::tr("Use Now"), true, CollectedAction::UseNow));
     }
     Collected {
-        title: "You did it! Put it on!".to_owned(),
-        subtitle: format!("{name} has been added to your collection."),
+        title: dc_intl::t("IMffmm").to_owned(),
+        subtitle: dc_intl::msg!("4kp0AB", itemName = name),
         buttons,
     }
 }
@@ -2080,11 +2056,11 @@ pub fn collected_copy(product: &Product, consumed: bool) -> Collected {
 /// The toast "Use Now" shows once the writes went through (`getToastText` of module 450481).
 pub fn use_now_toast(product: &Product) -> &'static str {
     match product.kind {
-        KIND_AVATAR_DECORATION => "Your Avatar Decoration is updated!",
-        KIND_NAMEPLATE => "Your Nameplate is updated!",
-        KIND_PROFILE_FRAME => "Your Profile Frame is updated!",
-        KIND_PROFILE_EFFECT => "Your Profile Effect is updated!",
-        _ => "Your profile is updated!",
+        KIND_AVATAR_DECORATION => dc_intl::tr("Your Avatar Decoration is updated!"),
+        KIND_NAMEPLATE => dc_intl::tr("Your Nameplate is updated!"),
+        KIND_PROFILE_FRAME => dc_intl::tr("Your Profile Frame is updated!"),
+        KIND_PROFILE_EFFECT => dc_intl::t("SWm2ai"),
+        _ => dc_intl::tr("Your profile is updated!"),
     }
 }
 
@@ -2531,7 +2507,7 @@ pub(crate) fn parse_otp_invoice_preview(body: &serde_json::Value) -> Option<OtpI
                 let description = d["description"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Discount")
+                    .unwrap_or(dc_intl::tr("Discount"))
                     .to_owned();
                 Some((description, amount.abs()))
             })
@@ -2558,26 +2534,7 @@ fn currency_exponent(currency: &str) -> u32 {
 }
 
 pub(crate) fn format_minor_amount(amount: i64, currency: &str) -> String {
-    if currency.eq_ignore_ascii_case(ORB) {
-        return amount.to_string();
-    }
-    let exponent = currency_exponent(currency);
-    let price = Price {
-        amount: amount.saturating_abs(),
-        currency: currency.to_owned(),
-        exponent,
-        sale_amount: None,
-    };
-    let formatted = if exponent == 0 {
-        price.text()
-    } else {
-        price.text_exact()
-    };
-    if amount < 0 {
-        format!("-{formatted}")
-    } else {
-        formatted
-    }
+    dc_state::premium::format_currency(amount, currency_exponent(currency), currency)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2700,7 +2657,7 @@ pub(crate) fn parse_purchase_error(status: u16, body: &serde_json::Value) -> Pur
         let msg = if invalid {
             dc_intl::t("3s/vDN").to_owned()
         } else {
-            "CAPTCHA verification is required. Please try again.".to_owned()
+            dc_intl::tr("CAPTCHA verification is required. Please try again.").to_owned()
         };
         return PurchaseError::Message(msg);
     }
@@ -2712,7 +2669,7 @@ pub(crate) fn parse_purchase_error(status: u16, body: &serde_json::Value) -> Pur
         top_msg.map(str::to_owned).or(nested)
     }
     .or_else(|| crate::ui::rest_captcha::extract_flat_field_error(body))
-    .unwrap_or_else(|| format!("Purchase failed (HTTP {status})."));
+    .unwrap_or_else(|| dc_intl::msg!("pay.failed", status = status));
     PurchaseError::Message(msg)
 }
 
@@ -2999,11 +2956,11 @@ mod tests {
             exponent,
             sale_amount: None,
         };
-        assert_eq!(price(32900, "try", 2).text(), "TRY 329");
-        assert_eq!(price(9499, "try", 2).text(), "TRY 94.99");
-        assert_eq!(price(905, "usd", 2).text(), "USD 9.05");
+        assert_eq!(price(32900, "try", 2).text(), "TRY\u{a0}329");
+        assert_eq!(price(9499, "try", 2).text(), "TRY\u{a0}94.99");
+        assert_eq!(price(905, "usd", 2).text(), "$9.05");
         assert_eq!(price(1400, ORB, 0).text(), "1400");
-        assert_eq!(price(32900, "try", 2).text_exact(), "TRY 329.00");
+        assert_eq!(price(32900, "try", 2).text_exact(), "TRY\u{a0}329.00");
     }
 
     fn bundle() -> serde_json::Value {
@@ -3192,7 +3149,7 @@ mod tests {
         assert_eq!(product.items[0].sku_id, "i1");
         assert_eq!(
             product.fiat_price(false).map(Price::text).as_deref(),
-            Some("TRY 94.99")
+            Some("TRY\u{a0}94.99")
         );
     }
 
@@ -3805,8 +3762,8 @@ mod tests {
         assert_eq!(preview.total, 549);
         assert_eq!(preview.currency, "usd");
         assert_eq!(preview.available_currencies, vec!["usd", "eur"]);
-        assert_eq!(format_minor_amount(549, "usd"), "USD 5.49");
-        assert_eq!(format_minor_amount(500, "jpy"), "JPY 500");
+        assert_eq!(format_minor_amount(549, "usd"), "$5.49");
+        assert_eq!(format_minor_amount(500, "jpy"), "¥500");
 
         let gift_body = sku_purchase_body(&SkuPurchaseParams {
             gift: true,

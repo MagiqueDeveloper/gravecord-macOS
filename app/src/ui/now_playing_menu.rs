@@ -760,7 +760,7 @@ impl Root {
                                     style.text_color(color("--text-strong"))
                                 })
                                 .truncate()
-                                .child(name),
+                                .child(crate::emoji_font::name(name)),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.now_playing_run(Act::Profile(user), &party, window, cx)

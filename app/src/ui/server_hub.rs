@@ -277,6 +277,7 @@ impl Root {
         to.guild_space = true;
         self.history.visit(from, to);
         self.favorites_view = false;
+        self.note_reading_place();
         self.channel = None;
         self.member_view = None;
         self.guild_guide_open = false;

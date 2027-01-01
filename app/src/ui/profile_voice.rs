@@ -240,7 +240,7 @@ impl Root {
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
                             .text_color(strong)
-                            .child(channel.name.clone()),
+                            .child(crate::emoji_font::name(channel.name.clone())),
                     ),
             )
             .when(!streaming || activity_tab, |details| {
@@ -251,10 +251,10 @@ impl Root {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(subtle)
-                        .child(dc_intl::format(
+                        .child(crate::emoji_font::name(dc_intl::format(
                             "hq/Qze",
                             &[("guildName", guild.name.clone().into())],
-                        )),
+                        ))),
                 )
             })
             .when(!activity_tab, |details| {

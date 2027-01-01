@@ -288,7 +288,7 @@ impl super::Root {
                 self.stores
                     .members
                     .get(guild, user.id)
-                    .and_then(|member| member.nick.as_deref()),
+                    .and_then(|member| member.shown_nick()),
             ),
             None if private => NameSource::Private(self.nickname_for(user.id)),
             None => NameSource::Unknown,

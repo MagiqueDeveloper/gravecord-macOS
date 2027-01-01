@@ -226,6 +226,9 @@ fn preset_after(now: DateTime<Local>, input: u32, unit: char) -> Option<i64> {
 /// `X` of module 920360, moment's `MMM Do, YYYY`: "Nov 24th, 2026".
 fn date_label(ms: i64) -> Option<String> {
     let at = Local.timestamp_millis_opt(ms).single()?;
+    if dc_intl::locale() != dc_intl::DEFAULT_LOCALE {
+        return Some(super::timestamps::date_words(at.date_naive(), "yMMMd"));
+    }
     let day = at.day();
     let suffix = match (day % 10, day % 100) {
         (_, 11..=13) => "th",
@@ -397,7 +400,7 @@ impl Root {
         let role_search = cx.new(|cx| {
             let mut editor = Editor::search(super::editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::t("ZveC7e").to_owned());
+            editor.set_placeholder_key("ZveC7e");
             editor
         });
         let events = cx.subscribe(
@@ -467,7 +470,7 @@ impl Root {
             .iter()
             .find(|(id, _, _)| *id == option)
             .and_then(|(_, back, _)| *back)
-            .and_then(|(input, unit)| preset_after(Local::now(), input, unit));
+            .and_then(|(input, unit)| preset_after(dc_state::local_time::local_now(), input, unit));
         self.set_filters(
             guild,
             |filters| {
@@ -902,7 +905,7 @@ impl Root {
         let day = bound
             .filter(|_| date.custom())
             .and_then(|ms| Local.timestamp_millis_opt(ms).single())
-            .map_or_else(|| Local::now().date_naive(), |at| at.date_naive());
+            .map_or_else(|| dc_state::local_time::local_now().date_naive(), |at| at.date_naive());
         open.calendar = Some((after, day.with_day(1).unwrap_or(day)));
         cx.notify();
     }
@@ -924,7 +927,7 @@ impl Root {
                 .and_then(|ms| Local.timestamp_millis_opt(ms).single())
                 .map(|at| at.date_naive())
         };
-        let today = Local::now().date_naive();
+        let today = dc_state::local_time::local_now().date_naive();
         let first = NaiveDate::from_ymd_opt(2015, 5, 15)?;
         let min = if after {
             first

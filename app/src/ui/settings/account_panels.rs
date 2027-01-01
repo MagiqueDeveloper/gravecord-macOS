@@ -275,11 +275,11 @@ impl Root {
             "These are all the devices that are currently logged-in with your Discord account. Log out of devices that you don't recognize.",
         ))];
         if let Some(current) = &current {
-            out.push(group("Current Device", vec![row(current, false, cx)]));
+            out.push(group(dc_intl::tr("Current Device"), vec![row(current, false, cx)]));
         }
         let rows: Vec<AnyElement> = devices.iter().map(|device| row(device, true, cx)).collect();
         if !rows.is_empty() {
-            out.push(group("Other Devices", rows));
+            out.push(group(dc_intl::tr("Other Devices"), rows));
             let hashes: Vec<String> = devices.iter().map(|device| device.hash.clone()).collect();
             out.push(
                 div()
@@ -458,7 +458,7 @@ impl Root {
                 let revealed = self.fetched.contains_key(mfa::REVEAL_KEY);
                 let phone = account.phone.clone().unwrap_or_default();
                 let shown = if revealed {
-                    format!("Phone number: {phone}")
+                    dc_intl::msg!("xDBk/I", phone = phone).trim_end().to_owned()
                 } else {
                     let tail: String = phone
                         .chars()
@@ -468,7 +468,11 @@ impl Root {
                         .into_iter()
                         .rev()
                         .collect();
-                    format!("Phone number ending in ****{tail}")
+                    // The reveal button stands beside the line, not in it.
+                    dc_intl::msg!("bnKdnl", phone = tail)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 };
                 body.push(
                     div()
@@ -697,7 +701,7 @@ impl Root {
                 .children((!codes.is_empty()).then(|| {
                     div()
                         .font_weight(FontWeight(600.))
-                        .child("Each code can only be used once. Any previously generated backup codes will no longer work.")
+                        .children(crate::ui::message_text::paragraphs("tp7zEK", &[]).into_iter().nth(1))
                 }))
                 .into_any_element();
             out.push(mfa_category(

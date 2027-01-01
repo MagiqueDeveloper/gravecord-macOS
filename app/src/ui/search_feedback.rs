@@ -135,7 +135,7 @@ impl Root {
                 // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
                 style.line_height = 21.;
                 let mut ed = Editor::new(style, cx);
-                ed.set_placeholder(dc_intl::t("oV10fv").to_owned());
+                ed.set_placeholder_key("oV10fv");
                 ed
             });
             let sub = cx.subscribe_in(&freeform, window, |_, _, _: &EditorEvent, _, cx| {
@@ -474,6 +474,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

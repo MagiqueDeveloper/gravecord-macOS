@@ -258,9 +258,9 @@ pub(super) fn subscriptions_heading(listings: &[Listing]) -> (&'static str, &'st
 /// `STOREFRONT_MORE_BENEFITS` of the legacy catalog (module 855522; en-US).
 pub(super) fn more_benefits(count: usize) -> String {
     if count == 1 {
-        "+ 1 more benefit".to_owned()
+        dc_intl::tr("+ 1 more benefit").to_owned()
     } else {
-        format!("+ {count} more benefits")
+        dc_intl::msg!("storefront.more", count = count)
     }
 }
 
@@ -875,6 +875,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1294,7 +1295,7 @@ impl Root {
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--text-default"))
                                         // `STOREFRONT_BENEFITS_TITLE` of the legacy catalog (en-US).
-                                        .child("Exclusive to this tier"),
+                                        .child(dc_intl::tr("Exclusive to this tier")),
                                 )
                                 .children(benefits)
                                 .when(more > 0, |list| {
@@ -1550,6 +1551,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element();
         }
         let sku_id_for_link = match detail {
@@ -2006,6 +2008,7 @@ impl Root {
                 .child(dialog),
         )
         .with_priority(3)
+        .stacked()
         .into_any_element()
     }
 }
@@ -2225,7 +2228,7 @@ impl Root {
                                                     .text_size(px(12.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(color("--text-muted"))
-                                                    .child(dc_intl::t("5qyruI").to_uppercase()),
+                                                    .child(dc_intl::uppercase(dc_intl::t("5qyruI"))),
                                             )
                                             .child(
                                                 div()
@@ -2496,6 +2499,7 @@ col.child(gpui::deferred(div()
                     ),
             )
             .with_priority(97)
+            .stacked()
             .into_any_element(),
         )
     }

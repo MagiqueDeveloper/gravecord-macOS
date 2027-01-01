@@ -59,7 +59,7 @@ pub fn promoted_reward_headline(quest: &Quest, is_nitro: bool) -> (bool, String)
         let headline = if headline.contains(&inner) {
             headline
         } else {
-            format!("Claim {inner}")
+            dc_intl::msg!("W8/b3Z", rewardName = inner)
         };
         (is_orbs, headline)
     }
@@ -255,14 +255,13 @@ impl Root {
             "7D8r4F",
             &[("expiryDate", Arg::Str(Cow::Borrowed(&expiry_md)))],
         );
-        let quest_name_line = dc_intl::format(
+        let quest_name_line = dc_intl::uppercase(&dc_intl::format(
             "EAYZAr",
             &[(
                 "questName",
                 Arg::Str(Cow::Borrowed(&quest.config.quest_name)),
             )],
-        )
-        .to_uppercase();
+        ));
         let (is_orbs, headline) = promoted_reward_headline(quest, is_nitro);
         let description = quest_copy::card_description(
             quest,
@@ -273,10 +272,7 @@ impl Root {
             },
         );
         let task_details = quest.task_details();
-        let pct_label = format!(
-            "{}%",
-            (task_details.percent_complete * 100.0).round() as u32
-        );
+        let pct_label = dc_intl::percent(task_details.percent_complete * 100.);
         let blocked_until = self.quests.store.enrollment_blocked_until.clone();
 
         // Header (`eE`, CSS `CXA5dw`: 150px height, 12px padding, hero + scrim)
@@ -870,6 +866,7 @@ impl Root {
                         ),
                 )
                 .with_priority(7)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -962,6 +959,7 @@ impl Root {
                         ),
                 )
                 .with_priority(7)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -989,6 +987,7 @@ impl Root {
                     .child(self.quest_promoted_card(quest, "promoted-preview", cx)),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

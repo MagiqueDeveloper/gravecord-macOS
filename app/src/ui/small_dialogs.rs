@@ -243,7 +243,7 @@ impl Root {
         );
         // `p?.name ?? "This Activity"`.
         let name = if name.is_empty() {
-            "This Activity"
+            dc_intl::tr("This Activity")
         } else {
             name
         };

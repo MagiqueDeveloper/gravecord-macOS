@@ -11,6 +11,8 @@ dc-setup = { path = "../crates/dc-setup" }
 dc-release = { path = "../crates/dc-release" }
 # The local Discord of `cargo xtask replay` / `perf --replay`: ETF packing, the gateway's zstd stream, its WebSocket.
 dc-proto = { path = "../crates/dc-proto" }
+# The en-US catalog, for `cargo xtask literals`.
+dc-intl.workspace = true
 tungstenite = "0.29"
 zstd.workspace = true
 ed25519-dalek = "2.2"

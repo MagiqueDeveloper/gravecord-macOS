@@ -305,7 +305,7 @@ impl Root {
         }
         let kind = info.kind;
         let ok = body["ok"].as_bool() == Some(true);
-        let failure = || oauth::failure_message(body).unwrap_or_else(|| "Unknown Error".to_owned());
+        let failure = || oauth::failure_message(body).unwrap_or_else(|| dc_intl::tr("Unknown Error").to_owned());
         // The request to send next, if any: (step, method, route, body).
         let mut next: Option<(&str, reqwest::Method, String, Value)> = None;
         match step {
@@ -494,6 +494,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

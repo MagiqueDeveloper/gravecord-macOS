@@ -611,13 +611,13 @@ impl Root {
             };
         let left = arrow(
             "plugin_caret_left",
-            "Left",
+            dc_intl::tr("Left"),
             if index >= 1 { index - 1 } else { count - 1 },
             cx,
         );
         let right = arrow(
             "plugin_caret_right",
-            "Right",
+            dc_intl::tr("Right"),
             if index + 1 < count { index + 1 } else { 0 },
             cx,
         );

@@ -29,9 +29,9 @@ use tokio::time::Instant;
 pub(crate) const MAX_SOURCES: usize = 16;
 /// Decoder threads one connection runs (Serein's `MAX_DECODERS`).
 const MAX_DECODERS: usize = 8;
-/// Access units waiting for one decoder: sized to match `MAX_HELD` (32) so 60 fps RTX repair bursts
-/// up to `MAX_REPAIR_AGE` (400 ms = 24 frames) never overflow the queue and trigger keyframe freeze loops.
-const DECODER_QUEUE: usize = 32;
+/// Access units waiting for one decoder: what comes at once behind a repair that took the longest wait of a slow path
+/// (`MAX_SLOW_REPAIR_AGE`, 600 ms = 36 pictures at 60 fps) must not overflow the queue, which would cost a keyframe.
+const DECODER_QUEUE: usize = 64;
 /// Access units a decoder thread holds for their playout time; past this the oldest is decoded at once.
 const MAX_HELD: usize = 32;
 /// The longest a decoder thread sleeps before it looks for new access units again.
@@ -526,6 +526,8 @@ pub(crate) struct Receivers {
     sources: Vec<Source>,
     audio: Vec<(u32, Stats)>,
     next_report: Option<Instant>,
+    /// The way to the server and back (`UdpPing::path`).
+    path: Option<Duration>,
     transport: Option<TransportFeedback>,
     receiver_reports: u64,
     /// What `hand_over` did with complete pictures; see `ReceiveTally`.
@@ -554,6 +556,7 @@ impl Receivers {
             sources: Vec::new(),
             audio: Vec::new(),
             next_report: None,
+            path: None,
             transport: None,
             receiver_reports: 0,
             handed: ReceiveTally::default(),
@@ -563,6 +566,10 @@ impl Receivers {
             #[cfg(test)]
             drop_late_feedback: false,
         }
+    }
+    /// What a keepalive takes to the server and back: no repair comes sooner.
+    pub fn set_path(&mut self, path: Option<Duration>) {
+        self.path = path;
     }
     /// Binds a user's video and RTX SSRC (op 12). A user has one source; a new announcement replaces the old one.
     pub fn announce(&mut self, user: u64, ssrc: u32, rtx: u32) -> Result<(), &'static str> {
@@ -1065,6 +1072,7 @@ impl Receivers {
             } else {
                 source.watch_freeze(now);
             }
+            source.window.path = self.path;
             // Repairs of pictures that are dropped anyway are not asked for either.
             if !self.paused
                 && let Some(nack) = source.window.nack(own_ssrc, source.ssrc, now)

@@ -45,7 +45,7 @@ pub(crate) fn allows_custom(rules: Rules, whitelist: &[WhitelistEntry], emoji_id
 pub(crate) fn parse_import(json: &str) -> Result<Vec<WhitelistEntry>, String> {
     let val: Value = serde_json::from_str(json).map_err(|err| err.to_string())?;
     let Some(arr) = val.as_array() else {
-        return Err("Expected JSON array of { id, name } entries".to_owned());
+        return Err(dc_intl::tr("Expected JSON array of { id, name } entries").to_owned());
     };
     let mut out = Vec::new();
     for item in arr {

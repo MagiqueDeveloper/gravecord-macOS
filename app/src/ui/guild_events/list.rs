@@ -255,11 +255,7 @@ pub(in crate::ui) fn event_status(
 
 /// `1 person is interested`, `2 people are interested`: the plural rule of the detail's count line.
 pub(super) fn interested_sentence(count: i64) -> String {
-    if count == 1 {
-        "1 person is interested".to_owned()
-    } else {
-        format!("{count} people are interested")
-    }
+    dc_intl::format("+DLsD8", &[("count", dc_intl::Arg::Num(count as f64))])
 }
 
 impl Root {
@@ -868,7 +864,7 @@ impl Root {
     ) -> AnyElement {
         let target = event.id;
         if matches!(event.status, STATUS_COMPLETED | STATUS_CANCELED) {
-            return action_button(id, size, Look::Secondary, "", Some("Event is over"), true)
+            return action_button(id, size, Look::Secondary, "", Some(dc_intl::tr("Event is over")), true)
                 .into_any_element();
         }
         let recurrence_id = self
@@ -888,7 +884,7 @@ impl Root {
                 Look::Secondary
             },
             if interested { "event_check" } else { "bell" },
-            Some("Interested"),
+            Some(dc_intl::tr("Interested")),
             false,
         )
         .parity_with_border(id, 1.)
@@ -929,7 +925,7 @@ impl Root {
             return self.event_copy_link_button(id, event.id, size, cx);
         };
         let event_id = event.id;
-        action_button(id, size, Look::Secondary, "clips_share", Some("Share"), false)
+        action_button(id, size, Look::Secondary, "clips_share", Some(dc_intl::t("RDE0Sc")), false)
             .parity_with_border(id, 1.)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -976,7 +972,7 @@ impl Root {
             size,
             Look::Secondary,
             "share_link",
-            Some("Copy Link"),
+            Some(dc_intl::tr("Copy Link")),
             false,
         )
         .parity_with_border(id, 1.)
@@ -1218,7 +1214,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-default"))
-                                    .child(name),
+                                    .child(crate::emoji_font::name(name)),
                             )
                             .into_any_element()
                     })

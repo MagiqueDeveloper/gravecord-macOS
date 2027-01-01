@@ -457,11 +457,11 @@ impl Global {
     /// The row's description: `MENTION_GAME` and `MENTION_TIMESTAMP` carry the strings `1kR88y` and `V6L3TV`.
     pub fn description(self) -> &'static str {
         match self {
-            Self::Everyone => "Notify everyone who has permission to view this channel.",
-            Self::Here => "Notify everyone online who has permission to view this channel.",
-            Self::Game => "Mention a game",
-            Self::Time => "Refer to a time dynamically in the viewer's time zone",
-            Self::Someone => "Mention someone randomly.",
+            Self::Everyone => dc_intl::t("lHC4zy"),
+            Self::Here => dc_intl::t("OE6mOz"),
+            Self::Game => dc_intl::t("1kR88y"),
+            Self::Time => dc_intl::t("V6L3TV"),
+            Self::Someone => dc_intl::tr("Mention someone randomly."),
         }
     }
 }

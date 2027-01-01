@@ -13,6 +13,17 @@ pub enum RootEvent {
     AccountRemoved(u64),
     /// The account list asked to reconnect with this account's token.
     SwitchAccount(u64),
+    /// The accounts to hear notifications from beside the open one, all of them; the ones not connected yet connect
+    /// after `delay`.
+    WatchAccounts {
+        accounts: Vec<u64>,
+        delay: std::time::Duration,
+    },
+    /// A notification of another account was clicked: the shell switches to it, and the channel opens there.
+    OpenInAccount {
+        account: u64,
+        channel: u64,
+    },
     /// The Add Account dialog opened: the shell makes its login screen (`Root::set_add_account_login`).
     AddAccount,
 }
@@ -76,23 +87,23 @@ impl Root {
         }
         let spec = super::modal::Spec {
             id: "log-out",
-            title: "Log Out".into(),
+            title: dc_intl::tr("Log Out").into(),
             subtitle: Some(
                 div()
-                    .child("Are you sure you want to logout?")
+                    .child(dc_intl::tr("Are you sure you want to logout?"))
                     .into_any_element(),
             ),
             body: None,
             buttons: vec![
                 super::modal::button(
                     "logout-cancel",
-                    "Cancel",
+                    dc_intl::t("ETE/oC"),
                     super::modal::Tone::Secondary,
                     |this, _, _| this.logout_confirm = false,
                 ),
                 super::modal::button(
                     "logout-confirm",
-                    "Log Out",
+                    dc_intl::tr("Log Out"),
                     super::modal::Tone::Critical,
                     |this, _, cx| {
                         this.logout_confirm = false;

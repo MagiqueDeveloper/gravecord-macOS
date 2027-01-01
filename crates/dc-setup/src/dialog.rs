@@ -4,6 +4,7 @@
 
 use crate::draw::{self, ButtonView, Face, Fonts, Scale};
 use crate::paths::ShotMode;
+use crate::words::{fill, tr};
 use crate::{ui, winsys};
 use std::ffi::c_void;
 use std::path::Path;
@@ -36,9 +37,9 @@ pub struct Spec {
 /// The uninstaller's first question. Button 1 is Remove.
 pub fn confirm_removal(dir: &Path) -> Spec {
     Spec {
-        title: "Uninstall gravecord-macOS".into(),
-        text: format!("Remove gravecord-macOS from {}?", dir.display()),
-        labels: vec!["Cancel".into(), "Remove".into()],
+        title: tr("Uninstall gravecord").into(),
+        text: fill("Remove gravecord from {}?", &[&dir.to_string_lossy()]),
+        labels: vec![tr("Cancel").into(), tr("Remove").into()],
         default: 1,
         cancel: 0,
     }
@@ -47,27 +48,27 @@ pub fn confirm_removal(dir: &Path) -> Spec {
 /// The uninstaller's second question. Button 1 keeps the data, and so does Escape.
 pub fn keep_data(data_dir: &Path) -> Spec {
     Spec {
-        title: "Uninstall gravecord-macOS".into(),
-        text: format!(
+        title: tr("Uninstall gravecord").into(),
+        text: fill(
             "Keep your settings and sign-in data?\n\n{}\n\nIf you keep it, a later install picks up where you left off.",
-            data_dir.display()
+            &[&data_dir.to_string_lossy()],
         ),
-        labels: vec!["Delete data".into(), "Keep data".into()],
+        labels: vec![tr("Delete data").into(), tr("Keep data").into()],
         default: 1,
         cancel: 1,
     }
 }
 
 pub fn removed() -> Spec {
-    notice("Uninstall gravecord-macOS", "gravecord-macOS was removed.")
+    notice(tr("Uninstall gravecord"), tr("gravecord was removed."))
 }
 
 /// Asked while an update waits for the running app. Button 1 is Retry.
 pub fn still_running() -> Spec {
     Spec {
-        title: "gravecord-macOS is running".into(),
-        text: "gravecord-macOS is still open. Close it, then choose Retry.".into(),
-        labels: vec!["Cancel".into(), "Retry".into()],
+        title: tr("gravecord is running").into(),
+        text: tr("gravecord is still open. Close it, then choose Retry.").into(),
+        labels: vec![tr("Cancel").into(), tr("Retry").into()],
         default: 1,
         cancel: 0,
     }
@@ -77,7 +78,7 @@ fn notice(title: &str, text: &str) -> Spec {
     Spec {
         title: title.into(),
         text: text.into(),
-        labels: vec!["Close".into()],
+        labels: vec![tr("Close").into()],
         default: 0,
         cancel: 0,
     }

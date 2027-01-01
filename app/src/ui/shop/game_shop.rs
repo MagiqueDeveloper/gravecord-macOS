@@ -295,7 +295,7 @@ pub(in crate::ui) fn promo_countdown_label(remaining_secs: u64) -> String {
         if !formatted.trim().is_empty() {
             return formatted;
         }
-        return format!("{days} days left");
+        return dc_intl::msg!("Io7ozn", days = days);
     }
     let h = remaining_secs / 3600;
     let m = (remaining_secs % 3600) / 60;
@@ -325,39 +325,9 @@ pub(in crate::ui) fn asset_url(app: &str, asset: &str, size: u32) -> String {
     format!("https://cdn.discordapp.com/app-assets/{app}/store/{asset}.webp?size={size}")
 }
 
-/// The price as `Intl.NumberFormat("en-US", {style: "currency"})` shows it: a symbol for the few currencies en-US has
-/// one for, else the code and a no-break space.
+/// The price as `Intl.NumberFormat(locale, {style: "currency"})` shows it.
 pub(in crate::ui) fn format_price(amount: i64, currency: &str, exponent: u32) -> String {
-    let divisor = 10i64.pow(exponent);
-    let (whole, fraction) = (amount / divisor, amount % divisor);
-    let grouped = group_thousands(whole);
-    let number = if exponent == 0 {
-        grouped
-    } else {
-        format!("{grouped}.{fraction:0width$}", width = exponent as usize)
-    };
-    match currency.to_lowercase().as_str() {
-        "usd" => format!("${number}"),
-        "eur" => format!("\u{20ac}{number}"),
-        "gbp" => format!("\u{a3}{number}"),
-        other => format!("{}\u{a0}{number}", other.to_uppercase()),
-    }
-}
-
-/// `1234567` as `1,234,567`.
-fn group_thousands(number: i64) -> String {
-    let digits = number.abs().to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    if number < 0 {
-        out.insert(0, '-');
-    }
-    out
+    dc_state::premium::format_currency(amount, exponent, currency)
 }
 
 /// The price a card shows: the pricing map's first fiat entry for the viewer (`getSkuPricing`), else the listing's own
@@ -1875,6 +1845,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2360,10 +2331,7 @@ mod tests {
         assert_eq!(format_price(49489, "try", 2), "TRY\u{a0}494.89");
         assert_eq!(format_price(101279, "try", 2), "TRY\u{a0}1,012.79");
         assert_eq!(format_price(299, "usd", 2), "$2.99");
-        assert_eq!(
-            format_price(5000, "discord_orb", 0),
-            "DISCORD_ORB\u{a0}5,000"
-        );
+        assert_eq!(format_price(5000, "discord_orb", 0), "5000");
     }
 
     #[test]

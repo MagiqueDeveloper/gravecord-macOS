@@ -170,7 +170,7 @@ pub(crate) const LANGUAGES: &[(&str, &str)] = &[
 /// The language list's label: "Auto Detect", or the name with its first letter capitalised.
 pub(crate) fn language_label(code: &str) -> String {
     if code == "auto" {
-        return "Auto Detect".to_owned();
+        return dc_intl::tr("Auto Detect").to_owned();
     }
     let name = LANGUAGES
         .iter()

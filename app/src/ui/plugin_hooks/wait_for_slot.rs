@@ -92,9 +92,9 @@ impl Root {
         items.push(Entry::Row(Row::new(
             Act::PluginWaitForSlot,
             if is_waiting {
-                "Leave Queue"
+                dc_intl::tr("Leave Queue")
             } else {
-                "Join Queue"
+                dc_intl::tr("Join Queue")
             },
         )));
         items
@@ -128,11 +128,11 @@ impl Root {
         if already_waiting {
             return true;
         }
-        let msg = format!("Voice channel #{name} is full. Wait for a slot?");
+        let msg = dc_intl::msg!("plugin.wait-for-slot.voice-channel-is-full-wait-for", name = name);
         if !self.plugin_notice_queued(&msg) {
             self.plugin_notice_with(
                 msg,
-                "Wait".to_owned(),
+                dc_intl::tr("Wait").to_owned(),
                 NoticeAction::WaitForSlotWait(guild_id, channel_id),
                 cx,
             );
@@ -173,8 +173,8 @@ impl Root {
                 self.join_voice_now(guild_id, channel_id, cx);
             } else {
                 self.plugin_notice_with(
-                    format!("Hey, someone just left #{name} and there's a spot for you now!"),
-                    "Join".to_owned(),
+                    dc_intl::msg!("plugin.wait-for-slot.hey-someone-just-left-and-theres", name = name),
+                    dc_intl::t("ycbXPw").to_owned(),
                     NoticeAction::WaitForSlotJoin(guild_id, channel_id),
                     cx,
                 );

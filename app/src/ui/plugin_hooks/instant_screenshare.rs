@@ -314,14 +314,14 @@ impl Root {
                 div()
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
-                    .child("Loading media sources..."),
+                    .child(dc_intl::tr("Loading media sources...")),
             );
         } else if screens.is_empty() && (!include_video || cameras.is_empty()) {
             list = list.child(
                 div()
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
-                    .child("No media sources found."),
+                    .child(dc_intl::tr("No media sources found.")),
             );
         } else {
             for (idx, source) in screens.iter().enumerate() {
@@ -358,7 +358,7 @@ impl Root {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-brand"))
-                                    .child("Selected"),
+                                    .child(dc_intl::t("word.selected")),
                             )
                         })
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -395,14 +395,14 @@ impl Root {
                             .justify_between()
                             .text_size(px(13.))
                             .text_color(color("--text-strong"))
-                            .child(format!("Camera: {}", device.name))
+                            .child(dc_intl::msg!("plugin.instant-screenshare.camera", name = device.name))
                             .when(selected, |this| {
                                 this.child(
                                     div()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-brand"))
-                                        .child("Selected"),
+                                        .child(dc_intl::t("word.selected")),
                                 )
                             })
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -433,13 +433,13 @@ impl Root {
                                     .text_size(px(15.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Media source to stream"),
+                                    .child(dc_intl::tr("Media source to stream")),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .text_color(color("--text-subtle"))
-                                    .child("Resets to main screen if not found"),
+                                    .child(dc_intl::tr("Resets to main screen if not found")),
                             ),
                     )
                     .child(
@@ -456,7 +456,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child(if loading { "Refreshing..." } else { "Refresh" })
+                            .child(if loading { dc_intl::tr("Refreshing...") } else { dc_intl::t("wzzjk9") })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.refresh_instant_screenshare_sources(include_video, cx);
                             })),

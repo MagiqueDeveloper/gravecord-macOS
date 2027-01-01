@@ -327,7 +327,7 @@ fn default_path() -> String {
 /// `getLabelFromPath`: "Main" for the default location, else the folder's name.
 fn label_from_path(path: &str) -> String {
     if path == default_path() {
-        return dc_intl::tr("Main").to_string();
+        return dc_intl::t("VdDrjm").to_string();
     }
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
@@ -541,6 +541,7 @@ impl Root {
         self.guild_guide_open = false;
         self.guild_space_open = false;
         self.channel_browser_open = false;
+        self.note_reading_place();
         self.guild = None;
         self.channel = None;
         self.unread_from = None;
@@ -627,7 +628,7 @@ impl Root {
         let field = cx.new(|cx| {
             let mut editor = Editor::search(super::editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::tr("Filter").to_string());
+            editor.set_placeholder_message("Filter");
             editor
         });
         let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
@@ -746,8 +747,8 @@ impl Root {
                     .bg(color("--background-mod-strong")),
             )
             .child(div().flex_none().w(px(4.)))
-            .child(tab("library-games", "My Games", Tab::Games))
-            .child(tab("library-settings", "Settings", Tab::Settings))
+            .child(tab("library-games", dc_intl::tr("My Games"), Tab::Games))
+            .child(tab("library-settings", dc_intl::t("3D5yo/"), Tab::Settings))
             .child(div().flex_1())
             .children(filter)
             .into_any_element()
@@ -764,17 +765,16 @@ impl Root {
                 .into_any_element()
         } else {
             // `4Q1TAr`: the query in `$b` (strong).
-            let lead = "After looking far and wide, we couldn't find any games matching ";
-            let line = format!("{lead}{}...", self.library.query);
-            let bold = lead.len()..lead.len() + self.library.query.len();
             div()
-                .child(gpui::StyledText::new(line).with_highlights([(
-                    bold,
+                .child(super::message_text::styled_message(
+                    "4Q1TAr",
+                    &[("query", self.library.query.as_str().into())],
+                    "$b",
                     gpui::HighlightStyle {
                         font_weight: Some(FontWeight(700.)),
                         ..Default::default()
                     },
-                )]))
+                ))
                 .into_any_element()
         };
         div()
@@ -942,7 +942,7 @@ impl Root {
         let editing_any = self.library.editing.is_some();
         let path_owned = path.to_owned();
         let hover = disk_space(path)
-            .map(|(free, total)| format!("{} available of {}", size_text(free), size_text(total)));
+            .map(|(free, total)| dc_intl::msg!("Fxo9e+", available = size_text(free), total = size_text(total)));
         let roll = SharedString::from(format!("library-path-{path}"));
         div()
             .py(px(20.))
@@ -984,7 +984,7 @@ impl Root {
                                         .line_height(px(14.))
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--white"))
-                                        .child(dc_intl::tr("Default").to_uppercase()),
+                                        .child(dc_intl::uppercase(dc_intl::tr("Default"))),
                                 )
                             }),
                     )
@@ -1023,7 +1023,7 @@ impl Root {
             )
             .child(Self::library_button(
                 SharedString::from(format!("library-edit-{path}")),
-                "Edit",
+                dc_intl::t("bt75uw"),
                 "secondary",
                 32.,
                 !editing_any,
@@ -1089,9 +1089,9 @@ impl Root {
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .child(label("Install Location Name"))
+                    .child(label(dc_intl::tr("Install Location Name")))
                     .child(field(editing.label.clone().into_any_element()))
-                    .child(div().mt(px(20.)).child(label("Location")))
+                    .child(div().mt(px(20.)).child(label(dc_intl::tr("Location"))))
                     .child(field(
                         div()
                             .text_color(color("--text-muted"))
@@ -1140,7 +1140,7 @@ impl Root {
                             .items_center()
                             .child(Self::library_button(
                                 "library-remove-location".into(),
-                                "Remove Location",
+                                dc_intl::tr("Remove Location"),
                                 "critical-secondary",
                                 32.,
                                 !is_default,
@@ -1159,7 +1159,7 @@ impl Root {
                                     .child(
                                         Self::library_button(
                                             "library-cancel".into(),
-                                            "Cancel",
+                                            dc_intl::t("ETE/oC"),
                                             "secondary",
                                             40.,
                                             true,
@@ -1174,7 +1174,7 @@ impl Root {
                                     .child(
                                         Self::library_button(
                                             "library-save".into(),
-                                            "Save",
+                                            dc_intl::t("R3BPH+"),
                                             "active",
                                             40.,
                                             changed,
@@ -1262,8 +1262,8 @@ impl Root {
             .gap(px(16.))
             .child(self.switch_row_for(
                 "library_install_shortcut_desktop",
-                "Create Desktop Shortcut",
-                "When installing games from the Discord Store.",
+                dc_intl::tr("Create Desktop Shortcut"),
+                dc_intl::tr("When installing games from the Discord Store."),
                 desktop,
                 window,
                 cx,
@@ -1275,8 +1275,8 @@ impl Root {
             column
                 .child(self.switch_row_for(
                     "library_install_shortcut_start_menu",
-                    "Create Start Menu Shortcut",
-                    "When installing games from the Discord Store. Also makes your games discoverable via windows search.",
+                    dc_intl::tr("Create Start Menu Shortcut"),
+                    dc_intl::tr("When installing games from the Discord Store. Also makes your games discoverable via windows search."),
                     start_menu,
                     window,
                     cx,
@@ -1310,7 +1310,7 @@ impl Root {
                                 // `buttonRowWrapper_LAvacu`: 20px, after the 4px gap of the control.
                                 div().mt(px(24.)).flex().justify_end().child(Self::library_button(
                                     "library-add-location".into(),
-                                    "Add Install Location",
+                                    dc_intl::tr("Add Install Location"),
                                     "primary",
                                     32.,
                                     true,
@@ -1332,7 +1332,7 @@ impl Root {
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--text-strong"))
-                                        .child("Hidden Games"),
+                                        .child(dc_intl::tr("Hidden Games")),
                                 )
                                 .children(hidden_entries.into_iter().map(|entry| {
                                     let app = &entry["application"];
@@ -1341,7 +1341,7 @@ impl Root {
                                         .as_str()
                                         .unwrap_or(&app_id)
                                         .to_owned();
-                                    let name = app["name"].as_str().unwrap_or("Game").to_owned();
+                                    let name = app["name"].as_str().unwrap_or(dc_intl::tr("Game")).to_owned();
                                     let next_flags =
                                         self.library.effective_flags_of(&entry) & !LIB_FLAG_HIDDEN;
                                     div()
@@ -1363,7 +1363,7 @@ impl Root {
                                         )
                                         .child(Self::library_button(
                                             SharedString::from(format!("library-restore-{app_id}")),
-                                            "Restore",
+                                            dc_intl::t("KkRpFi"),
                                             "secondary",
                                             30.,
                                             true,
@@ -1414,7 +1414,7 @@ impl Root {
                 {
                     Some("steam") => "Steam".to_owned(),
                     Some("battlenet") => "Battle.net".to_owned(),
-                    Some("epic") => "Epic".to_owned(),
+                    Some("epic") => dc_intl::t("word.epic").to_owned(),
                     Some("gog") => "GOG".to_owned(),
                     Some("origin") => "Origin".to_owned(),
                     Some("uplay") => "Uplay".to_owned(),
@@ -1509,9 +1509,9 @@ impl Root {
                     .line_height(px(16.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-muted"))
-                    .child(header_cell("Name", 0.3, true))
-                    .child(header_cell("Platform", 0.2, false))
-                    .child(header_cell("Last Played", 0.2, false))
+                    .child(header_cell(dc_intl::t("dBfWfc"), 0.3, true))
+                    .child(header_cell(dc_intl::tr("Platform"), 0.2, false))
+                    .child(header_cell(dc_intl::tr("Last Played"), 0.2, false))
                     .child(div().w(gpui::relative(0.3))),
             )
             .children(rows)
@@ -1679,7 +1679,7 @@ impl Root {
             .as_str()
             .or_else(|| app["primary_sku_id"].as_str())
             .map(str::to_owned);
-        let name = app["name"].as_str().unwrap_or("Game").to_owned();
+        let name = app["name"].as_str().unwrap_or(dc_intl::tr("Game")).to_owned();
         let flags = self
             .library
             .flag_overrides
@@ -1864,6 +1864,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

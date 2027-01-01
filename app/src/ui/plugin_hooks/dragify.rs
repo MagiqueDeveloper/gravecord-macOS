@@ -202,7 +202,7 @@ impl Root {
             return;
         }
         let Some(channel_id) = self.dragify_resolve_invite_channel(guild_id) else {
-            self.put_app_toast("No channel available for invites.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No channel available for invites.").to_owned(), false, cx);
             return;
         };
         if reuse {
@@ -252,7 +252,7 @@ impl Root {
                 }
                 self.dragify_append_composer(&url, cx);
             } else {
-                self.put_app_toast("No reusable invite available.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("No reusable invite available.").to_owned(), false, cx);
             }
             return true;
         }
@@ -268,10 +268,10 @@ impl Root {
                 if guild_id != 0 {
                     store_invite(guild_id, entry);
                 }
-                self.show_success_toast("Invite created.".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Invite created.").to_owned(), cx);
                 self.dragify_append_composer(&url, cx);
             } else {
-                self.put_app_toast("Unable to create invite.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Unable to create invite.").to_owned(), false, cx);
             }
             return true;
         }

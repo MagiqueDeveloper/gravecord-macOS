@@ -6,7 +6,7 @@ use super::super::{Root, avatar_source, color, icon, modal};
 use crate::plugins::State;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
 
 const ID: &str = "InRole";
 
@@ -17,10 +17,12 @@ struct DialogState {
     members: Vec<Id>,
 }
 
-static DIALOG: OnceLock<Mutex<Option<DialogState>>> = OnceLock::new();
+thread_local! {
+    static DIALOG: RefCell<Option<DialogState>> = const { RefCell::new(None) };
+}
 
-fn dialog_slot() -> &'static Mutex<Option<DialogState>> {
-    DIALOG.get_or_init(|| Mutex::new(None))
+pub(super) fn is_open() -> bool {
+    DIALOG.with_borrow(Option::is_some)
 }
 
 pub(super) fn is_enabled_in(state: &State) -> bool {
@@ -32,10 +34,7 @@ pub(in crate::ui) fn is_enabled() -> bool {
 }
 
 pub(in crate::ui) fn close() -> bool {
-    let Ok(mut slot) = dialog_slot().lock() else {
-        return false;
-    };
-    slot.take().is_some()
+    DIALOG.take().is_some()
 }
 
 pub(in crate::ui) fn members_in_role(
@@ -91,7 +90,7 @@ impl Root {
         ) || (matches!(target, Target::RoleChip(_)) && self.guild.is_some());
         if show {
             items.push(Entry::Row(
-                Row::new(Act::PluginInRole, "View Members in Role").icon("plugin_role_members"),
+                Row::new(Act::PluginInRole, dc_intl::tr("View Members in Role")).icon("plugin_role_members"),
             ));
         }
         items
@@ -107,23 +106,21 @@ impl Root {
             return;
         }
         let members = members_in_role(&self.stores, guild_id, role_id);
-        if let Ok(mut slot) = dialog_slot().lock() {
-            *slot = Some(DialogState {
-                guild_id,
-                role_id,
-                members,
-            });
-        }
+        DIALOG.set(Some(DialogState {
+            guild_id,
+            role_id,
+            members,
+        }));
         cx.notify();
     }
 
     pub(in crate::ui) fn in_role_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let current = dialog_slot().lock().ok()?.clone()?;
+        let current = DIALOG.with_borrow(Clone::clone)?;
         let guild = self.stores.guild(current.guild_id);
         let role_name = guild
             .and_then(|g| g.roles.get(&current.role_id))
             .cloned()
-            .unwrap_or_else(|| "Unknown Role".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Unknown Role").to_owned());
         let role_color = guild
             .and_then(|g| g.role_info.get(&current.role_id))
             .map_or(0, |info| info.color);
@@ -144,13 +141,13 @@ impl Root {
                     .text_size(px(15.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child(role_name),
+                    .child(crate::emoji_font::name(role_name)),
             )
             .child(
                 div()
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
-                    .child(format!("({} loaded)", current.members.len())),
+                    .child(dc_intl::msg!("plugin.in-role.loaded", members = current.members.len())),
             );
 
         let list = if current.members.is_empty() {
@@ -161,7 +158,7 @@ impl Root {
                 .justify_center()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("No loaded members hold this role.")
+                .child(dc_intl::tr("No loaded members hold this role."))
                 .into_any_element()
         } else {
             div()
@@ -177,7 +174,7 @@ impl Root {
                         .stores
                         .members
                         .get(current.guild_id, uid)
-                        .and_then(|m| m.nick.as_deref())
+                        .and_then(|m| m.shown_nick())
                         .unwrap_or_else(|| user.display_name())
                         .to_owned();
                     let (av_key, av_url) = avatar_source(&user);
@@ -226,7 +223,7 @@ impl Root {
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--text-default"))
-                                        .child(nick),
+                                        .child(crate::emoji_font::name(nick)),
                                 )
                                 .child(
                                     div()
@@ -251,12 +248,12 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "plugin-in-role-modal",
-                title: "Members in Role".into(),
+                title: dc_intl::tr("Members in Role").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![modal::button(
                     "in-role-close",
-                    "Close",
+                    dc_intl::tr("Close"),
                     modal::Tone::Secondary,
                     |_, _, cx| {
                         close();

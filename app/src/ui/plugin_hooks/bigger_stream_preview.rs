@@ -51,7 +51,7 @@ impl Root {
         }
         items.push(Entry::Separator);
         items.push(Entry::Row(
-            Row::new(Act::PluginViewStreamPreview, "View Stream Preview")
+            Row::new(Act::PluginViewStreamPreview, dc_intl::tr("View Stream Preview"))
                 .icon("plugin_screenshare")
                 .trailing("plugin_screenshare"),
         ));

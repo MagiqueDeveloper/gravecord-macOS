@@ -747,6 +747,9 @@ impl<T: Windowed> ChannelWindow<T> {
             self.after.was_at_edge = false;
             return false;
         }
+        if self.older_than_loaded(array, &message) {
+            return false;
+        }
         insert_in_order(array, message);
         if self.at_bottom {
             self.truncate_top(array, TRUNCATE_KEEP);
@@ -766,6 +769,20 @@ impl<T: Windowed> ChannelWindow<T> {
             }
         }
         true
+    }
+
+    /// Whether `message` belongs to a page above the window that is not loaded. In the array it would stand alone
+    /// over messages nobody has: the next older page would be asked for from there, and a jump between would count as
+    /// covered. A notice or an unsent message of that age comes back with its page.
+    fn older_than_loaded(&self, array: &[T], message: &T) -> bool {
+        self.has_fetched
+            && self.has_more_before
+            && !message.is_tail_message()
+            && position(array, message.message_id()).is_none()
+            && array
+                .iter()
+                .find(|known| known.message_state() == crate::MessageState::Sent)
+                .is_some_and(|first| message.message_id() < first.message_id())
     }
 
     /// `remove`: a deleted message leaves the array and both caches.
@@ -1240,6 +1257,24 @@ mod tests {
         assert_eq!(window.jump_plan(&array, stamp(40)), JumpPlan::Fetch);
         window.has_more_after = false;
         assert_eq!(window.jump_plan(&array, stamp(40)), JumpPlan::InWindow);
+    }
+
+    #[test]
+    fn a_row_older_than_the_loaded_page_waits_for_its_own() {
+        let mut window = ready();
+        window.has_fetched = true;
+        let mut array: Vec<M> = (100..110).map(M).collect();
+        assert!(!window.receive_message(&mut array, M(40)));
+        assert_eq!(ids(&array), (100..110).collect::<Vec<_>>());
+        // A late one inside the page, and a newer one, still come in.
+        array.remove(5);
+        assert!(window.receive_message(&mut array, M(105)));
+        assert!(window.receive_message(&mut array, M(110)));
+        assert_eq!(ids(&array), (100..111).collect::<Vec<_>>());
+        // With the start of the channel loaded there is no page above to wait for.
+        window.has_more_before = false;
+        assert!(window.receive_message(&mut array, M(40)));
+        assert_eq!(ids(&array)[0], 40);
     }
 
     #[test]

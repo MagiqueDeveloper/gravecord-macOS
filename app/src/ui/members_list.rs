@@ -266,10 +266,9 @@ fn unmatched_line(unmatched: &[(String, Missed)]) -> String {
         })
         .collect();
     match parts.as_slice() {
-        // GAP: only English has its conjunction here; other languages list the entries with commas.
-        [rest @ .., last] if !rest.is_empty() && dc_intl::locale().starts_with("en") => {
-            let comma = if rest.len() > 1 { "," } else { "" };
-            format!("{}{comma} and {last}", rest.join(", "))
+        [first, second] => dc_intl::msg!("t1DyC1", user1 = first, user2 = second),
+        [rest @ .., last] if !rest.is_empty() => {
+            dc_intl::msg!("PIMweg", items = rest.join(", "), last = last)
         }
         parts => parts.join(", "),
     }

@@ -260,7 +260,7 @@ impl Root {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_keeps_text(true);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::t("J019jZ").to_owned());
+            editor.set_placeholder_key("J019jZ");
             editor
         });
         let sub = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match event {
@@ -404,7 +404,7 @@ impl Root {
                 }
             }
             if sent_ok {
-                self.show_success_toast("Gift sent!".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Gift sent!").to_owned(), cx);
             }
             cx.notify();
             return true;
@@ -593,7 +593,7 @@ impl Root {
         let search_editor = modal.search_editor.clone();
         let picker_scroll = modal.picker_scroll.clone();
         let send_btn_label = if modal.sending {
-            "Sending..."
+            dc_intl::tr("Sending...")
         } else {
             dc_intl::t("+EgwQn")
         };
@@ -764,7 +764,7 @@ impl Root {
                                                                                 "--text-muted",
                                                                             )
                                                                             .child(
-                                                                                "No friends found.",
+                                                                                dc_intl::tr("No friends found."),
                                                                             ),
                                                                         ),
                                                                 )
@@ -895,7 +895,7 @@ impl Root {
                                                                                                 500.,
                                                                                                 "--text-default",
                                                                                             )
-                                                                                            .child(display),
+                                                                                            .child(crate::emoji_font::name(display)),
                                                                                         )
                                                                                         .child(
                                                                                             text(
@@ -1087,7 +1087,7 @@ impl Root {
                                         this.open_dm_with(uid, cx);
                                         cx.notify();
                                     }))
-                                    .child(text(14., 18., 600., "--text-strong").child("View DM")),
+                                    .child(text(14., 18., 600., "--text-strong").child(dc_intl::tr("View DM"))),
                             )
                         })
                         .when(modal.show_next_cta, |footer| {
@@ -1138,6 +1138,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

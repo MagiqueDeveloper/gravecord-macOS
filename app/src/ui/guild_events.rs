@@ -128,6 +128,7 @@ pub(super) fn layer(
             ),
     )
     .with_priority(1)
+    .stacked()
     .into_any_element()
 }
 
@@ -587,7 +588,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--control-primary-text-default"))
-                                .child("Create Event")
+                                .child(dc_intl::tr("Create Event"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_create_event(window, cx);
                                 })),
@@ -628,16 +629,18 @@ impl Root {
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("There are no upcoming events."),
+                    .child(dc_intl::tr("There are no upcoming events.")),
             )
             .child(
                 div()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("Schedule an event for any planned activity in your server."),
+                    .child(dc_intl::tr("Schedule an event for any planned activity in your server.")),
             )
             .when(can_roles, |this| {
+                let (before, link, after) =
+                    super::message_text::split_message("K+DH2o", &[], "$link");
                 this.child(
                     div()
                         .mt(px(4.))
@@ -645,7 +648,7 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-default"))
-                        .child("You can give other people permission to create events in ")
+                        .child(before)
                         .child(
                             div()
                                 .id("events-roles-link")
@@ -653,7 +656,7 @@ impl Root {
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-link"))
                                 .hover(|style| style.underline())
-                                .child("Server Settings > Roles")
+                                .child(link)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.guild_events = None;
                                     this.open_server_settings_at(
@@ -663,7 +666,7 @@ impl Root {
                                     );
                                 })),
                         )
-                        .child("."),
+                        .child(after),
                 )
             });
         let modal = events_modal_shell(

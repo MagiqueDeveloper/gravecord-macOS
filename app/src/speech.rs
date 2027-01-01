@@ -265,7 +265,7 @@ pub fn utterance(
             break;
         };
         body.push_str(&rest[..start]);
-        body.push_str("Spoiler");
+        body.push_str(dc_intl::tr("Spoiler"));
         rest = &rest[start + 2 + end + 2..];
     }
     body.push_str(rest);
@@ -286,10 +286,10 @@ pub fn utterance(
             .or_else(|| inner.strip_prefix('@'))
             .filter(|id| id.chars().all(|c| c.is_ascii_digit()))
         {
-            out.push_str(&resolve_user(id).unwrap_or_else(|| "unknown-user".to_owned()));
+            out.push_str(&resolve_user(id).unwrap_or_else(|| dc_intl::tr("unknown-user").to_owned()));
         } else if let Some(emoji) = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':')) {
             let name = emoji.split(':').next().unwrap_or_default();
-            out.push_str(&format!("Emoji {name}"));
+            out.push_str(&dc_intl::msg!("speech.emoji", name = name));
         } else {
             out.push_str(&tail[..=end]);
         }
@@ -297,8 +297,8 @@ pub fn utterance(
     }
     out.push_str(text);
     match reply_to {
-        Some(reply) => format!("{username} replied to {reply} {out}"),
-        None => format!("{username} said {out}"),
+        Some(reply) => dc_intl::msg!("Ix4H+j", username = username, replyUsername = reply, body = out),
+        None => dc_intl::msg!("uIj77/", username = username, body = out),
     }
 }
 

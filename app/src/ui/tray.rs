@@ -29,6 +29,10 @@ impl Root {
             suppressed: state.is_some_and(|state| state.suppress),
         }
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_tray_hidden(&mut self, hidden: bool) {
+        self.tray_runtime.set_hidden(hidden);
+    }
     pub(super) fn refresh_tray(&mut self, unread: bool) {
         let voice = self.tray_voice();
         #[cfg(windows)]
@@ -41,6 +45,9 @@ impl Root {
             // Not in the pinned client: NoSystemBadge (Vencord `src/plugins/noSystemBadge.discordDesktop`) makes
             // `setSystemTrayIcon` do nothing.
             still_icon: crate::plugin_on!("NoSystemBadge"),
+            // The shell owns this; `Runtime::refresh` preserves its own value.
+            #[cfg(target_os = "linux")]
+            hidden: false,
         });
     }
     pub(super) fn tray_action(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -74,6 +81,8 @@ impl Root {
             // The window's root view handles these (`shell.rs`): the window is at hand there, and a restart works
             // from the login screen too.
             Action::Show | Action::Restart => {}
+            #[cfg(target_os = "linux")]
+            Action::Toggle | Action::Hide => {}
         }
     }
     #[cfg(feature = "capture")]

@@ -2,6 +2,7 @@
 //! tracks unanswered DMs, renders the server-rail indicator & DM row badge,
 //! and opens the ghosted conversations modal.
 
+use dc_state::local_time::ToLocal as _;
 use super::super::motion::Transitions as _;
 use super::super::tooltip::{Body, Tip};
 use super::super::{Root, color, icon, modal};
@@ -94,7 +95,7 @@ fn ensure_unghosted<R>(f: impl FnOnce(&mut HashSet<u64>) -> R) -> R {
     })
 }
 
-pub(in crate::ui) fn is_modal_open() -> bool {
+pub(in crate::ui) fn is_open() -> bool {
     GHOST.with(|c| c.borrow().modal_open)
 }
 
@@ -194,11 +195,11 @@ impl Root {
                     ch.name
                         .clone()
                         .filter(|name| !name.is_empty())
-                        .unwrap_or_else(|| "Unnamed Group".to_owned())
+                        .unwrap_or_else(|| dc_intl::tr("Unnamed Group").to_owned())
                 } else {
                     self.stores
                         .dm_recipient(ch)
-                        .map_or_else(|| "Unknown User".to_owned(), |user| user.username.clone())
+                        .map_or_else(|| dc_intl::tr("Unknown User").to_owned(), |user| user.username.clone())
                 };
                 out.push((ch.id, name));
             }
@@ -307,7 +308,7 @@ impl Root {
     }
 
     pub(in crate::ui) fn ghosted_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !is_modal_open() {
+        if !is_open() {
             return None;
         }
         let list = self.ghosted_dm_channels();
@@ -320,7 +321,7 @@ impl Root {
                 .messages
                 .get(&id)
                 .and_then(|messages| messages.last())
-                .map(|message| message_date(&message.timestamp.with_timezone(&chrono::Local)));
+                .map(|message| message_date(&message.timestamp.to_local()));
             Some(
                 div()
                     .id(SharedString::from(format!("ghosted-row-{id}")))
@@ -366,7 +367,7 @@ impl Root {
                     .child(
                         super::action_chip(
                             SharedString::from(format!("ghosted-unghost-{id}")),
-                            "Clear",
+                            dc_intl::tr("Clear"),
                             false,
                             false,
                         )
@@ -384,7 +385,7 @@ impl Root {
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-default"))
-                .child("No ghosts here!")
+                .child(dc_intl::tr("No ghosts here!"))
         } else {
             div()
                 .py(px(16.))
@@ -396,7 +397,7 @@ impl Root {
         let clear_all = (count > 0).then(|| {
             modal::button(
                 "ghosted-clear-all",
-                "Clear All",
+                dc_intl::tr("Clear All"),
                 modal::Tone::Primary,
                 move |_, _, cx| {
                     ensure_unghosted(|set| {
@@ -409,7 +410,7 @@ impl Root {
         });
         let spec = modal::Spec {
             id: "ghosted-modal",
-            title: format!("Ghosted Users ({count})").into(),
+            title: dc_intl::msg!("plugin.ghosted.ghosted-users", count = count).into(),
             subtitle: None,
             body: Some(body.into_any_element()),
             buttons: clear_all.into_iter().collect(),
@@ -427,7 +428,7 @@ fn indicator_tip(names: &[String]) -> String {
     if names.len() <= 5 {
         names.join(", ")
     } else {
-        format!("{} Ghosted Users", names.len())
+        dc_intl::msg!("plugin.ghosted.ghosted-users-2", count = names.len())
     }
 }
 

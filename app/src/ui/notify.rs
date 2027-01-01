@@ -29,16 +29,18 @@ const DURATIONS: [(i64, &str); 6] = [
 
 fn level_label(level: u64) -> &'static str {
     match level {
-        ONLY_MENTIONS => "Only @mentions",
-        NO_MESSAGES => "Nothing",
-        _ => "All Messages",
+        ONLY_MENTIONS => dc_intl::tr("Only @mentions"),
+        NO_MESSAGES => dc_intl::tr("Nothing"),
+        _ => dc_intl::tr("All Messages"),
     }
 }
 
 /// `j7h4AJ` with `toLocaleString(en-US, {month, day: numeric, hour: numeric, minute: 2-digit})`: `11/8, 4:46 AM`.
 pub(crate) fn muted_until(end: chrono::DateTime<chrono::Utc>) -> String {
-    let local = end.with_timezone(&chrono::Local);
-    format!("Muted until {}", local.format("%-m/%-d, %-I:%M %p"))
+    dc_intl::msg!(
+        "j7h4AJ",
+        endTime = super::timestamps::intl_format(end.timestamp_millis(), "Mdjm")
+    )
 }
 
 /// Routes DM overrides (`guild == 0`) to `PATCH /users/@me/guilds/@me/settings` (`{"channel_overrides": ...}`,
@@ -399,7 +401,7 @@ impl Root {
         let mute_row = if muted {
             self.notify_row(
                 "notify-unmute",
-                Self::label("Unmute Channel"),
+                Self::label(dc_intl::tr("Unmute Channel")),
                 own.mute_end.map(muted_until),
                 None,
             )
@@ -413,7 +415,7 @@ impl Root {
         } else {
             self.notify_row(
                 "notify-mute",
-                Self::label("Mute Channel"),
+                Self::label(dc_intl::tr("Mute Channel")),
                 None,
                 Some(
                     svg()
@@ -452,9 +454,9 @@ impl Root {
                 let (label, subtext) = match value {
                     INHERIT => (
                         Self::label(if category.is_some() {
-                            "Use Category Default"
+                            dc_intl::tr("Use Category Default")
                         } else {
-                            "Use Server Default"
+                            dc_intl::tr("Use Server Default")
                         }),
                         Some(level_label(inherited).to_owned()),
                     ),
@@ -465,8 +467,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Only\u{a0}")
-                            .child(div().font_weight(FontWeight(600.)).child("@mentions"))
+                            .child(super::message_text::bold_message("L2hmYy", &[]))
                             .into_any_element(),
                         None,
                     ),
@@ -559,7 +560,7 @@ impl Root {
         let mut top: Vec<AnyElement> = Vec::new();
         if !joined {
             top.push(
-                self.notify_row("thread-join", Self::label("Join Thread"), None, None)
+                self.notify_row("thread-join", Self::label(dc_intl::tr("Join Thread")), None, None)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.join_thread(id);
                         this.notify_open = false;
@@ -571,7 +572,7 @@ impl Root {
         let mute = if !joined {
             self.notify_row(
                 "thread-mute-disabled",
-                Self::label("Mute Thread"),
+                Self::label(dc_intl::tr("Mute Thread")),
                 None,
                 None,
             )
@@ -581,7 +582,7 @@ impl Root {
         } else if thread.muted {
             self.notify_row(
                 "thread-unmute",
-                Self::label("Unmute Thread"),
+                Self::label(dc_intl::tr("Unmute Thread")),
                 thread.mute_end.map(muted_until),
                 None,
             )
@@ -594,7 +595,7 @@ impl Root {
             // `mute-channel` (module 57907): the row mutes until it is turned back on, its children are the durations.
             self.notify_row(
                 "thread-mute",
-                Self::label("Mute Thread"),
+                Self::label(dc_intl::tr("Mute Thread")),
                 None,
                 Some(
                     svg()
@@ -620,13 +621,13 @@ impl Root {
         };
         top.push(mute);
         let levels: [(&'static str, &'static str, u64); 3] = [
-            ("thread-all", "All Messages", dc_state::THREAD_ALL_MESSAGES),
+            ("thread-all", dc_intl::tr("All Messages"), dc_state::THREAD_ALL_MESSAGES),
             (
                 "thread-mentions",
-                "Only @mentions",
+                dc_intl::tr("Only @mentions"),
                 dc_state::THREAD_ONLY_MENTIONS,
             ),
-            ("thread-nothing", "Nothing", dc_state::THREAD_NO_MESSAGES),
+            ("thread-nothing", dc_intl::tr("Nothing"), dc_state::THREAD_NO_MESSAGES),
         ];
         let level_rows: Vec<AnyElement> = levels
             .into_iter()
@@ -646,7 +647,7 @@ impl Root {
             })
             .collect();
         let leave = joined.then(|| {
-            self.notify_row("thread-leave", Self::label("Leave Thread"), None, None)
+            self.notify_row("thread-leave", Self::label(dc_intl::tr("Leave Thread")), None, None)
                 .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                     if *inside && this.notify_submenu.is_some() {
                         this.notify_submenu = None;
@@ -757,7 +758,7 @@ impl Root {
                     self.submenu_item(
                         SharedString::from(format!("mute-for-{index}")),
                         None,
-                        label.to_owned(),
+                        dc_intl::tr(label).to_owned(),
                         34.,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {

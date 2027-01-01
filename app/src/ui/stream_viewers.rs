@@ -240,7 +240,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
-                        .child(name),
+                        .child(crate::emoji_font::name(name)),
                 )
                 .into_any_element()
         });

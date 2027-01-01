@@ -182,7 +182,7 @@ impl Root {
                             .child(editor),
                     )
                     .child(
-                        super::action_chip("client-theme-reset", "Reset Color", false, false)
+                        super::action_chip("client-theme-reset", dc_intl::tr("Reset Color"), false, false)
                             .on_click(cx.listener(|_this, _, _, cx| {
                                 apply_hex(DEFAULT_COLOR);
                                 CARD_EDITOR.with(|cell| {
@@ -251,7 +251,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-default"))
-                                    .child(*label),
+                                    .child(crate::plugins::word(label)),
                             )
                     })),
             )

@@ -190,13 +190,13 @@ fn with_choices(mut option: Opt, choices: &[(&str, &str)]) -> Opt {
 /// The command's options, as the plugin declares them (`RequiredMessageOption` is /me's, `OptionalMessageOption`
 /// /shrug's).
 fn options(does: Does) -> Vec<Opt> {
-    let required = || message_option("Your message", true);
-    let optional = || message_option("Your message", false);
+    let required = || message_option(dc_intl::tr("Your message"), true);
+    let optional = || message_option(dc_intl::tr("Your message"), false);
     match does {
         Does::Choose => vec![Opt::new(
             "choices",
             STRING,
-            "Comma-separated list of choices",
+            dc_intl::tr("Comma-separated list of choices"),
             true,
         )],
         Does::RollDice | Does::Ask | Does::WordCount | Does::Mock | Does::Uwuify => {
@@ -204,20 +204,20 @@ fn options(does: Does) -> Vec<Opt> {
         }
         Does::Echo | Does::Lenny | Does::Kaomoji(_) => vec![optional()],
         Does::RandomAnimal => vec![with_choices(
-            Opt::new("animal", STRING, "pick your animal", true),
+            Opt::new("animal", STRING, dc_intl::tr("pick your animal"), true),
             &[("cat", "cat"), ("dog", "dog")],
         )],
         Does::RandomNumber => vec![
-            Opt::new("min", INTEGER, "Minimum value", true),
-            Opt::new("max", INTEGER, "Maximum value", true),
+            Opt::new("min", INTEGER, dc_intl::tr("Minimum value"), true),
+            Opt::new("max", INTEGER, dc_intl::tr("Maximum value"), true),
         ],
         Does::Transform => vec![
-            Opt::new("text", STRING, "TEXT TO UPPERCASE", true),
+            Opt::new("text", STRING, dc_intl::tr("TEXT TO UPPERCASE"), true),
             with_choices(
                 Opt::new(
                     "transformation",
                     STRING,
-                    "transformation to apply to your text",
+                    dc_intl::tr("transformation to apply to your text"),
                     true,
                 ),
                 &[
@@ -225,13 +225,13 @@ fn options(does: Does) -> Vec<Opt> {
                     ("toUpperCase", "toUpperCase"),
                     ("toLocaleLowerCase", "toLocaleLowerCase"),
                     ("toLocaleUpperCase", "toLocaleUpperCase"),
-                    ("stay the same", "same"),
+                    (dc_intl::tr("stay the same"), "same"),
                 ],
             ),
-            Opt::new("repeat", INTEGER, "how many times to repeat", false),
-            Opt::new("reverse", BOOLEAN, "reverse your text", false),
+            Opt::new("repeat", INTEGER, dc_intl::tr("how many times to repeat"), false),
+            Opt::new("reverse", BOOLEAN, dc_intl::tr("reverse your text"), false),
             with_choices(
-                Opt::new("normalize", STRING, "which normailze option to use", false),
+                Opt::new("normalize", STRING, dc_intl::tr("which normailze option to use"), false),
                 &[
                     ("NFC", "NFC"),
                     ("NFD", "NFD"),
@@ -243,28 +243,28 @@ fn options(does: Does) -> Vec<Opt> {
         Does::Countdown => vec![Opt::new(
             "number",
             INTEGER,
-            "Number to countdown from (max 10)",
+            dc_intl::tr("Number to countdown from (max 10)"),
             true,
         )],
         Does::AnimeBoys => vec![Opt::new(
             "cat",
             BOOLEAN,
-            "If set, this will send exclusively cute anime cat boys",
+            dc_intl::tr("If set, this will send exclusively cute anime cat boys"),
             false,
         )],
-        Does::Slap => vec![Opt::new("victim", STRING, "Thing to slap", true)],
+        Does::Slap => vec![Opt::new("victim", STRING, dc_intl::tr("Thing to slap"), true)],
         Does::Freaky => vec![Opt::new("message", STRING, "yoooo freaky", true)],
-        Does::Morse => vec![Opt::new("text", STRING, "Text to convert", true)],
+        Does::Morse => vec![Opt::new("text", STRING, dc_intl::tr("Text to convert"), true)],
         Does::FriendCloud => vec![Opt::new(
             "count",
             NUMBER,
-            "Number of users to display",
+            dc_intl::tr("Number of users to display"),
             false,
         )],
         Does::ImgToGif => vec![
-            Opt::new("image", slash::ATTACHMENT, "Image attachment to use", false),
-            Opt::new("width", INTEGER, "Width of the gif", false),
-            Opt::new("height", INTEGER, "Height of the gif", false),
+            Opt::new("image", slash::ATTACHMENT, dc_intl::tr("Image attachment to use"), false),
+            Opt::new("width", INTEGER, dc_intl::tr("Width of the gif"), false),
+            Opt::new("height", INTEGER, dc_intl::tr("Height of the gif"), false),
         ],
         _ => Vec::new(),
     }
@@ -660,9 +660,9 @@ impl Root {
                 cx.notify();
             }));
         let tip = if active {
-            "Stop uwuifying messages"
+            dc_intl::tr("Stop uwuifying messages")
         } else {
-            "Uwuify every message"
+            dc_intl::tr("Uwuify every message")
         };
         Some(
             self.with_tip("uwu-composer-tip", Tip::text(tip, Side::Top), button, cx)
@@ -884,7 +884,7 @@ fn browser(agent: &str) -> String {
             from = at + name.len();
         }
     }
-    best.map_or_else(|| "Unknown".to_owned(), |(_, found)| found)
+    best.map_or_else(|| dc_intl::t("yWkgeO").to_owned(), |(_, found)| found)
 }
 
 thread_local! {
@@ -910,7 +910,7 @@ impl Root {
                     -4000 - index as i32,
                     command.name,
                     Builtin::Plugin(MORE_BIT | index as u16),
-                    command.description,
+                    dc_intl::tr(command.description),
                     options(command.does),
                 )
             })
@@ -921,7 +921,7 @@ impl Root {
         let reason = reason.replace("```", "\\`\\`\\`");
         self.clyde_says(
             channel,
-            &format!("An Error occurred while executing command \"{name}\":\n```\n{reason}\n```"),
+            &dc_intl::msg!("plugin.more-commands.an-error-occurred-while-executing-command", name = name, reason = reason),
             "Equicord",
         );
     }
@@ -967,7 +967,7 @@ impl Root {
                 } else if cfg!(target_os = "linux") {
                     "Linux"
                 } else {
-                    "Unknown"
+                    dc_intl::t("yWkgeO")
                 };
                 let cores = std::thread::available_parallelism()
                     .map_or_else(|_| "N/A".to_owned(), |n| n.get().to_string());
@@ -999,14 +999,16 @@ impl Root {
             Does::Uptime => {
                 // `performance.now()`: the time since the process started.
                 let minutes = crate::start_trace::now_ms() / 60_000;
-                self.more_send(format!("> **System Uptime**: {minutes} minutes"));
+                self.more_send(dc_intl::msg!("plugin.more-commands.system-uptime-minutes", minutes = minutes));
             }
             Does::Time => {
                 let now = chrono::Local::now();
-                self.more_send(format!(
-                    "> **Current Time**: {}",
-                    now.format("%-m/%-d/%Y, %-I:%M:%S %p")
-                ));
+                let time = if dc_intl::locale() == dc_intl::DEFAULT_LOCALE {
+                    now.format("%-m/%-d/%Y, %-I:%M:%S %p").to_string()
+                } else {
+                    super::super::timestamps::long("L LTS", &now)
+                };
+                self.more_send(dc_intl::msg!("plugin.more-commands.time", time = time));
             }
             Does::Choose => {
                 let choices: Vec<String> = text_or(filled, "choices", "")
@@ -1014,28 +1016,28 @@ impl Root {
                     .map(|choice| choice.trim().to_owned())
                     .collect();
                 let choice = pick(&choices, random()).cloned().unwrap_or_default();
-                self.more_send(format!("I choose: {choice}"));
+                self.more_send(dc_intl::msg!("plugin.more-commands.i-choose", choice = choice));
             }
             Does::RollDice => {
                 let sides = parse_int(&text_or(filled, "message", "6"));
                 let roll = random_floor(sides, random()).map(|n| n + 1.);
-                self.more_send(format!("You rolled a {}!", js_number(roll)));
+                self.more_send(dc_intl::msg!("plugin.more-commands.you-rolled-a", js_number = js_number(roll)));
             }
             Does::FlipCoin => {
-                let flip = if random() < 0.5 { "Heads" } else { "Tails" };
-                self.more_send(format!("The coin landed on: {flip}"));
+                let flip = if random() < 0.5 { dc_intl::tr("Heads") } else { dc_intl::tr("Tails") };
+                self.more_send(dc_intl::msg!("plugin.more-commands.the-coin-landed-on", flip = flip));
             }
             Does::Ask => {
                 let question = text_or(filled, "message", "");
                 let responses = [
-                    "Yes",
-                    "No",
-                    "Maybe",
-                    "Ask again later",
-                    "Definitely not",
-                    "It is certain",
+                    dc_intl::tr("Yes"),
+                    dc_intl::tr("No"),
+                    dc_intl::tr("Maybe"),
+                    dc_intl::tr("Ask again later"),
+                    dc_intl::tr("Definitely not"),
+                    dc_intl::tr("It is certain"),
                 ];
-                let response = pick(&responses, random()).copied().unwrap_or("Yes");
+                let response = pick(&responses, random()).copied().unwrap_or(dc_intl::tr("Yes"));
                 self.more_send(format!("{question} - {response}"));
             }
             Does::RandomNumber => {
@@ -1045,12 +1047,7 @@ impl Root {
                     (Some(min), Some(max)) => Some((random() * (max - min + 1.)).floor() + min),
                     _ => None,
                 };
-                self.more_send(format!(
-                    "Random number between {} and {}: {}",
-                    js_number(min),
-                    js_number(max),
-                    js_number(number)
-                ));
+                self.more_send(dc_intl::msg!("plugin.more-commands.random-number-between-and", js_number = js_number(min), js_number2 = js_number(max), js_number3 = js_number(number)));
             }
             Does::Transform => {
                 let text = string_value(filled, "text");
@@ -1067,7 +1064,7 @@ impl Root {
                 let count = word_count(&text_or(filled, "message", ""));
                 self.clyde_says(
                     channel,
-                    &format!("The message contains {count} words."),
+                    &dc_intl::msg!("plugin.more-commands.the-message-contains-words", count = count),
                     "Clyde",
                 );
             }
@@ -1076,7 +1073,7 @@ impl Root {
                 let Some(number) = number.filter(|n| *n >= 1.) else {
                     self.clyde_says(
                         channel,
-                        "Please provide a valid number between 1 and 10!",
+                        dc_intl::tr("Please provide a valid number between 1 and 10!"),
                         "Clyde",
                     );
                     return;
@@ -1084,7 +1081,7 @@ impl Root {
                 let number = number as i64;
                 self.clyde_says(
                     channel,
-                    &format!("Starting countdown from {number}..."),
+                    &dc_intl::msg!("plugin.more-commands.starting-countdown-from", number = number),
                     "Clyde",
                 );
                 cx.spawn(async move |this, cx| {
@@ -1093,7 +1090,7 @@ impl Root {
                             .timer(std::time::Duration::from_secs(1))
                             .await;
                         let text = if i == 0 {
-                            "🎉 Go! 🎉".to_owned()
+                            dc_intl::tr("🎉 Go! 🎉").to_owned()
                         } else {
                             format!("{i}...")
                         };
@@ -1151,9 +1148,7 @@ impl Root {
             Does::Slap => {
                 let victim = string_value(filled, "victim");
                 let me = self.stores.current_user.as_ref().map_or(0, |me| me.id);
-                self.more_send(format!(
-                    "<@{me}> slaps {victim} around a bit with a large trout"
-                ));
+                self.more_send(dc_intl::msg!("plugin.more-commands.slaps-around-a-bit-with-a", me = me, victim = victim));
             }
             Does::Freaky => {
                 let ending = crate::plugins::with(|state| {
@@ -1179,7 +1174,7 @@ impl Root {
                 if self.guild.is_some_and(|guild| GUILD_IDS.contains(&guild)) {
                     self.clyde_says(
                         channel,
-                        "This command is restricted in this server.",
+                        dc_intl::tr("This command is restricted in this server."),
                         "Clyde",
                     );
                     return;
@@ -1195,7 +1190,7 @@ impl Root {
                     .and_then(Value::as_f64)
                     .unwrap_or(25.);
                 if count == 0. || count.is_nan() {
-                    self.clyde_says(channel, "The count must be 1 or higher!", "Clyde");
+                    self.clyde_says(channel, dc_intl::tr("The count must be 1 or higher!"), "Clyde");
                     return;
                 }
                 if self.active_now.affinity_rows().is_some() {
@@ -1211,7 +1206,7 @@ impl Root {
             }
             Does::ImgToGif => {
                 // `resolveImage` finds no upload of the `image` option (see the module's GAP).
-                self.clyde_says(channel, "No Image specified!", "Clyde");
+                self.clyde_says(channel, dc_intl::tr("No Image specified!"), "Clyde");
             }
         }
     }
@@ -1232,7 +1227,7 @@ impl Root {
     fn friend_cloud(&mut self, channel: Id, count: f64) {
         let rows = self.active_now.affinity_rows().unwrap_or_default();
         if rows.is_empty() {
-            self.clyde_says(channel, &format!("No affinities found. {PRIVACY}"), "Clyde");
+            self.clyde_says(channel, &dc_intl::msg!("plugin.more-commands.no-affinities-found", PRIVACY = PRIVACY), "Clyde");
             return;
         }
         let mut users: Vec<(Id, Option<String>, f64)> = rows
@@ -1248,7 +1243,7 @@ impl Root {
         if users.is_empty() {
             self.clyde_says(
                 channel,
-                &format!("No valid users found in affinities. {PRIVACY}"),
+                &dc_intl::msg!("plugin.more-commands.no-valid-users-found-in-affinities", PRIVACY = PRIVACY),
                 "Clyde",
             );
             return;
@@ -1318,7 +1313,7 @@ impl Root {
                         self.attach_files(vec![std::path::PathBuf::from(path)], cx);
                     }
                 }
-                None => self.clyde_says(channel, "Couldn't generate the image :c", "Clyde"),
+                None => self.clyde_says(channel, dc_intl::tr("Couldn't generate the image :c"), "Clyde"),
             }
             return true;
         }
@@ -1332,7 +1327,7 @@ impl Root {
         match command.does {
             Does::RandomAnimal => match body[0]["url"].as_str() {
                 Some(url) => self.more_send_to(channel, url.to_owned()),
-                None => self.clyde_says(channel, "Sorry, couldn't fetch a cat picture right now 😿", "Clyde"),
+                None => self.clyde_says(channel, dc_intl::tr("Sorry, couldn't fetch a cat picture right now 😿"), "Clyde"),
             },
             Does::Nekos => match body.get("results").and_then(|results| results.get(0)) {
                 Some(result) => {

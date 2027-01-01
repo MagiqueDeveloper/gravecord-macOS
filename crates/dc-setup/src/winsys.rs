@@ -53,6 +53,29 @@ pub fn local_app_data() -> Result<PathBuf> {
         .context("LOCALAPPDATA is not set")
 }
 
+/// Deletes every credential kept under the given services (`{service}/{name}`): each account's login and the
+/// plugins' tokens.
+pub fn forget_logins(services: &[&str]) {
+    use windows::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
+    };
+    for service in services {
+        let filter = wide(format!("{service}/*"));
+        let mut count = 0;
+        let mut found: *mut *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: the list and its entries stay valid until `CredFree`.
+        unsafe {
+            if CredEnumerateW(PCWSTR(filter.as_ptr()), None, &mut count, &mut found).is_err() {
+                continue;
+            }
+            for entry in std::slice::from_raw_parts(found, count as usize) {
+                let _ = CredDeleteW((**entry).TargetName, CRED_TYPE_GENERIC, None);
+            }
+            CredFree(found as *const c_void);
+        }
+    }
+}
+
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     unsafe {
         let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
@@ -773,6 +796,12 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// The language Windows shows its own windows in, as its number.
+pub fn ui_language() -> u16 {
+    // SAFETY: the function takes nothing and only reads a setting.
+    unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() }
+}
+
 pub enum Kind {
     Info,
     Error,
@@ -814,7 +843,7 @@ pub fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
             .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
             .ok()?;
         dialog
-            .SetTitle(PCWSTR(wide("Choose where to install gravecord").as_ptr()))
+            .SetTitle(PCWSTR(wide(crate::words::tr("Choose where to install gravecord")).as_ptr()))
             .ok()?;
         let existing = start.ancestors().find(|dir| dir.is_dir());
         if let Some(existing) = existing
@@ -1119,6 +1148,44 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         drop(first);
         assert!(SetupLock::try_claim_named(&active, &show, || {}).is_some());
+    }
+
+    /// Real entries under a test-only service, and one of a service whose name only begins the same.
+    #[test]
+    fn the_logins_of_a_service_are_forgotten_and_no_others() {
+        use windows::Win32::Security::Credentials::{
+            CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+            CredWriteW,
+        };
+        let service = format!("gravecord-test-setup-{}", std::process::id());
+        let names = [
+            format!("{service}/session"),
+            format!("{service}/account-1"),
+            format!("{service}-other/session"),
+        ];
+        let there = |name: &str| unsafe {
+            let mut found: *mut CREDENTIALW = std::ptr::null_mut();
+            let read = CredReadW(PCWSTR(wide(name).as_ptr()), CRED_TYPE_GENERIC, None, &mut found);
+            if read.is_ok() {
+                CredFree(found as *const c_void);
+            }
+            read.is_ok()
+        };
+        for name in &names {
+            let mut target = wide(name);
+            let credential = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: windows::core::PWSTR(target.as_mut_ptr()),
+                Persist: CRED_PERSIST_SESSION,
+                ..Default::default()
+            };
+            unsafe { CredWriteW(&credential, 0) }.unwrap();
+            assert!(there(name), "{name}");
+        }
+        forget_logins(&[&service, "gravecord-test-setup-absent"]);
+        let left: Vec<bool> = names.iter().map(|name| there(name)).collect();
+        let _ = unsafe { CredDeleteW(PCWSTR(wide(&names[2]).as_ptr()), CRED_TYPE_GENERIC, None) };
+        assert_eq!(left, [false, false, true]);
     }
 
     #[test]

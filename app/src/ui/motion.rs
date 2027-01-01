@@ -671,6 +671,9 @@ struct Motion {
     own_layer: bool,
     reduced: bool,
     reduced_override: Option<bool>,
+    /// The time, once a test moves it by itself (`step_clock`).
+    #[cfg(all(test, feature = "capture"))]
+    stepped: Option<f64>,
     /// Frames requested because something was moving, over the process's life.
     requested: u64,
     /// The line outside this module's helpers that is reading or changing a value.
@@ -696,10 +699,30 @@ fn with<R>(f: impl FnOnce(&mut Motion) -> R) -> R {
     })
 }
 
+/// From here on only [`pass`] moves the time of this test's thread, so a slow computer ends no movement early.
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn step_clock() {
+    with(|motion| motion.stepped = Some(motion.clock()));
+}
+
+/// Moves the time of [`step_clock`].
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn pass(wait: std::time::Duration) {
+    with(|motion| {
+        if let Some(stepped) = motion.stepped.as_mut() {
+            *stepped += wait.as_secs_f64() * 1000.;
+        }
+    });
+}
+
 impl Motion {
     fn clock(&mut self) -> f64 {
         if let Some(frozen) = self.frozen {
             return frozen;
+        }
+        #[cfg(all(test, feature = "capture"))]
+        if let Some(stepped) = self.stepped {
+            return stepped;
         }
         let start = *self.start.get_or_insert_with(Instant::now);
         start.elapsed().as_secs_f64() * 1000.
@@ -939,6 +962,17 @@ pub fn begin_frame(reduced: bool) {
 /// Whether motion is reduced for this frame.
 pub fn reduced() -> bool {
     with(|motion| motion.reduced)
+}
+
+/// The number of the draw going on, or of the last one.
+pub fn frame() -> u64 {
+    with(|motion| motion.frame)
+}
+
+/// Whether something last drawn in the draw `frame` was left out of the last render of the view being built, so that it
+/// is mounting again now.
+pub fn mounts_after(frame: u64) -> bool {
+    with(|motion| frame < motion.gap_floor())
 }
 
 /// Forces the reduced-motion decision (capture harness).

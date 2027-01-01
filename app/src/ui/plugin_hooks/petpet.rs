@@ -43,21 +43,21 @@ pub(in crate::ui) fn command_options() -> Vec<Opt> {
         Opt::new(
             "delay",
             INTEGER,
-            "The delay between each frame. Defaults to 20.",
+            dc_intl::tr("The delay between each frame. Defaults to 20."),
             false,
         ),
         Opt::new(
             "resolution",
             INTEGER,
-            "Resolution for the gif. Defaults to 128.",
+            dc_intl::tr("Resolution for the gif. Defaults to 128."),
             false,
         ),
-        Opt::new("url", STRING, "URL or local path to image to use", false),
-        Opt::new("user", USER, "User whose avatar to use as image", false),
+        Opt::new("url", STRING, dc_intl::tr("URL or local path to image to use"), false),
+        Opt::new("user", USER, dc_intl::tr("User whose avatar to use as image"), false),
         Opt::new(
             "no-server-pfp",
             BOOLEAN,
-            "Use the normal avatar instead of the server specific one",
+            dc_intl::tr("Use the normal avatar instead of the server specific one"),
             false,
         ),
     ]
@@ -143,7 +143,7 @@ impl Root {
                         self.finish_petpet_gif(channel, delay_ms, resolution, bytes, cx);
                     }
                     Err(e) => {
-                        self.clyde_says(channel, &format!("Failed to read file: {e}"), "Clyde")
+                        self.clyde_says(channel, &dc_intl::msg!("plugin.petpet.failed-to-read-file", e = e), "Clyde")
                     }
                 }
                 return;
@@ -152,7 +152,7 @@ impl Root {
                 self.start_petpet_fetch(channel, delay_ms, resolution, url_arg);
                 return;
             }
-            self.clyde_says(channel, "Invalid image URL provided.", "Clyde");
+            self.clyde_says(channel, dc_intl::tr("Invalid image URL provided."), "Clyde");
             return;
         }
 
@@ -206,7 +206,7 @@ impl Root {
 
         match avatar_url {
             Some(url) => self.start_petpet_fetch(channel, delay_ms, resolution, url),
-            None => self.clyde_says(channel, "No image specified!", "Clyde"),
+            None => self.clyde_says(channel, dc_intl::tr("No image specified!"), "Clyde"),
         }
     }
 
@@ -262,17 +262,17 @@ impl Root {
             return true;
         };
         if body["ok"].as_bool() != Some(true) {
-            self.clyde_says(job.channel, "Failed to download source image.", "Clyde");
+            self.clyde_says(job.channel, dc_intl::tr("Failed to download source image."), "Clyde");
             cx.notify();
             return true;
         }
         let Some(b64) = body["b64"].as_str() else {
-            self.clyde_says(job.channel, "Invalid image data received.", "Clyde");
+            self.clyde_says(job.channel, dc_intl::tr("Invalid image data received."), "Clyde");
             cx.notify();
             return true;
         };
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-            self.clyde_says(job.channel, "Invalid base64 image payload.", "Clyde");
+            self.clyde_says(job.channel, dc_intl::tr("Invalid base64 image payload."), "Clyde");
             cx.notify();
             return true;
         };
@@ -304,7 +304,7 @@ impl Root {
                     Ok(path) => {
                         root.attach_files(vec![path], cx);
                         root.show_success_toast(
-                            "Created petpet.gif in message attachments.".to_owned(),
+                            dc_intl::tr("Created petpet.gif in message attachments.").to_owned(),
                             cx,
                         );
                     }

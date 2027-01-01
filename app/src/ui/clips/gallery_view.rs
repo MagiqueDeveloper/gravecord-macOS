@@ -350,9 +350,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let title = match &state.facet {
-            Facet::All => "All Clips".to_owned(),
-            Facet::Favorites => "Favorites".to_owned(),
-            Facet::AutoClips => "Auto Clips".to_owned(),
+            Facet::All => dc_intl::tr("All Clips").to_owned(),
+            Facet::Favorites => dc_intl::tr("Favorites").to_owned(),
+            Facet::AutoClips => dc_intl::tr("Auto Clips").to_owned(),
             Facet::Game(id) => self
                 .clips
                 .engine
@@ -402,11 +402,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .text_color(color("--text-muted"))
                                     // `+YIqQM`.
-                                    .child(if count == 1 {
-                                        "1 clip".to_owned()
-                                    } else {
-                                        format!("{count} clips")
-                                    }),
+                                    .child(dc_intl::format("+YIqQM", &[("count", dc_intl::Arg::Num(count as f64))])),
                             ),
                     ),
             )
@@ -422,12 +418,12 @@ impl Root {
         let (heading, line) = if none_at_all {
             (
                 // `m2GEpP`, `DLzdl7`.
-                "Capture and share your best gaming moments, all in one place.",
-                "Edit and share your clips anytime from here.",
+                dc_intl::tr("Capture and share your best gaming moments, all in one place."),
+                dc_intl::tr("Edit and share your clips anytime from here."),
             )
         } else {
             // `+M2iLf`, `xkY5xS`.
-            ("No clips found", "Try searching for something else")
+            (dc_intl::tr("No clips found"), dc_intl::tr("Try searching for something else"))
         };
         div()
             .flex_1()
@@ -465,7 +461,7 @@ impl Root {
         viewport: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let now = chrono::Local::now();
+        let now = dc_state::local_time::local_now();
         let columns = gallery::columns(width);
         let tile = gallery::tile_width(width, columns);
         let top = -f32::from(state.scroll.offset().y);
@@ -476,7 +472,7 @@ impl Root {
             let auto = list[section.start..section.end]
                 .iter()
                 .any(|clip| clip.meta.clip_method == "auto");
-            let described = section.title == "Today" && auto;
+            let described = section.title == dc_intl::tr("Today") && auto;
             let heading = if described { 66. } else { 44. };
             y += heading;
             body = body.child(
@@ -499,7 +495,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-subtle"))
-                            .child("Discord has automatically clipped some of these for you.")
+                            .child(dc_intl::tr("Discord has automatically clipped some of these for you."))
                     })),
             );
             for row in list[section.start..section.end].chunks(columns) {
@@ -690,7 +686,7 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--white"))
                                     // `y2b7CA`, upper-cased by the style.
-                                    .child("NEW")
+                                    .child(dc_intl::tr("NEW"))
                             }))
                             .children(auto_badge.map(|badge| {
                                 div()
@@ -837,7 +833,7 @@ impl Root {
                                                 "--control-overlay-secondary-text-default",
                                             ))
                                             // `bt75uw`.
-                                            .child("Edit")
+                                            .child(dc_intl::t("bt75uw"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.clips_edit_from_grid(&edit_id, cx);
@@ -847,7 +843,7 @@ impl Root {
                                         div().flex_1().child(
                                             widgets::button(
                                                 format!("clips-card-share-{id}"),
-                                                "Share",
+                                                dc_intl::t("RDE0Sc"),
                                                 Some("clips_share"),
                                                 widgets::Variant::Primary,
                                                 Size::Sm,
@@ -953,13 +949,13 @@ impl Root {
                 inset: false,
             }])
             .child(
-                row("clips-card-menu-share", "Share", "clips_share", false)
+                row("clips-card-menu-share", dc_intl::t("RDE0Sc"), "clips_share", false)
                     .on_click(act(id.clone(), |this, id, window, cx| {
                         this.clips_share_clip(id, window, cx)
                     })),
             )
             .child(
-                row("clips-card-menu-edit", "Edit", "clips_pencil", false)
+                row("clips-card-menu-edit", dc_intl::t("bt75uw"), "clips_pencil", false)
                     .on_click(act(id.clone(), |this, id, _, cx| {
                         this.clips_edit_from_grid(id, cx)
                     })),
@@ -969,7 +965,7 @@ impl Root {
             card = card.child(
                 row(
                     "clips-card-menu-favourite",
-                    "Favorite",
+                    dc_intl::tr("Favorite"),
                     "clips_star_outline",
                     false,
                 )
@@ -982,7 +978,7 @@ impl Root {
             .child(
                 row(
                     "clips-card-menu-export",
-                    "Export Video File",
+                    dc_intl::tr("Export Video File"),
                     "clips_download",
                     false,
                 )
@@ -994,7 +990,7 @@ impl Root {
             .child(
                 row(
                     "clips-card-menu-folder",
-                    "Show in Folder",
+                    dc_intl::tr("Show in Folder"),
                     "clips_folder",
                     false,
                 )
@@ -1007,7 +1003,7 @@ impl Root {
             card = card.child(
                 row(
                     "clips-card-menu-unfavourite",
-                    "Remove from Favorites",
+                    dc_intl::t("IZsalP"),
                     "clips_x_small",
                     true,
                 )
@@ -1017,7 +1013,7 @@ impl Root {
             );
         }
         card = card.child(
-            row("clips-card-menu-delete", "Delete", "clips_trash", true).on_click(act(
+            row("clips-card-menu-delete", dc_intl::t("oyYWHE"), "clips_trash", true).on_click(act(
                 id.clone(),
                 |this, id, _, cx| {
                     this.clips.engine.ui.confirm_delete = Some(id.to_owned());

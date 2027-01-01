@@ -289,7 +289,7 @@ impl Root {
                 camera: None,
                 latest: Arc::default(),
                 image: None,
-                error: Some(crate::ui::voice_video::GO_LIVE_CAMERA_CONFLICT.to_owned()),
+                error: Some(dc_intl::tr(crate::ui::voice_video::GO_LIVE_CAMERA_CONFLICT).to_owned()),
                 _task: Task::ready(()),
             });
             cx.notify();
@@ -344,7 +344,7 @@ impl Root {
                         if let Some(camera) = &test.camera
                             && camera.finished()
                         {
-                            test.error = camera.error().or(Some("The camera stopped.".to_owned()));
+                            test.error = camera.error().or(Some(dc_intl::tr("The camera stopped.").to_owned()));
                             test.camera = None;
                             cx.notify();
                         }
@@ -471,7 +471,7 @@ impl Root {
             ButtonKind::Primary,
         );
         let in_call = self.call.as_ref().is_some_and(|call| call.camera);
-        if in_call || !self.voice.camera.devices.is_empty() || !cameras().is_empty() {
+        if in_call || !self.voice.camera.devices.is_empty() || self.has_camera(cx) {
             return div()
                 .id("camera-test")
                 .on_click(cx.listener(|this, _, _, cx| this.camera_test_start(cx)))
@@ -698,7 +698,7 @@ impl Root {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(color("--text-subtle"))
-                        .child("Looking for more camera options? ")
+                        .child(crate::ui::message_text::split_message("aJYgRt", &[], "$link").0)
                         .child(
                             div()
                                 .id("camera-system-settings")
@@ -713,7 +713,7 @@ impl Root {
                                     };
                                     cx.open_url(url);
                                 })
-                                .child("Check out your system camera settings."),
+                                .child(crate::ui::message_text::split_message("aJYgRt", &[], "$link").1),
                         ),
                 )
             })

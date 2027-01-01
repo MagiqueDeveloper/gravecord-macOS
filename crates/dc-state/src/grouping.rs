@@ -1,8 +1,9 @@
 //! Message grouping. Port of `u` in module 857069 with the date helpers `ro` and `v0` from module 5377.
 //! Inputs the M0 message model does not carry yet (forum posts, lobbies, additional names) are left to their rows.
 
+use crate::local_time::ToLocal as _;
 use crate::Message;
-use chrono::{DateTime, Datelike, Local, Utc};
+use chrono::{DateTime, Datelike, Utc};
 
 const WINDOW_MS: i64 = 7 * 60 * 1000;
 const DAY_MS: i64 = 86_400_000;
@@ -16,7 +17,7 @@ const COMMAND_TYPES: [u64; 2] = [20, 23];
 
 /// `ro`: at most a day apart and on the same day of the month, in local time.
 fn same_day(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
-    let (local_a, local_b) = (a.with_timezone(&Local), b.with_timezone(&Local));
+    let (local_a, local_b) = (a.to_local(), b.to_local());
     (a - b).num_milliseconds().abs() <= DAY_MS && local_a.day() == local_b.day()
 }
 
@@ -62,7 +63,7 @@ pub fn starts_group(previous: &Message, next: &Message) -> bool {
 mod tests {
     use super::*;
     use crate::User;
-    use chrono::{Duration, TimeZone};
+    use chrono::{Duration, Local, TimeZone};
 
     fn base() -> Message {
         Message {

@@ -569,9 +569,7 @@ impl Root {
         {
             self.close_panel_popout(cx);
         }
-        if self.panel.popout == Some(Popout::Camera)
-            && super::settings::voice_camera::cameras().is_empty()
-        {
+        if self.panel.popout == Some(Popout::Camera) && !self.has_camera(cx) {
             self.close_panel_popout(cx);
         }
         let Some(popout) = self.panel.popout else {
@@ -1558,7 +1556,7 @@ impl Root {
 
     /// A right click on the panel's camera button (module 375341 `TO`): its menu, none without a camera.
     pub(super) fn voice_panel_camera_menu(&mut self, cx: &mut Context<Self>) {
-        if super::settings::voice_camera::cameras().is_empty() {
+        if !self.has_camera(cx) {
             return;
         }
         self.clear_tip();
@@ -1644,15 +1642,7 @@ impl Root {
             .filter(|c| !c.is_empty());
         let copied = modal.copied;
         let copy_value = chunks.as_ref().map(|c| c.join(" "));
-        let (foot_before, foot_link, foot_after) = if dc_intl::has_key("H3+ktv") {
-            split_link_message("H3+ktv", &[("helpArticle", ENCRYPTION_ARTICLE.into())])
-        } else {
-            (
-                "A new code is generated when people join or leave this stream. ".to_owned(),
-                "Learn more about end-to-end encryption.".to_owned(),
-                String::new(),
-            )
-        };
+        let (foot_before, foot_link, foot_after) = split_link_message("H3+ktv", &[("helpArticle", ENCRYPTION_ARTICLE.into())]);
 
         let code_row = |slice: &[String]| {
             div()
@@ -1882,6 +1872,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(95)
+            .stacked()
             .into_any_element(),
         )
     }

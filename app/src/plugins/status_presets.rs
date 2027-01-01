@@ -177,13 +177,13 @@ pub(crate) fn remove_preset(id: &str) {
 }
 
 /// Human-readable expiry badge label for a saved preset duration.
-pub(crate) fn duration_label(clear_after_ms: Option<u64>) -> &'static str {
+pub(crate) fn duration_label(clear_after_ms: Option<u64>) -> String {
     match clear_after_ms {
-        None => "Don't clear",
-        Some(ms) if ms <= 30 * 60 * 1000 => "30 minutes",
-        Some(ms) if ms <= 60 * 60 * 1000 => "1 hour",
-        Some(ms) if ms <= 4 * 60 * 60 * 1000 => "4 hours",
-        Some(_) => "Today",
+        None => dc_intl::tr("Don't clear").to_owned(),
+        Some(ms) if ms <= 30 * 60 * 1000 => dc_intl::format("Gobn4e", &[("count", dc_intl::Arg::Num(30.))]),
+        Some(ms) if ms <= 60 * 60 * 1000 => dc_intl::tr("1 hour").to_owned(),
+        Some(ms) if ms <= 4 * 60 * 60 * 1000 => dc_intl::tr("4 hours").to_owned(),
+        Some(_) => dc_intl::tr("Today").to_owned(),
     }
 }
 

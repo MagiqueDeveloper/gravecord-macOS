@@ -275,11 +275,11 @@ pub(in crate::ui) fn menu_rows() -> Vec<Entry> {
     let row = |row, label: &str| Row::new(Act::PluginImageZoom(row), label);
     vec![
         Entry::Separator,
-        Entry::Row(row(LensRow::Square, "Square Lens").check(lens.square)),
-        Entry::Row(row(LensRow::Nearest, "Nearest Neighbour").check(lens.nearest)),
-        Entry::Row(row(LensRow::Zoom, "Zoom")),
-        Entry::Row(row(LensRow::Size, "Lens Size")),
-        Entry::Row(row(LensRow::Speed, "Zoom Speed")),
+        Entry::Row(row(LensRow::Square, dc_intl::tr("Square Lens")).check(lens.square)),
+        Entry::Row(row(LensRow::Nearest, dc_intl::tr("Nearest Neighbour")).check(lens.nearest)),
+        Entry::Row(row(LensRow::Zoom, dc_intl::tr("Zoom"))),
+        Entry::Row(row(LensRow::Size, dc_intl::tr("Lens Size"))),
+        Entry::Row(row(LensRow::Speed, dc_intl::tr("Zoom Speed"))),
     ]
 }
 
@@ -322,9 +322,9 @@ impl Root {
             return div().into_any_element();
         };
         let (label, value) = match row {
-            LensRow::Zoom => ("Zoom", lens.zoom),
-            LensRow::Speed => ("Zoom Speed", lens.speed),
-            _ => ("Lens Size", lens.size),
+            LensRow::Zoom => (dc_intl::tr("Zoom"), lens.zoom),
+            LensRow::Speed => (dc_intl::tr("Zoom Speed"), lens.speed),
+            _ => (dc_intl::tr("Lens Size"), lens.size),
         };
         let (min, max, scale) = row.range();
         self.menu_slider_row(

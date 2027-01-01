@@ -3,6 +3,7 @@
 //! and Delete Webhook behind a confirmation. Edits save through the notice (`PATCH /webhooks/{id}`).
 //! Measured in `design/dom/settings/guild-webhooks-darker-cozy.json` and `guild-webhook-open-darker-cozy.json`.
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -57,9 +58,7 @@ fn created_on(id: &str) -> String {
             chrono::DateTime::from_timestamp_millis((id >> 22) as i64 + 1_420_070_400_000)
         })
         .map(|time| {
-            time.with_timezone(&chrono::Local)
-                .format("%b %-d, %Y")
-                .to_string()
+            super::timestamps::date_words(time.to_local().date_naive(), "yMMMd")
         })
         .unwrap_or_default()
 }
@@ -370,7 +369,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-default"))
-                                    .child(format!("Created on {} by {creator}", created_on(&id))),
+                                    .child(dc_intl::msg!("7EcUbr", timestamp = created_on(&id), user = creator)),
                             ),
                     ),
             )
@@ -451,10 +450,15 @@ impl Root {
                                         .text_size(px(10.))
                                         .line_height(px(10.))
                                         .text_color(color("--text-muted"))
-                                        .child("Minimum Size:\u{a0}")
-                                        .child(
-                                            div().font_weight(FontWeight(700.)).child("128x128"),
-                                        ),
+                                        .child(super::message_text::styled_message(
+                                            "AH4c7Y",
+                                            &[("size", dc_intl::Arg::shown(&128))],
+                                            "$b",
+                                            gpui::HighlightStyle {
+                                                font_weight: Some(FontWeight(700.)),
+                                                ..Default::default()
+                                            },
+                                        )),
                                 ),
                         )
                         .child(
@@ -468,7 +472,7 @@ impl Root {
                                         .flex()
                                         .gap(px(20.))
                                         .child(
-                                            div().flex_1().child(Self::field_label("Name")).child(
+                                            div().flex_1().child(Self::field_label(dc_intl::t("ukdxuo"))).child(
                                                 div()
                                                     .h(px(40.))
                                                     .px(px(12.))
@@ -490,7 +494,7 @@ impl Root {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .child(Self::field_label("Channel"))
+                                                .child(Self::field_label(dc_intl::tr("Channel")))
                                                 .child(
                                                     div()
                                                         .id("server-webhook-channel")
@@ -519,7 +523,7 @@ impl Root {
                                                                 .text_size(px(16.))
                                                                 .line_height(px(20.))
                                                                 .text_color(color("--text-default"))
-                                                                .child(channel_name),
+                                                                .child(crate::emoji_font::name(channel_name)),
                                                         )
                                                         .child(
                                                             div()
@@ -558,9 +562,9 @@ impl Root {
                                             Self::webhook_small_button(
                                                 SharedString::from("server-webhook-copy"),
                                                 if copied {
-                                                    "Copied!"
+                                                    dc_intl::t("wwdb3g")
                                                 } else {
-                                                    "Copy Webhook URL"
+                                                    dc_intl::tr("Copy Webhook URL")
                                                 },
                                                 false,
                                             )
@@ -586,7 +590,7 @@ impl Root {
                                         .child(
                                             Self::webhook_small_button(
                                                 SharedString::from("server-webhook-delete"),
-                                                "Delete Webhook",
+                                                dc_intl::t("jVrUnC"),
                                                 true,
                                             )
                                             .on_click(
@@ -640,6 +644,8 @@ impl Root {
             if inside.is_empty() {
                 continue;
             }
+            let (before, after) =
+                super::message_text::around_message("TKDIZg", &format!("#{name}"), "channelHook");
             groups.push(
                 div()
                     .mt(px(24.))
@@ -649,13 +655,14 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child("Posting to\u{a0}")
+                    .child(before)
                     .child(
                         div()
                             .min_w_0()
                             .text_color(color("--text-strong"))
                             .child(format!("#{name}")),
                     )
+                    .child(after)
                     .into_any_element(),
             );
             for hook in inside {
@@ -678,7 +685,7 @@ impl Root {
                             .id("server-webhooks-back")
                             .cursor_pointer()
                             .text_color(color("--text-default"))
-                            .child("Integrations")
+                            .child(dc_intl::t("s69NLF"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(open) = this.server_settings.as_mut() {
                                     open.webhooks.showing = false;
@@ -688,28 +695,27 @@ impl Root {
                             })),
                     )
                     .child(div().w(px(18.)).flex().justify_center().child(icon("settings_chevron", 12., "--text-muted")))
-                    .child(div().text_color(color("--text-strong")).child("Webhooks")),
+                    .child(div().text_color(color("--text-strong")).child(dc_intl::tr("Webhooks"))),
             )
             .child(
-                div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-default")).child({
+                div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-default")).child(
                     // `WL0d0e`: two links in the sentence, the help article and the developer docs.
-                    let before = "Webhooks are a simple way to post messages from other apps and websites into Discord using internet magic. ";
-                    let (learn, middle, build) = ("Learn more", ", or try ", "building one yourself.");
-                    let first = before.len()..before.len() + learn.len();
-                    let second = first.end + middle.len()..first.end + middle.len() + build.len();
-                    let link = gpui::HighlightStyle { color: Some(color("--text-link").into()), ..Default::default() };
-                    gpui::InteractiveText::new(
+                    super::message_text::linked_message(
                         "server-webhooks-help",
-                        gpui::StyledText::new(format!("{before}{learn}{middle}{build}")).with_highlights([(first.clone(), link), (second.clone(), link)]),
-                    )
-                    .on_click(vec![first, second], |index, _, cx| {
-                        cx.open_url(if index == 0 {
-                            "https://support.discord.com/hc/en-us/articles/228383668"
-                        } else {
-                            "https://discord.com/developers/docs/resources/webhook"
-                        });
-                    })
-                }),
+                        "WL0d0e",
+                        &[
+                            (
+                                "helpdeskArticle",
+                                "https://support.discord.com/hc/en-us/articles/228383668".into(),
+                            ),
+                            (
+                                "developersArticle",
+                                "https://discord.com/developers/docs/resources/webhook".into(),
+                            ),
+                        ],
+                        |url, _, cx| cx.open_url(url),
+                    ),
+                ),
             )
             .child(div().my(px(32.)).h(px(1.)).bg(color("--border-subtle")))
             .child(
@@ -729,7 +735,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--control-primary-text-default"))
-                        .child("New Webhook")
+                        .child(dc_intl::tr("New Webhook"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.create_server_webhook(guild);
                             cx.notify();
@@ -783,7 +789,7 @@ impl Root {
                         div()
                             .min_w_0()
                             .truncate()
-                            .child(format!("#{}", channel.name)),
+                            .child(crate::emoji_font::name(format!("#{}", channel.name))),
                     )
                     .when(selected, |this| {
                         this.child(icon("select_check", 20., "--text-brand"))
@@ -868,37 +874,25 @@ impl Root {
                 open.webhooks.confirm_delete = None;
             }
         };
-        let (before, after) = (
-            "Are you sure you want to delete the ",
-            " webhook? This action cannot be undone.",
-        );
-        let bold = before.len()..before.len() + name.len();
         Some(super::modal::render(
             super::modal::Spec {
                 id: "server-webhook-delete-modal",
-                title: format!("Delete {name}").into(),
+                title: dc_intl::msg!("QVFjHh", name = name).into(),
                 subtitle: Some(
-                    gpui::StyledText::new(format!("{before}{name}{after}"))
-                        .with_highlights([(
-                            bold,
-                            gpui::HighlightStyle {
-                                font_weight: Some(FontWeight(600.)),
-                                ..Default::default()
-                            },
-                        )])
+                    super::message_text::bold_message("rIWe+5", &[("name", name.as_str().into())])
                         .into_any_element(),
                 ),
                 body: None,
                 buttons: vec![
                     super::modal::button(
                         "server-webhook-delete-cancel",
-                        "Cancel",
+                        dc_intl::t("xNhj0O"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
                     super::modal::button(
                         "server-webhook-delete-confirm",
-                        "Delete",
+                        dc_intl::t("W+K1Fs"),
                         super::modal::Tone::Critical,
                         move |this, _, _| {
                             let _ = this.requests.send(Request::Rest {

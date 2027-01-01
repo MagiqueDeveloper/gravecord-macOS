@@ -572,6 +572,9 @@ impl Handle {
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
+    pub(crate) fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
 }
 
 /// `min(outputVolume / 100 * volume, 1)`: the gain a sound plays at.
@@ -663,6 +666,14 @@ fn spawn_play(
     looped: bool,
     handle: &Handle,
 ) {
+    // A share of the whole screen hears a sound through its own stream ([`shared_mirror`]).
+    if output == Output::Default
+        && !looped
+        && !dc_media::screen::AppAudio::new().listening()
+        && crate::ready_speaker::play(&sound, volume, multiplier, handle)
+    {
+        return;
+    }
     let handle = handle.clone();
     let done = handle.finished.clone();
     let spawned = std::thread::Builder::new()

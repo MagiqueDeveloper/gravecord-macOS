@@ -2,6 +2,7 @@
 //! 439174 `UO`/`Xr`, 655752 `P`, 627380 `t`, 208223 `N`, 764231 `T`, the card itself in `sL` of module 886268) and
 //! the Nitro Orbs program reward (`/users/@me/program-rewards`, module 961250; store 895944; card `so`, footer `sl`).
 
+use dc_state::local_time::ToLocal as _;
 use chrono::{DateTime, Datelike, Duration, Months, Utc};
 use serde_json::Value;
 
@@ -324,7 +325,7 @@ pub(super) fn description(badge: Option<Badge>, until: Option<Until>) -> Option<
 
 /// `{date, date, short}` in en-US: `M/D/YY` (`Intl.DateTimeFormat` short date).
 pub(super) fn short_date(time: DateTime<Utc>) -> String {
-    let local = time.with_timezone(&chrono::Local).date_naive();
+    let local = time.to_local().date_naive();
     format!(
         "{}/{}/{:02}",
         local.month(),

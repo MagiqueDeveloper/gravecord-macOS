@@ -7,6 +7,7 @@
 //!
 //! The Join button is `joinGuild` with `lurker: true` (module 449054 `Z2`), the request a card click sends: it is an
 //! account write, and a harness run refuses it centrally.
+use dc_state::local_time::ToLocal as _;
 use super::data::{self, GuildCard};
 use super::text;
 use crate::parity::Parity;
@@ -150,9 +151,7 @@ pub(in crate::ui) fn established(guild: u64) -> String {
     let millis = (guild >> 22) + DISCORD_EPOCH_MS;
     chrono::DateTime::from_timestamp_millis(millis as i64)
         .map(|time| {
-            time.with_timezone(&chrono::Local)
-                .format("%b %Y")
-                .to_string()
+            crate::ui::timestamps::date_words(time.to_local().date_naive(), "yMMM")
         })
         .unwrap_or_default()
 }
@@ -208,8 +207,8 @@ enum Cta {
 impl Cta {
     fn label(self) -> &'static str {
         match self {
-            Cta::GoToServer => "Go to Server",
-            Cta::Join => "Join",
+            Cta::GoToServer => dc_intl::t("IRoQXr"),
+            Cta::Join => dc_intl::t("VJlc0S"),
             Cta::Apply => dc_intl::t("7XdMW2"),
             Cta::Status => dc_intl::t("4yfIDk"),
         }
@@ -293,11 +292,7 @@ fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> f32 {
 
 /// Module 107123 and 86376 `p`: "1 Member" or "2 Members" (`zRl6XR`).
 fn member_label(count: u64) -> String {
-    if count == 1 {
-        "1 Member".to_owned()
-    } else {
-        format!("{} Members", data::group_digits(count))
-    }
+    dc_intl::format("zRl6XR", &[("count", dc_intl::Arg::Num(count as f64))])
 }
 
 impl Root {
@@ -454,6 +449,7 @@ impl Root {
                     ),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -489,7 +485,7 @@ impl Root {
                     .px(px(16.))
                     .mt(px(8.))
                     .child(if name.is_empty() {
-                        "Private Server".to_owned()
+                        dc_intl::tr("Private Server").to_owned()
                     } else {
                         name
                     }),
@@ -499,7 +495,7 @@ impl Root {
                     .px(px(16.))
                     .pt(px(8.))
                     .pb(px(16.))
-                    .child("The server has limited who can see this profile."),
+                    .child(dc_intl::tr("The server has limited who can see this profile.")),
             )
             .children(footer)
             .into_any_element()
@@ -516,7 +512,7 @@ impl Root {
                     .px(px(16.))
                     .mt(px(8.))
                     .child(if name.is_empty() {
-                        "Unknown Server".to_owned()
+                        dc_intl::tr("Unknown Server").to_owned()
                     } else {
                         name
                     }),
@@ -534,7 +530,7 @@ impl Root {
                     .child(icon("shop_circle_error", 20., "--text-feedback-warning"))
                     .child(
                         text(14., 18., 400., "--text-feedback-warning")
-                            .child("Unable to load server profile"),
+                            .child(dc_intl::tr("Unable to load server profile")),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.discover.servers.profiles.insert(guild, Fetch::Loading);
@@ -778,7 +774,7 @@ impl Root {
             .map(|label| measure(window, label, 14., 400.) + TRAIT_CHROME)
             .collect();
         // The measuring chip reads "+ 1N more", the item count with a 1 in front of it.
-        let probe = format!("+ 1{} more", profile.traits.len());
+        let probe = dc_intl::msg!("vGclWm", count = format!("1{}", profile.traits.len()));
         let overflow = measure(window, &probe, 14., 400.) + TRAIT_CHROME;
         let last = last_visible(&widths, TRAIT_LINES, limit, overflow);
         let hidden = profile.traits.len() - (last + 1);
@@ -797,7 +793,7 @@ impl Root {
             .map(|label| chip(label.clone()).into_any_element())
             .collect();
         if hidden > 0 {
-            chips.push(chip(format!("+ {hidden} more")).into_any_element());
+            chips.push(chip(dc_intl::msg!("vGclWm", count = hidden)).into_any_element());
         }
         Some(
             div()
@@ -832,7 +828,7 @@ impl Root {
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .child(text(14., 18., 400., "--text-muted").child("Want your own Server Tag?"))
+                .child(text(14., 18., 400., "--text-muted").child(dc_intl::tr("Want your own Server Tag?")))
                 .child(
                     text(14., 18., 500., "--text-brand")
                         .id("discover-profile-create-tag")
@@ -849,7 +845,7 @@ impl Root {
                             );
                             cx.notify();
                         }))
-                        .child("Create one"),
+                        .child(dc_intl::tr("Create one")),
                 )
                 .into_any_element(),
         )
@@ -939,7 +935,7 @@ impl Root {
                             .gap(px(8.))
                             .child(count_row(
                                 "--green-360",
-                                format!("{} Online", data::group_digits(profile.online)),
+                                dc_intl::msg!("LC+S+m", membersOnline = data::group_digits(profile.online)),
                             ))
                             .child(count_row(
                                 "--icon-status-offline",
@@ -949,7 +945,7 @@ impl Root {
                     .child(
                         text(14., 18., 400., "--text-subtle")
                             .h(px(18.))
-                            .child(format!("Est. {}", established(guild))),
+                            .child(dc_intl::msg!("zb2Q56", createdAtDate = established(guild))),
                     ),
             )
             .when(body_present, |this| {

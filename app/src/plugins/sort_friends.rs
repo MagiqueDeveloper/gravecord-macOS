@@ -1,7 +1,8 @@
 //! SortFriends (`src/plugins/sortFriendRequests`, GPL-3.0-or-later):
 //! sorts pending friend requests newest-first by receipt timestamp and formats the date label.
 
-use chrono::{DateTime, Local, NaiveDateTime};
+use dc_state::local_time::ToLocal as _;
+use chrono::{DateTime, NaiveDateTime};
 use dc_state::User;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -19,7 +20,7 @@ pub(crate) fn parse_since_ms(raw: &str) -> Option<i64> {
 
 pub(crate) fn format_request_date(raw: &str) -> Option<String> {
     let ms = parse_since_ms(raw)?;
-    let dt = DateTime::from_timestamp_millis(ms)?.with_timezone(&Local);
+    let dt = DateTime::from_timestamp_millis(ms)?.to_local();
     Some(dt.format("%b %d, %Y, %I:%M %p").to_string())
 }
 

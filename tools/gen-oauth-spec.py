@@ -4,7 +4,7 @@
   the one it drops, `O_` the made-up "will not do" lines, and the scope to string table `rY`.
 - Module 179771: the scope enum (name to value).
 - design/snapshot/dumps/STRINGS/en-US.json: the message of every hash the modal (module 610056) and the scope table read.
-  A message is an ICU AST; it is written as `&[P]` parts (text, variable, bold, link).
+  A message is written as its key, which the interface looks up in the catalog of its language.
 
 python tools/gen-oauth-spec.py
 """
@@ -46,27 +46,6 @@ MESSAGES = [
 ]
 
 
-def parts(node):
-    """An ICU AST as Rust `P` values."""
-    out = []
-    for item in node:
-        if isinstance(item, str):
-            out.append(f'P::Text({json.dumps(item, ensure_ascii=False)})')
-        elif item[0] == 1:
-            out.append(f'P::Var("{item[1]}")')
-        elif item[0] == 2:
-            out.append(f'P::Number("{item[1]}")')
-        elif item[0] == 3:
-            out.append(f'P::Date("{item[1]}")')
-        elif item[0] == 8 and item[1] == '$b':
-            out.append(f'P::Bold(&[{", ".join(parts(item[2]))}])')
-        elif item[0] == 8 and item[1] == '$link':
-            out.append(f'P::Link(&[{", ".join(parts(item[2]))}], "{item[3][0][1]}")')
-        else:
-            raise SystemExit(f'unhandled ICU node {item}')
-    return out
-
-
 def enum_values():
     source = (MODULES / '179771.js').read_text(encoding='utf8')
     # The enum is `(i={}).IDENTIFY="identify",i.IDENTIFY_PREMIUM=...`, ending at the `let a=` that follows it.
@@ -99,18 +78,6 @@ def main():
         '//! The picker, social-layer and redirect messages are generated with the rest and used as those parts are built.',
         '#![allow(dead_code)]',
         '',
-        '/// A message part: an ICU message as the bundle stores it.',
-        '#[derive(Debug, Clone, Copy, PartialEq)]',
-        'pub(super) enum P {',
-        '    Text(&\'static str),',
-        '    Var(&\'static str),',
-        '    Number(&\'static str),',
-        '    Date(&\'static str),',
-        '    Bold(&\'static [P]),',
-        '    /// The words, and the name of the variable that holds the URL.',
-        '    Link(&\'static [P], &\'static str),',
-        '}',
-        '',
         '/// `k$`: the scopes the modal lists, in its order.',
         'pub(super) const ORDER: &[&str] = &[',
     ]
@@ -127,11 +94,12 @@ def main():
     lines += ['];', '', '/// `rY`: scopes that read as one fixed line.', 'pub(super) const SIMPLE: &[(&str, &str)] = &[']
     lines += [f'    ("{scope}", {json.dumps(text, ensure_ascii=False)}),' for scope, text in simple]
     lines += ['];', '']
+    lines += ['// The messages of the modal, by their catalog keys.']
     for name, key in MESSAGES:
-        message = strings.get(key)
-        if message is None:
+        if strings.get(key) is None:
             raise SystemExit(f'no string {key} for {name}')
-        lines += [f'/// Message `{key}`.', f'pub(super) const {name}: &[P] = &[{", ".join(parts(message))}];', '']
+        lines += [f'pub(super) const {name}: &str = "{key}";']
+    lines += ['']
     OUT.write_text('\n'.join(lines), encoding='utf8', newline='\n')
     print(f'{len(order)} scopes, {len(simple)} fixed lines, {len(fake)} fake lines, {len(MESSAGES)} messages -> {OUT}')
 

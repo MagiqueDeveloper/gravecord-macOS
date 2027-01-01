@@ -19,6 +19,7 @@
 //! not-certified kind.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -29,6 +30,9 @@ pub struct DeviceList {
     pub outputs: Vec<String>,
     pub default_input: Option<String>,
     pub default_output: Option<String>,
+    /// The system's ids of the default ones: two devices can share a name.
+    pub default_input_id: Option<String>,
+    pub default_output_id: Option<String>,
 }
 
 impl DeviceList {
@@ -39,6 +43,8 @@ impl DeviceList {
             outputs: crate::output_devices(),
             default_input: crate::default_input_device(),
             default_output: crate::default_output_device(),
+            default_input_id: crate::audio::default_input_id(),
+            default_output_id: crate::audio::default_output_id(),
         }
     }
 }
@@ -372,6 +378,14 @@ impl Changes {
 }
 
 static WATCH: OnceLock<DeviceWatch> = OnceLock::new();
+/// Counts the lists the watcher made after its first.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// A number that is another one after every change of the devices: an open call compares it on each turn and reads
+/// [`kept`] only when it moved.
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
 
 /// The watcher's latest list, or `None` before [`watch`] has made the first one. Never lists the devices itself: a
 /// listing asks the audio service for every device and takes tens of milliseconds, too long for a view.
@@ -403,12 +417,18 @@ pub fn watch() -> &'static DeviceWatch {
                     }
                     let list = DeviceList::read();
                     #[cfg(target_os = "macos")]
-                    let default_input_changed = shared
-                        .lock()
-                        .map(|slot| slot.default_input != list.default_input)
-                        .unwrap_or(false);
-                    if let Ok(mut slot) = shared.lock() {
+                    let mut default_input_changed = false;
+                    let moved = shared.lock().is_ok_and(|mut slot| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            default_input_changed = slot.default_input != list.default_input;
+                        }
+                        let moved = *slot != list;
                         *slot = list;
+                        moved
+                    });
+                    if moved {
+                        CHANGES.fetch_add(1, Ordering::AcqRel);
                     }
                     #[cfg(target_os = "macos")]
                     if default_input_changed && crate::audio::prefs().input_device().is_none() {
@@ -488,6 +508,7 @@ mod tests {
             outputs: outputs.iter().map(|name| (*name).to_owned()).collect(),
             default_input: Some(default_in.to_owned()),
             default_output: Some(default_out.to_owned()),
+            ..DeviceList::default()
         }
     }
 

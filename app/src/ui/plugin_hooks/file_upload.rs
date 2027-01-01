@@ -245,9 +245,9 @@ fn format_bytes(bytes: u64) -> String {
         idx += 1;
     }
     if val >= 10.0 || idx == 0 {
-        format!("{val:.0} {}", UNITS[idx])
+        format!("{} {}", dc_intl::fixed(val, 0), UNITS[idx])
     } else {
-        format!("{val:.1} {}", UNITS[idx])
+        format!("{} {}", dc_intl::fixed(val, 1), UNITS[idx])
     }
 }
 
@@ -417,7 +417,7 @@ impl Root {
         let cfg = read_config();
         if !is_configured(&cfg) {
             self.put_app_toast(
-                "Please configure FileUpload settings first".to_owned(),
+                dc_intl::tr("Please configure FileUpload settings first").to_owned(),
                 false,
                 cx,
             );
@@ -425,7 +425,7 @@ impl Root {
         }
         let busy = STATE.with(|s| s.borrow().active_batch.is_some());
         if busy {
-            self.put_app_toast("Upload already in progress".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("Upload already in progress").to_owned(), false, cx);
             return;
         }
         let sources: Vec<UploadSource> = paths
@@ -439,7 +439,7 @@ impl Root {
             .collect();
         if sources.is_empty() {
             self.put_app_toast(
-                "File type not allowed by current filter".to_owned(),
+                dc_intl::tr("File type not allowed by current filter").to_owned(),
                 false,
                 cx,
             );
@@ -456,7 +456,7 @@ impl Root {
         let cfg = read_config();
         if !is_configured(&cfg) {
             self.put_app_toast(
-                "Please configure FileUpload settings first".to_owned(),
+                dc_intl::tr("Please configure FileUpload settings first").to_owned(),
                 false,
                 cx,
             );
@@ -464,7 +464,7 @@ impl Root {
         }
         let busy = STATE.with(|s| s.borrow().active_batch.is_some());
         if busy {
-            self.put_app_toast("Upload already in progress".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("Upload already in progress").to_owned(), false, cx);
             return;
         }
         self.file_upload_dispatch(vec![UploadSource::Url(url)], cfg, false, cx);
@@ -486,7 +486,7 @@ impl Root {
             st.progress = ProgressView {
                 phase: "preparing".to_owned(),
                 percent: 1,
-                status: "Preparing upload...".to_owned(),
+                status: dc_intl::tr("Preparing upload...").to_owned(),
                 can_cancel: true,
                 ..ProgressView::default()
             };
@@ -507,7 +507,7 @@ impl Root {
                 files: true,
                 directories: false,
                 multiple: true,
-                prompt: Some("Select files for FileUpload".into()),
+                prompt: Some(dc_intl::tr("Select files for FileUpload").into()),
             },
             &[FileFilter {
                 name: "All files",
@@ -534,7 +534,7 @@ impl Root {
         if !on() {
             return None;
         }
-        Some("Upload to Host")
+        Some(dc_intl::tr("Upload to Host"))
     }
 
     pub(in crate::ui) fn file_upload_fetched(
@@ -588,7 +588,7 @@ impl Root {
                 return true;
             }
             if body["cancelled"].as_bool() == Some(true) {
-                self.put_app_toast("Upload cancelled".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Upload cancelled").to_owned(), false, cx);
             } else if body["ok"].as_bool() == Some(true) {
                 let urls: Vec<String> = body["urls"]
                     .as_array()
@@ -603,12 +603,12 @@ impl Root {
                 if cfg.auto_copy && !joined.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(joined.clone()));
                     self.put_app_toast(
-                        "Upload successful, URL copied to clipboard".to_owned(),
+                        dc_intl::tr("Upload successful, URL copied to clipboard").to_owned(),
                         true,
                         cx,
                     );
                 } else {
-                    self.put_app_toast("Upload successful".to_owned(), true, cx);
+                    self.put_app_toast(dc_intl::tr("Upload successful").to_owned(), true, cx);
                 }
                 let force_send = body["forceSend"].as_bool() == Some(true);
                 if (force_send || cfg.auto_send) && !joined.is_empty() {
@@ -632,8 +632,8 @@ impl Root {
                     });
                 }
             } else {
-                let err = body["error"].as_str().unwrap_or("Unknown error");
-                self.put_app_toast(format!("Upload failed: {err}"), false, cx);
+                let err = body["error"].as_str().unwrap_or(dc_intl::tr("Unknown error"));
+                self.put_app_toast(dc_intl::msg!("plugin.file-upload.upload-failed", err = err), false, cx);
             }
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -672,13 +672,9 @@ impl Root {
         }
         let pct = prog.percent.min(100);
         let right_label = if prog.total_bytes > 0 {
-            format!(
-                "{pct}% - {} of {}",
-                format_bytes(prog.transferred),
-                format_bytes(prog.total_bytes)
-            )
+            dc_intl::msg!("plugin.file-upload.of", percent = pct, done = format_bytes(prog.transferred), total = format_bytes(prog.total_bytes))
         } else {
-            format!("{pct}%")
+            dc_intl::percent(pct as f64)
         };
         let attempt_text = if prog.attempt > 0 && prog.total_attempts > 0 {
             format!(" {}/{}", prog.attempt, prog.total_attempts)
@@ -709,7 +705,7 @@ impl Root {
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
                                 .child(if prog.status.is_empty() {
-                                    "Uploading...".to_owned()
+                                    dc_intl::tr("Uploading...").to_owned()
                                 } else {
                                     prog.status.clone()
                                 }),
@@ -728,7 +724,7 @@ impl Root {
                                 )
                                 .when(prog.can_cancel, |d| {
                                     d.child(
-                                        action_chip("fu-cancel-btn", "Cancel", false, false)
+                                        action_chip("fu-cancel-btn", dc_intl::tr("Cancel"), false, false)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(bid) = batch_opt {
                                                     let _ = this.requests.send(
@@ -829,7 +825,7 @@ impl Root {
             .child(
                 action_chip(
                     SharedString::from(format!("fu-tog-{key}")),
-                    if checked { "On" } else { "Off" },
+                    if checked { dc_intl::tr("On") } else { dc_intl::t("nrUzFL") },
                     checked,
                     false,
                 )
@@ -875,7 +871,7 @@ impl Root {
             ServiceType::Zipline => {
                 svc_fields.push(self.labeled_input(
                     "serviceUrl",
-                    "Service URL",
+                    dc_intl::tr("Service URL"),
                     cfg.service_url.clone(),
                     "https://your-zipline-instance.com",
                     false,
@@ -883,29 +879,29 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "ziplineToken",
-                    "Zipline Auth Token (stored in system credential store)",
+                    dc_intl::tr("Zipline Auth Token (stored in system credential store)"),
                     cfg.secrets.get("ziplineToken").to_owned(),
-                    "Token",
+                    dc_intl::tr("Token"),
                     true,
                     cx,
                 ));
                 svc_fields.push(self.labeled_input(
                     "folderId",
-                    "Optional Folder ID",
+                    dc_intl::tr("Optional Folder ID"),
                     cfg.folder_id.clone(),
-                    "Leave empty for no folder",
+                    dc_intl::tr("Leave empty for no folder"),
                     false,
                     cx,
                 ));
                 svc_fields.push(self.file_upload_toggle_row(
                     "ziplineStripExtension",
-                    "Strip file extension",
+                    dc_intl::tr("Strip file extension"),
                     cfg.zipline_strip_extension,
                     cx,
                 ));
                 svc_fields.push(self.file_upload_toggle_row(
                     "ziplineOriginalName",
-                    "Keep original file name",
+                    dc_intl::tr("Keep original file name"),
                     cfg.zipline_original_name,
                     cx,
                 ));
@@ -913,9 +909,9 @@ impl Root {
             ServiceType::EzHost => {
                 svc_fields.push(self.labeled_input(
                     "ezHostKey",
-                    "E-Z Host API Key (credential store)",
+                    dc_intl::tr("E-Z Host API Key (credential store)"),
                     cfg.secrets.get("ezHostKey").to_owned(),
-                    "API Key",
+                    dc_intl::tr("API Key"),
                     true,
                     cx,
                 ));
@@ -923,9 +919,9 @@ impl Root {
             ServiceType::Nest => {
                 svc_fields.push(self.labeled_input(
                     "nestToken",
-                    "Nest Auth Token (credential store)",
+                    dc_intl::tr("Nest Auth Token (credential store)"),
                     cfg.secrets.get("nestToken").to_owned(),
-                    "Token",
+                    dc_intl::tr("Token"),
                     true,
                     cx,
                 ));
@@ -933,15 +929,15 @@ impl Root {
             ServiceType::EncryptingHost => {
                 svc_fields.push(self.labeled_input(
                     "encryptingHostKey",
-                    "Encrypting.host Key (credential store)",
+                    dc_intl::tr("Encrypting.host Key (credential store)"),
                     cfg.secrets.get("encryptingHostKey").to_owned(),
-                    "API Key",
+                    dc_intl::tr("API Key"),
                     true,
                     cx,
                 ));
                 svc_fields.push(self.labeled_input(
                     "encryptingHostDomains",
-                    "Domains JSON Array",
+                    dc_intl::tr("Domains JSON Array"),
                     cfg.encrypting_host_domains.clone(),
                     "[\"offensive\"]",
                     false,
@@ -949,7 +945,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "encryptingHostTitle",
-                    "Optional Embed Title",
+                    dc_intl::tr("Optional Embed Title"),
                     cfg.encrypting_host_title.clone(),
                     "",
                     false,
@@ -957,7 +953,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "encryptingHostColor",
-                    "Optional Embed Color",
+                    dc_intl::tr("Optional Embed Color"),
                     cfg.encrypting_host_color.clone(),
                     "#5865F2",
                     false,
@@ -965,7 +961,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "encryptingHostFakelink",
-                    "Optional Fake Link",
+                    dc_intl::tr("Optional Fake Link"),
                     cfg.encrypting_host_fakelink.clone(),
                     "",
                     false,
@@ -1002,7 +998,7 @@ impl Root {
             ServiceType::S3 => {
                 svc_fields.push(self.labeled_input(
                     "s3Endpoint",
-                    "S3 Endpoint URL",
+                    dc_intl::tr("S3 Endpoint URL"),
                     cfg.s3_endpoint.clone(),
                     "https://s3.amazonaws.com",
                     false,
@@ -1018,7 +1014,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "s3Region",
-                    "Region",
+                    dc_intl::tr("Region"),
                     cfg.s3_region.clone(),
                     "auto",
                     false,
@@ -1026,23 +1022,23 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "s3AccessKeyId",
-                    "Access Key ID (credential store)",
+                    dc_intl::tr("Access Key ID (credential store)"),
                     cfg.secrets.get("s3AccessKeyId").to_owned(),
-                    "Access Key ID",
+                    dc_intl::tr("Access Key ID"),
                     true,
                     cx,
                 ));
                 svc_fields.push(self.labeled_input(
                     "s3SecretAccessKey",
-                    "Secret Access Key (credential store)",
+                    dc_intl::tr("Secret Access Key (credential store)"),
                     cfg.secrets.get("s3SecretAccessKey").to_owned(),
-                    "Secret Key",
+                    dc_intl::tr("Secret Key"),
                     true,
                     cx,
                 ));
                 svc_fields.push(self.labeled_input(
                     "s3SessionToken",
-                    "Optional Session Token (credential store)",
+                    dc_intl::tr("Optional Session Token (credential store)"),
                     cfg.secrets.get("s3SessionToken").to_owned(),
                     "",
                     true,
@@ -1050,7 +1046,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "s3PublicUrl",
-                    "Optional Public Base URL",
+                    dc_intl::tr("Optional Public Base URL"),
                     cfg.s3_public_url.clone(),
                     "https://cdn.example.com",
                     false,
@@ -1058,7 +1054,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "s3Prefix",
-                    "Optional Key Prefix",
+                    dc_intl::tr("Optional Key Prefix"),
                     cfg.s3_prefix.clone(),
                     "uploads",
                     false,
@@ -1066,7 +1062,7 @@ impl Root {
                 ));
                 svc_fields.push(self.file_upload_toggle_row(
                     "s3ForcePathStyle",
-                    "Use path-style S3 URLs",
+                    dc_intl::tr("Use path-style S3 URLs"),
                     cfg.s3_force_path_style,
                     cx,
                 ));
@@ -1074,7 +1070,7 @@ impl Root {
             ServiceType::Catbox => {
                 svc_fields.push(self.labeled_input(
                     "catboxUserhash",
-                    "Optional Catbox Userhash (credential store)",
+                    dc_intl::tr("Optional Catbox Userhash (credential store)"),
                     cfg.secrets.get("catboxUserhash").to_owned(),
                     "",
                     true,
@@ -1110,7 +1106,7 @@ impl Root {
             ServiceType::GoFile => {
                 svc_fields.push(self.labeled_input(
                     "gofileToken",
-                    "Optional GoFile API Token (credential store)",
+                    dc_intl::tr("Optional GoFile API Token (credential store)"),
                     cfg.secrets.get("gofileToken").to_owned(),
                     "",
                     true,
@@ -1120,7 +1116,7 @@ impl Root {
             ServiceType::PixelVault => {
                 svc_fields.push(self.labeled_input(
                     "pixelVaultKey",
-                    "PixelVault Upload Key (credential store)",
+                    dc_intl::tr("PixelVault Upload Key (credential store)"),
                     cfg.secrets.get("pixelVaultKey").to_owned(),
                     "",
                     true,
@@ -1130,7 +1126,7 @@ impl Root {
             ServiceType::PixelDrain => {
                 svc_fields.push(self.labeled_input(
                     "pixelDrainKey",
-                    "Optional PixelDrain API Key (credential store)",
+                    dc_intl::tr("Optional PixelDrain API Key (credential store)"),
                     cfg.secrets.get("pixelDrainKey").to_owned(),
                     "",
                     true,
@@ -1140,7 +1136,7 @@ impl Root {
             ServiceType::ShareX => {
                 svc_fields.push(self.labeled_input(
                     "sharexConfig",
-                    "ShareX JSON Config (credential store)",
+                    dc_intl::tr("ShareX JSON Config (credential store)"),
                     cfg.secrets.get("sharexConfig").to_owned(),
                     "{\"RequestURL\":\"https://...\"}",
                     true,
@@ -1152,14 +1148,14 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            action_chip("fu-sx-val", "Validate ShareX Config", false, false)
+                            action_chip("fu-sx-val", dc_intl::tr("Validate ShareX Config"), false, false)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let raw = STATE.with(|s| {
                                         s.borrow().secrets.get("sharexConfig").to_owned()
                                     });
                                     match parse_sharex_config(&raw) {
                                         Ok(_) => this.put_app_toast(
-                                            "ShareX config is valid".to_owned(),
+                                            dc_intl::tr("ShareX config is valid").to_owned(),
                                             true,
                                             cx,
                                         ),
@@ -1168,14 +1164,14 @@ impl Root {
                                 })),
                         )
                         .child(
-                            action_chip("fu-sx-imp", "Import .sxcu/.json", false, false).on_click(
+                            action_chip("fu-sx-imp", dc_intl::tr("Import .sxcu/.json"), false, false).on_click(
                                 cx.listener(|_, _, _, cx| {
                                     let rx = open_paths(
                                         PathPromptOptions {
                                             files: true,
                                             directories: false,
                                             multiple: false,
-                                            prompt: Some("Select ShareX uploader config".into()),
+                                            prompt: Some(dc_intl::tr("Select ShareX uploader config").into()),
                                         },
                                         SX_FILTERS,
                                         cx,
@@ -1205,7 +1201,7 @@ impl Root {
                                                             }
                                                         });
                                                         root.put_app_toast(
-                                                            "Imported ShareX config".to_owned(),
+                                                            dc_intl::tr("Imported ShareX config").to_owned(),
                                                             true,
                                                             cx,
                                                         );
@@ -1226,7 +1222,7 @@ impl Root {
             ServiceType::WebDav => {
                 svc_fields.push(self.labeled_input(
                     "webdavUrl",
-                    "WebDAV URL",
+                    dc_intl::tr("WebDAV URL"),
                     cfg.webdav_url.clone(),
                     "https://cloud.example.com/remote.php/dav/files/user",
                     false,
@@ -1234,7 +1230,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "webdavUsername",
-                    "Username",
+                    dc_intl::tr("Username"),
                     cfg.webdav_username.clone(),
                     "",
                     false,
@@ -1242,7 +1238,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "webdavPassword",
-                    "Password / App Token (credential store)",
+                    dc_intl::tr("Password / App Token (credential store)"),
                     cfg.secrets.get("webdavPassword").to_owned(),
                     "",
                     true,
@@ -1250,7 +1246,7 @@ impl Root {
                 ));
                 svc_fields.push(self.labeled_input(
                     "webdavDirectory",
-                    "Optional Subdirectory",
+                    dc_intl::tr("Optional Subdirectory"),
                     cfg.webdav_directory.clone(),
                     "uploads",
                     false,
@@ -1318,7 +1314,7 @@ impl Root {
                     div()
                         .text_size(px(12.))
                         .text_color(color("--text-muted"))
-                        .child("No account credentials required for this host.")
+                        .child(dc_intl::tr("No account credentials required for this host."))
                         .into_any_element(),
                 );
             }
@@ -1355,7 +1351,7 @@ impl Root {
                             .child(
                                 action_chip(
                                     SharedString::from(format!("fu-fb-up-{i}")),
-                                    "Up",
+                                    dc_intl::tr("Up"),
                                     false,
                                     i == 0,
                                 )
@@ -1384,7 +1380,7 @@ impl Root {
                             .child(
                                 action_chip(
                                     SharedString::from(format!("fu-fb-dn-{i}")),
-                                    "Down",
+                                    dc_intl::tr("Down"),
                                     false,
                                     i + 1 >= order.len(),
                                 )
@@ -1428,7 +1424,7 @@ impl Root {
                     .text_size(px(13.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Upload Service"),
+                    .child(dc_intl::tr("Upload Service")),
             )
             .child(div().flex().flex_wrap().gap(px(6.)).children(service_chips))
             .children(svc_fields)
@@ -1442,67 +1438,67 @@ impl Root {
                     .gap(px(6.))
                     .child(self.file_upload_toggle_row(
                         "disableFallbacks",
-                        "Disable fallback upload services",
+                        dc_intl::tr("Disable fallback upload services"),
                         cfg.disable_fallbacks,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "autoCopy",
-                        "Auto-copy uploaded URL",
+                        dc_intl::tr("Auto-copy uploaded URL"),
                         cfg.auto_copy,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "autoSend",
-                        "Insert uploaded URL in chat input",
+                        dc_intl::tr("Insert uploaded URL in chat input"),
                         cfg.auto_send,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "autoFormat",
-                        "Wrap inserted URL in angle brackets",
+                        dc_intl::tr("Wrap inserted URL in angle brackets"),
                         cfg.auto_format,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "bypassDiscordUpload",
-                        "Bypass Discord uploads and use FileUpload instead",
+                        dc_intl::tr("Bypass Discord uploads and use FileUpload instead"),
                         cfg.bypass_discord_upload,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "bypassDiscordUploadOnlyOverLimit",
-                        "Only bypass when files exceed limit",
+                        dc_intl::tr("Only bypass when files exceed limit"),
                         cfg.bypass_discord_upload_only_over_limit,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "stripQueryParams",
-                        "Strip query params from uploaded URLs",
+                        dc_intl::tr("Strip query params from uploaded URLs"),
                         cfg.strip_query_params,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "embedProxyEnabled",
-                        "Wrap video URLs with discord.nfp.is embed proxy",
+                        dc_intl::tr("Wrap video URLs with discord.nfp.is embed proxy"),
                         cfg.embed_proxy_enabled,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "apngToGif",
-                        "Convert APNG uploads to animated GIF",
+                        dc_intl::tr("Convert APNG uploads to animated GIF"),
                         cfg.apng_to_gif,
                         cx,
                     ))
                     .child(self.file_upload_toggle_row(
                         "preserveOriginalFilename",
-                        "Preserve original filename",
+                        dc_intl::tr("Preserve original filename"),
                         cfg.preserve_original_filename,
                         cx,
                     ))
                     .child(self.labeled_input(
                         "uploadAllowedFileTypes",
-                        "Allowed File Extensions (empty = all)",
+                        dc_intl::tr("Allowed File Extensions (empty = all)"),
                         cfg.upload_allowed_file_types.clone(),
                         "png,jpg,gif,mp4",
                         false,
@@ -1527,10 +1523,10 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Fallback Order"),
+                                    .child(dc_intl::tr("Fallback Order")),
                             )
                             .child(
-                                action_chip("fu-fb-reset", "Reset to default", false, false)
+                                action_chip("fu-fb-reset", dc_intl::tr("Reset to default"), false, false)
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         let def = FALLBACK_SERVICE_ORDER
                                             .iter()

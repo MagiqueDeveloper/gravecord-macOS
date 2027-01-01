@@ -78,7 +78,7 @@ impl Root {
             .line_height(px(16.))
             .font_weight(FontWeight(500.));
         if viewers.is_empty() {
-            return list.child("No spectators");
+            return list.child(dc_intl::tr("No spectators"));
         }
         let known = self.known_viewers(viewers);
         let missing = viewers.len() - known.len();
@@ -110,7 +110,7 @@ impl Root {
                             .size(px(16.))
                             .children(picture.map(|image| img(image).size_full().rounded(px(8.)))),
                     )
-                    .child(div().min_w(px(0.)).child(name)),
+                    .child(div().min_w(px(0.)).child(crate::emoji_font::name(name))),
             )
         }))
         .when(missing > 0, |list| {
@@ -157,7 +157,7 @@ impl Root {
             div()
                 .text_size(px(14.))
                 .line_height(px(18.))
-                .child("No spectators")
+                .child(dc_intl::tr("No spectators"))
         } else {
             div()
                 .flex()
@@ -231,7 +231,7 @@ impl Root {
                         .text_size(px(20.))
                         .line_height(px(24.))
                         .font_weight(FontWeight(600.))
-                        .child(spectators(viewers.len()).to_uppercase()),
+                        .child(dc_intl::uppercase(&spectators(viewers.len()))),
                 )
                 .child(users)
                 .into_any_element(),

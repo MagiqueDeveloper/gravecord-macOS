@@ -174,23 +174,7 @@ fn member_count_label(count: u64) -> String {
     if count < 10_000 {
         return count.to_string();
     }
-    let (value, unit) = if count >= 1_000_000 {
-        (count as f64 / 1_000_000., "M")
-    } else {
-        (count as f64 / 1_000., "K")
-    };
-    // Two significant digits, as `compact` rounds: one decimal under 10, none above.
-    let shown = if value < 10. {
-        let rounded = (value * 10.).round() / 10.;
-        if rounded.fract() == 0. {
-            format!("{rounded:.0}")
-        } else {
-            format!("{rounded:.1}")
-        }
-    } else {
-        format!("{:.0}", value.round())
-    };
-    format!("{shown}{unit}")
+    dc_intl::compact(count as f64)
 }
 
 /// `x5` of module 989433: why a role is locked for the account, or nothing when it can edit it. A role ranking at or
@@ -770,9 +754,9 @@ impl Root {
                 editor
             })
         };
-        let list_search = field("Search Roles", cx);
-        let perm_search = field("Search permissions", cx);
-        let member_search = field("Search Members", cx);
+        let list_search = field(dc_intl::tr("Search Roles"), cx);
+        let perm_search = field(dc_intl::tr("Search permissions"), cx);
+        let member_search = field(dc_intl::t("pYHobK"), cx);
         let mut events = Vec::new();
         for editor in [&list_search, &perm_search, &member_search] {
             events.push(cx.subscribe(editor, |this, _, event: &EditorEvent, cx| {
@@ -1540,7 +1524,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Roles"),
+                    .child(dc_intl::tr("Roles")),
             )
             .child(
                 div()
@@ -1548,7 +1532,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("Use roles to group your server members and assign permissions."),
+                    .child(dc_intl::tr("Use roles to group your server members and assign permissions.")),
             )
             .child(self.default_permissions_card(guild, cx))
             .child(
@@ -1574,7 +1558,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-primary-text-default"))
-                            .child("Create Role")
+                            .child(dc_intl::tr("Create Role"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.create_role(guild);
                                 cx.notify();
@@ -1600,8 +1584,8 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-default"))
-                    .child(div().w(px(273.)).flex_none().child(format!("Roles \u{2013} {total}")))
-                    .child(div().ml(px(16.)).w(px(112.)).flex_none().flex().justify_end().child("Members")),
+                    .child(div().w(px(273.)).flex_none().truncate().child(dc_intl::msg!("38N3Vz", numRoles = total)))
+                    .child(div().ml(px(16.)).w(px(112.)).flex_none().flex().justify_end().child(dc_intl::t("9Oq93m"))),
             )
             .children(rows)
             .into_any_element()
@@ -1771,7 +1755,7 @@ impl Root {
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
-                                    .child("Back"),
+                                    .child(dc_intl::tr("Back")),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.roles_dirty() {
@@ -1863,12 +1847,12 @@ impl Root {
             .border_color(color("--border-subtle"))
             .flex()
             .gap(px(56.))
-            .child(tab_item("Display".to_owned(), RoleTab::Display, cx))
-            .child(tab_item("Permissions".to_owned(), RoleTab::Permissions, cx))
-            .child(tab_item("Links".to_owned(), RoleTab::Links, cx))
+            .child(tab_item(dc_intl::t("hmdomw").to_owned(), RoleTab::Display, cx))
+            .child(tab_item(dc_intl::tr("Permissions").to_owned(), RoleTab::Permissions, cx))
+            .child(tab_item(dc_intl::tr("Links").to_owned(), RoleTab::Links, cx))
             .child(tab_item(
                 if everyone {
-                    "Manage Members".to_owned()
+                    dc_intl::tr("Manage Members").to_owned()
                 } else {
                     // `bHnZWW` with the role's member count (`getRoleMemberCount`), short from 10,000 up.
                     dc_intl::format(
@@ -1939,7 +1923,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
-                                            .child(format!("Edit Role \u{2014} {}", draft.name)),
+                                            .child(dc_intl::msg!("BUdGkE", roleName = draft.name)),
                                     )
                                     .when(show_role_menu, |this| {
                                         this.child(
@@ -2107,7 +2091,7 @@ impl Root {
             .collect();
         let mut name = source["name"].as_str().unwrap_or_default().to_owned();
         loop {
-            name = format!("{name} copy");
+            name = dc_intl::msg!("775dKw", name = name);
             if !names.contains(&name) {
                 break;
             }
@@ -2256,7 +2240,7 @@ impl Root {
                         this.child(
                             item(
                                 "server-role-duplicate",
-                                "Duplicate Role",
+                                dc_intl::tr("Duplicate Role"),
                                 "role_duplicate",
                                 "--interactive-text-default",
                             )
@@ -2344,7 +2328,7 @@ impl Root {
                         .child(
                             item(
                                 "server-role-delete",
-                                "Delete",
+                                dc_intl::t("oyYWHE"),
                                 "role_delete",
                                 "--text-feedback-critical",
                             )
@@ -2388,35 +2372,23 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "server-role-delete-modal",
-                title: "Delete Role".into(),
+                title: dc_intl::tr("Delete Role").into(),
                 subtitle: Some({
                     // `9+nrUS`: the name in bold inside the sentence.
-                    let (before, after) = (
-                        "Are you sure you want to delete the ",
-                        " role? This action cannot be undone.",
-                    );
-                    let bold = before.len()..before.len() + name.len();
-                    gpui::StyledText::new(format!("{before}{name}{after}"))
-                        .with_highlights([(
-                            bold,
-                            gpui::HighlightStyle {
-                                font_weight: Some(FontWeight(600.)),
-                                ..Default::default()
-                            },
-                        )])
+                    super::message_text::bold_message("9+nrUS", &[("name", name.as_str().into())])
                         .into_any_element()
                 }),
                 body: None,
                 buttons: vec![
                     super::modal::button(
                         "server-role-delete-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
                     super::modal::button(
                         "server-role-delete-confirm",
-                        "Delete",
+                        dc_intl::t("oyYWHE"),
                         super::modal::Tone::Critical,
                         move |this, _, cx| {
                             let _ = this.requests.send(Request::Rest {
@@ -2795,7 +2767,7 @@ impl Root {
                             .line_height(px(12.))
                             .font_weight(FontWeight(700.))
                             .text_color(color("--white"))
-                            .child(dc_intl::t("y2b7CA").to_uppercase()),
+                            .child(dc_intl::uppercase(dc_intl::t("y2b7CA"))),
                     ),
             )
             .child(div().pb(px(8.)).flex().gap(px(8.)).children(cards))
@@ -3118,7 +3090,7 @@ impl Root {
             .flex()
             .flex_col()
             .when(!everyone, |this| {
-                this.child(Self::field_title("Role name", true))
+                this.child(Self::field_title(dc_intl::tr("Role name"), true))
                     .child(
                         div()
                             .h(px(40.))
@@ -3158,7 +3130,7 @@ impl Root {
                                 .mt(px(24.))
                                 .flex()
                                 .flex_col()
-                                .child(Self::field_title("Role color", true))
+                                .child(Self::field_title(dc_intl::tr("Role color"), true))
                                 .child(
                                     div()
                                         .mt(px(-4.))
@@ -3173,13 +3145,13 @@ impl Root {
                     })
                     .children(holographic_note)
                     .child(div().mt(px(24.)).h(px(1.)).bg(color("--border-subtle")))
-                    .child(Self::toggle_row(SharedString::from(format!("server-role-{role}-hoist")), "Display role members separately from online members", None, hoist, locked, cx, move |this, cx| {
+                    .child(Self::toggle_row(SharedString::from(format!("server-role-{role}-hoist")), dc_intl::tr("Display role members separately from online members"), None, hoist, locked, cx, move |this, cx| {
                         this.edit_draft(guild, role, |draft| draft.hoist = !draft.hoist, cx)
                     }))
                     .child(Self::toggle_row(
                         SharedString::from(format!("server-role-{role}-mentionable")),
-                        "Allow anyone to @mention this role",
-                        Some("Note: Members with the \"Mention @everyone, @here, and All Roles\" permission will always be able to ping this role."),
+                        dc_intl::t("DTXoJQ"),
+                        Some(dc_intl::tr("Note: Members with the \"Mention @everyone, @here, and All Roles\" permission will always be able to ping this role.")),
                         mentionable,
                         locked,
                         cx,
@@ -3221,8 +3193,8 @@ impl Root {
                 .permissions
                 .iter()
                 .filter(|permission| {
-                    permission.title.to_lowercase().contains(&query)
-                        || permission.description.to_lowercase().contains(&query)
+                    dc_intl::tr(permission.title).to_lowercase().contains(&query)
+                        || super::message_text::filled(permission.description).to_lowercase().contains(&query)
                 })
                 .collect();
             if rows.is_empty() {
@@ -3242,7 +3214,7 @@ impl Root {
                             .line_height(px(24.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child(section.title),
+                            .child(dc_intl::tr(section.title)),
                     )
                     .when(index == 0, |this| {
                         this.child(
@@ -3258,7 +3230,7 @@ impl Root {
                                 } else {
                                     1.
                                 })
-                                .child("Clear permissions")
+                                .child(dc_intl::tr("Clear permissions"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.edit_draft(guild, role, |draft| draft.permissions = 0, cx)
                                 })),
@@ -3289,14 +3261,14 @@ impl Root {
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--text-strong"))
-                                        .child(permission.title),
+                                        .child(dc_intl::tr(permission.title)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .text_color(color("--text-subtle"))
-                                        .child(permission.description),
+                                        .child(super::message_text::filled(permission.description)),
                                 ),
                         )
                         .child(super::settings::plain_switch_with(
@@ -3320,8 +3292,8 @@ impl Root {
         // `xZ` with no section left: the 85px picture 16px over "No permissions found" (`noResultsContainer_kyu-6S`).
         let any = GUILD.iter().any(|section| {
             section.permissions.iter().any(|permission| {
-                permission.title.to_lowercase().contains(&query)
-                    || permission.description.to_lowercase().contains(&query)
+                dc_intl::tr(permission.title).to_lowercase().contains(&query)
+                    || super::message_text::filled(permission.description).to_lowercase().contains(&query)
             })
         });
         if !any {
@@ -3364,7 +3336,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child("Create Linked Role"),
+                    .child(dc_intl::tr("Create Linked Role")),
             )
             .child(
                 div().mb(px(16.)).text_size(px(14.)).line_height(px(18.)).text_color(color("--text-default")).child(self.text_with_link(
@@ -3391,7 +3363,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-primary-text-default"))
-                    .child("Add requirement"),
+                    .child(dc_intl::tr("Add requirement")),
             )
             .into_any_element()
     }
@@ -3401,7 +3373,7 @@ impl Root {
         let field = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder("Search members".to_owned());
+            editor.set_placeholder_message("Search members");
             editor
         });
         let events = cx.subscribe(&field, |this, _, event: &EditorEvent, cx| {
@@ -3515,7 +3487,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--text-strong"))
-                                .child(user.display_name().to_owned()),
+                                .child(crate::emoji_font::name(user.display_name().to_owned())),
                         )
                         .child(
                             div()
@@ -3562,13 +3534,13 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "server-role-add-members",
-                title: "Add members".into(),
+                title: dc_intl::tr("Add members").into(),
                 subtitle: Some(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .child("Select up to 30 members to add to role\u{a0}")
-                        .child(div().font_weight(FontWeight(600.)).child(role_name))
+                        .child(super::message_text::bold_message(
+                            "qP+nuZ",
+                            &[("numMembers", dc_intl::Arg::Num(30.)), ("roleName", dc_intl::Arg::shown(&role_name))],
+                        ))
                         .into_any_element(),
                 ),
                 body: Some(
@@ -3612,7 +3584,7 @@ impl Root {
                                         .line_height(px(18.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
-                                        .child("Members"),
+                                        .child(dc_intl::t("9Oq93m")),
                                 )
                                 .children(rows),
                         )
@@ -3621,13 +3593,13 @@ impl Root {
                 buttons: vec![
                     super::modal::button(
                         "server-role-add-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
                     super::modal::button(
                         "server-role-add-confirm",
-                        "Add",
+                        dc_intl::tr("Add"),
                         tone,
                         move |this, _, cx| {
                             let picked: Vec<String> = this
@@ -3747,7 +3719,12 @@ impl Root {
         let member_query = state.member_search.read(cx).text().trim().to_owned();
         let filtered = Self::filter_role_members(
             members,
-            |uid| self.stores.members.get(guild, uid).and_then(|m| m.nick.as_deref()),
+            |uid| {
+                self.stores
+                    .members
+                    .get(guild, uid)
+                    .and_then(|m| m.shown_nick())
+            },
             &member_query,
         );
         div()
@@ -3778,7 +3755,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-primary-text-default"))
-                            .child("Add Members")
+                            .child(dc_intl::tr("Add Members"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if members_locked {
                                     return;
@@ -3842,14 +3819,15 @@ impl Root {
                                 .text_color(color("--text-muted"))
                                 // `xB`: a locked list (or non-empty search) drops the Add members link (its hook renders nothing).
                                 .when(members_locked || !member_query.is_empty(), |this| {
-                                    this.child("No members were found. ")
+                                    this.child(
+                                        super::message_text::split_message("P9pZOW", &[], "addMembersHook").0,
+                                    )
                                 })
                                 .when(!members_locked && member_query.is_empty(), |this| {
-                                    this.child(self.text_with_link(
+                                    this.child(self.link_in_text(
                                         "server-role-members-empty",
-                                        "No members were found. ",
-                                        "Add members to this role.",
-                                        "",
+                                        super::message_text::split_message("P9pZOW", &[], "addMembersHook"),
+                                        super::message_text::link_style(),
                                         cx,
                                         move |this, cx| {
                                             this.open_add_members(cx);
@@ -3883,7 +3861,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(user.display_name().to_owned()),
+                            .child(crate::emoji_font::name(user.display_name().to_owned())),
                     )
                     .child(
                         div()

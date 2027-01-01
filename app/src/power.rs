@@ -112,6 +112,8 @@ const AUDIO_EXACT: &[&str] = &[
     "dc-voice-message",
     "dc-voice-recorder",
     "dc-voice-preview",
+    // Push to talk waits for it.
+    "dc-hotkey-keys",
     "dc-media-audio",
     "dc-media-app-audio",
     "dc-media-app-audio-embedded",
@@ -681,7 +683,12 @@ fn skipped() -> bool {
             false
         }
     };
-    cfg!(test) || should_skip(crate::storage::is_capture_run(), legacy_eco)
+    // A run that measures the policy itself asks for it (`GRAVECORD_PERF_LEGACY=eco-on`).
+    #[cfg(feature = "capture")]
+    let capture = crate::storage::is_capture_run() && !crate::perf::legacy("eco-on");
+    #[cfg(not(feature = "capture"))]
+    let capture = crate::storage::is_capture_run();
+    cfg!(test) || should_skip(capture, legacy_eco)
 }
 
 #[cfg(windows)]
@@ -826,15 +833,12 @@ pub(crate) fn class_started_from_idle(mut command: std::process::Command) -> u32
 mod windows_impl {
     use super::{PlatformOps, ProcessState, ThreadInfo, ThreadThrottling, ThrottlingState};
     use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HLOCAL, LocalFree};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, GetProcessInformation,
-        GetThreadDescription, GetThreadPriority, GetThreadTimes, OpenThread,
-        PROCESS_CREATION_FLAGS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
-        SetProcessInformation, SetThreadInformation, SetThreadPriority,
+        GetCurrentProcess, GetPriorityClass, GetProcessInformation, GetThreadDescription,
+        GetThreadPriority, GetThreadTimes, OpenThread, PROCESS_CREATION_FLAGS,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, SetThreadInformation,
+        SetThreadPriority,
         THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
         THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
     };
@@ -966,33 +970,13 @@ mod windows_impl {
 
         fn list_threads(&mut self) -> Vec<ThreadInfo> {
             let mut out = Vec::new();
-            let own_pid = unsafe { GetCurrentProcessId() };
-            let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
-                return out;
-            };
-            let snapshot = HandleGuard(snapshot);
-            let mut entry = THREADENTRY32 {
-                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-                ..Default::default()
-            };
-            let mut more = unsafe { Thread32First(snapshot.0, &mut entry) }.is_ok();
-            while more {
-                if entry.th32OwnerProcessID == own_pid
-                    && let Ok(handle) = unsafe {
-                        OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID)
-                    }
-                {
-                    let handle = HandleGuard(handle);
-                    let name = read_thread_name(handle.0);
-                    let creation_time = read_thread_creation_time(handle.0);
-                    out.push(ThreadInfo {
-                        tid: entry.th32ThreadID,
-                        name,
-                        creation_time,
-                    });
-                }
-                more = unsafe { Thread32Next(snapshot.0, &mut entry) }.is_ok();
-            }
+            crate::own_threads::each(|tid, handle| {
+                out.push(ThreadInfo {
+                    tid,
+                    name: read_thread_name(handle),
+                    creation_time: read_thread_creation_time(handle),
+                });
+            });
             out
         }
 
@@ -1293,7 +1277,6 @@ mod tests {
             "",
             "gravecord-net",
             "dc-hotkey",
-            "dc-hotkey-keys",
             "dc-voice-devices",
             "dc-voice-fetch",
             "memory-monitor",

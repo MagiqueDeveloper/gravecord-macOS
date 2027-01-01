@@ -287,9 +287,24 @@ pub(super) struct JumpUi {
     first_page_asks: std::collections::HashMap<Id, FirstPageAsk>,
     /// Numbers the asks, so a watch ends with the ask it was set for.
     first_page_seq: u64,
+    /// Where the reader left each channel, for those left above the bottom.
+    left_at: std::collections::HashMap<Id, LeftAt>,
+    /// A tab is being gone back to: its channel opens where it was left.
+    returning: bool,
+    /// The place the open channel goes back to, until its row is there.
+    going_back: Option<(Id, LeftAt)>,
     /// When the 429 wait told for a channel that no ask watches yet ends (a hover's request): an ask that then waits
     /// for that request is watched from there.
     rate_limited_until: std::collections::HashMap<Id, std::time::Instant>,
+}
+
+/// A place in a channel: a message, and the row at the top of the view counted back from it (a date divider is drawn
+/// above the message it belongs to), with how far into that row the view starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LeftAt {
+    message: Id,
+    rows_above: usize,
+    offset: f32,
 }
 
 /// How long a channel's first page is waited for: a load still without an answer then fails as a failed request does
@@ -319,7 +334,7 @@ impl JumpUi {
 }
 
 /// Where the list of a chat that shows a channel is: the chat (`None` for the main one), and the message at its top.
-struct Place {
+pub(super) struct Place {
     view: Option<SideKind>,
     anchor: Option<(Id, f32)>,
 }
@@ -421,6 +436,7 @@ impl Root {
         self.jump.pending = None;
         self.jump.flash = None;
         self.jump.edge_recheck_frames = 0;
+        self.jump.going_back = None;
         if !same_channel {
             self.jump.opening = None;
         }
@@ -448,6 +464,9 @@ impl Root {
             self.stores.clear_messages(channel);
         }
         if self.jump.route.is_some_and(|(routed, _)| routed == channel) {
+            return;
+        }
+        if !same_channel && self.go_back_to_place(channel) {
             return;
         }
         if !(same_channel && self.stores.window(channel).ready)
@@ -503,6 +522,88 @@ impl Root {
             // What the arriving page would have done: the newest messages are on screen, so they are read.
             self.read_current_channel();
         }
+    }
+
+    /// Notes where the reader is in the open channel, which is about to be left. At the bottom there is nothing to go
+    /// back to.
+    pub(super) fn note_reading_place(&mut self) {
+        let Some(channel) = self.channel else {
+            return;
+        };
+        // On its way to a place: that one stands.
+        if self.jump.pending.is_some()
+            || self.jump.going_back.is_some_and(|(open, _)| open == channel)
+        {
+            return;
+        }
+        let place = self.scroll_anchor().and_then(|(message, _)| {
+            let row = self.row_of(message)?;
+            let top = self.list.logical_scroll_top();
+            Some(match row.checked_sub(top.item_ix) {
+                Some(rows_above) => LeftAt {
+                    message,
+                    rows_above,
+                    offset: f32::from(top.offset_in_item),
+                },
+                None => LeftAt {
+                    message,
+                    rows_above: 0,
+                    offset: 0.,
+                },
+            })
+        });
+        match place {
+            Some(place) => {
+                self.jump.left_at.insert(channel, place);
+            }
+            None => {
+                self.jump.left_at.remove(&channel);
+            }
+        }
+    }
+
+    /// Runs `go`, which goes back to a tab: the channel it opens shows the place it was left at.
+    pub(super) fn returning_to_a_tab(&mut self, go: impl FnOnce(&mut Self)) {
+        self.jump.returning = true;
+        go(self);
+        self.jump.returning = false;
+    }
+
+    /// Opens `channel` where it was left, when a tab is gone back to and it was left above the bottom. The page
+    /// around that place is asked for when it is no longer in memory.
+    fn go_back_to_place(&mut self, channel: Id) -> bool {
+        if !self.jump.returning {
+            return false;
+        }
+        let Some(&place) = self.jump.left_at.get(&channel) else {
+            return false;
+        };
+        self.jump.going_back = Some((channel, place));
+        self.jump_to_message_id(channel, place.message, false, None);
+        true
+    }
+
+    /// Puts the row of `found` where the view was when the channel was left, if a tab went back to it. A message
+    /// deleted since (`asked` is not the one found) has no such place.
+    fn land_where_left(&mut self, channel: Id, asked: Id, found: Id, row: usize) -> bool {
+        let Some((_, place)) = self
+            .jump
+            .going_back
+            .take()
+            .filter(|(open, place)| *open == channel && place.message == asked && found == asked)
+        else {
+            return false;
+        };
+        // Only a divider can stand between: the NEW line that was there is gone after another visit.
+        let above = row.saturating_sub(place.rows_above);
+        let same = self.rows[above..row]
+            .iter()
+            .all(|row| !matches!(row, Row::Message { .. }));
+        self.list.scroll_to(ListOffset {
+            item_ix: if same { above } else { row },
+            offset_in_item: px(if same { place.offset } else { 0. }),
+        });
+        true
     }
 
     /// `fetchMessages` for a chat opened beside the main one, or for a call's chat (module 123363 `P`): `channel`'s
@@ -686,6 +787,7 @@ impl Root {
             window.jump_target_id = None;
             window.jumped = false;
         }
+        self.jump.going_back = None;
         if self
             .jump
             .pending
@@ -1071,7 +1173,7 @@ impl Root {
     }
 
     /// Every chat that shows `channel`, the main one and the views beside it, with the place its list is at.
-    fn window_anchors(&mut self, channel: Id) -> Vec<Place> {
+    pub(super) fn window_anchors(&mut self, channel: Id) -> Vec<Place> {
         let mut anchors = Vec::new();
         let views = self.side_kinds().into_iter().map(Some);
         for view in std::iter::once(None).chain(views) {
@@ -1089,7 +1191,7 @@ impl Root {
     }
 
     /// `channel`'s window changed: every chat that shows it (`anchors`, from [`Self::window_anchors`]) follows.
-    fn after_window_change(&mut self, channel: Id, anchors: Vec<Place>) {
+    pub(super) fn after_window_change(&mut self, channel: Id, anchors: Vec<Place>) {
         if anchors.is_empty() {
             self.request_images();
             return;
@@ -1137,6 +1239,7 @@ impl Root {
         if window.jumped_to_present && !window.has_more_after {
             self.list.scroll_to_end();
             self.jump.pending = None;
+            self.jump.going_back = None;
             if let Some(w) = self.stores.windows.get_mut(&channel) {
                 w.clear_jump();
             }
@@ -1352,7 +1455,9 @@ impl Root {
         if Some(pending.channel) != self.channel {
             return;
         }
-        if self.stores.window(pending.channel).loading_more {
+        // A place gone back to is in the window already when only an older or newer page is on its way.
+        let there = self.jump.going_back.is_some() && self.row_of(pending.message).is_some();
+        if self.stores.window(pending.channel).loading_more && !there {
             self.jump.pending = Some(pending);
             return;
         }
@@ -1368,6 +1473,7 @@ impl Root {
             }
             pending.offset = 0;
         }
+        let asked = pending.message;
         let resolved = if pending.land_unread {
             // `scrollToNewMessages` scrolls to the line itself (`unreadId`), wherever the message after it is
             // drawn, a closed fold included, and to the top of the list when there is no line.
@@ -1405,6 +1511,10 @@ impl Root {
         };
         pending.message = target_id;
         if !pending.anchored {
+            if self.land_where_left(pending.channel, asked, target_id, row) {
+                self.finish_jump(&pending, window);
+                return;
+            }
             if let Some(saved_offset) = super::plugin_hooks::better_backreading::take_opening_offset(
                 pending.channel,
                 pending.message,
@@ -2039,6 +2149,10 @@ fn visible_row_message_ids(rows: &[Row], messages: &[dc_state::Message]) -> Vec<
 #[cfg(all(test, feature = "capture"))]
 #[path = "jump/first_page_tests.rs"]
 pub(super) mod first_page_tests;
+
+#[cfg(all(test, feature = "capture"))]
+#[path = "jump/tab_place_tests.rs"]
+mod tab_place_tests;
 
 #[cfg(test)]
 mod tests {

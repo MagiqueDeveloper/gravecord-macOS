@@ -425,6 +425,10 @@ pub(super) struct Images {
     touched: RefCell<HashMap<String, u64>>,
     urls: HashMap<String, String>,
     evicted: HashSet<String>,
+    /// The keys whose address has another picture now. The next draw asks for it and shows the old one meanwhile.
+    outdated: RefCell<HashSet<String>>,
+    /// The outdated keys drawn since the last flush.
+    outdated_drawn: RefCell<Vec<String>>,
     wake: Wake,
     /// Pictures kept without their encoded bytes (`thin_drawn`) that a view drew after the decoded cache let them go:
     /// they are fetched again like an evicted picture.
@@ -614,6 +618,10 @@ impl Images {
                 return None;
             }
             self.touch_at(key.as_ref(), at_ms);
+            let outdated = !self.outdated.borrow().is_empty();
+            if outdated && self.outdated.borrow_mut().remove(key) {
+                self.outdated_drawn.borrow_mut().push(key.as_ref().to_owned());
+            }
             if crate::latency::enabled() {
                 note_latency(key.as_ref(), Some(image.id));
             }
@@ -779,7 +787,33 @@ impl Images {
 
     /// Whether any resting/evicted misses or draw-side wants are waiting to be flushed.
     pub(super) fn has_pending_demands(&self) -> bool {
-        !self.misses.borrow().is_empty() || !self.wants.borrow().is_empty()
+        !self.misses.borrow().is_empty()
+            || !self.wants.borrow().is_empty()
+            || !self.outdated_drawn.borrow().is_empty()
+    }
+
+    /// The addresses `test` accepts have other pictures now. One that failed and rests is asked for at its next draw.
+    pub(super) fn outdate(&mut self, test: impl Fn(&str) -> bool) {
+        for key in self.keys_with_url(test) {
+            if self.retries.is_resting(&key) {
+                self.retries.forget(&key);
+                self.evicted.insert(key);
+            } else {
+                self.outdated.get_mut().insert(key);
+            }
+        }
+    }
+
+    /// The outdated pictures drawn since the last flush, with their addresses.
+    pub(super) fn take_outdated(&self) -> Vec<(String, String)> {
+        let drawn = std::mem::take(&mut *self.outdated_drawn.borrow_mut());
+        drawn
+            .into_iter()
+            .filter_map(|key| {
+                let url = self.urls.get(&key)?.clone();
+                Some((key, url))
+            })
+            .collect()
     }
 
     /// The on-demand requests queued by draw paths since the last flush.
@@ -994,7 +1028,7 @@ impl Images {
 
     /// Whether any emoji sheet cell is held and none was drawn within `idle_ms`.
     pub(super) fn has_idle_cells(&self, at_ms: u64, idle_ms: u64) -> bool {
-        let is_cell = |key: &str| key.starts_with("sprite:") || key.starts_with("dsprite:");
+        let is_cell = super::picker::is_emoji_cell_key;
         let touched = self.touched.borrow();
         let newest = self
             .map
@@ -1013,7 +1047,7 @@ impl Images {
         if !self.has_idle_cells(at_ms, idle_ms) {
             return false;
         }
-        let is_cell = |key: &str| key.starts_with("sprite:") || key.starts_with("dsprite:");
+        let is_cell = super::picker::is_emoji_cell_key;
         let before = self.map.len();
         let mut touched = self.touched.borrow_mut();
         let ids = &mut self.gone;
@@ -1451,6 +1485,49 @@ mod tests {
 
     fn failed_in_flight(retries: &mut Retries, key: &str, now: u64, jitter: f64) -> Option<Retry> {
         retries.failed(key, Failure::Transient, now, jitter)
+    }
+
+    /// Only a picture that is drawn is asked for again, once, and it is drawn until the new one is here.
+    #[test]
+    fn an_outdated_picture_is_asked_for_when_it_is_drawn() {
+        let mut images = Images::default();
+        for (key, url) in [("emoji:a", "https://a.test/a.svg"), ("emoji:b", "https://a.test/b.svg"), ("custom:1", "https://b.test/1")] {
+            images.remember_url(key, url);
+            images.insert(key.to_owned(), dummy_image(1, 8));
+        }
+        assert!(images.get("emoji:a").is_some());
+        assert!(!images.has_pending_demands());
+        images.outdate(|url| url.starts_with("https://a.test/"));
+        assert!(!images.has_pending_demands(), "nothing was drawn yet");
+        for _ in 0..2 {
+            assert!(images.get("emoji:a").is_some());
+            assert!(images.get("custom:1").is_some());
+        }
+        assert!(images.has_pending_demands());
+        assert_eq!(
+            images.take_outdated(),
+            [("emoji:a".to_owned(), "https://a.test/a.svg".to_owned())]
+        );
+        assert!(!images.has_pending_demands());
+        assert!(images.get("emoji:b").is_some());
+        assert_eq!(images.take_outdated().len(), 1);
+    }
+
+    /// The new look may have a picture where the old one had none.
+    #[test]
+    fn an_outdated_picture_that_failed_is_asked_for_without_its_rest() {
+        let mut images = Images::default();
+        let url = "https://a.test/a.svg";
+        images.remember_url("emoji:a", url);
+        images.retries.sent("emoji:a", url);
+        images.retries.failed("emoji:a", Failure::Permanent, 1_000, 0.5);
+        assert!(matches!(images.retries.demand("emoji:a", None, 2_000), Demand::Later(_)));
+        images.outdate(|_| true);
+        assert!(!images.has_pending_demands(), "nothing was drawn yet");
+        assert!(images.get("emoji:a").is_none());
+        assert_eq!(images.take_misses(), ["emoji:a"]);
+        assert_eq!(images.take_evicted_url("emoji:a").as_deref(), Some(url));
+        assert!(images.take_outdated().is_empty());
     }
 
     #[test]

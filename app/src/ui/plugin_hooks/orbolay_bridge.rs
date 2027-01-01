@@ -209,7 +209,7 @@ impl Root {
             self.stores
                 .members
                 .get(guild, user.id)
-                .and_then(|member| member.nick.clone())
+                .and_then(|member| member.shown_nick().map(str::to_owned))
         };
         nick.or_else(|| Some(user.display_name().to_owned()))
             .filter(|name| !name.is_empty())
@@ -248,14 +248,14 @@ impl Root {
         div()
             .flex()
             .child(
-                super::action_chip("orbolay-open-settings", "Open Orbolay settings", true, false)
+                super::action_chip("orbolay-open-settings", dc_intl::tr("Open Orbolay settings"), true, false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if open() {
                             BRIDGE.with(|bridge| {
                                 bridge.borrow().send(&json!({"cmd": "OPEN_CONFIG"}));
                             });
                         } else {
-                            this.put_critical_toast("Not connected to Orbolay".to_owned(), cx);
+                            this.put_critical_toast(dc_intl::tr("Not connected to Orbolay").to_owned(), cx);
                         }
                     })),
             )
@@ -383,7 +383,7 @@ impl Root {
             BRIDGE.with(|bridge| bridge.borrow_mut().reset(now));
             if now {
                 self.orbolay_ensure();
-                self.show_toast("Connected to Orbolay", ToastIcon::Bookmark, cx);
+                self.show_toast(dc_intl::tr("Connected to Orbolay"), ToastIcon::Bookmark, cx);
             }
             return true;
         }

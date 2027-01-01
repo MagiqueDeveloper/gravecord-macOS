@@ -12,6 +12,25 @@ pub fn render_bytes(image: &RenderImage) -> usize {
         .sum()
 }
 
+/// The length of a JSON value as compact text, counted without making the text.
+pub fn json_len(value: &serde_json::Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Counting cannot fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
 /// The count and byte size of one cache, as one log field.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {

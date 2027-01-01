@@ -391,7 +391,9 @@ pub(crate) fn window_closed(window: u64, cx: &mut App) {
 /// Reads what the windows painted since the last call and drops the decoded copies that are due: gpui's cached pixels
 /// and the picture's atlas texture. Whether a later sweep may still have something to drop.
 pub(super) fn sweep(cx: &mut App) -> bool {
-    let _step = gpui::turns::step("picture sweep", gpui::turns::Detail::None);
+    let step = |name| gpui::turns::step(name, gpui::turns::Detail::None);
+    let _step = step("picture sweep");
+    let choosing = step("pictures to drop chosen");
     let now = Instant::now();
     let background = super::voice_video::client_unfocused(cx);
     let (dropped, more, reconcile, released) = CACHE.with(|cache| {
@@ -414,12 +416,19 @@ pub(super) fn sweep(cx: &mut App) -> bool {
             || (releases_pixels() && cache.values().any(|(_, render)| holds_pixels(render)));
         (dropped, more, reconcile, released)
     });
+    drop(choosing);
+    let dropping = step("pictures dropped");
     drop_pictures(dropped, cx);
     for (image, hollow) in released {
         gpui::replace_decoded_image(&image, hollow, cx);
     }
+    drop(dropping);
+    let unshown = step("pictures not shown released");
     let more = release_unshown(now, cx) || more;
+    drop(unshown);
+    let refilling = step("pictures wanted again asked for");
     refill_wanted(cx);
+    drop(refilling);
     if reconcile {
         crate::latency::trigger(crate::latency::Trigger::Sweep);
         super::regions::notify_root(cx);

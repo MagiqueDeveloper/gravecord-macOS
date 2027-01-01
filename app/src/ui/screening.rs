@@ -908,7 +908,7 @@ impl Root {
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child(guild_name.to_owned()),
+                                .child(crate::emoji_font::name(guild_name.to_owned())),
                         )
                         .when(!description.trim().is_empty(), |d| {
                             d.child(
@@ -1156,7 +1156,7 @@ impl Root {
                                             .line_height(px(40.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
-                                            .child(heading),
+                                            .child(crate::emoji_font::name(heading)),
                                     )
                                     .child(
                                         div()
@@ -1164,7 +1164,7 @@ impl Root {
                                             .text_size(px(14.))
                                             .line_height(px(18.))
                                             .text_color(color("--text-default"))
-                                            .child(subtitle),
+                                            .child(crate::emoji_font::name(subtitle)),
                                     )
                                     .children(questions),
                             ),
@@ -1322,7 +1322,7 @@ impl Root {
                                     })),
                             ),
                     ),
-            )
+            ).stacked()
             .into_any_element(),
         )
     }

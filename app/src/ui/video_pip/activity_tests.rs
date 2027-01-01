@@ -17,7 +17,7 @@ const MAX: (f32, f32) = (1400., 1200.);
 fn floating(app: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
     let (root, cx) = root(app);
     root.update(cx, |root, cx| {
-        root.video_pip.place = Some((Corner::BottomRight, [WIDTH; 2]));
+        root.video_pip.place.set(Some((Corner::BottomRight, [WIDTH; 2])));
         enter(root, 500, VOICE, cx);
         root.script_activity_demo("", cx);
         // An address draws the page's box. Without an account no page is made for it.
@@ -254,6 +254,27 @@ fn a_shortcut_pressed_in_the_page_acts_in_the_app() {
         root.read_with(cx, |root, _| assert_eq!(root.channel, Some(600)));
         press(cx, "down", true);
         root.read_with(cx, |root, _| assert_ne!(root.channel, Some(600)));
+    });
+}
+
+/// The mouse's back and forward buttons over the page walk the app's history, not the page's.
+#[test]
+fn the_back_button_over_the_page_goes_back_in_the_app() {
+    with_stack(|| {
+        let mut app = TestAppContext::single();
+        let (root, cx) = floating_interactive(&mut app);
+        cx.update(|window, cx| crate::ui::memory_release::watch_window(&root, window, cx));
+        root.update(cx, |root, _| root.select_home(Some(600)));
+        settle(cx, &root);
+        let mut step = |back: bool| {
+            root.update(cx, |root, cx| root.activity_history(back, cx));
+            settle(cx, &root);
+            root.read_with(cx, |root, _| root.channel)
+        };
+        assert_eq!(step(true), Some(501));
+        assert_eq!(step(false), Some(600));
+        // Nowhere to go: it stays.
+        assert_eq!(step(false), Some(600));
     });
 }
 
@@ -568,7 +589,7 @@ fn an_activity_of_a_text_channel_pops_out_alone_and_comes_back() {
         let scale = inside.update(|window, _| window.scale_factor());
         assert_eq!(
             outside_page(&root, &inside),
-            Some([0., 48., 854., 432.].map(|side| side * scale))
+            Some([0., 32., 854., 448.].map(|side| side * scale))
         );
         for id in [
             "activity-window-on-top",
@@ -577,24 +598,24 @@ fn an_activity_of_a_text_channel_pops_out_alone_and_comes_back() {
             "activity-window-more",
         ] {
             let at = inside.debug_bounds(id).unwrap_or_else(|| panic!("no {id}"));
-            assert_eq!(f32::from(at.center().y), 24., "{id}");
+            assert_eq!(f32::from(at.center().y), 16., "{id}");
         }
         // On Windows the header is the title bar, with the window's three buttons in its corner.
         let more = f32::from(inside.debug_bounds("activity-window-more").unwrap().right());
-        assert_eq!(more, if cfg!(windows) { 854. - 152. - 16. } else { 822. });
+        assert_eq!(more, if cfg!(windows) { 854. - 104. - 16. } else { 822. });
         let bar = |inside: &mut VisualTestContext| {
             let bar = inside.debug_bounds("activity-window-bar")?;
             Some([bar.left(), bar.top(), bar.size.width, bar.size.height].map(f32::from))
         };
         if cfg!(windows) {
-            assert_eq!(bar(&mut inside), Some([702., 0., 152., 48.]));
+            assert_eq!(bar(&mut inside), Some([750., 0., 104., 32.]));
             // Without the header a bar as wide as the window moves it.
             let page = root.update(cx, |root, _| {
                 root.activities.running.as_mut().unwrap().url.take()
             });
             settle(cx, &root);
             assert!(inside.debug_bounds("activity-window-header").is_none());
-            assert_eq!(bar(&mut inside), Some([0., 0., 854., 48.]));
+            assert_eq!(bar(&mut inside), Some([0., 0., 854., 32.]));
             root.update(cx, |root, _| {
                 root.activities.running.as_mut().unwrap().url = page;
             });

@@ -140,7 +140,7 @@ impl Root {
     }
 
     pub(super) fn welcome_bar_message(&self) -> &'static str {
-        INVALID
+        dc_intl::tr(INVALID)
     }
 
     pub(super) fn welcome_fetched(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -323,7 +323,7 @@ impl Root {
             .when_some(picture.clone(), |this, picture| {
                 this.child(img(picture).size(px(size)).rounded(px(radius)))
             })
-            .when(picture.is_none(), |this| this.child(acronym))
+            .when(picture.is_none(), |this| this.child(crate::emoji_font::name(acronym)))
             .into_any_element()
     }
 
@@ -356,9 +356,9 @@ impl Root {
                 .items_center()
                 .gap(px(2.))
                 .child(icon(glyph, 12., "--text-default"))
-                .child(div().min_w_0().child(name.clone()))
+                .child(div().min_w_0().child(crate::emoji_font::name(name.clone())))
                 .into_any_element(),
-            _ => div().child(GONE).into_any_element(),
+            _ => div().child(dc_intl::tr(GONE)).into_any_element(),
         };
         let position = index;
         div()
@@ -449,13 +449,13 @@ impl Root {
         });
         let (first, second) = if enabled {
             (
-                "Your Welcome Screen is up and running.",
-                "New members will be greeted by this screen when they join!",
+                dc_intl::tr("Your Welcome Screen is up and running."),
+                dc_intl::tr("New members will be greeted by this screen when they join!"),
             )
         } else {
             (
-                "Your changes are saved automatically.",
-                "Don\u{2019}t forget to enable when you\u{2019}re finished!",
+                dc_intl::t("/bd0Qv"),
+                dc_intl::t("nc6r1B"),
             )
         };
         let button = |id: &'static str, label: &'static str, tone: Tone, live: bool| {
@@ -541,7 +541,7 @@ impl Root {
                     .gap(px(8.))
                     .when(!state.channels.is_empty(), |this| {
                         this.child(
-                            button("welcome-preview", "Preview", Tone::Secondary, true).on_click(
+                            button("welcome-preview", dc_intl::tr("Preview"), Tone::Secondary, true).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(state) = this.welcome_mut() {
                                         state.preview = true;
@@ -552,14 +552,14 @@ impl Root {
                         )
                     })
                     .child(if enabled {
-                        button("welcome-toggle", "Disable", Tone::Critical, true).on_click(
+                        button("welcome-toggle", dc_intl::t("R9GHya"), Tone::Critical, true).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.welcome_write(guild, json!({ "enabled": false }), cx)
                             }),
                         )
                     } else {
                         // Enable is never available in this build (`disabled: null==s||!n||d`); whether it is on comes from the guild's `WELCOME_SCREEN_ENABLED` feature (`dq`).
-                        button("welcome-toggle", "Enable", Tone::Primary, false)
+                        button("welcome-toggle", dc_intl::tr("Enable"), Tone::Primary, false)
                     }),
             )
             .into_any_element()
@@ -620,7 +620,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Welcome Screen"),
+                    .child(dc_intl::tr("Welcome Screen")),
             )
             .child(notice)
             .child(
@@ -628,7 +628,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("If enabled, this Welcome Screen appears for new members when they join your server. This screen helps new members discover all the cool things they can do in your server!"),
+                    .child(dc_intl::tr("If enabled, this Welcome Screen appears for new members when they join your server. This screen helps new members discover all the cool things they can do in your server!")),
             )
             .child(self.welcome_status(guild, cx))
             .child(
@@ -650,7 +650,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child("Top things to do"),
+                                    .child(dc_intl::tr("Top things to do")),
                             )
                             .child(
                                 div()
@@ -658,7 +658,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-subtle"))
-                                    .child("Select up to 5 recommended channels. We suggest channels where people can interact, like channels for discussions, asking questions, reading news, or selecting roles."),
+                                    .child(dc_intl::tr("Select up to 5 recommended channels. We suggest channels where people can interact, like channels for discussions, asking questions, reading news, or selecting roles.")),
                             )
                             .child(div().mt(px(8.)).flex().flex_col().children(rows)),
                     ),
@@ -681,8 +681,8 @@ impl Root {
             .text_color(color("--text-strong"))
             .flex()
             .gap(px(6.))
-            .child("Welcome to")
-            .child(name.to_owned());
+            .child(dc_intl::tr("Welcome to"))
+            .child(crate::emoji_font::name(name.to_owned()));
         if modal {
             return div()
                 .flex()
@@ -728,7 +728,7 @@ impl Root {
                         color("--input-placeholder-text-default")
                     })
                     .child(text.map_or(
-                        "What's this server about? What do people do here?".to_owned(),
+                        dc_intl::tr("What's this server about? What do people do here?").to_owned(),
                         str::to_owned,
                     )),
             )
@@ -748,23 +748,21 @@ impl Root {
         {
             let target = self.welcome_target(guild, row);
             let body: AnyElement = match target {
-                Some((name, _, _)) => div()
-                    .flex()
-                    .gap(px(4.))
-                    .child("Are you sure you want to remove")
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_weight(FontWeight(700.))
-                            .child(format!("#{name}")),
-                    )
-                    .child("from recommended channels?")
-                    .into_any_element(),
-                None => div().child(CONFIRM).into_any_element(),
+                Some((name, _, _)) => super::message_text::styled_message(
+                    "1KT3Fp",
+                    &[("channelName", format!("#{name}").into())],
+                    "$b",
+                    gpui::HighlightStyle {
+                        font_weight: Some(FontWeight(700.)),
+                        ..Default::default()
+                    },
+                )
+                .into_any_element(),
+                None => div().child(dc_intl::tr(CONFIRM)).into_any_element(),
             };
             let spec = modal::Spec {
                 id: "welcome-remove-modal",
-                title: "Remove Recommended Channel".into(),
+                title: dc_intl::tr("Remove Recommended Channel").into(),
                 subtitle: None,
                 body: Some(
                     div()
@@ -777,7 +775,7 @@ impl Root {
                 buttons: vec![
                     modal::button(
                         "welcome-remove-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         Tone::Secondary,
                         |this, _, _| {
                             if let Some(state) = this.welcome_mut() {
@@ -787,7 +785,7 @@ impl Root {
                     ),
                     modal::button(
                         "welcome-remove-confirm",
-                        "Remove",
+                        dc_intl::t("N86XcP"),
                         Tone::Critical,
                         move |this, _, cx| {
                             let index = this.welcome_mut().and_then(|state| state.remove.take());
@@ -870,7 +868,7 @@ impl Root {
                                             .line_height(px(16.))
                                             .text_color(color("--text-default"))
                                             .child(icon(glyph, 12., "--text-default"))
-                                            .child(div().min_w_0().child(channel_name)),
+                                            .child(div().min_w_0().child(crate::emoji_font::name(channel_name))),
                                     ),
                             )
                             .child(icon("welcome_chevron", 24., "--text-strong"))
@@ -894,7 +892,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Top things to do here"),
+                        .child(dc_intl::tr("Top things to do here")),
                 )
                 .child(
                     div()
@@ -907,12 +905,12 @@ impl Root {
                 .into_any_element();
             let spec = modal::Spec {
                 id: "welcome-preview-modal",
-                title: "Explore the Server".into(),
+                title: dc_intl::tr("Explore the Server").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![modal::button(
                     "welcome-preview-done",
-                    "I'll just look around for now",
+                    dc_intl::tr("I'll just look around for now"),
                     Tone::Secondary,
                     |this, _, _| {
                         if let Some(state) = this.welcome_mut() {
@@ -975,7 +973,7 @@ impl Root {
                     cx.notify();
                 }))
                 .child(
-                    entry("welcome-menu-up", "Move Up", index > 0, false).on_click(cx.listener(
+                    entry("welcome-menu-up", dc_intl::t("4UBqwA"), index > 0, false).on_click(cx.listener(
                         move |this, _, _, cx| {
                             close(this);
                             if index > 0 {
@@ -985,7 +983,7 @@ impl Root {
                     )),
                 )
                 .child(
-                    entry("welcome-menu-down", "Move Down", index < last, false).on_click(
+                    entry("welcome-menu-down", dc_intl::tr("Move Down"), index < last, false).on_click(
                         cx.listener(move |this, _, _, cx| {
                             close(this);
                             if index < last {
@@ -996,7 +994,7 @@ impl Root {
                 )
                 .child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
                 .child(
-                    entry("welcome-menu-remove", "Remove Channel", true, true).on_click(
+                    entry("welcome-menu-remove", dc_intl::tr("Remove Channel"), true, true).on_click(
                         cx.listener(move |this, _, _, cx| {
                             close(this);
                             if let Some(state) = this.welcome_mut() {

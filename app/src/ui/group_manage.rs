@@ -114,7 +114,7 @@ pub(super) fn set_owner_request(channel: Id, user: Id) -> Request {
 /// `{n} Members`: the group's people with this account.
 fn member_count_text(channel: &PrivateChannel) -> String {
     let count = channel.recipients.len() + 1;
-    format!("{count} Member{}", if count == 1 { "" } else { "s" })
+    dc_intl::format("pAQJsJ", &[("count", dc_intl::Arg::Num(count as f64))])
 }
 
 /// The body of `PATCH /channels/{id}` for the edits: `name` when it changed, `icon` when it was set or removed.
@@ -347,6 +347,12 @@ impl Root {
                 Some((time, false)) => (Some(time), None),
                 None => (None, None),
             };
+        // Someone in the group is online: the dot, or the ring in its place (`status_ring.rs`). The typing dots take
+        // the place of both.
+        let around = (online && !typing)
+            .then(|| super::status_ring::around("online", 10.))
+            .flatten();
+        let dotted = online && !typing && around.is_none();
         div()
             .id(SharedString::from(format!("dm-{id}")))
             .on_mouse_up(
@@ -415,7 +421,7 @@ impl Root {
                             .when(look.dimmed, |avatar| avatar.opacity(0.3))
                             .child({
                                 use super::typing_avatar::{cutout, spec};
-                                let hole = (typing || online)
+                                let hole = (typing || dotted)
                                     .then(|| cutout(spec(32.), if typing { 1. } else { 0. }));
                                 self.group_art(channel, 32., hole)
                             })
@@ -427,7 +433,8 @@ impl Root {
                                     super::typing_avatar::css_dots(&self.stores.experiments),
                                 ))
                             })
-                            .when(online && !typing, |avatar| {
+                            .children(around)
+                            .when(dotted, |avatar| {
                                 let dot = super::typing_avatar::pill(super::typing_avatar::spec(32.), 0.);
                                 avatar.child(
                                     div()
@@ -468,7 +475,7 @@ impl Root {
                                                 super::plugin_hooks::custom_user_colors::dm_list_color_rgb(id),
                                                 |this, rgb| this.text_color(gpui::rgb(rgb)),
                                             )
-                                            .child(self.private_channel_name(channel)),
+                                            .child(crate::emoji_font::name(self.private_channel_name(channel))),
                                     )
                                     .children(peek_inline),
                             )
@@ -619,7 +626,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(name),
+                    .child(crate::emoji_font::name(name)),
             )
             // Laid out only while hovered (`display: none` otherwise), so the pill grows by 8 + 16px.
             .when(hovered, |this| {
@@ -637,7 +644,7 @@ impl Root {
             "group-header-name-tip",
             // The pencil is laid out when the pointer arrives, and the official tooltip is placed against the widened
             // pill; one frame's wait lets the anchor be re-read after that layout.
-            Tip::text("Edit Group", Side::Bottom).after(16),
+            Tip::text(dc_intl::tr("Edit Group"), Side::Bottom).after(16),
             button,
             cx,
         )
@@ -665,14 +672,7 @@ impl Root {
         let id = channel.id;
         let name = self.private_channel_name(channel);
         let opens_picture = super::plugin_hooks::view_icons_group(channel);
-        let prefix = "Welcome to the beginning of the ";
-        let text = gpui::StyledText::new(format!("{prefix}{name} group.")).with_highlights([(
-            prefix.len()..prefix.len() + name.len(),
-            gpui::HighlightStyle {
-                font_weight: Some(FontWeight(600.)),
-                ..Default::default()
-            },
-        )]);
+        let text = super::message_text::bold_message("MFwcqO", &[("name", name.as_str().into())]);
         let button =
             |key: &'static str, glyph: &'static str, label: &'static str, primary: bool| {
                 let tint = if primary {
@@ -739,7 +739,7 @@ impl Root {
                             .line_height(px(40.))
                             .font_weight(FontWeight(700.))
                             .text_color(color("--text-strong"))
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     .child(
                         div()
@@ -758,7 +758,7 @@ impl Root {
                                 button(
                                     "group-welcome-invite",
                                     "dm_add",
-                                    "Invite to Group DM",
+                                    dc_intl::tr("Invite to Group DM"),
                                     true,
                                 )
                                 .on_click(cx.listener(
@@ -768,7 +768,7 @@ impl Root {
                                 )),
                             )
                             .child(
-                                button("group-welcome-edit", "pm_edit", "Edit Group", false)
+                                button("group-welcome-edit", "pm_edit", dc_intl::tr("Edit Group"), false)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_group_edit(id, window, cx);
                                     })),
@@ -839,7 +839,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--control-primary-text-default"))
-                        .child("NEW"),
+                        .child(dc_intl::tr("NEW")),
                 )
                 .child(
                     div()
@@ -849,7 +849,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-strong"))
-                        .child("Invite server members to Group DMs"),
+                        .child(dc_intl::tr("Invite server members to Group DMs")),
                 )
                 .child(
                     div()
@@ -859,7 +859,7 @@ impl Root {
                         .line_height(px(18.))
                         .text_color(color("--text-muted"))
                         .child(
-                            "Search to find specific server members. They\u{2019}ll need to accept your invite before they join the group DM.",
+                            dc_intl::tr("Search to find specific server members. They\u{2019}ll need to accept your invite before they join the group DM."),
                         ),
                 )
                 .child(
@@ -879,7 +879,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--control-primary-text-default"))
-                        .child("Got It")
+                        .child(dc_intl::t("NX+WJN"))
                         .on_click(cx.listener(move |this, _, _, cx| dismiss(this, cx))),
                 )
                 .into_any_element(),
@@ -1078,7 +1078,7 @@ impl Root {
                                         div().flex_none().h(px(56.)).pl(px(space_md)).pt(px(16.)).child(
                                             div()
                                                 .id("group-members-invite")
-                                                .w(px(density.member_list_width() - 32.))
+                                                .w(px(self.member_list_width() - 32.))
                                                 .h(px(40.))
                                                 .rounded(px(8.))
                                                 .flex()
@@ -1116,6 +1116,7 @@ impl Root {
                         )
                         .child(super::scrollbar::thin_vertical_fade(scroll)),
                 )
+                .child(self.member_width_handle(cx))
                 .into_any_element(),
         )
     }
@@ -1365,7 +1366,7 @@ impl Root {
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-feedback-critical"))
                 .hover(|style| style.bg(color("--background-mod-subtle")))
-                .child("Remove Icon")
+                .child(dc_intl::t("uY+Nk/"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(open) = this.group_edit.as_mut() {
                         open.icon = Some(None);
@@ -1418,7 +1419,7 @@ impl Root {
         let changed = self.group_edit_changes(cx).is_some();
         let mut save = modal::button(
             "group-edit-save",
-            "Save",
+            dc_intl::t("R3BPH+"),
             if changed {
                 modal::Tone::Primary
             } else {
@@ -1430,13 +1431,13 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "group-edit-modal",
-                title: "Edit Group".into(),
+                title: dc_intl::tr("Edit Group").into(),
                 subtitle: None,
                 body: Some(body.into_any_element()),
                 buttons: vec![
                     modal::button(
                         "group-edit-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         modal::Tone::Secondary,
                         |this, _, cx| this.request_close_group_edit(cx),
                     ),
@@ -1471,17 +1472,7 @@ impl Root {
         let name = self.private_channel_name(channel);
         let silent = open.silent;
         let id = open.channel;
-        let prefix = "Are you sure you want to leave ";
-        let text = gpui::StyledText::new(format!(
-            "{prefix}{name}? You won\u{2019}t be able to re-join this group unless you are re-invited."
-        ))
-        .with_highlights(Some((
-            prefix.len()..prefix.len() + name.len(),
-            gpui::HighlightStyle {
-                font_weight: Some(FontWeight(600.)),
-                ..Default::default()
-            },
-        )));
+        let text = super::message_text::bold_message("SSIVOu", &[("name", name.as_str().into())]);
         let check = div()
             .id("group-leave-silent")
             .mt(px(16.))
@@ -1512,7 +1503,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("Leave without notifying other members"),
+                    .child(dc_intl::tr("Leave without notifying other members")),
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(open) = this.group_leave.as_mut() {
@@ -1529,19 +1520,19 @@ impl Root {
         Some(modal::render_small(
             modal::Spec {
                 id: "group-leave-modal",
-                title: format!("Leave '{name}'").into(),
+                title: dc_intl::msg!("hJ5Ap4", name = name).into(),
                 subtitle: None,
                 body: Some(body.into_any_element()),
                 buttons: vec![
                     modal::button(
                         "group-leave-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         modal::Tone::Secondary,
                         |this, _, _| this.group_leave = None,
                     ),
                     modal::button(
                         "group-leave-confirm",
-                        "Leave Group",
+                        dc_intl::tr("Leave Group"),
                         modal::Tone::Critical,
                         move |this, _, cx| {
                             let silent = this.group_leave.take().is_some_and(|open| open.silent);

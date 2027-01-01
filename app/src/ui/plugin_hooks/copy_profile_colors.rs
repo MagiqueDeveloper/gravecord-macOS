@@ -27,9 +27,7 @@ pub(in crate::ui) fn format_theme_colors(profile: &Value) -> Option<String> {
     }
     let primary = colors[0].as_u64()? & 0x00FF_FFFF;
     let secondary = colors[1].as_u64()? & 0x00FF_FFFF;
-    Some(format!(
-        "Primary-color #{primary:06x}, Secondary-Color #{secondary:06x}"
-    ))
+    Some(dc_intl::msg!("plugin.copy-profile-colors.primary-color-secondary-color", primary = format!("{:06x}", primary), secondary = format!("{:06x}", secondary)))
 }
 
 pub(in crate::ui) fn extract_profile_colors(body: &Value, guild: Option<Id>) -> Option<String> {
@@ -81,7 +79,7 @@ impl Root {
         };
         items.push(Entry::Row(color_row(
             Act::PluginCopyProfileColors,
-            "Copy Profile Colors",
+            dc_intl::tr("Copy Profile Colors"),
         )));
         let has_guild_colors = guild.is_some_and(|gid| {
             self.fetched
@@ -92,7 +90,7 @@ impl Root {
         if has_guild_colors {
             items.push(Entry::Row(color_row(
                 Act::PluginCopyServerProfileColors,
-                "Copy Server Profile Colors",
+                dc_intl::tr("Copy Server Profile Colors"),
             )));
         }
         items
@@ -112,10 +110,10 @@ impl Root {
             match extract_profile_colors(body, guild_filter) {
                 Some(formatted) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(formatted));
-                    self.show_success_toast("Profile colors copied to clipboard!".to_owned(), cx);
+                    self.show_success_toast(dc_intl::tr("Profile colors copied to clipboard!").to_owned(), cx);
                 }
                 None => {
-                    self.put_app_toast("No profile colors found!".to_owned(), false, cx);
+                    self.put_app_toast(dc_intl::tr("No profile colors found!").to_owned(), false, cx);
                 }
             }
             return;
@@ -153,10 +151,10 @@ impl Root {
         match extract_profile_colors(body, guild_id) {
             Some(formatted) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(formatted));
-                self.show_success_toast("Profile colors copied to clipboard!".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Profile colors copied to clipboard!").to_owned(), cx);
             }
             None => {
-                self.put_app_toast("No profile colors found!".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("No profile colors found!").to_owned(), false, cx);
             }
         }
         cx.notify();

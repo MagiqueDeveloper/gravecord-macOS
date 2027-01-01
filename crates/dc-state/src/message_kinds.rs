@@ -378,6 +378,12 @@ pub struct MessageFields {
     /// The member who added an app, resolved from the merged user store.
     pub actor_id: Option<Id>,
     pub application: Option<(Id, String)>,
+    /// `application.icon`.
+    pub application_icon: Option<String>,
+    /// `application.content_classification.discord_classifications`.
+    pub application_classification: Option<u64>,
+    /// `activity_instance`: the message tells of an activity that was launched in its channel (module 271923).
+    pub activity_instance: bool,
     pub call: Option<CallInfo>,
     pub purchase_product: Option<String>,
     pub role_subscription: Option<RoleSubscription>,
@@ -887,7 +893,10 @@ impl MessageExtra {
                 .flatten()
                 .filter_map(User::from_value)
                 .collect(),
-            application: id(&value["application"]["id"]).zip(text(&value["application"]["name"])),
+            application: application(&value["application"]),
+            application_icon: text(&value["application"]["icon"]),
+            application_classification: classification(&value["application"]),
+            activity_instance: value["activity_instance"].is_object(),
             call: value["call"].is_object().then(|| CallInfo {
                 participants: value["call"]["participants"]
                     .as_array()
@@ -944,6 +953,32 @@ impl MessageExtra {
         };
         Self((fields != *NO_FIELDS).then(|| Arc::new(fields)))
     }
+
+    /// What `R` of module 432005 takes over from a MESSAGE_UPDATE: the application and the activity when the update has
+    /// them. An update of an edited message is a whole message, so the launched activity it names counts too; one that
+    /// says nothing of it leaves it as it was.
+    pub(crate) fn update_activity(&mut self, update: &Value) {
+        if update["application"].is_object() {
+            self.application = application(&update["application"]);
+            self.application_icon = text(&update["application"]["icon"]);
+            self.application_classification = classification(&update["application"]);
+        }
+        if update["activity"].is_object() {
+            self.activity = update["activity"]["type"].as_u64();
+            self.activity_party_id = text(&update["activity"]["party_id"]);
+        }
+        if update["activity_instance"].is_object() {
+            self.activity_instance = true;
+        }
+    }
+}
+
+fn application(value: &Value) -> Option<(Id, String)> {
+    id(&value["id"]).zip(text(&value["name"]))
+}
+
+fn classification(application: &Value) -> Option<u64> {
+    application["content_classification"]["discord_classifications"].as_u64()
 }
 
 /// The icon in front of a system line.
@@ -1427,7 +1462,7 @@ pub fn system_line(message: &Message, context: &LineContext) -> Option<Line> {
                 ),
             )
         }
-        // `iB`, `iJ`, `iz`: the guild's name, else the literal "this server" (`iV`, not a catalog message).
+        // `iB`, `iJ`, `iz`: the guild's name, else "this server" (`iV`).
         GUILD_DISCOVERY_DISQUALIFIED
         | GUILD_DISCOVERY_GRACE_PERIOD_INITIAL_WARNING
         | GUILD_DISCOVERY_GRACE_PERIOD_FINAL_WARNING => {
@@ -1437,7 +1472,7 @@ pub fn system_line(message: &Message, context: &LineContext) -> Option<Line> {
                 _ => "/TfvyR",
             };
             let shown = if guild.is_empty() {
-                "this server".to_owned()
+                dc_intl::t("wBceYP").to_owned()
             } else {
                 guild.clone()
             };

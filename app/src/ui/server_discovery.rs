@@ -9,6 +9,7 @@
 //! Not drawn: the removed-from-Discovery header (`n1LDQM`), which the fixture cannot reach, and the activity-health
 //! dialog behind "Click here for more details" (module 247920).
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::ui::settings::client_theme::solid;
@@ -561,53 +562,14 @@ pub(crate) fn popular_tags(primary: u64) -> &'static [&'static str] {
         .map_or(&[], |(_, tags)| tags)
 }
 
-/// `Math.ceil(minimumGuildAge / 7)` weeks, in en-US plural.
-fn weeks(days: u64) -> String {
-    let weeks = days.div_ceil(7);
-    if weeks == 1 {
-        "1 week".to_owned()
-    } else {
-        format!("{weeks} weeks")
-    }
-}
-
 /// `toLocaleString` for a count.
 pub(super) fn grouped(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
+    dc_intl::count(value)
 }
 
-/// `moment(...).format("LL")` in en-US: "January 2, 2027".
+/// `moment(...).format("LL")`: "January 2, 2027" in en-US.
 fn long_date(at: chrono::DateTime<chrono::Utc>) -> String {
-    use chrono::Datelike;
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let local = at.with_timezone(&chrono::Local);
-    format!(
-        "{} {}, {}",
-        MONTHS[local.month0() as usize],
-        local.day(),
-        local.year()
-    )
+    super::timestamps::date_words(at.to_local().date_naive(), "yMMMMd")
 }
 
 /// The six rows of `AP`, in the order the bundle lists them.
@@ -620,25 +582,28 @@ fn checklist_items(requirements: &Value, guild: Id, partnered: bool) -> Vec<Item
             .unwrap_or_default();
     let pass_date = long_date(created + chrono::Duration::days(minimum_age as i64));
     let size = grouped(minimum_size);
-    let age = weeks(minimum_age);
+    // `Math.ceil(minimumGuildAge / 7)`: weeks.
+    let age = minimum_age.div_ceil(7);
     let pending = flag("health_score_pending");
     let mut items = Vec::new();
     items.push(Item {
         name: if flag("safe_environment") {
-            "Safe Environment".to_owned()
+            dc_intl::tr("Safe Environment").to_owned()
         } else {
-            "Flagged By Trust & Safety".to_owned()
+            dc_intl::tr("Flagged By Trust & Safety").to_owned()
         },
         description: if flag("safe_environment") {
             Row::Text(
-                "Thanks for abiding by our Community Guidelines and keeping your server safe!"
+                dc_intl::tr("Thanks for abiding by our Community Guidelines and keeping your server safe!")
                     .to_owned(),
             )
         } else {
+            let (before, link, after) =
+                super::message_text::split_message("odsGgy", &[], "$link");
             Row::Link {
-                before: "Your server was in violation of our ".to_owned(),
-                link: "Terms of Service".to_owned(),
-                after: " or Community Server Guidelines.".to_owned(),
+                before,
+                link,
+                after,
                 action: LinkAction::Url(TERMS_URL),
             }
         },
@@ -647,66 +612,62 @@ fn checklist_items(requirements: &Value, guild: Id, partnered: bool) -> Vec<Item
     });
     items.push(Item {
         name: if flag("size") {
-            format!("{size}+ Members")
+            dc_intl::msg!("NYovA2", minMembers = size)
         } else {
-            format!("Fewer Than {size} Members")
+            dc_intl::msg!("wvJwYs", minMembers = size)
         },
         description: Row::Text(if flag("size") {
             String::new()
         } else if partnered {
-            format!(
-                "Unfortunately, Discovery is limited to only servers with more than {size} members."
-            )
+            dc_intl::msg!("WH+1Yz", minMembers = size)
         } else {
-            format!("Your server must have at least {size} members to be eligible.")
+            dc_intl::msg!("a4MYDO", minMembers = size)
         }),
         checked: flag("size"),
         pending: false,
     });
     items.push(Item {
         name: if flag("age") {
-            "Meets Age Requirement".to_owned()
+            dc_intl::tr("Meets Age Requirement").to_owned()
         } else {
-            "Server Too Young".to_owned()
+            dc_intl::tr("Server Too Young").to_owned()
         },
         description: Row::Text(if flag("age") {
-            format!("Servers in Discovery have to be at least {age} old.")
+            dc_intl::msg!("VT0bQJ", minimumGuildAge = age)
         } else {
-            format!(
-                "Servers in Discovery need to be at least {age} old. Please check back on {pass_date}."
-            )
+            dc_intl::msg!("jYwM1Y", minimumGuildAge = age, passDate = pass_date)
         }),
         checked: flag("age"),
         pending: false,
     });
     let healthy = flag("healthy");
     let mut health_lines =
-        vec!["Uh oh, your server does not currently pass our activity requirements.".to_owned()];
+        vec![dc_intl::tr("Uh oh, your server does not currently pass our activity requirements.").to_owned()];
     if !flag("engagement_healthy") {
-        health_lines.push("Your server needs more members who visit and talk weekly.".to_owned());
+        health_lines.push(dc_intl::tr("Your server needs more members who visit and talk weekly.").to_owned());
     }
     if !flag("retention_healthy") {
         health_lines.push(
-            "Your retention is too low. Try improving your new member onboarding experience."
+            dc_intl::tr("Your retention is too low. Try improving your new member onboarding experience.")
                 .to_owned(),
         );
     }
     items.push(Item {
         name: if pending {
-            "Waiting on Server Activity Metrics".to_owned()
+            dc_intl::tr("Waiting on Server Activity Metrics").to_owned()
         } else if healthy {
-            "Passed Server Activity Requirements".to_owned()
+            dc_intl::tr("Passed Server Activity Requirements").to_owned()
         } else {
-            "Failed Server Activity Requirements".to_owned()
+            dc_intl::tr("Failed Server Activity Requirements").to_owned()
         },
         description: if pending {
             Row::Text(if flag("size") {
-                "Servers in Discovery must meet certain activity requirements. This takes time to calculate for newer or smaller servers, so check back in about a week.".to_owned()
+                dc_intl::t("ALtXIF").to_owned()
             } else {
-                "We\u{2019}re unable to calculate your server\u{2019}s activity metrics until your server has at least 200 members. Servers in Discovery must meet certain activity requirements.".to_owned()
+                dc_intl::msg!("6S/96D", minMembers = 200)
             })
         } else if healthy {
-            Row::Text("Your community metrics look good! Your server has enough members that regularly visit and talk.".to_owned())
+            Row::Text(dc_intl::tr("Your community metrics look good! Your server has enough members that regularly visit and talk.").to_owned())
         } else {
             Row::Lines(health_lines)
         },
@@ -719,28 +680,28 @@ fn checklist_items(requirements: &Value, guild: Id, partnered: bool) -> Vec<Item
         .is_none_or(|properties| properties.is_empty());
     let mut bad = Vec::new();
     if nsfw["channels"].is_array() || nsfw["channels_banned_keywords"].is_object() {
-        bad.push("You need to change one or more channel names".to_owned());
+        bad.push(dc_intl::t("T+DQYY").to_owned());
     }
     if nsfw["name"].is_string() {
-        bad.push("You need to change your server name".to_owned());
+        bad.push(dc_intl::t("KVD8E3").to_owned());
     }
     if nsfw["description"].is_string() {
-        bad.push("You need to change your description".to_owned());
+        bad.push(dc_intl::t("/W9Kel").to_owned());
     }
     if ["icon", "discovery_splash", "invite_splash", "banner"]
         .iter()
         .any(|name| !nsfw[*name].is_null())
     {
-        bad.push("One or more of your server assets are not appropriate for Discovery!".to_owned());
+        bad.push(dc_intl::tr("One or more of your server assets are not appropriate for Discovery!").to_owned());
     }
     items.push(Item {
         name: if clean {
-            "No Bad Content".to_owned()
+            dc_intl::tr("No Bad Content").to_owned()
         } else {
-            "Bad Content Found".to_owned()
+            dc_intl::tr("Bad Content Found").to_owned()
         },
         description: if clean {
-            Row::Text("Your server assets look appropriate for Discovery!".to_owned())
+            Row::Text(dc_intl::tr("Your server assets look appropriate for Discovery!").to_owned())
         } else {
             Row::Lines(bad)
         },
@@ -750,17 +711,19 @@ fn checklist_items(requirements: &Value, guild: Id, partnered: bool) -> Vec<Item
     let protected = flag("protected");
     items.push(Item {
         name: if protected {
-            "2FA Requirement For Moderation Enabled".to_owned()
+            dc_intl::tr("2FA Requirement For Moderation Enabled").to_owned()
         } else {
-            "Please Enable the [2FA Requirement For Moderation] Setting".to_owned()
+            dc_intl::tr("Please Enable the [2FA Requirement For Moderation] Setting").to_owned()
         },
         description: if protected {
-            Row::Text("Members with moderation powers (e.g. admins or mods) are required to have 2FA enabled to perform moderation actions.".to_owned())
+            Row::Text(dc_intl::tr("Members with moderation powers (e.g. admins or mods) are required to have 2FA enabled to perform moderation actions.").to_owned())
         } else {
+            let (before, link, after) =
+                super::message_text::split_message("kBXInb", &[], "$link");
             Row::Link {
-                before: "This setting will require all members with moderation powers to have 2FA enabled before they can perform moderation actions. This can help protect against compromised admin or mod accounts. ".to_owned(),
-                link: "Enable at the bottom of the Safety Setup tab.".to_owned(),
-                after: String::new(),
+                before,
+                link,
+                after,
                 action: LinkAction::Safety,
             }
         },
@@ -770,10 +733,9 @@ fn checklist_items(requirements: &Value, guild: Id, partnered: bool) -> Vec<Item
     items
 }
 
-/// The words the page falls back on when the server sends none (`aTVNes`).
+/// The words the page falls back on when the server sends none.
 fn generic_error() -> String {
-    "Oops! You've caught an ultra rare error. This is probably our fault, so please try again or check our status page."
-        .to_owned()
+    dc_intl::t("aTVNes").to_owned()
 }
 
 /// `GUILD_DISCOVERY_SPLASH`: where a saved banner lives.
@@ -937,7 +899,7 @@ impl Root {
             style.line_height = 21.;
             let mut editor = Editor::new(style, cx);
             editor.set_max_height(px(3. * 21.));
-            editor.set_placeholder("Tell the world a bit about this server.".to_owned());
+            editor.set_placeholder_message("Tell the world a bit about this server.");
             editor.set_text(bits.description.as_deref().unwrap_or_default());
             editor
         });
@@ -1006,7 +968,7 @@ impl Root {
         let filter = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder("Select...".to_owned());
+            editor.set_placeholder_message("Select...");
             editor
         });
         let filter_events = cx.subscribe(&filter, |_, _, _: &EditorEvent, cx| cx.notify());
@@ -1222,7 +1184,7 @@ impl Root {
         // The description box is shared with the Server Web Page, which words its hint differently.
         if let Some(editor) = self.discovery_state_description() {
             editor.update(cx, |editor, _| {
-                editor.set_placeholder("Tell the world a bit about this server.".to_owned())
+                editor.set_placeholder_message("Tell the world a bit about this server.")
             });
         }
         match self.discovery_view(guild) {
@@ -1265,7 +1227,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-default"))
-                    .child("Checking if your server passes requirements..."),
+                    .child(dc_intl::tr("Checking if your server passes requirements...")),
             )
             .into_any_element()
     }
@@ -1322,15 +1284,15 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
                             .child(
-                                div()
-                                    .flex()
-                                    .child("Your server currently ")
-                                    .child(
-                                        div()
-                                            .text_color(color("--text-feedback-critical"))
-                                            .child("does not"),
-                                    )
-                                    .child(" meet the requirements for Server Discovery"),
+                                super::message_text::styled_message(
+                                    "+6Hylv",
+                                    &[],
+                                    "doesNotHook",
+                                    gpui::HighlightStyle {
+                                        color: Some(color("--text-feedback-critical").into()),
+                                        ..Default::default()
+                                    },
+                                ),
                             ),
                     ),
             );
@@ -1367,11 +1329,10 @@ impl Root {
                     link,
                     after,
                     action,
-                } => self.text_with_link(
+                } => self.link_in_text(
                     "discovery-checklist-link",
-                    &before,
-                    &link,
-                    &after,
+                    (before, link, after),
+                    super::message_text::link_style(),
                     cx,
                     move |this, cx| match action {
                         LinkAction::Safety => this.discovery_open_safety(cx),
@@ -1527,9 +1488,13 @@ mod tests {
     fn counts_and_weeks_read_in_english() {
         assert_eq!(grouped(1000), "1,000");
         assert_eq!(grouped(999), "999");
-        assert_eq!(weeks(56), "8 weeks");
-        assert_eq!(weeks(7), "1 week");
-        assert_eq!(weeks(8), "2 weeks");
+        for (days, weeks) in [(56, "8 weeks"), (7, "1 week"), (8, "2 weeks")] {
+            let items = checklist_items(&json!({"minimum_age": days, "age": true}), 1568692564637524109, false);
+            assert!(
+                items.iter().any(|item| matches!(&item.description, Row::Text(text) if text.contains(weeks))),
+                "{weeks}"
+            );
+        }
     }
 
     #[test]

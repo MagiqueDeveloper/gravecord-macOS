@@ -143,7 +143,7 @@ pub async fn run_upload_batch(
                 phase: "preparing",
                 file_name: &label_name,
                 percent: 2,
-                status: &format!("Preparing {label_name}{suffix}..."),
+                status: &dc_intl::msg!("plugin.file-upload.preparing", label_name = label_name, suffix = suffix),
                 can_cancel: true,
                 ..ProgressPayload::default()
             },
@@ -169,7 +169,7 @@ pub async fn run_upload_batch(
         let total_attempts = order.len();
         let mut attempted = Vec::new();
         let mut uploaded_url: Option<String> = None;
-        let mut last_err = "Unknown error".to_owned();
+        let mut last_err = dc_intl::tr("Unknown error").to_owned();
 
         for (a_idx, service) in order.into_iter().enumerate() {
             let attempt = a_idx + 1;
@@ -179,12 +179,9 @@ pub async fn run_upload_batch(
                 "retrying"
             };
             let status = if attempt == 1 {
-                format!("Uploading via {}...", service.label())
+                dc_intl::msg!("plugin.file-upload.uploading-via", service = service.label())
             } else {
-                format!(
-                    "Retrying with {} ({attempt}/{total_attempts})...",
-                    service.label()
-                )
+                dc_intl::msg!("plugin.file-upload.retrying-with", service = service.label(), attempt = attempt, total_attempts = total_attempts)
             };
             emit_progress(
                 &updates,
@@ -252,10 +249,7 @@ pub async fn run_upload_batch(
                 urls.push(final_url);
             }
             None => {
-                error_msg = Some(format!(
-                    "All upload services failed. Last error: {last_err}. Tried: {}",
-                    attempted.join(", ")
-                ));
+                error_msg = Some(dc_intl::msg!("plugin.file-upload.all-upload-services-failed-last-error", error = last_err, tried = attempted.join(", ")));
                 break;
             }
         }
@@ -272,7 +266,7 @@ pub async fn run_upload_batch(
             batch_id,
             ProgressPayload {
                 phase: "cancelled",
-                status: "Upload cancelled.",
+                status: dc_intl::tr("Upload cancelled."),
                 ..ProgressPayload::default()
             },
         );
@@ -289,7 +283,7 @@ pub async fn run_upload_batch(
             batch_id,
             ProgressPayload {
                 phase: "failed",
-                status: &format!("Upload failed: {err}"),
+                status: &dc_intl::msg!("plugin.file-upload.upload-failed", err = err),
                 ..ProgressPayload::default()
             },
         );
@@ -308,7 +302,7 @@ pub async fn run_upload_batch(
             attempt: 1,
             total_attempts: 1,
             percent: 100,
-            status: "Upload successful.",
+            status: dc_intl::tr("Upload successful."),
             ..ProgressPayload::default()
         },
     );
@@ -329,7 +323,7 @@ async fn prepare_bytes(
             let raw = tokio::task::spawn_blocking(move || std::fs::read(&p))
                 .await
                 .map_err(|e| format!("read task failed: {e}"))?
-                .map_err(|e| format!("failed to read file: {e}"))?;
+                .map_err(|e| dc_intl::msg!("plugin.file-upload.failed-to-read-file", error = e))?;
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -346,7 +340,7 @@ async fn prepare_bytes(
             let raw = discord_client
                 .fetch_public(&fetch_url)
                 .await
-                .map_err(|e| format!("failed to fetch file: {e}"))?;
+                .map_err(|e| dc_intl::msg!("plugin.file-upload.failed-to-fetch-file", error = e))?;
             let name = url::Url::parse(&fetch_url)
                 .ok()
                 .and_then(|u| {
@@ -448,7 +442,7 @@ async fn upload_zipline(
     let base = cfg.service_url.trim().trim_end_matches('/');
     let token = cfg.secrets.get("ziplineToken").trim();
     if base.is_empty() || token.is_empty() {
-        return Err("Service URL and auth token are required".to_owned());
+        return Err(dc_intl::tr("Service URL and auth token are required").to_owned());
     }
     let part = multipart_file_part(bytes.to_vec(), filename, mime)?;
     let form = Form::new().part("file", part);
@@ -470,15 +464,15 @@ async fn upload_zipline(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let val: Value = serde_json::from_str(&text)
-        .map_err(|_| "Server returned invalid response (not JSON)".to_owned())?;
+        .map_err(|_| dc_intl::tr("Server returned invalid response (not JSON)").to_owned())?;
     val["files"][0]["url"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| "No URL returned from upload".to_owned())
+        .ok_or_else(|| dc_intl::tr("No URL returned from upload").to_owned())
 }
 
 async fn upload_ezhost(
@@ -491,7 +485,7 @@ async fn upload_ezhost(
 ) -> Result<String, String> {
     let key = cfg.secrets.get("ezHostKey").trim();
     if key.is_empty() {
-        return Err("E-Z Host API key is required".to_owned());
+        return Err(dc_intl::tr("E-Z Host API key is required").to_owned());
     }
     let form = Form::new().part("file", multipart_file_part(bytes.to_vec(), filename, mime)?);
     let resp = client
@@ -505,18 +499,18 @@ async fn upload_ezhost(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if val["success"].as_bool() != Some(true) {
-        return Err(val["error"].as_str().unwrap_or("Upload failed").to_owned());
+        return Err(val["error"].as_str().unwrap_or(dc_intl::tr("Upload failed")).to_owned());
     }
     val["imageUrl"]
         .as_str()
         .or_else(|| val["rawUrl"].as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| "No URL returned from upload".to_owned())
+        .ok_or_else(|| dc_intl::tr("No URL returned from upload").to_owned())
 }
 
 async fn upload_nest(
@@ -529,7 +523,7 @@ async fn upload_nest(
 ) -> Result<String, String> {
     let token = cfg.secrets.get("nestToken").trim();
     if token.is_empty() {
-        return Err("Auth token is required".to_owned());
+        return Err(dc_intl::tr("Auth token is required").to_owned());
     }
     let form = Form::new().part("file", multipart_file_part(bytes.to_vec(), filename, mime)?);
     let resp = client
@@ -543,14 +537,14 @@ async fn upload_nest(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     val["fileURL"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| "No URL returned from upload".to_owned())
+        .ok_or_else(|| dc_intl::tr("No URL returned from upload").to_owned())
 }
 
 async fn upload_encrypting_host(
@@ -563,7 +557,7 @@ async fn upload_encrypting_host(
 ) -> Result<String, String> {
     let key = cfg.secrets.get("encryptingHostKey").trim();
     if key.is_empty() {
-        return Err("Encrypting.host API key is required".to_owned());
+        return Err(dc_intl::tr("Encrypting.host API key is required").to_owned());
     }
     let style = match cfg.encrypting_host_url_style.as_str() {
         "query" | "param" | "fakelink" | "embed" => cfg.encrypting_host_url_style.as_str(),
@@ -574,7 +568,7 @@ async fn upload_encrypting_host(
     } else {
         let parsed: Value =
             serde_json::from_str(cfg.encrypting_host_domains.trim()).map_err(|_| {
-                "Encrypting.host domains must be a JSON array of non-empty strings".to_owned()
+                dc_intl::tr("Encrypting.host domains must be a JSON array of non-empty strings").to_owned()
             })?;
         let arr = parsed
             .as_array()
@@ -583,7 +577,7 @@ async fn upload_encrypting_host(
                     .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
             })
             .ok_or_else(|| {
-                "Encrypting.host domains must be a JSON array of non-empty strings".to_owned()
+                dc_intl::tr("Encrypting.host domains must be a JSON array of non-empty strings").to_owned()
             })?;
         let trimmed: Vec<&str> = arr
             .iter()
@@ -617,7 +611,7 @@ async fn upload_encrypting_host(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let parsed_url = serde_json::from_str::<Value>(&text)
         .ok()
@@ -629,7 +623,7 @@ async fn upload_encrypting_host(
                 .starts_with("http")
                 .then(|| text.trim().to_owned())
         })
-        .ok_or_else(|| "No URL returned from upload".to_owned())
+        .ok_or_else(|| dc_intl::tr("No URL returned from upload").to_owned())
 }
 
 async fn upload_s3(
@@ -660,7 +654,7 @@ async fn upload_s3(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     Ok(signed.public_url)
 }
@@ -692,11 +686,11 @@ async fn upload_catbox(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("No URL returned from upload".to_owned());
+        return Err(dc_intl::tr("No URL returned from upload").to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -719,11 +713,11 @@ async fn upload_0x0(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("No URL returned from upload".to_owned());
+        return Err(dc_intl::tr("No URL returned from upload").to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -757,11 +751,11 @@ async fn upload_litterbox(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("No URL returned from upload".to_owned());
+        return Err(dc_intl::tr("No URL returned from upload").to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -790,11 +784,11 @@ async fn upload_gofile(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if val["status"].as_str() != Some("ok") {
-        return Err(val["error"].as_str().unwrap_or("Upload failed").to_owned());
+        return Err(val["error"].as_str().unwrap_or(dc_intl::tr("Upload failed")).to_owned());
     }
     val["data"]["downloadPage"]
         .as_str()
@@ -805,7 +799,7 @@ async fn upload_gofile(
                 .map(|c| format!("https://gofile.io/d/{c}"))
         })
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "No URL returned from upload".to_owned())
+        .ok_or_else(|| dc_intl::tr("No URL returned from upload").to_owned())
 }
 
 async fn upload_tmpfiles(
@@ -826,16 +820,16 @@ async fn upload_tmpfiles(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if val["status"].as_str() != Some("success") {
-        return Err("No URL returned from upload".to_owned());
+        return Err(dc_intl::tr("No URL returned from upload").to_owned());
     }
     let raw = val["data"]["url"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "No URL returned from upload".to_owned())?;
+        .ok_or_else(|| dc_intl::tr("No URL returned from upload").to_owned())?;
     if !raw.contains("/dl/")
         && let Some(pos) = raw.find("tmpfiles.org/")
     {
@@ -868,7 +862,7 @@ async fn upload_buzzheavier(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     if let Ok(val) = serde_json::from_str::<Value>(&text)
         && val["code"].as_u64() == Some(201)
@@ -878,7 +872,7 @@ async fn upload_buzzheavier(
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("No URL returned from upload".to_owned());
+        return Err(dc_intl::tr("No URL returned from upload").to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -901,11 +895,11 @@ async fn upload_tempsh(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("No URL returned from upload".to_owned());
+        return Err(dc_intl::tr("No URL returned from upload").to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -931,7 +925,7 @@ async fn upload_filebin(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     Ok(url)
 }
@@ -946,7 +940,7 @@ async fn upload_pixelvault(
 ) -> Result<String, String> {
     let key = cfg.secrets.get("pixelVaultKey").trim();
     if key.is_empty() {
-        return Err("PixelVault upload key is required".to_owned());
+        return Err(dc_intl::tr("PixelVault upload key is required").to_owned());
     }
     let form = Form::new().part("file", multipart_file_part(bytes.to_vec(), filename, mime)?);
     let resp = client
@@ -960,7 +954,7 @@ async fn upload_pixelvault(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     if let Ok(val) = serde_json::from_str::<Value>(&text)
         && let Some(url) = val["resource"]
@@ -972,7 +966,7 @@ async fn upload_pixelvault(
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("No URL returned from upload".to_owned());
+        return Err(dc_intl::tr("No URL returned from upload").to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -1007,7 +1001,7 @@ async fn upload_pixeldrain(
         return Err(val["message"]
             .as_str()
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("Upload failed: {status} {text}")));
+            .unwrap_or_else(|| dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text)));
     }
     let id = val["id"]
         .as_str()
@@ -1015,7 +1009,7 @@ async fn upload_pixeldrain(
         .ok_or_else(|| {
             val["message"]
                 .as_str()
-                .unwrap_or("No URL returned from upload")
+                .unwrap_or(dc_intl::tr("No URL returned from upload"))
                 .to_owned()
         })?;
     Ok(format!("https://pixeldrain.com/u/{id}"))
@@ -1031,7 +1025,7 @@ async fn upload_sharex(
 ) -> Result<String, String> {
     let raw = cfg.secrets.get("sharexConfig").trim();
     if raw.is_empty() {
-        return Err("ShareX config is required".to_owned());
+        return Err(dc_intl::tr("ShareX config is required").to_owned());
     }
     let sx = parse_sharex_config(raw)?;
     let url = sx
@@ -1039,11 +1033,11 @@ async fn upload_sharex(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "ShareX RequestURL is required".to_owned())?;
+        .ok_or_else(|| dc_intl::tr("ShareX RequestURL is required").to_owned())?;
     let parsed_url =
-        url::Url::parse(url).map_err(|_| "ShareX RequestURL must be valid HTTPS".to_owned())?;
+        url::Url::parse(url).map_err(|_| dc_intl::tr("ShareX RequestURL must be valid HTTPS").to_owned())?;
     if parsed_url.scheme() != "https" {
-        return Err("Only HTTPS URLs are allowed".to_owned());
+        return Err(dc_intl::tr("Only HTTPS URLs are allowed").to_owned());
     }
     let method_str = sx
         .request_method
@@ -1051,7 +1045,7 @@ async fn upload_sharex(
         .unwrap_or("POST")
         .to_ascii_uppercase();
     let method = reqwest::Method::from_bytes(method_str.as_bytes())
-        .map_err(|_| format!("Unsupported request method {method_str}"))?;
+        .map_err(|_| dc_intl::msg!("plugin.file-upload.unsupported-request-method", method = method_str))?;
     let mut req = client.request(method, parsed_url).timeout(timeout);
     let body_kind = sx
         .body
@@ -1096,7 +1090,7 @@ async fn upload_sharex(
             }
             req.json(&Value::Object(map))
         }
-        other => return Err(format!("Unsupported ShareX Body type: {other}")),
+        other => return Err(dc_intl::msg!("plugin.file-upload.unsupported-sharex-body-type", kind = other)),
     };
 
     let resp = req.send().await.map_err(|e| e.to_string())?;
@@ -1105,7 +1099,7 @@ async fn upload_sharex(
     let json_val: Option<Value> = serde_json::from_str(&text).ok();
     if !status.is_success() {
         let custom = resolve_sharex_template(sx.error_message.as_deref(), &text, json_val.as_ref());
-        return Err(custom.unwrap_or_else(|| format!("Upload failed: {status}")));
+        return Err(custom.unwrap_or_else(|| dc_intl::msg!("plugin.file-upload.upload-failed-4", status = status)));
     }
     let resolved = resolve_sharex_template(sx.url.as_deref(), &text, json_val.as_ref())
         .map(|s| s.trim().to_owned())
@@ -1120,7 +1114,7 @@ async fn upload_sharex(
         });
     resolved
         .or(fallback)
-        .ok_or_else(|| "No URL returned from ShareX uploader".to_owned())
+        .ok_or_else(|| dc_intl::tr("No URL returned from ShareX uploader").to_owned())
 }
 
 async fn upload_webdav(
@@ -1133,12 +1127,12 @@ async fn upload_webdav(
 ) -> Result<String, String> {
     let base_raw = cfg.webdav_url.trim();
     if base_raw.is_empty() {
-        return Err("WebDAV server URL is required".to_owned());
+        return Err(dc_intl::tr("WebDAV server URL is required").to_owned());
     }
     let base_parsed =
-        url::Url::parse(base_raw).map_err(|_| "Invalid WebDAV server URL".to_owned())?;
+        url::Url::parse(base_raw).map_err(|_| dc_intl::tr("Invalid WebDAV server URL").to_owned())?;
     if !matches!(base_parsed.scheme(), "http" | "https") {
-        return Err("Invalid WebDAV server URL".to_owned());
+        return Err(dc_intl::tr("Invalid WebDAV server URL").to_owned());
     }
     let base = base_raw.trim_end_matches('/');
     let dir = cfg.webdav_directory.trim().trim_matches('/');
@@ -1184,7 +1178,7 @@ async fn upload_webdav(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Upload failed: {status} {text}"));
+        return Err(dc_intl::msg!("plugin.file-upload.upload-failed-2", status = status, text = text));
     }
     let server_type = if cfg.webdav_server_type.trim().is_empty() {
         "nextcloud"
@@ -1220,20 +1214,15 @@ async fn upload_webdav(
     let ocs_status = ocs_resp.status();
     let ocs_text = ocs_resp.text().await.unwrap_or_default();
     if !ocs_status.is_success() {
-        return Err(format!(
-            "Failed to create public share: {ocs_status} {ocs_text}"
-        ));
+        return Err(dc_intl::msg!("plugin.file-upload.failed-to-create-public-share", status = ocs_status, text = ocs_text));
     }
     let ocs_json: Value = serde_json::from_str(&ocs_text).map_err(|_| {
-        format!(
-            "Failed to parse share response: {}",
-            &ocs_text[..ocs_text.len().min(200)]
-        )
+        dc_intl::msg!("plugin.file-upload.failed-to-parse-share-response", text = &ocs_text[..ocs_text.len().min(200)])
     })?;
     let token = ocs_json["ocs"]["data"]["token"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Failed to create public share: no token in response".to_owned())?;
+        .ok_or_else(|| dc_intl::tr("Failed to create public share: no token in response").to_owned())?;
     let direct_url = if server_type == "owncloud" {
         format!("{origin}/remote.php/dav/public-files/{token}")
     } else {

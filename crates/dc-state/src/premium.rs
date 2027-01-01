@@ -245,85 +245,48 @@ fn default_digits(currency: &str) -> usize {
     }
 }
 
-/// The en-US narrow-or-standard symbol ICU prints for a currency; none means the ISO code is printed instead.
-fn symbol(currency: &str) -> Option<&'static str> {
-    Some(match currency {
-        "USD" => "$",
-        "EUR" => "€",
-        "GBP" => "£",
-        "JPY" => "¥",
-        "INR" => "₹",
-        "KRW" => "₩",
-        "CNY" => "CN¥",
-        "AUD" => "A$",
-        "CAD" => "CA$",
-        "BRL" => "R$",
-        "MXN" => "MX$",
-        "NZD" => "NZ$",
-        "HKD" => "HK$",
-        "TWD" => "NT$",
-        "ILS" => "₪",
-        "VND" => "₫",
-        "PHP" => "₱",
-        "XAF" => "FCFA",
-        "XOF" => "F\u{202f}CFA",
-        "XPF" => "CFPF",
-        "XCD" => "EC$",
-        _ => return None,
-    })
-}
-
-fn group_thousands(digits: &str) -> String {
-    let mut out = String::new();
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// [`format_currency`] for an amount in the currency's minor units, as invoices carry them.
 pub fn format_minor(amount: i64, currency: &str) -> String {
     let digits = default_digits(&currency.to_ascii_uppercase());
     format_currency(amount, digits as u32, currency)
 }
 
-/// `$g(amount, currency)` for en-US: `$9.99`, `TRY 37.99` (a no-break space after a code), `¥1,000`.
+/// `$g(amount, currency)` in the current locale: `$9.99`, `TRY 37.99` (a no-break space after a code), `¥1,000`,
+/// `9,99 €`. Orbs are the bare number.
 pub fn format_currency(amount: i64, exponent: u32, currency: &str) -> String {
     let currency = &currency.to_ascii_uppercase();
-    let negative = amount < 0;
-    let magnitude = amount.unsigned_abs() as u128;
-    let digits = default_digits(currency);
-    // The exponent comes from a billing answer; past 30 the power would overflow `u128`.
-    let scale = 10u128.pow(exponent.min(30));
-    // Round the major-unit value to the currency's digits, half away from zero, in integers.
-    let target = 10u128.pow(digits as u32);
-    let scaled = magnitude * target;
-    let mut whole = scaled / scale;
-    if scaled % scale * 2 >= scale {
-        whole += 1;
+    if currency == "DISCORD_ORB" {
+        return amount.to_string();
     }
-    let (major, minor) = (whole / target, whole % target);
-    let mut number = group_thousands(&major.to_string());
-    if digits > 0 {
-        number.push('.');
-        number.push_str(&format!("{minor:0digits$}"));
-    }
-    let sign = if negative { "-" } else { "" };
-    match symbol(currency) {
-        Some(symbol) => format!("{sign}{symbol}{number}"),
-        None => format!("{sign}{currency}\u{a0}{number}"),
+    let digits = default_digits(currency) as u8;
+    dc_intl::currency_in(dc_intl::locale(), amount, exponent, digits, currency)
+}
+
+/// `RS` of module 580630: [`format_currency`] without `.00`, unless the whole price has five characters or fewer
+/// (`$3.00`). A language with a decimal comma keeps its zeros.
+pub fn format_currency_short(amount: i64, exponent: u32, currency: &str) -> String {
+    let price = format_currency(amount, exponent, currency);
+    let ends = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_none_or(|next| next.is_whitespace() || next == ')')
+    };
+    match price.split_once(".00") {
+        Some((whole, rest)) if price.encode_utf16().count() > 5 && ends(rest) => {
+            format!("{whole}{rest}")
+        }
+        _ => price,
     }
 }
 
 /// "/ Month", "/ Year" and "every N months" (`CE` in `580630.js`; strings `AbOLNu`, `rS8FA+`, `Qc+9ww`).
 pub fn price_with_interval(price: &str, interval: Interval, count: u32) -> Option<String> {
     match (interval, count) {
-        (Interval::Year, _) => Some(format!("{price} / Year")),
-        (Interval::Month, 1) => Some(format!("{price} / Month")),
-        (Interval::Month, count) if count > 1 => Some(format!("{price} every {count} months")),
+        (Interval::Year, _) => Some(dc_intl::format("rS8FA+", &[("price", price.into())])),
+        (Interval::Month, 1) => Some(dc_intl::format("AbOLNu", &[("price", price.into())])),
+        (Interval::Month, count) if count > 1 => {
+            Some(dc_intl::format("Qc+9ww", &[("price", price.into()), ("intervalCount", dc_intl::Arg::Num(count as f64))]))
+        }
         _ => None,
     }
 }
@@ -577,8 +540,8 @@ fn is_none_plan(plan: u64) -> bool {
 /// `lG6a5x`).
 pub fn tier_display_name(tier: PremiumType) -> Option<&'static str> {
     match tier {
-        PremiumType::Basic => Some("Nitro Basic"),
-        PremiumType::Classic => Some("Nitro Classic"),
+        PremiumType::Basic => Some(dc_intl::t("t9uG/o")),
+        PremiumType::Classic => Some(dc_intl::t("FSOz78")),
         PremiumType::Nitro => Some("Nitro"),
         PremiumType::None => None,
     }
@@ -1218,6 +1181,12 @@ mod tests {
     fn formats_prices_like_intl_en_us() {
         assert_eq!(format_currency(999, 2, "USD"), "$9.99");
         assert_eq!(format_currency(104999, 2, "TRY"), "TRY\u{a0}1,049.99");
+        assert_eq!(format_currency(1000, 0, "XAF"), "FCFA\u{a0}1,000");
+        assert_eq!(format_currency(1400, 0, "discord_orb"), "1400");
+        assert_eq!(format_currency_short(32900, 2, "try"), "TRY\u{a0}329");
+        assert_eq!(format_currency_short(9499, 2, "try"), "TRY\u{a0}94.99");
+        assert_eq!(format_currency_short(300, 2, "usd"), "$3.00");
+        assert_eq!(format_currency_short(2500, 2, "usd"), "$25");
         assert_eq!(format_currency(37900, 2, "TRY"), "TRY\u{a0}379.00");
         assert_eq!(format_currency(1000, 0, "JPY"), "¥1,000");
         assert_eq!(format_currency(499, 2, "EUR"), "€4.99");

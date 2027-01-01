@@ -5,6 +5,7 @@
 
 use super::motion::{self, Ease, css};
 use super::tooltip::{Active, Body, Tip};
+use super::plugin_hooks::custom_folder_icons::folder_picture;
 use super::{Root, color, icon, unread_badges};
 use dc_state::Id;
 use dc_state::folders::{Folder, Item};
@@ -282,7 +283,7 @@ impl Render for Ghost {
                 .text_size(px(18.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-default"))
-                .child(self.drag.label.clone()),
+                .child(crate::emoji_font::name(self.drag.label.clone())),
         }
     }
 }
@@ -307,6 +308,8 @@ pub(super) struct State {
     pub drag: Option<(Id, bool)>,
     pub over: Option<Over>,
     pub menu: Option<super::rail_folder_menu::FolderMenu>,
+    /// The submenu drawn beside the menu.
+    pub submenu: super::keyboard::Beside,
     pub settings: Option<super::rail_folder_menu::FolderSettings>,
     loaded: bool,
 }
@@ -996,7 +999,7 @@ impl Root {
                         .text_size(px(10.))
                         .line_height(px(20.))
                         .text_color(color("--text-default"))
-                        .child(guild.acronym())
+                        .child(crate::emoji_font::name(guild.acronym()))
                         .into_any_element()
                 }
             },
@@ -1266,26 +1269,14 @@ impl Root {
         let minis = folder.guilds.iter().take(4).enumerate();
         let preview = mini_grid(minis.map(|(index, id)| self.mini(*id, 19., index, 13.)));
         let preview_half = if let Some((image, size_pct, solid)) = self.custom_folder_icon(id, cx) {
-            let icon_px = AVATAR * (size_pct as f32 / 100.0);
             div()
                 .flex_none()
                 .size(px(FOLDER))
-                .p(px(4.))
                 .rounded(px(folder_outer_radius))
-                // An icon may be up to twice the tile.
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .justify_center()
                 .bg(tint.map_or_else(|| color(motion::rail::tile_token()), |tint| {
                     if solid { tint } else { with_alpha(tint, 0.4) }
                 }))
-                .child(
-                    img(image)
-                        .flex_none()
-                        .size(px(icon_px))
-                        .rounded(px(folder_radius_or(8.))),
-                )
+                .child(folder_picture(image, size_pct, folder_outer_radius))
         } else {
             div()
                 .flex_none()

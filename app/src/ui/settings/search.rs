@@ -19,10 +19,13 @@ pub(in crate::ui) fn fuzzy(query: &str, text: &str) -> bool {
         .all(|wanted| rest.any(|found| found == wanted))
 }
 
+/// A title matches as it is drawn, and by its English words too: they are what guides and other people name.
 fn matches_any(query: &str, titles: &[&str]) -> bool {
-    titles
-        .iter()
-        .any(|title| fuzzy(query, &title.to_lowercase()))
+    titles.iter().any(|title| {
+        let drawn = dc_intl::tr(title);
+        fuzzy(query, &title.to_lowercase())
+            || (drawn != *title && fuzzy(query, &drawn.to_lowercase()))
+    })
 }
 
 /// The captured Account page is drawn by hand, so its titles are listed here (`account_page`, `account_panels`).
@@ -78,6 +81,7 @@ const GRAVECORD_TITLES: &[&str] = &[
     "All releases",
     "Memory in use",
     "Memory",
+    "Status ring around avatars",
     "Report a Bug",
     "Save Report",
     "Keep a log",
@@ -98,6 +102,9 @@ const PLUGINS_TITLES: &[&str] = &[
 
 fn terms_of(key: &str) -> &'static [&'static str] {
     if let Some(terms) = super::typing_indicator::search_terms(key) {
+        return terms;
+    }
+    if let Some(terms) = super::emoji_style::search_terms(key) {
         return terms;
     }
     if key == crate::ui::game_time::SETTING {
@@ -326,7 +333,7 @@ mod tests {
 
     #[test]
     fn gravecord_and_plugins_search_finds_moved_pages() {
-        for query in ["updates", "report a bug", "nightly", "logs", "memory"] {
+        for query in ["updates", "report a bug", "nightly", "logs", "memory", "status ring"] {
             assert!(
                 page_matches(Page::Gravecord, "Gravecord", query),
                 "expected Gravecord to match {query:?}"

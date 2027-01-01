@@ -166,12 +166,67 @@ fn emoji_asset_key<'a>(text: &str, name: &'a mut [u8; LONGEST_KEY]) -> Option<&'
 
 /// The asset file of a unicode emoji, by `emoji_asset_key`.
 pub fn emoji_file(text: &str) -> Option<&'static str> {
+    Some(emoji::EMOJI_FILES[emoji_place(text)?].1)
+}
+
+/// The place of a unicode emoji in `emoji::EMOJI_FILES`.
+fn emoji_place(text: &str) -> Option<usize> {
     let mut name = [0; LONGEST_KEY];
     let key = emoji_asset_key(text, &mut name)?;
-    let index = emoji::EMOJI_FILES
+    emoji::EMOJI_FILES
         .binary_search_by(|(known, _)| (*known).cmp(key))
-        .ok()?;
-    Some(emoji::EMOJI_FILES[index].1)
+        .ok()
+}
+
+/// Finds emoji by the file of their picture, or by a text that may lack the variation selectors of their full form.
+/// 16 KB, so it is made only while something asks.
+pub struct EmojiIndex {
+    /// Places in `emoji::EMOJI_FILES`, sorted by file name.
+    by_file: Box<[u16]>,
+    /// For each place in `emoji::EMOJI_FILES` the emoji of `emoji_data::EMOJIS`, `NO_EMOJI` for a picture without one.
+    emoji: Box<[u16]>,
+}
+
+const NO_EMOJI: u16 = u16::MAX;
+
+impl Default for EmojiIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmojiIndex {
+    /// The heap it holds.
+    pub const BYTES: usize = emoji::EMOJI_FILES.len() * 2 * size_of::<u16>();
+
+    pub fn new() -> Self {
+        let mut emoji = vec![NO_EMOJI; emoji::EMOJI_FILES.len()].into_boxed_slice();
+        for (index, known) in emoji_data::EMOJIS.iter().enumerate() {
+            if let Some(place) = emoji_place(known.surrogates) {
+                emoji[place] = index as u16;
+            }
+        }
+        let mut by_file: Box<[u16]> = (0..emoji::EMOJI_FILES.len() as u16).collect();
+        by_file.sort_unstable_by_key(|&place| (emoji::EMOJI_FILES[usize::from(place)].1, place));
+        Self { by_file, emoji }
+    }
+
+    /// The first emoji (an index of `emoji_data::EMOJIS`) drawn with `file`. A few share one: eight of the families
+    /// have the same silhouette.
+    pub fn of_file(&self, file: &str) -> Option<u16> {
+        let name = |place: &u16| emoji::EMOJI_FILES[usize::from(*place)].1;
+        let first = self.by_file.partition_point(|place| name(place) < file);
+        self.by_file[first..]
+            .iter()
+            .take_while(|place| name(place) == file)
+            .map(|place| self.emoji[usize::from(*place)])
+            .find(|&emoji| emoji != NO_EMOJI)
+    }
+
+    /// The emoji (an index of `emoji_data::EMOJIS`) `text` is drawn as.
+    pub fn of_text(&self, text: &str) -> Option<u16> {
+        Some(self.emoji[emoji_place(text)?]).filter(|&emoji| emoji != NO_EMOJI)
+    }
 }
 
 /// Whether `character` can begin an emoji of the table: the leading code points of `emoji::EMOJI_FILES` (checked
@@ -319,6 +374,27 @@ mod tests {
         assert_eq!(emoji_file("\u{1f44d}"), Some("a4faf6864a96a042.svg"));
         assert_eq!(emoji_file("\u{1f525}"), Some("a7bd71d6389d0dfe.svg"));
         assert_eq!(emoji_file("not an emoji"), None);
+    }
+
+    #[test]
+    fn emoji_are_found_by_their_file_and_by_a_text_without_its_selector() {
+        let index = super::EmojiIndex::new();
+        let name = |emoji: Option<u16>| emoji.map(|emoji| super::emoji_data::EMOJIS[usize::from(emoji)].names[0]);
+        assert_eq!(name(index.of_file("a7bd71d6389d0dfe.svg")), Some("fire"));
+        assert_eq!(name(index.of_file("0000000000000000.svg")), None);
+        assert_eq!(name(index.of_file("")), None);
+        assert_eq!(name(index.of_text("\u{2764}")), Some("heart"));
+        assert_eq!(name(index.of_text("\u{2764}\u{fe0f}")), Some("heart"));
+        assert_eq!(name(index.of_text("text")), None);
+        for (at, emoji) in super::emoji_data::EMOJIS.iter().enumerate() {
+            let Some(file) = emoji_file(emoji.surrogates) else {
+                continue;
+            };
+            assert_eq!(index.of_text(emoji.surrogates), Some(at as u16), "{}", emoji.names[0]);
+            // The first of those that share the picture.
+            let found = index.of_file(file).unwrap();
+            assert_eq!(emoji_file(super::emoji_data::EMOJIS[usize::from(found)].surrogates), Some(file));
+        }
     }
 
     #[test]

@@ -35,18 +35,18 @@ fn current() -> Option<bool> {
 
 /// The menu's entries for the mode `message`.
 pub(in crate::ui) fn items(message: bool) -> Vec<Entry> {
-    let mut greet = Row::new(Act::PluginGreetMode(false), "Greet");
+    let mut greet = Row::new(Act::PluginGreetMode(false), dc_intl::tr("Greet"));
     greet.check = Some(!message);
     greet.radio = true;
-    let mut normal = Row::new(Act::PluginGreetMode(true), "Message");
+    let mut normal = Row::new(Act::PluginGreetMode(true), dc_intl::t("BAB0yK"));
     normal.check = Some(message);
     normal.radio = true;
     let mut out = vec![
-        Entry::Heading("Greet Mode"),
+        Entry::Heading(dc_intl::tr("Greet Mode")),
         Entry::Row(greet),
         Entry::Row(normal),
         Entry::Separator,
-        Entry::Heading("Greet Stickers"),
+        Entry::Heading(dc_intl::tr("Greet Stickers")),
     ];
     out.extend(
         NAMES

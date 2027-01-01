@@ -70,7 +70,7 @@ pub(super) fn open_paths(
 ) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
     let filters = filters
         .iter()
-        .map(|filter| (filter.name.to_owned(), filter.spec.to_owned()))
+        .map(|filter| (dc_intl::tr(filter.name).to_owned(), filter.spec.to_owned()))
         .collect();
     open_paths_with(options, filters, cx)
 }
@@ -125,7 +125,7 @@ pub(super) fn save_path(
 ) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
     let filters = filters
         .iter()
-        .map(|filter| (filter.name.to_owned(), filter.spec.to_owned()))
+        .map(|filter| (dc_intl::tr(filter.name).to_owned(), filter.spec.to_owned()))
         .collect();
     save_path_with(directory, suggested_name, filters, cx)
 }
@@ -329,7 +329,7 @@ mod win {
             let active_filters: Vec<(&str, &str)> = if filters.is_empty() {
                 super::ALL_FILTERS
                     .iter()
-                    .map(|filter| (filter.name, filter.spec))
+                    .map(|filter| (dc_intl::tr(filter.name), filter.spec))
                     .collect()
             } else {
                 filters

@@ -42,12 +42,12 @@ enum Status {
 impl Status {
     fn heading(self) -> &'static str {
         match self {
-            Status::DownloadingAudio => "Downloading Audio...",
-            Status::ProcessingAudio => "Processing Audio...",
-            Status::Loading => "Loading Model...",
-            Status::Transcribing => "Transcribing...",
-            Status::Complete => "Transcription",
-            Status::Error => "Transcription Error",
+            Status::DownloadingAudio => dc_intl::tr("Downloading Audio..."),
+            Status::ProcessingAudio => dc_intl::tr("Processing Audio..."),
+            Status::Loading => dc_intl::tr("Loading Model..."),
+            Status::Transcribing => dc_intl::tr("Transcribing..."),
+            Status::Complete => dc_intl::tr("Transcription"),
+            Status::Error => dc_intl::tr("Transcription Error"),
         }
     }
 
@@ -104,6 +104,18 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+}
+
+pub(super) fn is_open() -> bool {
+    STATE.with_borrow(|state| state.dialog.is_some())
+}
+
+pub(super) fn close() {
+    STATE.with_borrow_mut(|state| {
+        if matches!(state.dialog.take(), Some(Dialog::Transcription { .. })) {
+            state.jobs.remove(MODAL);
+        }
+    });
 }
 
 fn with<R>(read: impl FnOnce(&mut State) -> R) -> R {
@@ -237,7 +249,7 @@ pub(in crate::ui) fn transcriber_embed(key: &str, salt: usize) -> Option<AnyElem
                     .bg(color("--control-primary-background-default"))
                     .text_size(px(14.))
                     .text_color(color("--control-primary-text-default"))
-                    .child("Retry")
+                    .child(dc_intl::tr("Retry"))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         with(|state| state.pending.push(Action::Retry(key.clone())));
@@ -260,9 +272,9 @@ pub(in crate::ui) fn transcriber_embed(key: &str, salt: usize) -> Option<AnyElem
             .text_size(px(12.))
             .text_color(color("--text-muted"))
             .child(if status.working() {
-                "Transcribing in progress..."
+                dc_intl::tr("Transcribing in progress...")
             } else {
-                "Initializing..."
+                dc_intl::tr("Initializing...")
             })
             .into_any_element()
     };
@@ -413,11 +425,16 @@ impl Root {
             })
     }
 
-    fn transcriber_open_options(&self, key: String, url: String, cx: &mut Context<Self>) {
+    pub(super) fn transcriber_open_options(
+        &self,
+        key: String,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_single_line(true);
-            editor.set_placeholder("Search".to_owned());
+            editor.set_placeholder_message("Search");
             editor
         });
         let sub = cx.subscribe(
@@ -507,7 +524,7 @@ impl Root {
                     cx,
                     Box::new(|job| {
                         job.status = Status::Error;
-                        job.error = Some("Failed to download audio".to_owned());
+                        job.error = Some(dc_intl::tr("Failed to download audio").to_owned());
                     }),
                 );
                 return;
@@ -523,7 +540,7 @@ impl Root {
                 .spawn(async move {
                     let audio = api::to_model_rate(clip.samples());
                     let done = match api::engine() {
-                        None => Err(api::NO_ENGINE.to_owned()),
+                        None => Err(dc_intl::tr(api::NO_ENGINE).to_owned()),
                         Some(engine) => {
                             let _ = sender.send(Step::Started);
                             engine.transcribe(&audio, &options, &mut |partial| {
@@ -534,7 +551,7 @@ impl Root {
                     let _ = sender.send(Step::Done(done));
                 })
                 .detach();
-            let mut result = Err("Transcription worker was stopped".to_owned());
+            let mut result = Err(dc_intl::tr("Transcription worker was stopped").to_owned());
             while let Some(step) = steps.recv().await {
                 match step {
                     Step::Started => set(cx, Box::new(|job| job.status = Status::Loading)),
@@ -706,7 +723,7 @@ impl Root {
             .gap(px(20.))
             .child(
                 div()
-                    .child(heading("Audio Language"))
+                    .child(heading(dc_intl::tr("Audio Language")))
                     .child(
                         div()
                             .cursor_text()
@@ -728,7 +745,7 @@ impl Root {
                             .mt(px(4.))
                             .text_size(px(12.))
                             .text_color(color("--text-muted"))
-                            .child(format!("Selected: {}", api::language_label(language))),
+                            .child(dc_intl::msg!("plugin.voice-message-transcriber.selected", language_label = api::language_label(language))),
                     )
                     .child(
                         div()
@@ -742,19 +759,19 @@ impl Root {
                     ),
             )
             .child(
-                div().child(heading("Action")).child(
+                div().child(heading(dc_intl::t("1o2/IM"))).child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(8.))
                         .child(radio(
                             "voice-transcribe-task-transcribe",
-                            "Transcribe",
+                            dc_intl::tr("Transcribe"),
                             false,
                         ))
                         .child(radio(
                             "voice-transcribe-task-translate",
-                            "Translate to English",
+                            dc_intl::tr("Translate to English"),
                             true,
                         )),
                 ),
@@ -763,12 +780,12 @@ impl Root {
         modal::render(
             modal::Spec {
                 id: "voice-transcribe-options",
-                title: SharedString::from("Transcription Options"),
+                title: SharedString::from(dc_intl::tr("Transcription Options")),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![modal::button(
                     "voice-transcribe-start",
-                    "Start",
+                    dc_intl::tr("Start"),
                     modal::Tone::Primary,
                     |this, _, cx| {
                         let Some((key, url, language, translate)) =
@@ -844,7 +861,7 @@ impl Root {
                         .text_size(px(20.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-feedback-critical"))
-                        .child("Transcription Failed"),
+                        .child(dc_intl::tr("Transcription Failed")),
                 )
                 .child(
                     div()
@@ -887,7 +904,7 @@ impl Root {
         if error.is_some() {
             buttons.push(modal::button(
                 "voice-transcribe-retry-modal",
-                "Retry",
+                dc_intl::tr("Retry"),
                 modal::Tone::Primary,
                 |this, _, cx| {
                     let Some((url, language, translate)) = with(|state| match &state.dialog {
@@ -910,9 +927,9 @@ impl Root {
             buttons.push(modal::button(
                 "voice-transcribe-timestamps",
                 if timestamps {
-                    "Hide Timestamps"
+                    dc_intl::tr("Hide Timestamps")
                 } else {
-                    "Show Timestamps"
+                    dc_intl::tr("Show Timestamps")
                 },
                 modal::Tone::Secondary,
                 |_, _, cx| {
@@ -926,11 +943,11 @@ impl Root {
             ));
             buttons.push(modal::button(
                 "voice-transcribe-copy-modal",
-                "Copy Text",
+                dc_intl::tr("Copy Text"),
                 modal::Tone::Secondary,
                 move |this, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                    this.show_success_toast("Copied!".to_owned(), cx);
+                    this.show_success_toast(dc_intl::tr("Copied!").to_owned(), cx);
                 },
             ));
         }
@@ -938,9 +955,9 @@ impl Root {
             modal::Spec {
                 id: "voice-transcribe-modal",
                 title: SharedString::from(if translate {
-                    "Voice Message Translation"
+                    dc_intl::tr("Voice Message Translation")
                 } else {
-                    "Voice Message Transcription"
+                    dc_intl::tr("Voice Message Transcription")
                 }),
                 subtitle: None,
                 body: Some(body),
@@ -986,7 +1003,7 @@ impl Root {
                 div()
                     .text_size(px(14.))
                     .text_color(color("--text-default"))
-                    .child(format!("Model: {} ({download})", model.model)),
+                    .child(dc_intl::msg!("plugin.voice-message-transcriber.model", model = model.model, download = download)),
             )
             .child(
                 div()
@@ -1002,10 +1019,7 @@ impl Root {
                     .bg(color("--control-critical-primary-background-default"))
                     .when(empty, |this| this.opacity(0.5).cursor_not_allowed())
                     .when(!empty, |this| this.cursor_pointer())
-                    .child(format!(
-                        "Delete all cached files ({:.2} MB)",
-                        size as f64 / 1024. / 1024.
-                    ))
+                    .child(dc_intl::msg!("plugin.voice-message-transcriber.delete-all-cached-files-mb", format = dc_intl::fixed(size as f64 / 1024. / 1024., 2)))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if empty {
                             return;

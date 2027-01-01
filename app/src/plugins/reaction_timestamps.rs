@@ -1,7 +1,6 @@
 //! ReactionTimestamps (`src/equicordplugins/reactionTimestamps`, GPL-3.0-or-later):
 //! tracks reaction addition timestamps up to an LRU cap and formats them for the reactions modal.
 
-use chrono::{DateTime, Local, TimeZone};
 use dc_state::Id;
 use std::collections::{HashMap, VecDeque};
 
@@ -83,7 +82,7 @@ impl TimestampCache {
 }
 
 pub(crate) fn format_timestamp_ms(timestamp_ms: i64) -> Option<String> {
-    let dt: DateTime<Local> = Local.timestamp_millis_opt(timestamp_ms).single()?;
+    let dt = dc_state::local_time::local_ms(timestamp_ms)?;
     Some(dt.format("%b %-d, %Y, %-I:%M:%S %p").to_string())
 }
 

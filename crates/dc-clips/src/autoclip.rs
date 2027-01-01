@@ -101,13 +101,6 @@ impl SignalKind {
             Self::Laughter => "laughter",
         }
     }
-
-    pub const fn badge_label(self) -> &'static str {
-        match self {
-            Self::Shouting => "Shouting",
-            Self::Laughter => "LOL",
-        }
-    }
 }
 
 /// A single detected audio event recorded on the clip timeline.

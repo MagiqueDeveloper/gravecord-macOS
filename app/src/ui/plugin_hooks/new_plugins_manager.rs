@@ -29,6 +29,15 @@ thread_local! {
     static UI: RefCell<ManagerUi> = RefCell::new(ManagerUi::default());
 }
 
+pub(super) fn is_open() -> bool {
+    UI.with_borrow(|ui| ui.modal_open)
+}
+
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn show() {
+    UI.with_borrow_mut(|ui| ui.modal_open = true);
+}
+
 fn read_in(state: &State) -> bool {
     state.is_on(ID)
 }
@@ -156,9 +165,9 @@ impl Root {
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
                     .child(if count == 0 {
-                        "All plugins and settings are marked as seen.".to_owned()
+                        dc_intl::tr("All plugins and settings are marked as seen.").to_owned()
                     } else {
-                        format!("{count} new plugin/setting update(s) detected.")
+                        dc_intl::msg!("plugin.new-plugins-manager.new-plugin-setting-update-s-detected", count = count)
                     }),
             )
             .child(
@@ -168,7 +177,7 @@ impl Root {
                     .gap(px(6.))
                     .when(count > 0, |row| {
                         row.child(
-                            super::action_chip("npm-review", "Review New", true, false).on_click(
+                            super::action_chip("npm-review", dc_intl::tr("Review New"), true, false).on_click(
                                 cx.listener(|_, _, _, cx| {
                                     UI.with(|c| c.borrow_mut().modal_open = true);
                                     cx.notify();
@@ -177,7 +186,7 @@ impl Root {
                         )
                     })
                     .child(
-                        super::action_chip("npm-reset", "Mark All Seen", false, false).on_click(
+                        super::action_chip("npm-reset", dc_intl::tr("Mark All Seen"), false, false).on_click(
                             cx.listener(|_, _, _, cx| {
                                 acknowledge_all();
                                 cx.notify();
@@ -200,9 +209,9 @@ impl Root {
         let state = plugins::snapshot();
         let card = plugin_modal::shell("new-plugins-modal", 460.)
             .child(plugin_modal::header(
-                format!("New Plugins and Settings ({})", ids.len()),
+                dc_intl::msg!("plugin.new-plugins-manager.new-plugins-and-settings", ids = ids.len()),
                 Some(
-                    "New plugins have been added since your last visit. Enable any you'd like or continue to dismiss."
+                    dc_intl::tr("New plugins have been added since your last visit. Enable any you'd like or continue to dismiss.")
                         .to_owned(),
                 ),
                 cx.listener(|_, _, _, cx| {
@@ -257,7 +266,7 @@ impl Root {
                                     .child(
                                         super::action_chip(
                                             SharedString::from(format!("npm-tog-{id}")),
-                                            if enabled { "Enabled" } else { "Enable" },
+                                            if enabled { dc_intl::t("5IF76e") } else { dc_intl::tr("Enable") },
                                             enabled,
                                             false,
                                         )
@@ -275,7 +284,7 @@ impl Root {
             .child(plugin_modal::footer(vec![
                 plugin_modal::secondary_button(
                     "npm-never",
-                    "Don't show this again",
+                    dc_intl::tr("Don't show this again"),
                     cx.listener(|_, _, _, cx| {
                         never_again();
                         cx.notify();
@@ -283,7 +292,7 @@ impl Root {
                 ),
                 plugin_modal::primary_button(
                     "npm-continue",
-                    "Continue",
+                    dc_intl::tr("Continue"),
                     cx.listener(|_, _, _, cx| {
                         acknowledge_all();
                         cx.notify();

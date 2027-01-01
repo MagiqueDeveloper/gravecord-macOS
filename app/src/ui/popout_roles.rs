@@ -220,7 +220,7 @@ impl Root {
             let mut input = Editor::new(style, cx);
             input.set_keeps_text(true);
             input.set_scrolling_single_line();
-            input.set_placeholder(dc_intl::t("XPGZXP").to_owned());
+            input.set_placeholder_key("XPGZXP");
             input
         });
         let events = cx.subscribe(&input, move |this, editor, event: &EditorEvent, cx| {
@@ -461,6 +461,7 @@ impl Root {
                     )),
             )
             .with_priority(2)
+            .stacked_as("role-picker")
             .into_any_element(),
         )
     }
@@ -547,7 +548,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(gpui::FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(item.name.clone()),
+                            .child(crate::emoji_font::name(item.name.clone())),
                     ),
             );
         }
@@ -589,6 +590,7 @@ impl Root {
                     .child(pills),
             )
             .with_priority(3)
+            .stacked_as("role-overflow")
             .into_any_element(),
         )
     }

@@ -1,0 +1,168 @@
+0 bytes
+Acrylic
+Admin
+Admins - 3
+Afrikaans
+Album
+Application
+Audios
+Avatars
+Aymara
+Backspace
+Bambara
+Basque
+Bengali
+Bhojpuri
+Bots
+CSS linear-gradient
+Catalan
+Cebuano
+Chat
+Clickbait
+Color
+Console
+Container
+Copypasta
+DM: {name}
+Delete
+Dhivehi
+Dimensions
+Discodo
+Dogri
+Ellipse
+Emoji {name}
+Emotes
+Epic
+Esperanto
+Ewe
+Extensions
+Filipino
+Format
+Fun
+Gateway Hello
+Gateway Ready
+Global
+Gold
+Guarani
+Gujarati
+Halloween
+Hausa
+Hmong
+Host offline
+HypeSquad Balance
+HypeSquad Bravery
+HypeSquad Brilliance
+Hyperbole
+Hyperlink
+IMAGE
+Igbo
+Ilocano
+Image {count}({width} x {height})
+Imperial
+Instance (Subsonic)
+Item \#{id}
+Kannada
+Kazakh
+Khmer
+Kinyarwanda
+Konkani
+Krio
+LVL
+Lao
+Latin
+Lingala
+Local
+Luganda
+Maithili
+Malagasy
+Malayalam
+Maori
+Marathi
+Meiteilon (Manipuri)
+Mention
+Mention (\<@ID>)
+Mention (\<\#ID>)
+Mention 2 (@everyone)
+Mention 3 (@here)
+Message Logger
+Mica
+Mizo
+Mode
+Model: {model} ({download})
+Monochrome
+NSFW
+Nightly
+Normal
+Odia (Oriya)
+Online - 12
+Organisation
+Original ({src_lang}): {original}
+Oromo
+Oscilloscope
+Pashto
+Playlist
+Plugins
+Podcast
+Port
+Position
+Punjabi
+Quechua
+Rectangle
+Regex
+Royal
+Samoan
+Sanskrit
+Secret
+Sepedi
+Server {id}
+Sesotho
+Shona
+Signature
+Sindhi
+Somali
+Song
+Sound {id}
+Source   {host}
+Stable
+Staff
+Stage
+Status {code}
+Status: {summary}
+Swahili
+Tamil
+Tatar
+Telugu
+Theme: {display_name}
+Themes
+Tigrinya
+Token
+Tooltip
+Transcription
+Transparent
+Tsonga
+Twi
+Urdu
+VIDEO
+Videos
+Visible
+Xhosa
+Yiddish
+Yoruba
+Zoom
+Zulu
+{author_name} in \#{ch_name} ({name})
+{combo}x PARTY
+{count, plural, one {# minute} other {# minutes}}
+{count} downloads
+{index} notifications
+{minutes} min
+{name}: PNG / JPG (\<= 256 KB)
+{percent}% • {done} / {total} MB
+{percent}% • {done} / {total} MB • {speed} KB/s
+{percent}% • {done} / {total} MB • {speed} MB/s
+{size} KB
+{size} MB
+{version} nightly
+{version} nightly, {date}
+{version} stable
+{version} stable, {date}

@@ -69,7 +69,7 @@ fn format_codec_backend(codec: &str, implementation: Option<&str>) -> Option<Str
 
 fn format_packet_loss_pct(transferred: u64, lost: u64) -> Option<String> {
     let total = transferred.saturating_add(lost);
-    (total > 0).then(|| format!("Loss: {:.1}%", (lost as f64) * 100.0 / (total as f64)))
+    (total > 0).then(|| dc_intl::msg!("stream-stats.loss", percent = dc_intl::fixed((lost as f64) * 100.0 / (total as f64), 1)))
 }
 
 /// Real live telemetry lines for `voice_and_video_stream_info_overlay` (module 158935 `rg`).
@@ -106,7 +106,7 @@ fn stream_info_overlay_lines(
                     lines.push(format_bitrate_bps(bps));
                 }
                 if let Some(rate) = stream.outbound_loss_rate {
-                    lines.push(format!("Loss: {rate:.1}%"));
+                    lines.push(dc_intl::msg!("stream-stats.loss", percent = dc_intl::fixed(f64::from(rate), 1)));
                 } else if let Some(line) =
                     format_packet_loss_pct(video.packets_sent, video.packets_lost)
                 {
@@ -799,7 +799,7 @@ pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
             .child(div().min_w_0().truncate().child(text))
     };
     let live = pill(
-        dc_intl::t("dI3q4h").to_uppercase(),
+        dc_intl::uppercase(dc_intl::t("dI3q4h")),
         "--badge-critical-background",
     )
     .rounded_r(px(crate::ui::theme_radius(16.)));
@@ -1604,7 +1604,7 @@ impl Root {
     fn call_member_name(&self, guild: Option<Id>, user: &User) -> String {
         guild
             .and_then(|g| self.stores.members.get(g, user.id))
-            .and_then(|member| member.nick.clone())
+            .and_then(|member| member.shown_nick().map(str::to_owned))
             .unwrap_or_else(|| user.display_name().to_owned())
     }
 
@@ -1759,7 +1759,7 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(mid("--badge-secondary-text"))
                             .child(icon("clips_clips", 12., "--badge-secondary-text"))
-                            .child(dc_intl::tr("Enabled").to_uppercase()),
+                            .child(dc_intl::uppercase(dc_intl::tr("Enabled"))),
                         cx,
                     ),
                 )
@@ -2718,7 +2718,7 @@ impl Root {
             .names
             .get(&app_id)
             .cloned()
-            .unwrap_or_else(|| "Activity".to_owned());
+            .unwrap_or_else(|| dc_intl::t("6gwSFY").to_owned());
 
         let participant_users: Vec<(Id, String, Option<std::sync::Arc<gpui::Image>>)> = instance
             .participants
@@ -2728,7 +2728,7 @@ impl Root {
                 let user = self.stores.users.get(&uid);
                 let name = user
                     .map(|u| u.display_name().to_owned())
-                    .unwrap_or_else(|| "Member".to_owned());
+                    .unwrap_or_else(|| dc_intl::tr("Member").to_owned());
                 let avatar = user.and_then(|u| {
                     let (key, _) = super::avatar_source(u);
                     self.images.get(&key).cloned()
@@ -2739,7 +2739,7 @@ impl Root {
         let first_name = participant_users
             .first()
             .map(|(_, n, _)| n.as_str())
-            .unwrap_or("Someone");
+            .unwrap_or(dc_intl::tr("Someone"));
         let subtitle = activity_participants_subtitle(first_name, participant_users.len().max(1));
 
         // `LN`: max 4 overlapping circular participant avatars with display-name tooltips.
@@ -3175,7 +3175,7 @@ impl Root {
             };
             let quality = stream.label.clone();
             let live = pill(
-                dc_intl::t("dI3q4h").to_uppercase(),
+                dc_intl::uppercase(dc_intl::t("dI3q4h")),
                 "--badge-critical-background",
             )
             .rounded_r(px(crate::ui::theme_radius(16.)));
@@ -4368,7 +4368,7 @@ impl Root {
                             .flex_none()
                             .into_any_element(),
                     })
-                    .child(div().min_w_0().truncate().child(name))
+                    .child(div().min_w_0().truncate().child(crate::emoji_font::name(name)))
                     // `eA` of module 681281 / 665691 `bG`: All Participants Verified ShieldLockIcon
                     // (`QyZ4Td` tooltip, `VHXh8a` aria-label) when DAVE E2EE is active and all
                     // connected remote participants are verified (not on Stage channels).
@@ -4833,7 +4833,7 @@ impl Root {
             camera_button
         };
         // Module 970636: `onPopoutClick` is null without a camera, so neither the chevron nor the right click is there.
-        let camera_there = !super::settings::voice_camera::cameras().is_empty();
+        let camera_there = self.has_camera(cx);
         let camera_open = self.vv.menu == Some(Menu::Camera);
         let camera_button = if camera_there {
             self.bar_button_menu(camera_button, "call-camera", Menu::Camera, cx)
@@ -6003,16 +6003,13 @@ impl Root {
                     .text_size(px(24.))
                     .font_weight(FontWeight(700.))
                     .text_color(color("--white"))
-                    .child("This is a locked voice channel"),
+                    .child(dc_intl::tr("This is a locked voice channel")),
             )
             .child(
                 div()
                     .text_size(px(14.))
                     .text_color(color("--white"))
-                    .child(format!(
-                        "You do not have permission to join {}.",
-                        channel.name
-                    )),
+                    .child(crate::emoji_font::name(dc_intl::msg!("voice.locked-about", name = channel.name))),
             )
             .into_any_element()
     }
@@ -6088,7 +6085,7 @@ impl Root {
                             .line_height(px(40.))
                             .font_weight(FontWeight(600.))
                             .text_color(mid("--text-strong"))
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     .child(
                         div()
@@ -6251,7 +6248,7 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--text-strong"))
             .child(icon("voice_view_chat", 20., "--channels-default"))
-            .child(div().min_w_0().flex_1().child(name))
+            .child(div().min_w_0().flex_1().child(crate::emoji_font::name(name)))
             .when(overflow, |header| {
                 header.child(
                     div()

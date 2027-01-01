@@ -26,273 +26,92 @@ const STATUS_URL: &str = "https://discordstatus.com";
 const TWITTER_SUPPORT_URL: &str = "https://twitter.com/discord_support";
 
 /// One piece of a tip: the intl message's text, its `$b` and `$del` rich parts, and its keybind hooks (`NO.e`).
-#[derive(Clone, Copy)]
-pub(super) enum Seg {
-    Text(&'static str),
-    Bold(&'static str),
-    Strike(&'static str),
-    Keys(&'static [&'static str]),
+#[derive(Clone, Debug, PartialEq)]
+enum Seg {
+    Text(String),
+    Bold(String),
+    Strike(String),
+    /// The names of the keys, a space between them.
+    Keys(String),
 }
 
 /// `_loadingText`: the 59 tips of `NM`, as the en-US catalog words them, in the bundle's order. The last is English
 /// only (`locale.startsWith("en-")`). Keybind hooks name the keys of their shortcut (`mod` is ctrl on Windows).
-pub(super) const TIPS: &[&[Seg]] = &[
-    // Ex79K6
-    &[Seg::Text(
-        "Pick light or dark theme in Appearance Settings.",
-    )],
-    // +v5zsT
-    &[Seg::Text(
-        "Turn off animations with Reduced Motion in Accessibility Settings.",
-    )],
-    // RLx6+Y
-    &[Seg::Text(
-        "Change Text-to-Speech speed in Accessibility Settings.",
-    )],
-    // Q1PZkN
-    &[Seg::Text(
-        "Make images accessible to everyone. Add a description on upload.",
-    )],
-    // x7sfVg
-    &[Seg::Text(
-        "Make roles with unique colors easier to read in Accessibility Settings.",
-    )],
-    // PHuQsQ
-    &[
-        Seg::Text("No mouse? Use Keyboard Mode to get around. "),
-        Seg::Keys(&["tab"]),
-        Seg::Text(" to get started."),
-    ],
-    // il/GZt
-    &[Seg::Text(
-        "Adjust color saturation in Accessibility Settings.",
-    )],
-    // FVVp79
-    &[
-        Seg::Text("Jump to different sections of Discord with "),
-        Seg::Keys(&["f6"]),
-        Seg::Text(". "),
-        Seg::Keys(&["tab"]),
-        Seg::Text(" to get started."),
-    ],
-    // 5qAKlq
-    &[Seg::Text("Scale chat font size in Accessibility Settings.")],
-    // XpshBc
-    &[Seg::Text(
-        "No keyboard? Enable the Send Message button in Appearance Settings to chat.",
-    )],
-    // 7Y1hFH
-    &[Seg::Text(
-        "Discord was almost called Bonfire before we picked our name. It was meant to be nice and cozy.",
-    )],
-    // UcCW71
-    &[Seg::Text(
-        "Discord was almost called Wyvern before we picked our name. Not too proud of that one.",
-    )],
-    // E5Ghfc
-    &[Seg::Text(
-        "There are a bunch of hidden \"Easter Eggs\" in the app that happen when you click certain things...",
-    )],
-    // bANqo8
-    &[Seg::Text(
-        "Discord started as a game company making a mobile game called Fates Forever.",
-    )],
-    // yOEVDr
-    &[Seg::Text("Discord’s official birthday is May 13, 2015.")],
-    // u0Ra/G
-    &[Seg::Text(
-        "We came up with the idea of Discord Nitro over morning breakfast potatoes.",
-    )],
-    // un4cQ7
-    &[Seg::Text(
-        "Our mascot, Wumpus, was originally created as a character with no friends :(",
-    )],
-    // 2cyYx1
-    &[Seg::Text(
-        "In Discord's early days, light theme was the only theme. Dark theme didn't arrive until August 2015.",
-    )],
-    // KCmze1
-    &[Seg::Text(
-        "In the ancient days, Discord started as a browser-only app.",
-    )],
-    // I98MEE
-    &[Seg::Text(
-        "The character on our 404 page is a robot hamster named Nelly.",
-    )],
-    // c0YCIx
-    &[
-        Seg::Text("You can play our version of the Snake game on our 404 page by pressing a "),
-        Seg::Strike("secret"),
-        Seg::Text(" button."),
-    ],
-    // z8AvIN
-    &[Seg::Text(
-        "There's a very small—and we mean small—chance you can get a secret ringtone when calling someone. Good luck!",
-    )],
-    // IjX3P1
-    &[Seg::Text(
-        "Our old Partner mascot was an elf named Springle. He recently retired.",
-    )],
-    // lg3Ckc
-    &[Seg::Text(
-        "You can use Streamer Mode to hide personal details while streaming.",
-    )],
-    // 4GaLhY
-    &[Seg::Text(
-        "You can type /tableflip and /unflip to spice up your messages.",
-    )],
-    // qHKbUw
-    &[Seg::Text(
-        "Characters like @, #, !, and * will narrow Quick Switcher results.",
-    )],
-    // mJxKDw
-    &[Seg::Text(
-        "Click a server name in the emoji picker to hide that server's emoji.",
-    )],
-    // iiQBXF
-    &[Seg::Text(
-        "Hover a GIF and click the star to save it to your favorites.",
-    )],
-    // YPD46Q
-    &[Seg::Text(
-        "The top-most role for a user defines that user's color.",
-    )],
-    // O8Bpga
-    &[Seg::Text(
-        "A red mic icon means that person has been muted by a server admin.",
-    )],
-    // xzFwfi
-    &[Seg::Text(
-        "You can temporarily mute a server or channel by right-clicking it.",
-    )],
-    // 4G3fsX
-    &[Seg::Text(
-        "Click your avatar in the lower-left corner to set a custom status.",
-    )],
-    // /jPyKC
-    &[Seg::Text("Group DMs can have up to ten members.")],
-    // 8x7D5c
-    &[Seg::Text(
-        "Click the compass in your server list to find new servers.",
-    )],
-    // G6Q8H3
-    &[Seg::Text(
-        "Drag and drop servers on top of each other to create server folders.",
-    )],
-    // 9Cx+xL
-    &[Seg::Text(
-        "Type /gif + anything to find a GIF for that topic!",
-    )],
-    // WsZ8dW
-    &[Seg::Text(
-        "Share what you're playing by using the Game Activity settings.",
-    )],
-    // btoe7M
-    &[Seg::Text(
-        "Highlight text in your chat bar to bold, use italics, and more.",
-    )],
-    // E6Y0j7
-    &[Seg::Text(
-        "Hide muted channels in a server by right clicking the server name.",
-    )],
-    // 7KZ81/
-    &[Seg::Text(
-        "Customize Discord's appearance in the user settings menu.",
-    )],
-    // hm7OKu
-    &[Seg::Text(
-        "Link your favorite social media accounts in the connections settings.",
-    )],
-    // H535i+
-    &[Seg::Text(
-        "You can create channel categories to group and organize your channels.",
-    )],
-    // 08WJUR
-    &[Seg::Text(
-        "You can join up to 100 servers, and up to 200 with Nitro!",
-    )],
-    // hhtfyi
-    &[Seg::Text(
-        "You can drag and drop files onto Discord to upload them.",
-    )],
-    // on980U
-    &[Seg::Text(
-        "Change each participant's volume by right-clicking them in a call.",
-    )],
-    // AL6c01
-    &[Seg::Text(
-        "Right click to pin messages in a channel or DM to save them for later.",
-    )],
-    // iLTeF6
-    &[Seg::Text(
-        "Type a plus sign before an emoji name to turn it into a reaction.",
-    )],
-    // b3vSu7
-    &[Seg::Text(
-        "You can type /nick to quickly change your nickname in a server.",
-    )],
-    // f8ao58
-    &[Seg::Text(
-        "You can type / to view bot commands and other built-in commands",
-    )],
-    // 1v1h8o
-    &[
-        Seg::Text("You can type "),
-        Seg::Text("**"),
-        Seg::Text(" around your words to make them "),
-        Seg::Bold("bold"),
-        Seg::Text("."),
-    ],
-    // MUlAVW
-    &[
-        Seg::Keys(&["ctrl", "k"]),
-        Seg::Text(" to quickly find a previous conversation or channel."),
-    ],
-    // aes5VI
-    &[
-        Seg::Keys(&["alt", "click"]),
-        Seg::Text(" a message to mark it as unread."),
-    ],
-    // md9Svv
-    &[
-        Seg::Keys(&["shift", "esc"]),
-        Seg::Text(" to mark an entire server as read."),
-    ],
-    // X0Tu+u
-    &[
-        Seg::Keys(&["shift", "alt", "up"]),
-        Seg::Text(" or "),
-        Seg::Keys(&["down"]),
-        Seg::Text(" will navigate between unread channels"),
-    ],
-    // AkoeIY
-    &[
-        Seg::Text("Use "),
-        Seg::Keys(&["ctrl", "/"]),
-        Seg::Text(" to bring up the list of keyboard shortcuts."),
-    ],
-    // P9sfAH
-    &[
-        Seg::Keys(&["shift", "enter"]),
-        Seg::Text(" to make a new line without sending your message."),
-    ],
-    // 3Ox33f
-    &[
-        Seg::Text("Holding "),
-        Seg::Keys(&["shift"]),
-        Seg::Text(" while clicking emoji allows you to send multiple emoji."),
-    ],
-    // enCV6b
-    &[
-        Seg::Text("You can press "),
-        Seg::Keys(&["up"]),
-        Seg::Text(" to quickly edit your most recent message."),
-    ],
-    // dQ9Wqk
-    &[Seg::Text(
-        "Statistically speaking, the majority of Discord users believe that pineapple and pizza is the most cursed food combo. Thank our Polls feature launch for this Discord Fact™.",
-    )],
+pub(super) const TIPS: &[&str] = &[
+    "Ex79K6", "+v5zsT", "RLx6+Y", "Q1PZkN", "x7sfVg", "PHuQsQ", "il/GZt", "FVVp79", "5qAKlq",
+    "XpshBc", "7Y1hFH", "UcCW71", "E5Ghfc", "bANqo8", "yOEVDr", "u0Ra/G", "un4cQ7", "2cyYx1",
+    "KCmze1", "I98MEE", "c0YCIx", "z8AvIN", "IjX3P1", "lg3Ckc", "4GaLhY", "qHKbUw", "mJxKDw",
+    "iiQBXF", "YPD46Q", "O8Bpga", "xzFwfi", "4G3fsX", "/jPyKC", "8x7D5c", "G6Q8H3", "9Cx+xL",
+    "WsZ8dW", "btoe7M", "E6Y0j7", "7KZ81/", "hm7OKu", "H535i+", "08WJUR", "hhtfyi", "on980U",
+    "AL6c01", "iLTeF6", "b3vSu7", "f8ao58", "1v1h8o", "MUlAVW", "aes5VI", "md9Svv", "X0Tu+u",
+    "AkoeIY", "P9sfAH", "3Ox33f", "enCV6b", "dQ9Wqk",
 ];
+
+/// How many of [`TIPS`] the interface language has.
+fn tips_here() -> usize {
+    TIPS.len() - usize::from(!dc_intl::locale().starts_with("en-"))
+}
+
+/// The keys each keybind hook of the tips names.
+const HOOK_KEYS: &[(&str, &str)] = &[
+    ("tabHook", "tab"),
+    ("F6Hook", "f6"),
+    ("quickSwitcherHook", "ctrl k"),
+    ("markUnreadHook", "alt click"),
+    ("markServerUnreadHook", "shift esc"),
+    ("navigateUnreadHook", "shift alt up"),
+    ("downHook", "down"),
+    ("keyboardShortcutsHook", "ctrl /"),
+    ("messageNewlineHook", "shift enter"),
+    ("shiftHook", "shift"),
+    ("upHook", "up"),
+];
+
+/// The pieces of the tip `key` in the interface language.
+fn tip_segs(key: &str) -> Vec<Seg> {
+    let mut values = vec![("asterisks", dc_intl::Arg::from("**"))];
+    values.extend(
+        HOOK_KEYS
+            .iter()
+            .map(|(hook, keys)| (*hook, dc_intl::Arg::from(*keys))),
+    );
+    let mut out: Vec<Seg> = Vec::new();
+    for (text, tag) in dc_intl::format_runs(key, &values) {
+        match (tag.as_deref(), out.last_mut()) {
+            (Some("$b"), _) => out.push(Seg::Bold(text)),
+            (Some("$del"), _) => out.push(Seg::Strike(text)),
+            (Some(_), _) => out.push(Seg::Keys(text)),
+            (None, Some(Seg::Text(last))) => last.push_str(&text),
+            (None, _) => out.push(Seg::Text(text)),
+        }
+    }
+    out
+}
+
+/// Whether a line may break after this character without a space: Chinese and Japanese are written without any.
+fn breaks_anywhere(letter: char) -> bool {
+    matches!(letter, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
+}
+
+/// The pieces of `text` a line can break between, each with whether a space follows it.
+fn wrap_pieces(text: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut open = false;
+    for letter in text.chars() {
+        if letter.is_whitespace() {
+            if let Some(last) = out.last_mut() {
+                last.1 = true;
+            }
+            open = false;
+        } else if let Some((word, _)) = out.last_mut().filter(|_| open && !breaks_anywhere(letter)) {
+            word.push(letter);
+        } else {
+            out.push((letter.to_string(), false));
+            open = !breaks_anywhere(letter);
+        }
+    }
+    out
+}
 
 /// The screen's own state. Frames arrive once the bundled spinner has been decoded.
 pub(super) struct Splash {
@@ -323,7 +142,7 @@ impl Splash {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos() as usize);
         let (tip, custom_tip) =
-            match super::plugin_hooks::loading_quotes::select_tip(TIPS.len(), nanos) {
+            match super::plugin_hooks::loading_quotes::select_tip(tips_here(), nanos) {
                 Ok(idx) => (idx, None),
                 Err(custom) => (0, Some(custom)),
             };
@@ -410,7 +229,7 @@ pub(super) fn look(elapsed: Duration, faded: Option<Duration>, hold: bool) -> Lo
 }
 
 /// One key of a keybind hook (`NO.e`): `.key_dMUH0f`, upper-cased by `text-transform`; arrows are the 10px glyph.
-fn keycap(key: &'static str) -> AnyElement {
+fn keycap(key: &str) -> AnyElement {
     div()
         .flex_none()
         .h(px(23.))
@@ -449,7 +268,7 @@ fn keycap(key: &'static str) -> AnyElement {
 
 /// The tip, 16px / 20px, centred in 300px. A plain tip is one wrapped text; one with keycaps or rich parts flows as
 /// words so the keycaps sit inline.
-fn tip_body(tip: &'static [Seg], space: f32) -> AnyElement {
+fn tip_body(tip: &[Seg], space: f32) -> AnyElement {
     let base = div()
         .max_w(px(300.))
         .text_size(px(16.))
@@ -457,21 +276,19 @@ fn tip_body(tip: &'static [Seg], space: f32) -> AnyElement {
         .text_color(color("--text-default"))
         .text_center();
     if let [Seg::Text(text)] = tip {
-        return base.child(*text).into_any_element();
+        return base.child(text.clone()).into_any_element();
     }
     let mut words: Vec<AnyElement> = Vec::new();
     for seg in tip {
         match seg {
             Seg::Text(text) | Seg::Bold(text) | Seg::Strike(text) => {
-                let pieces: Vec<&str> = text.split_whitespace().collect();
-                let last = pieces.len().saturating_sub(1);
-                for (index, word) in pieces.iter().enumerate() {
-                    // A word is followed by a space unless the text ends on it without one (it joins the next piece).
-                    let spaced = index < last || text.ends_with(char::is_whitespace);
+                // A word is followed by a space unless the text ends on it without one (it joins the next piece).
+                for (word, spaced) in wrap_pieces(text) {
                     let piece = div()
                         .flex_none()
+                        .max_w(px(300.))
                         .mr(px(if spaced { space } else { 0. }))
-                        .child(*word);
+                        .child(word);
                     words.push(match seg {
                         Seg::Bold(_) => piece.font_weight(FontWeight(700.)).into_any_element(),
                         Seg::Strike(_) => piece.line_through().into_any_element(),
@@ -480,7 +297,7 @@ fn tip_body(tip: &'static [Seg], space: f32) -> AnyElement {
                 }
             }
             Seg::Keys(keys) => {
-                for key in *keys {
+                for key in keys.split(' ') {
                     words.push(keycap(key));
                 }
             }
@@ -879,7 +696,7 @@ impl Root {
             Some(_) => -20.,
             None => -20. + 3.,
         };
-        let tip = TIPS[self.splash.tip];
+        let tip = tip_segs(TIPS[self.splash.tip]);
         let offline_label = self.vv.notices.reconnect_at.map(|at| {
             super::notice_bar::offline_status_text(
                 at,
@@ -954,7 +771,7 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-subtle"))
                             .text_center()
-                            .child("Did you know"),
+                            .child(dc_intl::tr("Did you know")),
                     )
                     .child(
                         div()
@@ -968,7 +785,7 @@ impl Root {
                                     .text_center()
                                     .child(text.clone())
                                     .into_any_element(),
-                                None => tip_body(tip, space),
+                                None => tip_body(&tip, space),
                             }),
                     )
                     .children(offline_label.map(|text| {
@@ -1019,7 +836,7 @@ impl Root {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.retry_gateway_reconnect(cx);
                                     }))
-                                    .child("Retry now"),
+                                    .child(dc_intl::tr("Retry now")),
                             )
                     })),
             );
@@ -1039,7 +856,7 @@ impl Root {
                     .line_height(px(14.))
                     .mb(px(8.))
                     .text_color(color("--text-default"))
-                    .child("Connection problems? Let us know!"),
+                    .child(dc_intl::tr("Connection problems? Let us know!")),
             )
             .child(
                 div()
@@ -1047,13 +864,13 @@ impl Root {
                     .child(problem_link(
                         "loading-twitter",
                         "loading_x",
-                        "Tweet Us",
+                        dc_intl::tr("Tweet Us"),
                         TWITTER_SUPPORT_URL,
                     ))
                     .child(div().ml(px(20.)).child(problem_link(
                         "loading-status",
                         "loading_status",
-                        "Server Status",
+                        dc_intl::tr("Server Status"),
                         STATUS_URL,
                     ))),
             );
@@ -1173,15 +990,32 @@ mod tests {
     #[test]
     fn tips_are_the_bundles_fifty_nine_and_each_has_words() {
         assert_eq!(TIPS.len(), 59);
-        assert!(TIPS.iter().all(|tip| !tip.is_empty()));
+        let tips: Vec<Vec<Seg>> = TIPS.iter().map(|key| tip_segs(key)).collect();
+        assert!(tips.iter().all(|tip| !tip.is_empty()));
         assert!(
-            TIPS.iter()
-                .any(|tip| matches!(tip, [Seg::Text(text)] if text.contains("secret ringtone")))
+            tips.iter()
+                .any(|tip| matches!(&tip[..], [Seg::Text(text)] if text.contains("secret ringtone")))
         );
         // Hooked tips keep their keys: "mod+k" is ctrl and k.
-        assert!(TIPS.iter().any(|tip| {
-            tip.iter()
-                .any(|seg| matches!(seg, Seg::Keys(["ctrl", "k"])))
-        }));
+        assert_eq!(
+            tip_segs("MUlAVW"),
+            [
+                Seg::Keys("ctrl k".to_owned()),
+                Seg::Text(" to quickly find a previous conversation or channel.".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tip_breaks_between_words_and_between_chinese_letters() {
+        let piece = |word: &str, spaced| (word.to_owned(), spaced);
+        assert_eq!(
+            wrap_pieces(" to get started."),
+            [piece("to", true), piece("get", true), piece("started.", false)]
+        );
+        assert_eq!(
+            wrap_pieces("使用 Tab"),
+            [piece("使", false), piece("用", true), piece("Tab", false)]
+        );
     }
 }

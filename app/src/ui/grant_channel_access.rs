@@ -127,7 +127,7 @@ impl Root {
             })
             .unwrap_or_default();
         if roles.is_empty() && q.is_empty() {
-            roles.push((9001, "Moderators".to_owned()));
+            roles.push((9001, dc_intl::tr("Moderators").to_owned()));
             roles.push((9002, "VIP".to_owned()));
         }
 
@@ -214,7 +214,7 @@ impl Root {
                                             .text_size(px(15.))
                                             .text_color(color("--text-default"))
                                             .child(icon(lock_icon, 16., "--icon-subtle"))
-                                            .child(modal.channel_name.clone()),
+                                            .child(crate::emoji_font::name(modal.channel_name.clone())),
                                     )
                                     .when(is_stage, |hdr| {
                                         hdr.child(
@@ -327,7 +327,7 @@ impl Root {
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight(700.))
                                                 .text_color(color("--text-muted"))
-                                                .child(dc_intl::t("LPJmL/").to_uppercase()),
+                                                .child(dc_intl::uppercase(dc_intl::t("LPJmL/"))),
                                         )
                                         .children(roles.into_iter().map(
                                             |(rid, rname)| {
@@ -400,7 +400,7 @@ impl Root {
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight(700.))
                                                 .text_color(color("--text-muted"))
-                                                .child(dc_intl::t("9Oq93m").to_uppercase()),
+                                                .child(dc_intl::uppercase(dc_intl::t("9Oq93m"))),
                                         )
                                         .children(members.into_iter().map(
                                             |(uid, display, username)| {
@@ -461,7 +461,7 @@ impl Root {
                                                                             .text_color(color(
                                                                                 "--text-strong",
                                                                             ))
-                                                                            .child(display),
+                                                                            .child(crate::emoji_font::name(display)),
                                                                     )
                                                                     .child(
                                                                         div()
@@ -582,6 +582,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

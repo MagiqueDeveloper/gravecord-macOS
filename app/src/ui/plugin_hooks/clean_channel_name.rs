@@ -90,7 +90,7 @@ impl Root {
             _ => return items,
         };
         items.push(Entry::Row(
-            Row::new(Act::PluginCleanChannelNameIgnore, "Keep Original Name")
+            Row::new(Act::PluginCleanChannelNameIgnore, dc_intl::tr("Keep Original Name"))
                 .check(is_ignored(channel_id)),
         ));
         items

@@ -201,7 +201,7 @@ impl Root {
         let search = (kind == FileMenuKind::Language).then(|| {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::search(editor_style(), cx);
-                editor.set_placeholder("Search languages".to_owned());
+                editor.set_placeholder_message("Search languages");
                 editor
             });
             let events = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
@@ -286,10 +286,10 @@ impl Root {
                                 this.file_menu = None;
                                 this.download_attachment(&download, cx);
                             }))
-                            .child("Download"),
+                            .child(dc_intl::t("ZDtJ10")),
                     )
                     .child(
-                        checkbox_row("file-wrap", "Wrap Text".into(), wrapped).on_click(
+                        checkbox_row("file-wrap", dc_intl::tr("Wrap Text").into(), wrapped).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 if !this.file_unwrapped.remove(&id) {
                                     this.file_unwrapped.insert(id);
@@ -421,6 +421,7 @@ impl Root {
                     )),
             )
             .with_priority(4)
+            .stacked_as("file-menu-layer")
             .into_any_element(),
         )
     }
@@ -662,6 +663,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

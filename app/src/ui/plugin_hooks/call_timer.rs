@@ -248,7 +248,7 @@ impl Root {
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-voice-connected"))
-                .child(format!("In voice for {time}"))
+                .child(dc_intl::msg!("plugin.call-timer.in-voice-for", time = time))
                 .into_any_element(),
         )
     }

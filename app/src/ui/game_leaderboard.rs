@@ -90,19 +90,7 @@ pub fn leaderboard_badge_heading(
         LeaderboardBadgeVariant::Leader => "HervnJ",
         LeaderboardBadgeVariant::Winner | LeaderboardBadgeVariant::WinnerStreak(_) => "LRh/OJ",
     };
-    if dc_intl::has_key(key) {
-        dc_intl::format(
-            key,
-            &[
-                ("username", Arg::Str(Cow::Borrowed(username))),
-                ("statName", Arg::Str(Cow::Borrowed(stat_name))),
-            ],
-        )
-    } else if matches!(variant, LeaderboardBadgeVariant::Leader) {
-        format!("{username} is leading {stat_name} this week!")
-    } else {
-        format!("{username} won {stat_name} last week!")
-    }
+    dc_intl::msg!(key, username = username, statName = stat_name)
 }
 
 /// Module 100335 (`651026.Hc`/`Xf`): formatted detail subtitle for winner/streak/leader popout.
@@ -116,59 +104,31 @@ pub fn leaderboard_badge_detail(
 ) -> String {
     match variant {
         LeaderboardBadgeVariant::Leader => {
-            if dc_intl::has_key("jCZgxQ") {
-                dc_intl::t("jCZgxQ").to_owned()
-            } else {
-                "Current leader of this week's gaming leaderboard.".to_owned()
-            }
+            dc_intl::t("jCZgxQ").to_owned()
         }
         LeaderboardBadgeVariant::WinnerStreak(streak) => {
-            if dc_intl::has_key("ZCFDN+") {
-                dc_intl::format("ZCFDN+", &[("streakCount", Arg::Num(f64::from(streak)))])
-            } else {
-                format!("Won the last {streak} weeks of gaming leaderboard competitions.")
-            }
+            dc_intl::format("ZCFDN+", &[("streakCount", Arg::Num(f64::from(streak)))])
         }
         LeaderboardBadgeVariant::Winner => match stat {
             LeaderboardStat::MostGameTime if minutes >= 60 => {
                 let hours = minutes / 60;
                 let rem = minutes % 60;
-                if dc_intl::has_key("GC7N5H") {
-                    dc_intl::format(
-                        "GC7N5H",
-                        &[
-                            ("hours", Arg::Num(f64::from(hours))),
-                            ("minutes", Arg::Num(f64::from(rem))),
-                        ],
-                    )
-                } else {
-                    format!(
-                        "Won last week's gaming leaderboard with {hours}h {rem}m of total game time."
-                    )
-                }
+                dc_intl::format(
+                    "GC7N5H",
+                    &[
+                        ("hours", Arg::Num(f64::from(hours))),
+                        ("minutes", Arg::Num(f64::from(rem))),
+                    ],
+                )
             }
             LeaderboardStat::MostGameTime => {
-                if dc_intl::has_key("/272et") {
-                    dc_intl::format("/272et", &[("minutes", Arg::Num(f64::from(minutes)))])
-                } else {
-                    format!(
-                        "Won last week's gaming leaderboard with {minutes}m of total game time."
-                    )
-                }
+                dc_intl::format("/272et", &[("minutes", Arg::Num(f64::from(minutes)))])
             }
             LeaderboardStat::MostGameDays => {
-                if dc_intl::has_key("IXdbVJ") {
-                    dc_intl::format("IXdbVJ", &[("days", Arg::Num(f64::from(days)))])
-                } else {
-                    format!("Won last week's gaming leaderboard with {days} days played.")
-                }
+                dc_intl::format("IXdbVJ", &[("days", Arg::Num(f64::from(days)))])
             }
             LeaderboardStat::MostUniqueGames | LeaderboardStat::Generic => {
-                if dc_intl::has_key("/VAMco") {
-                    dc_intl::format("/VAMco", &[("count", Arg::Num(f64::from(unique_games)))])
-                } else {
-                    format!("Won last week's gaming leaderboard with {unique_games} unique games.")
-                }
+                dc_intl::format("/VAMco", &[("count", Arg::Num(f64::from(unique_games)))])
             }
         },
     }
@@ -284,7 +244,7 @@ impl Root {
                     None => dc_intl::t("J8r/7L").to_owned(),
                 };
                 let updated =
-                    dc_intl::format("1bt50t", &[("timestamp", Arg::Str(Cow::Borrowed("today")))]);
+                    dc_intl::format("1bt50t", &[("timestamp", Arg::Str(Cow::Borrowed(dc_intl::t("HYiVEQ"))))]);
                 let podium_order = [1usize, 0, 2]; // Silver (#2), Gold (#1), Bronze (#3)
                 let podium_colors = [rgb(0xc0c4cc), rgb(0xf0b232), rgb(0xcd7f32)];
                 let podium_heights = [76., 96., 64.];
@@ -785,7 +745,7 @@ impl Root {
                                     } else {
                                         color("--text-muted")
                                     })
-                                    .child(if on { "ON" } else { "OFF" }),
+                                    .child(if on { dc_intl::tr("ON") } else { dc_intl::tr("OFF") }),
                             ),
                     )
                     .child(
@@ -871,7 +831,7 @@ impl Root {
                                     .text_size(px(13.))
                                     .text_color(color("--text-default"))
                                     .child(SharedString::from(g.clone()))
-                                    .child(SharedString::from(format!("{count} players")))
+                                    .child(dc_intl::msg!("T3isFF", nPlayers = count))
                             })),
                     )
                     .child(
@@ -937,19 +897,11 @@ impl Root {
                 let streak_tag = match variant {
                     LeaderboardBadgeVariant::WinnerStreak(n) => Some(format!(
                         "{} x{n}",
-                        if dc_intl::has_key("/Z2sDF") {
-                            dc_intl::t("/Z2sDF")
-                        } else {
-                            "Leaderboard Streak"
-                        }
+                        dc_intl::t("/Z2sDF")
                     )),
                     _ => None,
                 };
-                let view_cta = if dc_intl::has_key("npZ6IB") {
-                    dc_intl::t("npZ6IB")
-                } else {
-                    "View Leaderboard"
-                };
+                let view_cta = dc_intl::t("npZ6IB");
                 let target_guild = *guild_id;
                 div()
                     .id("leaderboard-badge-popout-card")
@@ -1060,6 +1012,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

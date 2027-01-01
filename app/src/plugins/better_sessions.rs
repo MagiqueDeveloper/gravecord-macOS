@@ -21,7 +21,7 @@ pub(crate) fn default_session_name(os: &str, platform: &str) -> String {
     let os = os.trim();
     let platform = platform.trim();
     match (os.is_empty(), platform.is_empty()) {
-        (true, true) => "Unknown Device".to_owned(),
+        (true, true) => dc_intl::tr("Unknown Device").to_owned(),
         (false, true) => os.to_owned(),
         (true, false) => platform.to_owned(),
         (false, false) => format!("{os} \u{b7} {platform}"),

@@ -195,15 +195,15 @@ fn retry_deadline(report: &Value, now: Instant) -> Option<Instant> {
 fn create_failure_text(report: &Value) -> String {
     let body = &report["body"];
     match body["code"].as_u64() {
-        Some(160006) => "This server has reached the maximum number of active posts. Free up space by archiving a post.".to_owned(),
-        Some(160007) => "This server has reached the maximum number of active announcement threads. Free up space by archiving a thread.".to_owned(),
-        _ if report["status"].as_u64() == Some(429) => "You are being rate limited.".to_owned(),
+        Some(160006) => dc_intl::tr("This server has reached the maximum number of active posts. Free up space by archiving a post.").to_owned(),
+        Some(160007) => dc_intl::tr("This server has reached the maximum number of active announcement threads. Free up space by archiving a thread.").to_owned(),
+        _ if report["status"].as_u64() == Some(429) => dc_intl::tr("You are being rate limited.").to_owned(),
         Some(50035) if body["errors"]["name"].is_object() => body["errors"]["name"]["_errors"][0]
             ["message"]
             .as_str()
-            .unwrap_or("An error occurred, please try again.")
+            .unwrap_or(dc_intl::tr("An error occurred, please try again."))
             .to_owned(),
-        _ => "An error occurred, please try again.".to_owned(),
+        _ => dc_intl::tr("An error occurred, please try again.").to_owned(),
     }
 }
 
@@ -974,14 +974,14 @@ impl Root {
             style.line_height = 24.;
             style.font.weight = FontWeight(600.);
             let mut editor = Editor::new(style, cx);
-            editor.set_placeholder("Title".into());
+            editor.set_placeholder_message("Title");
             editor.set_keeps_text(true);
             editor
         });
         let body = cx.new(|cx| {
             let mut editor = Editor::new(super::message_box_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder("Enter a message...".into());
+            editor.set_placeholder_message("Enter a message...");
             editor.set_markdown_preview(true);
             editor.set_max_height(px(360.));
             editor.set_enter_inserts_newline(true);
@@ -1090,14 +1090,11 @@ impl Root {
                 style.font.weight = FontWeight(600.);
                 let mut editor = Editor::new(style, cx);
                 editor.set_scrolling_single_line();
-                editor.set_placeholder(
-                    if can_post {
-                        "Search or create a post..."
-                    } else {
-                        "Search"
-                    }
-                    .to_owned(),
-                );
+                if can_post {
+                    editor.set_placeholder_message("Search or create a post...");
+                } else {
+                    editor.set_placeholder_key("5h0QOP");
+                }
                 editor
             });
             let events = cx.subscribe(&field, move |this, editor, event: &EditorEvent, cx| {
@@ -1631,7 +1628,7 @@ impl Root {
         let elapsed =
             chrono::Utc::now().timestamp_millis() - ((timestamp >> 22) + 1_420_070_400_000) as i64;
         let ago = if elapsed > 30 * 86_400_000 {
-            ">30d ago".to_owned()
+            dc_intl::tr(">30d ago").to_owned()
         } else {
             super::threads::short_ago(elapsed)
         };
@@ -1804,7 +1801,7 @@ impl Root {
                                             .line_height(px(16.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--white"))
-                                            .child("NEW"),
+                                            .child(dc_intl::tr("NEW")),
                                     )
                                 })
                                 .when(thread.pinned(), |row| {
@@ -1854,7 +1851,7 @@ impl Root {
                                         .font_weight(FontWeight(600.))
                                         .bg(color("--control-secondary-background-default"))
                                         .text_color(color("--control-secondary-text-default"))
-                                        .child(tag.name.clone())
+                                        .child(crate::emoji_font::name(tag.name.clone()))
                                 })),
                         )
                     })
@@ -1875,7 +1872,8 @@ impl Root {
                             .overflow_hidden()
                             .line_clamp(2)
                             .child(
-                                gpui::StyledText::new(thread.name.clone()).with_highlights(
+                                crate::emoji_font::name_with(
+                                    thread.name.clone(),
                                     title_matches(&thread.name, &view.query).into_iter().map(
                                         |range| {
                                             (
@@ -1889,7 +1887,7 @@ impl Root {
                                                 },
                                             )
                                         },
-                                    ),
+                                    ).collect(),
                                 ),
                             ),
                     )
@@ -1967,7 +1965,7 @@ impl Root {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .child(name)
+                                                        .child(crate::emoji_font::name(name))
                                                         .into_any_element()
                                                 }
                                             },
@@ -2211,7 +2209,7 @@ impl Root {
         let elapsed =
             chrono::Utc::now().timestamp_millis() - ((id >> 22) + 1_420_070_400_000) as i64;
         let ago = if elapsed > 30 * 86_400_000 {
-            ">30d ago".to_owned()
+            dc_intl::tr(">30d ago").to_owned()
         } else {
             super::threads::short_ago(elapsed)
         };
@@ -2393,7 +2391,7 @@ impl Root {
                             } else {
                                 "--text-muted"
                             }))
-                            .child(thread.name.clone()),
+                            .child(crate::emoji_font::name(thread.name.clone())),
                     ),
             )
             .child(
@@ -2654,7 +2652,7 @@ impl Root {
                                 this.open_forum_post_full_view(id, cx);
                             }))
                     })
-                    .child(title),
+                    .child(crate::emoji_font::name(title)),
             )
             .children(thread.map(|id| {
                 let slashed = self.thread_bell_slashed(id);
@@ -2768,7 +2766,7 @@ impl Root {
                     .line_height(px(40.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child(title),
+                    .child(crate::emoji_font::name(title)),
             )
             .into_any_element()
     }
@@ -3291,7 +3289,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(channel.name.clone()),
+                    .child(crate::emoji_font::name(channel.name.clone())),
             )
             .child(div().flex_1())
             .child(
@@ -3394,7 +3392,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-muted"))
-                                    .child("Search"),
+                                    .child(dc_intl::t("5h0QOP")),
                             )
                             .child(icon("search", 16., "--text-muted")),
                     ),
@@ -3619,7 +3617,7 @@ impl Root {
                     // `archivedDivider_BkGrJJ` is 16px tall inside the 40px `archivedDividerRow_BkGrJJ`.
                     .line_height(px(16.))
                     .text_color(color("--text-muted"))
-                    .child("Older Posts")
+                    .child(dc_intl::tr("Older Posts"))
                     .into_any_element()
             }
             ForumRow::Loading(row) => {
@@ -3685,15 +3683,15 @@ impl Root {
         let field = view.field.clone();
         let query = view.query.clone();
         let search_status = if view.loading {
-            "Searching...".to_owned()
+            dc_intl::tr("Searching...").to_owned()
         } else {
             match view.results.as_ref().map(Vec::len) {
-                Some(0) => "No matching posts".to_owned(),
-                Some(count) => format!(
-                    "{count} {} with \"{query}\"",
-                    if count == 1 { "post" } else { "posts" }
+                Some(0) => dc_intl::tr("No matching posts").to_owned(),
+                Some(count) => dc_intl::format(
+                    "tBz/8b",
+                    &[("numPosts", dc_intl::Arg::Num(count as f64)), ("query", dc_intl::Arg::shown(&query))],
                 ),
-                None => "No matching posts".to_owned(),
+                None => dc_intl::tr("No matching posts").to_owned(),
             }
         };
         let composing = view.new_post.is_some();
@@ -3707,10 +3705,10 @@ impl Root {
         // margins) and the hidden placeholder of the "All" button (62px and an 8px margin).
         let row_width = list_width - 48.;
         // The label is 70.328125 wide in the capture (`sortDropdownText_BkGrJJ`), the divider 0.796875.
-        let sort_label = layout_unit(measure_label(window, "Sort & View", 14., 500.));
+        let sort_label = layout_unit(measure_label(window, dc_intl::tr("Sort & View"), 14., 500.));
         let sort_width = 70. + sort_label;
         let all_label = if tags.is_empty() {
-            "All".to_owned()
+            dc_intl::t("fZ8hzm").to_owned()
         } else {
             tags.len().to_string()
         };
@@ -3779,7 +3777,7 @@ impl Root {
                             .text_size(px(14.))
                             .text_color(color("--white"))
                             .child(icon("forum_new_post", 16., "--white"))
-                            .child("New Post")
+                            .child(dc_intl::tr("New Post"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if can_post {
                                     this.open_forum_post(id, window, cx);
@@ -3811,7 +3809,7 @@ impl Root {
                                 .cursor_pointer()
                                 .text_color(color("--text-brand"))
                                 .font_weight(FontWeight(600.))
-                                .child("Clear")
+                                .child(dc_intl::t("VkKicb"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(view) = this.forums.get_mut(&id) {
                                         view.query.clear();
@@ -3826,7 +3824,7 @@ impl Root {
                             row.child(
                                 div()
                                     .text_color(color("--text-muted"))
-                                    .child("You do not have permission to post in this channel."),
+                                    .child(dc_intl::tr("You do not have permission to post in this channel.")),
                             )
                         }),
                 )
@@ -3866,7 +3864,7 @@ impl Root {
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
                                             .child(icon("ob_book_check", 20., "--text-strong"))
-                                            .child("Post Guidelines")
+                                            .child(dc_intl::tr("Post Guidelines"))
                                             // `vk` of module 257701: the pencil opens the forum's settings.
                                             .when(can_manage_channel, |title| {
                                                 title.child(
@@ -3975,7 +3973,7 @@ impl Root {
                                     .min_w(px(sort_label))
                                     .font_weight(FontWeight(500.))
                                     .whitespace_nowrap()
-                                    .child("Sort & View"),
+                                    .child(dc_intl::tr("Sort & View")),
                             )
                             .child(chevron(view.menu == Some("sort")).flex_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4089,7 +4087,7 @@ impl Root {
                                                     .min_w_0()
                                                     .whitespace_nowrap()
                                                     .when(needs_ellipsis, |label| label.truncate())
-                                                    .child(tag.name.clone()),
+                                                    .child(crate::emoji_font::name(tag.name.clone())),
                                             )
                                             .on_mouse_up(
                                                 gpui::MouseButton::Right,
@@ -4254,6 +4252,7 @@ impl Root {
             let body = div().relative().flex().flex_1().min_h(px(0.)).child(list);
             let members = members.map(|frame| {
                 let panel = div()
+                    .relative()
                     .flex_none()
                     .w(px(frame.full_width))
                     .h_full()
@@ -4269,6 +4268,7 @@ impl Root {
                         .flex_col()
                         .when(!super::has_theme_panel_labels(), |p| p.overflow_hidden()),
                     )
+                    .child(self.member_width_handle(cx))
                     .into_any_element();
                 super::motion::side_panel::wrap(frame, panel)
             });
@@ -4309,6 +4309,7 @@ impl Root {
                     .child(list)
                     .when_some(members, |row, frame| {
                         let panel = div()
+                            .relative()
                             .flex_none()
                             .w(px(frame.full_width))
                             .h_full()
@@ -4322,6 +4323,7 @@ impl Root {
                                     .bg(color("--background-mod-subtle")),
                             )
                             .child(self.member_panel(cx))
+                            .child(self.member_width_handle(cx))
                             .into_any_element();
                         row.child(super::motion::side_panel::wrap(frame, panel))
                     }),
@@ -4362,25 +4364,25 @@ impl Root {
         if menu == "sort" {
             // Module 745431: "View as" is left out for a media channel, and "Tag Matching" for a channel with no tags.
             let mut entries = vec![
-                ("Sort by", None),
-                ("Recently Active", Some(("sort", 0))),
-                ("Date Posted", Some(("sort", 1))),
+                (dc_intl::tr("Sort by"), None),
+                (dc_intl::tr("Recently Active"), Some(("sort", 0))),
+                (dc_intl::tr("Date Posted"), Some(("sort", 1))),
             ];
             if !channel.is_media() {
                 entries.extend([
-                    ("View as", None),
-                    ("List", Some(("layout", 0))),
-                    ("Gallery", Some(("layout", 1))),
+                    (dc_intl::tr("View as"), None),
+                    (dc_intl::tr("List"), Some(("layout", 0))),
+                    (dc_intl::tr("Gallery"), Some(("layout", 1))),
                 ]);
             }
             if !channel.available_tags.is_empty() {
                 entries.extend([
-                    ("Tag Matching", None),
-                    ("Match Some", Some(("tags", 0))),
-                    ("Match All", Some(("tags", 1))),
+                    (dc_intl::tr("Tag Matching"), None),
+                    (dc_intl::tr("Match Some"), Some(("tags", 0))),
+                    (dc_intl::tr("Match All"), Some(("tags", 1))),
                 ]);
             }
-            entries.push(("Reset to default", Some(("reset", 0))));
+            entries.push((dc_intl::tr("Reset to default"), Some(("reset", 0))));
             let last = entries.len() - 1;
             layer =
                 layer.child(super::keyboard::outside(
@@ -4503,7 +4505,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-default"))
-                                    .child("Select Tags"),
+                                    .child(dc_intl::tr("Select Tags")),
                             )
                             .child(
                                 div()
@@ -4567,8 +4569,13 @@ impl Root {
                                         .line_height(px(30.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-default"))
-                                        .children(tag.emoji_name.clone().filter(|e| !e.is_empty()))
-                                        .child(div().min_w_0().truncate().child(tag.name.clone()))
+                                        .children(
+                                            tag.emoji_name
+                                                .clone()
+                                                .filter(|e| !e.is_empty())
+                                                .map(crate::emoji_font::name),
+                                        )
+                                        .child(div().min_w_0().truncate().child(crate::emoji_font::name(tag.name.clone())))
                                         .on_mouse_up(
                                             gpui::MouseButton::Right,
                                             cx.listener(
@@ -4609,7 +4616,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-link"))
-                                    .child("Clear all"),
+                                    .child(dc_intl::tr("Clear all")),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(v) = this.forums.get_mut(&id) {

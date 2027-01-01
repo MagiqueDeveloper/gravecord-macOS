@@ -35,13 +35,13 @@ pub(crate) enum SafetyFlowTaskType {
 impl SafetyFlowTaskType {
     pub(crate) fn step_label(self) -> String {
         let (key, fb) = match self {
-            Self::RefreshApp => ("SzfxQ3", "Refresh your app"),
-            Self::EmailVerification => ("Qm6K/s", "Verify your email"),
-            Self::AgeVerification => ("dSkE/A", "Verify age group"),
+            Self::RefreshApp => ("SzfxQ3", dc_intl::tr("Refresh your app")),
+            Self::EmailVerification => ("Qm6K/s", dc_intl::tr("Verify your email")),
+            Self::AgeVerification => ("dSkE/A", dc_intl::tr("Verify age group")),
             Self::ParentalConsentConnection => {
-                ("dMMSA0", "Connect to a guardian to access your account")
+                ("dMMSA0", dc_intl::tr("Connect to a guardian to access your account"))
             }
-            Self::AppStoreParentalRevocation => ("Z87TFb", "Account locked by guardian"),
+            Self::AppStoreParentalRevocation => ("Z87TFb", dc_intl::tr("Account locked by guardian")),
         };
         sf_copy(key, fb)
     }
@@ -525,7 +525,7 @@ impl Root {
                                     .text_color(color("--text-default"))
                                     .child(sf_copy(
                                         "1YhkP1",
-                                        "The account is suspended because a guardian turned off access to Discord through the app store's parental controls, not because of a policy violation.",
+                                        "The account is suspended because a guardian turned off access to Discord through the app store’s parental controls, not because of a policy violation.",
                                     )),
                             )
                             .child(
@@ -535,7 +535,7 @@ impl Root {
                                     .text_color(color("--text-muted"))
                                     .child(sf_copy(
                                         "BaI6L4",
-                                        "Ask the guardian to restore access in the app store's parental controls (Apple or Google Play).",
+                                        "Ask the guardian to restore access in the app store’s parental controls (Apple or Google Play).",
                                     )),
                             ),
                     )
@@ -728,6 +728,7 @@ impl Root {
                     .child(modal_card),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

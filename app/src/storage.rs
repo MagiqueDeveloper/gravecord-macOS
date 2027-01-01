@@ -6,12 +6,17 @@
 //! `%LOCALAPPDATA%\gravecord-capture\storage.json`, so tests never read or change the user's settings, and they
 //! do not write it either unless the run sets `GRAVECORD_STORAGE_WRITE=1`.
 
-use serde_json::{Map, Value};
-use std::io::Write as _;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// The keys with their values. Each value is shared, so the writer takes all of them without copying one: a reader or
+/// a `set` never waits for a large value.
+type Values = BTreeMap<String, Arc<Value>>;
 
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(150);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -150,9 +155,14 @@ fn retry_io<T>(
     }
 }
 
+/// Runs a file operation again for a moment when another program holds the file.
+pub fn retry<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_io(&IO_RETRY_DELAYS, op)
+}
+
 #[derive(Debug, PartialEq)]
 struct LoadOutcome {
-    map: Map<String, Value>,
+    map: Values,
     protect_existing: bool,
 }
 
@@ -160,7 +170,10 @@ fn load_snapshot(path: &Path, delays: &[Duration]) -> LoadOutcome {
     match retry_io(delays, || std::fs::read(path)) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(map)) => LoadOutcome {
-                map,
+                map: map
+                    .into_iter()
+                    .map(|(key, value)| (key, Arc::new(value)))
+                    .collect(),
                 protect_existing: false,
             },
             Ok(_) => {
@@ -169,7 +182,7 @@ fn load_snapshot(path: &Path, delays: &[Duration]) -> LoadOutcome {
                     "storage.json root is not a JSON object; starting with empty storage"
                 );
                 LoadOutcome {
-                    map: Map::new(),
+                    map: Values::new(),
                     protect_existing: false,
                 }
             }
@@ -180,13 +193,13 @@ fn load_snapshot(path: &Path, delays: &[Duration]) -> LoadOutcome {
                     "storage.json could not be parsed; starting with empty storage"
                 );
                 LoadOutcome {
-                    map: Map::new(),
+                    map: Values::new(),
                     protect_existing: false,
                 }
             }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome {
-            map: Map::new(),
+            map: Values::new(),
             protect_existing: false,
         },
         Err(error) => {
@@ -196,22 +209,22 @@ fn load_snapshot(path: &Path, delays: &[Duration]) -> LoadOutcome {
                 "storage.json could not be read; keeping existing file untouched for this session"
             );
             LoadOutcome {
-                map: Map::new(),
+                map: Values::new(),
                 protect_existing: true,
             }
         }
     }
 }
 
-fn cell() -> &'static Mutex<Map<String, Value>> {
-    static CELL: OnceLock<Mutex<Map<String, Value>>> = OnceLock::new();
+fn cell() -> &'static Mutex<Values> {
+    static CELL: OnceLock<Mutex<Values>> = OnceLock::new();
     CELL.get_or_init(|| {
         if cfg!(test) {
-            return Mutex::new(Map::new());
+            return Mutex::new(Values::new());
         }
         let outcome = path().map_or_else(
             || LoadOutcome {
-                map: Map::new(),
+                map: Values::new(),
                 protect_existing: false,
             },
             |path| load_snapshot(&path, &IO_RETRY_DELAYS),
@@ -224,6 +237,11 @@ fn cell() -> &'static Mutex<Map<String, Value>> {
 }
 
 pub fn get(key: &str) -> Option<Value> {
+    shared(key).map(|value| (*value).clone())
+}
+
+/// A key's value as it is held, for one too large to copy.
+pub fn shared(key: &str) -> Option<Arc<Value>> {
     cell().lock().ok()?.get(key).cloned()
 }
 
@@ -260,11 +278,7 @@ pub fn generation(key: &str) -> u64 {
 
 /// `f` on a key's value (`Null` when it holds none) without copying it.
 pub fn read<R>(key: &str, f: impl FnOnce(&Value) -> R) -> R {
-    let map = cell().lock().ok();
-    f(map
-        .as_ref()
-        .and_then(|map| map.get(key))
-        .unwrap_or(&Value::Null))
+    f(shared(key).as_deref().unwrap_or(&Value::Null))
 }
 
 #[derive(Default)]
@@ -294,30 +308,54 @@ fn writer_sync() -> &'static WriterSync {
     })
 }
 
-fn write_snapshot(path: &Path, map: &Map<String, Value>) {
+/// The map as one JSON object.
+struct Whole<'a>(&'a Values);
+
+impl serde::Serialize for Whole<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_map(self.0.iter().map(|(key, value)| (key, &**value)))
+    }
+}
+
+fn write_snapshot(path: &Path, map: &Values) {
+    let whole = Whole(map);
+    if let Err(error) = replace_file(path, |out| Ok(serde_json::to_writer_pretty(out, &whole)?)) {
+        tracing::warn!(path = %path.display(), %error, "failed to write storage.json");
+    }
+}
+
+/// Writes a `.json` file beside `path`, flushes it to disk and renames it over `path`, so a crash or power loss never
+/// leaves half a file. `write` gets a buffer in front of the file: nothing holds the whole text.
+pub fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<std::fs::File>) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let Ok(bytes) = serde_json::to_vec_pretty(map) else {
-        return;
-    };
-    // Write beside, flush to disk, and rename so a crash or power loss never leaves half a file.
     let temporary = path.with_extension("json.tmp");
-    let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
+    let written = (|| {
+        let mut out = BufWriter::with_capacity(1 << 18, std::fs::File::create(&temporary)?);
+        write(&mut out)?;
+        out.into_inner()
+            .map_err(io::IntoInnerError::into_error)?
+            .sync_all()?;
+        retry(|| std::fs::rename(&temporary, path))
     })();
-    if let Err(error) = written {
+    if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
-        tracing::warn!(path = %path.display(), %error, "failed to write storage.json.tmp");
-        return;
     }
-    if let Err(error) = retry_io(&IO_RETRY_DELAYS, || std::fs::rename(&temporary, path)) {
-        let _ = std::fs::remove_file(&temporary);
-        tracing::warn!(path = %path.display(), %error, "failed to replace storage.json");
-    }
+    written
+}
+
+/// Copies a damaged `.json` file beside itself, as `<name>.broken-<time>.json`.
+pub fn keep_broken_copy(path: &Path) -> io::Result<()> {
+    let at = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
+    let copy = path.with_extension(format!("broken-{at}.json"));
+    std::fs::copy(path, &copy)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    tracing::warn!(%name, "the file was damaged; a copy of it as it was is beside it");
+    Ok(())
 }
 
 fn writer_loop() {
@@ -370,12 +408,13 @@ pub fn set(key: &str, value: Value) {
     let Ok(mut map) = cell().lock() else {
         return;
     };
-    if map.get(key) == Some(&value) {
+    if map.get(key).is_some_and(|held| **held == value) {
         return;
     }
-    map.insert(key.to_owned(), value);
+    let old = map.insert(key.to_owned(), Arc::new(value));
     note_change(key);
     drop(map);
+    drop(old);
     schedule_write();
 }
 
@@ -384,9 +423,11 @@ pub fn remove(key: &str) {
     let Ok(mut map) = cell().lock() else {
         return;
     };
-    if map.remove(key).is_some() {
+    let old = map.remove(key);
+    if old.is_some() {
         note_change(key);
         drop(map);
+        drop(old);
         schedule_write();
     }
 }
@@ -451,6 +492,7 @@ pub fn flush() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     /// A change of a key moves its generation on, an unchanged write or another key's change does not; `read` sees
     /// the value without a copy, and `Null` for a key never set.
@@ -469,6 +511,48 @@ mod tests {
         remove(key);
         assert!(generation(key) > after_set);
         assert!(read(key, Value::is_null));
+    }
+
+    /// The writer's copy of the map holds the same values, not copies of them, and what is read is the held one too.
+    #[test]
+    fn the_writers_copy_shares_every_value() {
+        let key = "test-shared-value";
+        set(key, serde_json::json!({"large": [1, 2, 3]}));
+        let taken = cell().lock().unwrap().clone();
+        let held = shared(key).unwrap();
+        assert!(Arc::ptr_eq(&held, &taken[key]));
+        // A change after that leaves the writer's value as it was taken.
+        set(key, Value::from(1));
+        assert_eq!(taken[key]["large"][2], 3);
+        assert_eq!(get(key), Some(Value::from(1)));
+    }
+
+    /// The closure of `read` may use the storage itself: the map is not held meanwhile.
+    #[test]
+    fn a_reader_does_not_hold_the_map() {
+        let key = "test-read-holds-nothing";
+        set(key, Value::from(7));
+        let seen = read(key, |value| {
+            set("test-read-holds-nothing-other", value.clone());
+            get("test-read-holds-nothing-other")
+        });
+        assert_eq!(seen, Some(Value::from(7)));
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_file_and_no_half_one() {
+        let dir = std::env::temp_dir().join(format!("gravecord-replace-test-{}", std::process::id()));
+        let target = dir.join("some.json");
+        replace_file(&target, |out| out.write_all(b"[1]")).unwrap();
+        let failed = replace_file(&target, |out| {
+            out.write_all(b"[2")?;
+            Err(io::Error::other("full"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"[1]");
+        keep_broken_copy(&target).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A test run keeps its files out of the install's folder: voice logs, sound files and caches go to the temp folder.
@@ -522,9 +606,9 @@ mod tests {
 
     #[test]
     fn write_snapshot_roundtrips_json_and_identical_map_insert_is_noop() {
-        let mut map = Map::new();
-        map.insert("theme".to_owned(), Value::String("dark".to_owned()));
-        let same = Value::String("dark".to_owned());
+        let mut map = Values::new();
+        map.insert("theme".to_owned(), Arc::new(Value::String("dark".to_owned())));
+        let same = Arc::new(Value::String("dark".to_owned()));
         assert_eq!(map.get("theme"), Some(&same));
 
         let dir = std::env::temp_dir().join(format!("gravecord-storage-test-{}", std::process::id()));
@@ -585,17 +669,17 @@ mod tests {
         assert!(io_error_outcome.protect_existing);
 
         let target = dir.join("storage.json");
-        let mut map = Map::new();
+        let mut map = Values::new();
         map.insert(
             "audio.push_to_talk_shortcut".to_owned(),
-            serde_json::json!([[0, 20, 1]]),
+            Arc::new(serde_json::json!([[0, 20, 1]])),
         );
         write_snapshot(&target, &map);
         let loaded = load_snapshot(&target, &[]);
         assert!(!loaded.protect_existing);
         assert_eq!(
             loaded.map.get("audio.push_to_talk_shortcut"),
-            Some(&serde_json::json!([[0, 20, 1]]))
+            Some(&Arc::new(serde_json::json!([[0, 20, 1]])))
         );
 
         let _ = std::fs::remove_dir_all(&dir);

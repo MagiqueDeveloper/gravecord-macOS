@@ -151,6 +151,19 @@ pub(super) fn members_line(count: u64) -> String {
     dc_intl::t!("cI3aQA", count = count)
 }
 
+/// The row of Data & Privacy that opens Activity Privacy.
+pub(super) const ACTIVITY_ROW: &str = "profile_privacy_to_activity_privacy_navigator";
+
+/// `useSubtitle` of `vn` in module 565133: which message names the servers activity is shared with, and how many of
+/// them it counts after the first.
+fn activity_message(sharing: usize) -> (&'static str, usize) {
+    match sharing {
+        0 => ("QJIJ5p", 0),
+        1 => ("T+8J4A", 0),
+        _ => ("3JyODQ", sharing - 1),
+    }
+}
+
 /// The order of the Activity Privacy server list (`Sq`, `SZ`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(in crate::ui) enum Sort {
@@ -238,6 +251,72 @@ impl Root {
 
     fn settings_guild_ids(&self) -> Vec<u64> {
         self.stores.guilds.iter().map(|guild| guild.id).collect()
+    }
+
+    /// `vt` of module 565133: the servers activity is shared with, in the order of the server list.
+    fn activity_guilds(&self) -> Vec<&dc_state::Guild> {
+        let restricted = self.stores.proto_ids(&ACTIVITY_RESTRICTED_GUILDS);
+        self.stores
+            .guilds
+            .iter()
+            .filter(|guild| !restricted.contains(&guild.id))
+            .collect()
+    }
+
+    pub(super) fn activity_row_text(&self) -> gpui::Div {
+        let sharing = self.activity_guilds();
+        let (key, others) = activity_message(sharing.len());
+        let name = sharing.first().map_or("", |guild| guild.name.as_str());
+        div()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .text_color(crate::ui::color("--text-subtle"))
+            .child(crate::ui::message_text::bold_message(
+                key,
+                &[
+                    ("guildName", name.into()),
+                    ("count", dc_intl::Arg::Num(others as f64)),
+                ],
+            ))
+    }
+
+    /// `stackedIconsContainer_WJj4ku`: the first server's icon at 48px over the second's at 40px, in 56px.
+    pub(super) fn activity_row_servers(&self) -> Option<AnyElement> {
+        let sharing = self.activity_guilds();
+        let icon = |guild: &dc_state::Guild, size: f32| {
+            let picture = self.images.get(&format!("guild:{}", guild.id)).cloned();
+            div()
+                .absolute()
+                .size(px(size))
+                .rounded(px(size / 3.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(crate::ui::color("--border-subtle"))
+                .bg(crate::ui::color("--background-surface-high"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(16.))
+                .font_weight(FontWeight(600.))
+                .text_color(crate::ui::color("--text-subtle"))
+                .map(|this| match picture.filter(|_| guild.icon.is_some()) {
+                    Some(picture) => this.child(img(picture).size(px(size)).rounded(px(size / 3.))),
+                    None => this.child(dc_state::Guild::acronym_of(&guild.name)),
+                })
+        };
+        let front = sharing.first()?;
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .w(px(56.))
+                .h(px(48.))
+                .children(
+                    sharing.get(1).map(|back| icon(back, 40.).left_0().top(px(4.)).opacity(0.6)),
+                )
+                .child(icon(front, 48.).right_0().top_0())
+                .into_any_element(),
+        )
     }
 
     /// The Direct Messages and Message requests switches of the selected server.
@@ -788,6 +867,22 @@ mod tests {
         assert_eq!(friends_set(14, Friends::Mutual, false), 4);
         assert_eq!(friends_set(4, Friends::Mutual, true), 6);
         assert_eq!(friends_set(6, Friends::Servers, false), 2);
+    }
+
+    #[test]
+    fn the_activity_row_names_the_servers_it_is_shared_with() {
+        let text = |sharing: usize| {
+            let (key, others) = activity_message(sharing);
+            let values = [
+                ("guildName", "Reading Room".into()),
+                ("count", dc_intl::Arg::Num(others as f64)),
+            ];
+            dc_intl::format(key, &values)
+        };
+        assert!(text(0).ends_with("You're currently not sharing activity in any servers."));
+        assert!(text(1).ends_with("You're sharing activity with Reading Room."));
+        assert!(text(2).ends_with("with Reading Room and 1 other server."));
+        assert!(text(4).ends_with("with Reading Room and 3 other servers."));
     }
 
     #[test]

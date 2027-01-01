@@ -145,7 +145,7 @@ pub(super) fn save_request(
     {
         filters.push((ext.to_owned(), format!("*.{ext}")));
     }
-    filters.push(("All".to_owned(), "*.*".to_owned()));
+    filters.push((dc_intl::t("E407b7").to_owned(), "*.*".to_owned()));
     SaveRequest {
         directory,
         file_name,

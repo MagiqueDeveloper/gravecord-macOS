@@ -119,7 +119,7 @@ impl Root {
                     div()
                         .text_size(px(12.))
                         .text_color(color("--text-muted"))
-                        .child(format!("{} (PNG, JPG • max 256 KB)", dc_intl::t("Sp2NF+"))),
+                        .child(dc_intl::msg!("server.role-icon", name = dc_intl::t("Sp2NF+"))),
                 )
                 .child(
                     div()
@@ -141,7 +141,7 @@ impl Root {
                                 m.file_size_error = false;
                             }
                             this.put_app_toast(
-                                format!("{}: PNG / JPG (<= 256 KB)", dc_intl::t("Sp2NF+")),
+                                dc_intl::msg!("server.role-icon-short", name = dc_intl::t("Sp2NF+")),
                                 true,
                                 cx,
                             );
@@ -182,7 +182,7 @@ impl Root {
                             .child(g.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.role_icon_upload_modal = None;
-                                this.put_app_toast(format!("Selected role icon {g}"), true, cx);
+                                this.put_app_toast(dc_intl::msg!("server.role-icon-selected", name = g), true, cx);
                             }))
                     }),
                 ))
@@ -266,6 +266,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

@@ -12,8 +12,7 @@ use super::channel_status::{HEADER_WIDTH, MODAL_WIDTH, header_gradient};
 use super::{Root, color, icon, links};
 use crate::parity::Parity;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, StyledText, deferred, div, img, prelude::*, px,
-    rgba,
+    AnyElement, Context, FontWeight, IntoElement, deferred, div, img, prelude::*, px, rgba,
 };
 use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -428,20 +427,8 @@ impl Root {
             color("--expressive-gradient-blue-start"),
             color("--expressive-gradient-blue-end"),
         );
-        // `jnHyYU`: the `$b` part is "a known abusive domain" (in another language it is drawn without the bold).
-        let bold = "a known abusive domain";
-        let subtitle = dc_intl::t("jnHyYU").to_owned();
-        let bold_at = subtitle.find(bold);
-        let subtitle_text = match bold_at {
-            Some(at) => StyledText::new(subtitle.clone()).with_highlights([(
-                at..at + bold.len(),
-                gpui::HighlightStyle {
-                    font_weight: Some(FontWeight(600.)),
-                    ..Default::default()
-                },
-            )]),
-            None => StyledText::new(subtitle.clone()),
-        };
+        // `jnHyYU`: the `$b` part is "a known abusive domain".
+        let subtitle_text = super::message_text::bold_message("jnHyYU", &[]);
         let header = div()
             .relative()
             .flex_none()
@@ -609,6 +596,7 @@ impl Root {
                 .child(panel),
         )
         .with_priority(120)
+        .stacked()
         .into_any_element()
     }
 }

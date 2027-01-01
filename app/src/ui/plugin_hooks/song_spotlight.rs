@@ -71,6 +71,19 @@ thread_local! {
     static ADD_LINK_EDITOR: RefCell<Option<Entity<Editor>>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    SPOTLIGHT.with_borrow(|spotlight| spotlight.manager.open)
+}
+
+/// Goes back from adding a song, else closes the dialog.
+pub(super) fn close() {
+    SPOTLIGHT.with_borrow_mut(|spotlight| {
+        if !std::mem::take(&mut spotlight.manager.add_open) {
+            spotlight.manager.open = false;
+        }
+    });
+}
+
 pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
 }
@@ -332,12 +345,12 @@ impl Root {
                     self.song_spotlight_fetch_user(me, cx);
                 }
                 self.put_app_toast(
-                    "Successfully authorized Song Spotlight!".to_owned(),
+                    dc_intl::tr("Successfully authorized Song Spotlight!").to_owned(),
                     true,
                     cx,
                 );
             } else {
-                self.put_app_toast("Failed to authorize Song Spotlight".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Failed to authorize Song Spotlight").to_owned(), false, cx);
             }
             cx.notify();
             return true;
@@ -402,9 +415,9 @@ impl Root {
             });
             self.put_app_toast(
                 if ok {
-                    "Successfully saved songs!".to_owned()
+                    dc_intl::tr("Successfully saved songs!").to_owned()
                 } else {
-                    "Failed to save songs".to_owned()
+                    dc_intl::tr("Failed to save songs").to_owned()
                 },
                 ok,
                 cx,
@@ -425,9 +438,9 @@ impl Root {
             }
             self.put_app_toast(
                 if ok {
-                    "Successfully deleted songs!".to_owned()
+                    dc_intl::tr("Successfully deleted songs!").to_owned()
                 } else {
-                    "Failed to delete songs".to_owned()
+                    dc_intl::tr("Failed to delete songs").to_owned()
                 },
                 ok,
                 cx,
@@ -443,21 +456,21 @@ impl Root {
                 st.manager.pending = false;
                 if let Some(song) = song {
                     if st.manager.local_data.len() >= SONG_LIMIT {
-                        st.manager.add_error = Some("You don't have enough space!".to_owned());
+                        st.manager.add_error = Some(dc_intl::tr("You don't have enough space!").to_owned());
                     } else if st
                         .manager
                         .local_data
                         .iter()
                         .any(|x| song_id(x) == song_id(&song))
                     {
-                        st.manager.add_error = Some("You already have this song added!".to_owned());
+                        st.manager.add_error = Some(dc_intl::tr("You already have this song added!").to_owned());
                     } else {
                         st.manager.local_data.push(song);
                         st.manager.add_open = false;
                         st.manager.add_error = None;
                     }
                 } else {
-                    st.manager.add_error = Some("Invalid or unsupported music link.".to_owned());
+                    st.manager.add_error = Some(dc_intl::tr("Invalid or unsupported music link.").to_owned());
                 }
             });
             cx.notify();
@@ -475,9 +488,9 @@ impl Root {
             });
             self.put_app_toast(
                 if ok {
-                    "Imported songs from clipboard!".to_owned()
+                    dc_intl::tr("Imported songs from clipboard!").to_owned()
                 } else {
-                    "One or more imported songs were invalid.".to_owned()
+                    dc_intl::tr("One or more imported songs were invalid.").to_owned()
                 },
                 ok,
                 cx,
@@ -601,13 +614,13 @@ impl Root {
                                 .text_size(px(12.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-muted"))
-                                .child("Song Spotlight"),
+                                .child(dc_intl::tr("Song Spotlight")),
                         )
                         .when(owned, |d| {
                             d.child(
                                 action_chip(
                                     SharedString::from(format!("ss-edit-prof-{user}")),
-                                    "Edit",
+                                    dc_intl::tr("Edit"),
                                     false,
                                     false,
                                 )
@@ -628,7 +641,7 @@ impl Root {
                             .text_size(px(12.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-link"))
-                            .child(format!("Show {remaining} more"))
+                            .child(dc_intl::msg!("plugin.song-spotlight.show-more", remaining = remaining))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 SPOTLIGHT.with(|s| {
                                     s.borrow_mut().expanded_profiles.insert(user);
@@ -674,7 +687,7 @@ impl Root {
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Song Spotlight"),
+                    .child(dc_intl::tr("Song Spotlight")),
             )
             .child(div().flex().items_center().gap(px(4.)).children(icons))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -715,11 +728,11 @@ impl Root {
                         .text_size(px(15.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Looks like there's nothing here!"),
+                        .child(dc_intl::tr("Looks like there's nothing here!")),
                 )
                 .when(owned, |d| {
                     d.child(
-                        action_chip("ss-tab-edit-empty", "Edit songs", false, false).on_click(
+                        action_chip("ss-tab-edit-empty", dc_intl::tr("Edit songs"), false, false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.open_song_spotlight_manager(None, cx);
                             }),
@@ -905,7 +918,7 @@ impl Root {
                                     d.child(
                                         action_chip(
                                             SharedString::from(format!("ss-open-{idx}")),
-                                            "Open",
+                                            dc_intl::t("gravecord.open"),
                                             false,
                                             false,
                                         )
@@ -921,7 +934,7 @@ impl Root {
                                     d.child(
                                         action_chip(
                                             SharedString::from(format!("ss-steal-{idx}")),
-                                            "Steal",
+                                            dc_intl::tr("Steal"),
                                             false,
                                             false,
                                         )
@@ -1067,16 +1080,16 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Song Spotlight Manager"),
+                            .child(dc_intl::tr("Song Spotlight Manager")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(color("--text-muted"))
                             .child(if authorized {
-                                "Manage your profile songs, order, and authorization."
+                                dc_intl::tr("Manage your profile songs, order, and authorization.")
                             } else {
-                                "Sign in with Discord OAuth2 to showcase songs on your profile."
+                                dc_intl::tr("Sign in with Discord OAuth2 to showcase songs on your profile.")
                             }),
                     ),
             )
@@ -1087,7 +1100,7 @@ impl Root {
                     .gap(px(8.))
                     .when(!authorized, |d| {
                         d.child(
-                            action_chip("ss-auth-btn", "Sign in", enabled, !enabled).on_click(
+                            action_chip("ss-auth-btn", dc_intl::tr("Sign in"), enabled, !enabled).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.service_sign_in(
                                         SERVICE,
@@ -1100,7 +1113,7 @@ impl Root {
                         )
                     })
                     .child(
-                        action_chip("ss-open-mgr", "Open Manager", enabled, !enabled).on_click(
+                        action_chip("ss-open-mgr", dc_intl::tr("Open Manager"), enabled, !enabled).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.open_song_spotlight_manager(None, cx);
                             }),
@@ -1142,10 +1155,10 @@ impl Root {
                     div()
                         .text_size(px(13.))
                         .text_color(color("--text-muted"))
-                        .child("Sign in to Song Spotlight via Discord OAuth2 to manage songs on your profile."),
+                        .child(dc_intl::tr("Sign in to Song Spotlight via Discord OAuth2 to manage songs on your profile.")),
                 )
                 .child(
-                    action_chip("ss-modal-signin", "Sign in to Song Spotlight", true, false)
+                    action_chip("ss-modal-signin", dc_intl::tr("Sign in to Song Spotlight"), true, false)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.service_sign_in(
                                 SERVICE,
@@ -1167,7 +1180,7 @@ impl Root {
                     div()
                         .text_size(px(13.))
                         .text_color(color("--text-muted"))
-                        .child(format!("Supported services: {SUPPORTED_LABELS}")),
+                        .child(dc_intl::msg!("plugin.song-spotlight.supported-services", SUPPORTED_LABELS = SUPPORTED_LABELS)),
                 )
                 .child(
                     div()
@@ -1194,7 +1207,7 @@ impl Root {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(action_chip("ss-add-back", "Back", false, pending).on_click(
+                        .child(action_chip("ss-add-back", dc_intl::tr("Back"), false, pending).on_click(
                             cx.listener(|_, _, _, cx| {
                                 SPOTLIGHT.with(|s| {
                                     s.borrow_mut().manager.add_open = false;
@@ -1203,7 +1216,7 @@ impl Root {
                             }),
                         ))
                         .child(
-                            action_chip("ss-add-confirm", "Add song", true, pending).on_click(
+                            action_chip("ss-add-confirm", dc_intl::tr("Add song"), true, pending).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     let url = ed.read(cx).text().trim().to_owned();
                                     if url.is_empty() {
@@ -1264,7 +1277,7 @@ impl Root {
                                     d.child(
                                         action_chip(
                                             SharedString::from(format!("ss-up-{i}")),
-                                            "Up",
+                                            dc_intl::tr("Up"),
                                             false,
                                             pending,
                                         )
@@ -1285,7 +1298,7 @@ impl Root {
                                     d.child(
                                         action_chip(
                                             SharedString::from(format!("ss-dn-{i}")),
-                                            "Down",
+                                            dc_intl::tr("Down"),
                                             false,
                                             pending,
                                         )
@@ -1305,7 +1318,7 @@ impl Root {
                                 .child(
                                     action_chip(
                                         SharedString::from(format!("ss-rm-{i}")),
-                                        "Remove",
+                                        dc_intl::t("0lFmC9"),
                                         false,
                                         pending,
                                     )
@@ -1334,7 +1347,7 @@ impl Root {
                 .children(rows)
                 .when(local_data.len() < SONG_LIMIT, |d| {
                     d.child(
-                        action_chip("ss-add-new-btn", "+ Add Song", false, pending).on_click(
+                        action_chip("ss-add-new-btn", dc_intl::tr("+ Add Song"), false, pending).on_click(
                             cx.listener(|_, _, _, cx| {
                                 SPOTLIGHT.with(|s| {
                                     let mut st = s.borrow_mut();
@@ -1353,16 +1366,16 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            action_chip("ss-copy-json", "Copy to clipboard", false, pending)
+                            action_chip("ss-copy-json", dc_intl::tr("Copy to clipboard"), false, pending)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let txt =
                                         serde_json::to_string(&local_data).unwrap_or_default();
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
-                                    this.put_app_toast("Copied to clipboard!".to_owned(), true, cx);
+                                    this.put_app_toast(dc_intl::tr("Copied to clipboard!").to_owned(), true, cx);
                                 })),
                         )
                         .child(
-                            action_chip("ss-import-json", "Import from clipboard", false, pending)
+                            action_chip("ss-import-json", dc_intl::tr("Import from clipboard"), false, pending)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let Some(item) = cx.read_from_clipboard() else {
                                         return;
@@ -1372,7 +1385,7 @@ impl Root {
                                     };
                                     let Ok(parsed) = serde_json::from_str::<Vec<Song>>(&txt) else {
                                         this.put_app_toast(
-                                            "Invalid Song Spotlight JSON in clipboard!".to_owned(),
+                                            dc_intl::tr("Invalid Song Spotlight JSON in clipboard!").to_owned(),
                                             false,
                                             cx,
                                         );
@@ -1380,7 +1393,7 @@ impl Root {
                                     };
                                     if parsed.len() > SONG_LIMIT {
                                         this.put_app_toast(
-                                            "Too many songs in clipboard!".to_owned(),
+                                            dc_intl::tr("Too many songs in clipboard!").to_owned(),
                                             false,
                                             cx,
                                         );
@@ -1400,7 +1413,7 @@ impl Root {
                                 })),
                         )
                         .child(
-                            action_chip("ss-sign-out", "Sign out", false, pending).on_click(
+                            action_chip("ss-sign-out", dc_intl::tr("Sign out"), false, pending).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(me) =
                                         this.stores.current_user.as_ref().map(|u| u.id)
@@ -1409,7 +1422,7 @@ impl Root {
                                     }
                                     SPOTLIGHT.with(|s| s.borrow_mut().manager.open = false);
                                     this.put_app_toast(
-                                        "Successfully signed out!".to_owned(),
+                                        dc_intl::tr("Successfully signed out!").to_owned(),
                                         true,
                                         cx,
                                     );
@@ -1418,7 +1431,7 @@ impl Root {
                             ),
                         )
                         .child(
-                            action_chip("ss-delete-all", "Delete songs", false, pending).on_click(
+                            action_chip("ss-delete-all", dc_intl::tr("Delete songs"), false, pending).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some((access, refresh)) = this.song_spotlight_tokens(cx)
                                     {
@@ -1444,7 +1457,7 @@ impl Root {
         let mut footer_btns = Vec::new();
         if authorized && !add_open {
             footer_btns.push(
-                action_chip("ss-save-btn", "Save", true, pending)
+                action_chip("ss-save-btn", dc_intl::tr("Save"), true, pending)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some((access, refresh)) = this.song_spotlight_tokens(cx) {
                             let data = SPOTLIGHT.with(|s| {
@@ -1471,7 +1484,7 @@ impl Root {
             );
         }
         footer_btns.push(
-            action_chip("ss-mgr-close", "Close", false, false)
+            action_chip("ss-mgr-close", dc_intl::tr("Close"), false, false)
                 .on_click(cx.listener(|_, _, _, cx| {
                     SPOTLIGHT.with(|s| s.borrow_mut().manager.open = false);
                     cx.notify();
@@ -1481,7 +1494,7 @@ impl Root {
 
         let card = plugin_modal::shell("song-spotlight-modal", 560.)
             .child(plugin_modal::header(
-                "Song Spotlight",
+                dc_intl::tr("Song Spotlight"),
                 None,
                 cx.listener(|_, _, _, cx| {
                     SPOTLIGHT.with(|s| s.borrow_mut().manager.open = false);

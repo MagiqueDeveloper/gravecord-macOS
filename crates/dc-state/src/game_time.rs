@@ -178,18 +178,25 @@ impl GameTime {
 
 /// The body of `POST /science` (module 613412) for `beats`: the analytics token of READY, and each event with only
 /// what says which game was played and for how long. `game_id` finds the id of a game that was matched by none (`wH`
-/// of module 973522); without one the field is left out, as an undefined one is. `at_ms` is the wall clock.
+/// of module 973522); without one the field is left out, as an undefined one is. `at_ms` is the wall clock and `mark`
+/// makes the `client_uuid` and the `event_sequence_number` every event has.
 pub fn science_body(
     token: &str,
     beats: &[Beat],
     game_id: impl Fn(&Game) -> Option<String>,
     at_ms: u64,
+    mut mark: impl FnMut() -> (Option<String>, u32),
 ) -> Value {
     let events: Vec<Value> = beats
         .iter()
         .map(|beat| {
             let mut properties = Map::new();
             properties.insert("client_track_timestamp".into(), json!(at_ms));
+            let (uuid, number) = mark();
+            properties.insert("event_sequence_number".into(), json!(number));
+            if let Some(uuid) = uuid {
+                properties.insert("client_uuid".into(), json!(uuid));
+            }
             if let Some(id) = game_id(&beat.game) {
                 properties.insert("game_id".into(), json!(id));
             }
@@ -432,6 +439,8 @@ mod tests {
                 "properties": {
                     "client_track_timestamp": 1_700_000_000_000_u64,
                     "client_send_timestamp": 1_700_000_000_000_u64,
+                    "client_uuid": "id",
+                    "event_sequence_number": 1,
                     "game_id": "1",
                     "game_name": "Hades",
                     "game_distributor": null,
@@ -445,16 +454,17 @@ mod tests {
             })
         };
         let id = |game: &Game| game.id.clone();
+        let mark = || (Some("id".to_owned()), 1);
         // Equal as a whole: no other key at any level.
         assert_eq!(
-            science_body("token", &beats, id, 1_700_000_000_000),
+            science_body("token", &beats, id, 1_700_000_000_000, mark),
             json!({
                 "token": "token",
                 "events": [event(true, false, 0), event(false, false, 300_000), event(false, true, 5)],
             })
         );
         // Without an id the field is left out.
-        let body = science_body("token", &beats[..1], |_| None, 1_700_000_000_000);
+        let body = science_body("token", &beats[..1], |_| None, 1_700_000_000_000, mark);
         let mut without = event(true, false, 0);
         without["properties"]
             .as_object_mut()

@@ -1438,6 +1438,8 @@ struct SetupWindow {
     inactive: bool,
     /// The app's window is in use: it is closed only once the files are ready to be swapped in.
     app_in_use: bool,
+    /// The splash the setup's window takes over from has just filled its mark with the download.
+    downloaded: bool,
 }
 
 #[cfg(windows)]
@@ -1462,6 +1464,8 @@ fn detached_launch(path: &Path, args: &[OsString], window: SetupWindow) -> std::
         .env("GRAVECORD_SETUP_SPLASH", flag(!window.hidden))
         .env("GRAVECORD_SETUP_INACTIVE", flag(window.inactive))
         .env("GRAVECORD_SETUP_APP_IN_USE", flag(window.app_in_use))
+        .env("GRAVECORD_SETUP_DOWNLOADED", flag(window.downloaded))
+        .env("GRAVECORD_SETUP_LANGUAGE", dc_intl::locale())
         .creation_flags(
             CREATE_NEW_PROCESS_GROUP
                 | DETACHED_PROCESS

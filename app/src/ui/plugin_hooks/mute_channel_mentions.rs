@@ -74,7 +74,7 @@ impl Root {
         let (Some(channel), Some((channels, _))) = (channel, settings()) else {
             return items;
         };
-        let mut row = Row::new(Act::PluginHideMentionBadge, "Hide mention badge");
+        let mut row = Row::new(Act::PluginHideMentionBadge, dc_intl::tr("Hide mention badge"));
         row.check = Some(channels.contains(&channel));
         // `findGroupChildrenByChildId("mark-channel-read")`, else the end of the menu.
         let at = items

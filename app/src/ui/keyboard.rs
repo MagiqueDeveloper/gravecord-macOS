@@ -27,7 +27,7 @@ mod stops;
 pub(super) use focus::State;
 pub(super) use focus::open_layers;
 pub(super) use grid::{first as grid_first, reveal_row, step as grid_step};
-pub(super) use layers::{Layer, outside};
+pub(super) use layers::{Beside, Layer, outside, outside_both};
 pub(super) use stops::{
     Nav, Stops, focusable, hollow_ring, inset_ring_when_focused, keyboard_mode_on,
     ring_when_focused, tab_stop,

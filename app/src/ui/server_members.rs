@@ -456,6 +456,9 @@ fn es_cursor_for_entry(entry: &Value) -> Option<Value> {
 
 /// Relative times as the table's cells read: "12 hrs ago", "3 years ago", with moment's rounding thresholds.
 pub(super) fn from_now(seconds: i64) -> String {
+    if !dc_intl::locale().starts_with("en") {
+        return dc_intl::humanize(-seconds.max(0).saturating_mul(1000), true);
+    }
     let seconds = seconds.max(0) as f64;
     let round = |unit: f64| (seconds / unit).round() as i64;
     let (minutes, hours, days) = (round(60.), round(3600.), round(86400.));
@@ -558,7 +561,7 @@ impl Root {
             style.caret = "--input-text-default".into();
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::search(style, cx);
-            editor.set_placeholder("Search by username or id".to_owned());
+            editor.set_placeholder_message("Search by username or id");
             editor
         });
         let events = cx.subscribe(&search, move |this, editor, event: &EditorEvent, cx| {
@@ -581,7 +584,7 @@ impl Root {
         });
         let join_search = cx.new(|cx| {
             let mut editor = Editor::search(super::editor_style(), cx);
-            editor.set_placeholder(dc_intl::t("YwJnGz").to_owned());
+            editor.set_placeholder_key("YwJnGz");
             editor
         });
         let join_events = cx.subscribe(
@@ -1011,9 +1014,9 @@ impl Root {
                 st.bulk_demo_override = false;
             }
             let msg = if count == 1 {
-                "Banned 1 member.".to_owned()
+                dc_intl::tr("Banned 1 member.").to_owned()
             } else {
-                format!("Banned {count} members.")
+                dc_intl::msg!("server.banned", count = count)
             };
             self.show_success_toast(msg, cx);
             self.research_members(guild, cx);
@@ -1029,7 +1032,7 @@ impl Root {
         self.put_app_toast(
             report["body"]["message"]
                 .as_str()
-                .unwrap_or("Failed to ban selected members.")
+                .unwrap_or(dc_intl::tr("Failed to ban selected members."))
                 .to_owned(),
             false,
             cx,
@@ -1107,7 +1110,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Server Members"),
+                    .child(dc_intl::tr("Server Members")),
             )
             .child(
                 div()
@@ -1128,13 +1131,13 @@ impl Root {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(div().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child("Show Members In Channel List"))
+                                    .child(div().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child(dc_intl::tr("Show Members In Channel List")))
                                     .child(
                                         div()
                                             .text_size(px(14.))
                                             .line_height(px(18.))
                                             .text_color(color("--text-subtle"))
-                                            .child("Enabling this will show the members page in the channel list, allowing you to quickly see who's recently joined your server, and find any users flagged for unusual activity."),
+                                            .child(dc_intl::tr("Enabling this will show the members page in the channel list, allowing you to quickly see who's recently joined your server, and find any users flagged for unusual activity.")),
                                     ),
                             )
                             .child(
@@ -1625,7 +1628,7 @@ impl Root {
                                 } else {
                                     color("--text-default")
                                 })
-                                .child(label)
+                                .child(dc_intl::tr(label))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(m) =
                                         this.members_state_mut().and_then(|s| s.bulk_ban.as_mut())
@@ -1744,6 +1747,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(95)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2045,7 +2049,7 @@ impl Root {
                                     this.goto_members_page(guild, prev, cx);
                                 }))
                         })
-                        .child("Back"),
+                        .child(dc_intl::tr("Back")),
                 )
                 .children(pages.into_iter().map(|page| {
                     let active = page == cur;
@@ -2099,7 +2103,7 @@ impl Root {
                                     this.goto_members_page(guild, next, cx);
                                 }))
                         })
-                        .child("Next"),
+                        .child(dc_intl::t("XiOHRX")),
                 )
                 .into_any_element()
         });
@@ -2141,7 +2145,7 @@ impl Root {
                 16.,
                 "--control-secondary-text-default",
             ))
-            .child("Sort")
+            .child(dc_intl::tr("Sort"))
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(state) = this.members_state_mut() {
                     state.sort_open = !state.sort_open;
@@ -2168,7 +2172,7 @@ impl Root {
             .line_height(px(18.))
             .font_weight(FontWeight(500.))
             .text_color(color("--control-critical-secondary-text-default"))
-            .child("Prune")
+            .child(dc_intl::tr("Prune"))
             .on_click(cx.listener(move |this, _, _, cx| this.open_prune(guild, cx)))
             .into_any_element()
     }
@@ -2624,7 +2628,7 @@ impl Root {
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-default"))
-                .child(*label)
+                .child(dc_intl::tr(label))
                 .child(super::create_channel::radio(current == value).size(px(16.)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut query = String::new();
@@ -2676,7 +2680,7 @@ impl Root {
         let known = self.stores.guilds.iter().find(|known| known.id == guild)?;
         let days = prune.days;
         let radio_row =
-            |id: &'static str, label: &'static str, value: u64, cx: &mut Context<Self>| {
+            |id: &'static str, label: String, value: u64, cx: &mut Context<Self>| {
                 div()
                     .id(id)
                     .h(px(36.))
@@ -2714,36 +2718,21 @@ impl Root {
                 .child(text)
         };
         let count = prune.count;
-        let members = match count {
-            None => "[calculating...] members".to_owned(),
-            Some(1) => "1 member".to_owned(),
-            Some(n) => format!("{n} members"),
-        };
-        let with_roles = !prune.roles.is_empty();
-        let (before, after) = (
-            "Pruning will kick ",
-            if with_roles {
-                " and are assigned to just the roles you've selected. Members who are not assigned to any roles are still included. They can rejoin the server using a new invite."
-            } else {
-                " and are not assigned to any roles. They can rejoin the server using a new invite."
-            },
+        // `5WxHHp` with roles picked, `f13az9` without; -1 members while the count is on its way.
+        let sentence = super::message_text::bold_message(
+            if prune.roles.is_empty() { "f13az9" } else { "5WxHHp" },
+            &[
+                ("members", dc_intl::Arg::Num(count.map_or(-1., |count| count as f64))),
+                ("days", dc_intl::Arg::Num(days as f64)),
+            ],
         );
-        let span = format!("{days} days");
-        let middle = " who have not been seen on Discord in ";
-        let sentence = format!("{before}{members}{middle}{span}{after}");
-        let first = before.len()..before.len() + members.len();
-        let second = first.end + middle.len()..first.end + middle.len() + span.len();
-        let bold = gpui::HighlightStyle {
-            font_weight: Some(FontWeight(600.)),
-            ..Default::default()
-        };
         let names: Vec<String> = prune
             .roles
             .iter()
             .filter_map(|role| known.roles.get(role).cloned())
             .collect();
         let shown = if names.is_empty() {
-            "Select...".to_owned()
+            dc_intl::tr("Select...").to_owned()
         } else {
             names.join(", ")
         };
@@ -2799,18 +2788,18 @@ impl Root {
         let body = div()
             .flex()
             .flex_col()
-            .child(label("Last Seen"))
-            .child(radio_row("server-prune-7", "more than 7 days ago", 7, cx))
+            .child(label(dc_intl::tr("Last Seen")))
+            .child(radio_row("server-prune-7", dc_intl::format("FM1dHS", &[("days", dc_intl::Arg::Num(7.))]), 7, cx))
             .child(radio_row(
                 "server-prune-30",
-                "more than 30 days ago",
+                dc_intl::tr("more than 30 days ago").to_owned(),
                 30,
                 cx,
             ))
             .child(
                 div()
                     .mt(px(12.))
-                    .child(label("Also include members with these roles")),
+                    .child(label(dc_intl::tr("Also include members with these roles"))),
             )
             .child(
                 div()
@@ -2907,10 +2896,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child(
-                        gpui::StyledText::new(sentence)
-                            .with_highlights([(first, bold), (second, bold)]),
-                    ),
+                    .child(sentence),
             )
             .into_any_element();
         let close = |this: &mut Root| {
@@ -2922,19 +2908,19 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "server-prune-modal",
-                title: format!("Prune Members\u{2014}{name}").into(),
+                title: dc_intl::msg!("server.prune", name = name).into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![
                     super::modal::button(
                         "server-prune-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
                     super::modal::button(
                         "server-prune-confirm",
-                        "Prune",
+                        dc_intl::tr("Prune"),
                         super::modal::Tone::Primary,
                         move |this, _, _| {
                             let Some(prune) =

@@ -913,7 +913,7 @@ pub(super) fn stream_tile_items(facts: &StreamFacts) -> Vec<Item> {
             if dc_media::screen::CHOOSES_APPLICATIONS && !facts.window_sound {
                 out.push(Item::Line(Line::new(
                     "stream-settings-audio-apps",
-                    "Stream Audio Settings",
+                    dc_intl::tr("Stream Audio Settings"),
                     Run::StreamAudio,
                 )));
             }
@@ -1434,7 +1434,7 @@ impl Root {
             Item::Line(
                 Line::new(
                     "view-stream-preview",
-                    "View Stream Preview",
+                    dc_intl::tr("View Stream Preview"),
                     Run::Context(Act::PluginViewStreamPreview, target),
                 )
                 .icon("plugin_screenshare"),

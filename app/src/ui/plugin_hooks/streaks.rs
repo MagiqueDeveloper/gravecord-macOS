@@ -192,7 +192,7 @@ impl Root {
                 _ => {
                     let status = body["status"].as_u64().unwrap_or(0);
                     self.put_app_toast(
-                        format!("Failed to authorize: Request not OK: {status}"),
+                        dc_intl::msg!("plugin.streaks.failed-to-authorize-request-not-ok", status = status),
                         false,
                         cx,
                     );
@@ -208,7 +208,7 @@ impl Root {
             }
             with(|state| state.streaks.clear());
             self.put_app_toast(
-                "Streaks authorization expired. Reauthorize in the Streaks plugin settings."
+                dc_intl::tr("Streaks authorization expired. Reauthorize in the Streaks plugin settings.")
                     .to_owned(),
                 false,
                 cx,
@@ -284,7 +284,7 @@ impl Root {
             self.with_tip(
                 format!("streaks-{place}-{user}"),
                 Tip::body(
-                    Body::Text(format!("{} day streak", streak.count).into()),
+                    Body::Text(dc_intl::msg!("nVLPBf", days = streak.count).into()),
                     Side::Top,
                 ),
                 badge,
@@ -357,12 +357,12 @@ impl Root {
                             .hover(|style| {
                                 style.bg(color("--control-critical-primary-background-hover"))
                             })
-                            .child("Log Out of Streaks API")
+                            .child(dc_intl::tr("Log Out of Streaks API"))
                     })
                     .when(!signed_in, |this| {
                         this.bg(color("--control-primary-background-default"))
                             .hover(|style| style.bg(color("--control-primary-background-hover")))
-                            .child("Log In to Streaks API")
+                            .child(dc_intl::tr("Log In to Streaks API"))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(me) = this.streaks_me() else {

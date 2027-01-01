@@ -175,7 +175,7 @@ impl Root {
     }
 
     fn open_in_app_now(&mut self, app: &str, cx: &mut Context<Self>) {
-        self.show_success_toast("Opened link in native app".to_owned(), cx);
+        self.show_success_toast(dc_intl::tr("Opened link in native app").to_owned(), cx);
         cx.open_url(app);
     }
 

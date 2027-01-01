@@ -75,7 +75,7 @@ impl Root {
             return items;
         }
         crate::plugins::note(ID);
-        let row = Entry::Row(Row::new(Act::PluginHideDm, "Hide DM").icon("eye_slash"));
+        let row = Entry::Row(Row::new(Act::PluginHideDm, dc_intl::tr("Hide DM")).icon("eye_slash"));
         let at = items
             .iter()
             .rposition(|entry| matches!(entry, Entry::Separator))

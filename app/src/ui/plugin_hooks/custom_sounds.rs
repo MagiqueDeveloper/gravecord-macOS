@@ -88,7 +88,7 @@ impl Root {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("Select Custom Sound".into()),
+                prompt: Some(dc_intl::tr("Select Custom Sound").into()),
             },
             AUDIO_FILTERS,
             cx,
@@ -125,7 +125,7 @@ impl Root {
                 let mut e = Editor::new(editor_style(), cx);
                 e.set_keeps_text(true);
                 e.set_single_line(true);
-                e.set_placeholder("Filter UI sounds by name...".to_owned());
+                e.set_placeholder(dc_intl::tr("Filter UI sounds by name...").to_owned());
                 e
             });
             let sub = cx.subscribe(&ed, |_, _, event: &EditorEvent, cx| {
@@ -139,12 +139,14 @@ impl Root {
         });
         let scroll = CARD.with(|cell| cell.borrow().scroll.clone());
         let query = search_ed.read(cx).text().trim().to_lowercase();
+        let shown_query = dc_intl::lowercase(search_ed.read(cx).text().trim());
         let rows: Vec<_> = ensure_data(|data| {
             SOUND_CATALOG
                 .iter()
                 .filter(|entry| {
                     query.is_empty()
                         || entry.name.to_lowercase().contains(&query)
+                        || dc_intl::lowercase(dc_intl::tr(entry.name)).contains(&shown_query)
                         || entry.id.to_lowercase().contains(&query)
                 })
                 .map(|entry| {
@@ -176,7 +178,7 @@ impl Root {
                             .child(search_ed),
                     )
                     .child(
-                        super::action_chip("custom-sounds-reset-all", "Reset All", false, false)
+                        super::action_chip("custom-sounds-reset-all", dc_intl::tr("Reset All"), false, false)
                             .on_click(cx.listener(|_, _, _, cx| {
                                 ensure_data(|data| {
                                     data.overrides.clear();
@@ -205,12 +207,12 @@ impl Root {
                         let sid_vol_down = sid.to_owned();
                         let sid_vol_up = sid.to_owned();
                         let file_label = if ov.file_path.is_empty() {
-                            "Discord default".to_owned()
+                            dc_intl::tr("Discord default").to_owned()
                         } else {
                             std::path::Path::new(&ov.file_path)
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .unwrap_or("Custom file")
+                                .unwrap_or(dc_intl::tr("Custom file"))
                                 .to_owned()
                         };
                         div()
@@ -234,7 +236,7 @@ impl Root {
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
                                             .truncate()
-                                            .child(sname),
+                                            .child(dc_intl::tr(sname)),
                                     )
                                     .child(
                                         div()
@@ -242,8 +244,8 @@ impl Root {
                                             .text_color(color("--text-muted"))
                                             .truncate()
                                             .child(format!(
-                                                "{sid} \u{2022} {file_label} ({:.0}%)",
-                                                ov.volume
+                                                "{sid} \u{2022} {file_label} ({})",
+                                                dc_intl::percent(ov.volume.into())
                                             )),
                                     ),
                             )
@@ -256,7 +258,7 @@ impl Root {
                                     .child(
                                         super::action_chip(
                                             SharedString::from(format!("cs-tog-{sid}")),
-                                            if ov.enabled { "On" } else { "Off" },
+                                            if ov.enabled { dc_intl::tr("On") } else { dc_intl::t("nrUzFL") },
                                             ov.enabled,
                                             false,
                                         )
@@ -278,7 +280,7 @@ impl Root {
                                     .child(
                                         super::action_chip(
                                             SharedString::from(format!("cs-pick-{sid}")),
-                                            "File",
+                                            dc_intl::tr("File"),
                                             false,
                                             false,
                                         )
@@ -333,7 +335,7 @@ impl Root {
                                     .child(
                                         super::action_chip(
                                             SharedString::from(format!("cs-play-{sid}")),
-                                            "Play",
+                                            dc_intl::t("word.play-sound"),
                                             true,
                                             false,
                                         )

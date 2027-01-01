@@ -122,7 +122,7 @@ pub(crate) struct RoleConnectionVerify {
 pub(super) fn platform_display_name(kind: &str) -> &'static str {
     match kind {
         "steam" => "Steam",
-        "reddit" => "Reddit",
+        "reddit" => dc_intl::tr("Reddit"),
         "bluesky" => "Bluesky",
         "twitter" => "X",
         "paypal" => "PayPal",
@@ -134,11 +134,11 @@ pub(super) fn platform_display_name(kind: &str) -> &'static str {
         "spotify" => "Spotify",
         "xbox" => "Xbox",
         "playstation" => "PlayStation",
-        "epicgames" => "Epic Games",
+        "epicgames" => dc_intl::tr("Epic Games"),
         "riotgames" => "Riot Games",
         "battlenet" => "Battle.net",
         "letterboxd" => "Letterboxd",
-        _ => "Application",
+        _ => dc_intl::t("word.application"),
     }
 }
 
@@ -699,7 +699,7 @@ impl Root {
                 let conn = modal.connected.clone().unwrap_or(ConnectedPrivacy {
                     platform_type: "steam".to_owned(),
                     platform_name: "Steam".to_owned(),
-                    account_name: "Account".to_owned(),
+                    account_name: dc_intl::tr("Account").to_owned(),
                     visibility: true,
                     metadata_visibility: true,
                     show_activity: true,
@@ -991,7 +991,7 @@ impl Root {
                                     .text_size(px(16.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child(modal.role_name.clone()),
+                                    .child(crate::emoji_font::name(modal.role_name.clone())),
                             ),
                     )
                     .child(ch_list)

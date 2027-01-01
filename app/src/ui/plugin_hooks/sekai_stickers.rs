@@ -72,6 +72,19 @@ thread_local! {
     static SEARCH_EDITOR: RefCell<Option<Entity<Editor>>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    STATE.with_borrow(|state| state.open)
+}
+
+/// Goes back from the list of characters, else closes the dialog.
+pub(super) fn close() {
+    STATE.with_borrow_mut(|state| {
+        if !std::mem::take(&mut state.picker_open) {
+            state.open = false;
+        }
+    });
+}
+
 pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
 }
@@ -96,7 +109,7 @@ fn ensure_text_editor(initial: &str, cx: &mut Context<Root>) -> Entity<Editor> {
                 let initial_s = initial.to_owned();
                 let ed = cx.new(|cx| {
                     let mut editor = Editor::new(editor_style(), cx);
-                    editor.set_placeholder("Sticker text...".to_owned());
+                    editor.set_placeholder(dc_intl::tr("Sticker text...").to_owned());
                     editor.set_text(&initial_s);
                     editor
                 });
@@ -127,7 +140,7 @@ fn ensure_search_editor(cx: &mut Context<Root>) -> Entity<Editor> {
                 let ed = cx.new(|cx| {
                     let mut editor = Editor::new(editor_style(), cx);
                     editor.set_single_line(true);
-                    editor.set_placeholder("Search characters...".to_owned());
+                    editor.set_placeholder(dc_intl::tr("Search characters...").to_owned());
                     editor
                 });
                 cx.subscribe(&ed, |_, entity, event: &EditorEvent, cx| {
@@ -245,7 +258,7 @@ impl Root {
         Some(
             self.with_tip(
                 "sekai-stickers-btn",
-                Tip::text("Sekai Stickers", Side::Top),
+                Tip::text(dc_intl::tr("Sekai Stickers"), Side::Top),
                 btn,
                 cx,
             )
@@ -365,7 +378,7 @@ impl Root {
             return;
         };
         let Some(ch) = self.channel else {
-            self.put_app_toast("No active channel to send sticker".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No active channel to send sticker").to_owned(), false, cx);
             return;
         };
         let dir = crate::storage::data_dir()
@@ -399,9 +412,9 @@ impl Root {
                 let rgba = dyn_img.to_rgba8();
                 match crate::clipboard_image::write(&rgba) {
                     Ok(()) => {
-                        self.put_app_toast("Sticker copied to clipboard!".to_owned(), true, cx)
+                        self.put_app_toast(dc_intl::tr("Sticker copied to clipboard!").to_owned(), true, cx)
                     }
-                    Err(e) => self.put_app_toast(format!("Copy failed: {e}"), false, cx),
+                    Err(e) => self.put_app_toast(dc_intl::msg!("plugin.sekai-stickers.copy-failed", e = e), false, cx),
                 }
             }
         }
@@ -411,7 +424,7 @@ impl Root {
                 gpui::ImageFormat::Png,
                 png,
             )));
-            self.put_app_toast("Sticker copied to clipboard!".to_owned(), true, cx);
+            self.put_app_toast(dc_intl::tr("Sticker copied to clipboard!").to_owned(), true, cx);
         }
     }
 
@@ -427,7 +440,7 @@ impl Root {
                 let ok = std::fs::write(&path, &png).is_ok();
                 let _ = this.update(cx, |root, cx| {
                     if ok {
-                        root.put_app_toast("Saved sticker PNG".to_owned(), true, cx);
+                        root.put_app_toast(dc_intl::tr("Saved sticker PNG").to_owned(), true, cx);
                     }
                 });
             }
@@ -504,7 +517,7 @@ impl Root {
                                 .child(search_ed),
                         )
                         .child(
-                            action_chip("sekai-picker-back", "Back", false, false).on_click(
+                            action_chip("sekai-picker-back", dc_intl::tr("Back"), false, false).on_click(
                                 cx.listener(|_, _, _, cx| {
                                     STATE.with(|s| s.borrow_mut().picker_open = false);
                                     cx.notify();
@@ -627,7 +640,7 @@ impl Root {
                                 .child(
                                     action_chip(
                                         "sekai-open-picker",
-                                        "Pick Character",
+                                        dc_intl::tr("Pick Character"),
                                         false,
                                         false,
                                     )
@@ -652,7 +665,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child("Text"),
+                                .child(dc_intl::tr("Text")),
                         )
                         .child(
                             div()
@@ -666,7 +679,7 @@ impl Root {
                         )
                         .child(step_row(
                             "sekai-rot",
-                            "Rotate",
+                            dc_intl::tr("Rotate"),
                             spec.rotate,
                             (2.0, -45.0, 45.0),
                             |s, v| s.rotate = v,
@@ -674,7 +687,7 @@ impl Root {
                         ))
                         .child(step_row(
                             "sekai-size",
-                            "Font Size",
+                            dc_intl::tr("Font Size"),
                             spec.font_size,
                             (2.0, 12.0, 96.0),
                             |s, v| s.font_size = v,
@@ -682,7 +695,7 @@ impl Root {
                         ))
                         .child(step_row(
                             "sekai-space",
-                            "Line Spacing",
+                            dc_intl::tr("Line Spacing"),
                             spec.space_size,
                             (4.0, 12.0, 80.0),
                             |s, v| s.space_size = v,
@@ -690,7 +703,7 @@ impl Root {
                         ))
                         .child(step_row(
                             "sekai-x",
-                            "Pos X",
+                            dc_intl::tr("Pos X"),
                             spec.x,
                             (8.0, 0.0, CANVAS_W as f32),
                             |s, v| s.x = v,
@@ -698,7 +711,7 @@ impl Root {
                         ))
                         .child(step_row(
                             "sekai-y",
-                            "Pos Y",
+                            dc_intl::tr("Pos Y"),
                             spec.y,
                             (8.0, 0.0, CANVAS_H as f32),
                             |s, v| s.y = v,
@@ -714,15 +727,15 @@ impl Root {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(color("--text-muted"))
-                                        .child("Curve Text"),
+                                        .child(dc_intl::tr("Curve Text")),
                                 )
                                 .child(
                                     action_chip(
                                         "sekai-curve-toggle",
                                         if spec.curve {
-                                            "Curved: On"
+                                            dc_intl::tr("Curved: On")
                                         } else {
-                                            "Curved: Off"
+                                            dc_intl::tr("Curved: Off")
                                         },
                                         spec.curve,
                                         false,
@@ -745,7 +758,7 @@ impl Root {
 
         let card = plugin_modal::shell("sekai-stickers-modal", 660.)
             .child(plugin_modal::header(
-                "Sekai Stickers",
+                dc_intl::tr("Sekai Stickers"),
                 None,
                 cx.listener(|_, _, _, cx| {
                     STATE.with(|s| s.borrow_mut().open = false);
@@ -754,13 +767,13 @@ impl Root {
             ))
             .child(body)
             .child(plugin_modal::footer(vec![
-                action_chip("sekai-copy-btn", "Copy PNG", false, false)
+                action_chip("sekai-copy-btn", dc_intl::tr("Copy PNG"), false, false)
                     .on_click(cx.listener(|this, _, _, cx| this.copy_current_sticker(cx)))
                     .into_any_element(),
-                action_chip("sekai-save-btn", "Save PNG", false, false)
+                action_chip("sekai-save-btn", dc_intl::tr("Save PNG"), false, false)
                     .on_click(cx.listener(|this, _, _, cx| this.save_current_sticker(cx)))
                     .into_any_element(),
-                action_chip("sekai-send-btn", "Send Sticker", true, false)
+                action_chip("sekai-send-btn", dc_intl::tr("Send Sticker"), true, false)
                     .on_click(cx.listener(|this, _, _, cx| this.send_current_sticker(cx)))
                     .into_any_element(),
             ]));

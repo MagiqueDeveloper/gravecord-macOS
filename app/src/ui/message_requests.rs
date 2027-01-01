@@ -152,13 +152,13 @@ pub(super) fn supplemental_route(channels: &[Id]) -> String {
 pub(super) fn age_label(now_ms: u64, then_ms: u64) -> String {
     let seconds = now_ms.saturating_sub(then_ms) / 1000;
     match seconds {
-        0..60 => "1m ago".to_owned(),
-        60..3600 => format!("{}m ago", seconds / 60),
-        3600..86400 => format!("{}h ago", seconds / 3600),
-        86400..2_592_000 => format!("{}d ago", seconds / 86400),
-        2_592_000..31_104_000 => ">30d ago".to_owned(),
+        0..60 => dc_intl::msg!("N9M4N1", count = 1),
+        60..3600 => dc_intl::msg!("N9M4N1", count = seconds / 60),
+        3600..86400 => dc_intl::msg!("p0KedC", count = seconds / 3600),
+        86400..2_592_000 => dc_intl::msg!("gjK5av", count = seconds / 86400),
+        2_592_000..31_104_000 => dc_intl::tr(">30d ago").to_owned(),
         _ => chrono::DateTime::from_timestamp_millis(then_ms as i64)
-            .map(|time| time.format("%B %-d, %Y").to_string())
+            .map(|time| super::timestamps::date_words(time.date_naive(), "yMMMMd"))
             .unwrap_or_default(),
     }
 }
@@ -169,9 +169,9 @@ fn placeholder(message: &dc_state::Message) -> Option<&'static str> {
         return None;
     }
     if message.is_voice_message() {
-        Some("Click to see voice message")
+        Some(dc_intl::tr("Click to see voice message"))
     } else if !message.attachments.is_empty() || !message.embeds.is_empty() {
-        Some("Click to see attachment")
+        Some(dc_intl::tr("Click to see attachment"))
     } else {
         None
     }
@@ -222,6 +222,7 @@ impl Root {
         self.guild_guide_open = false;
         self.guild_space_open = false;
         self.channel_browser_open = false;
+        self.note_reading_place();
         self.guild = None;
         self.channel = None;
         self.unread_from = None;
@@ -385,7 +386,7 @@ impl Root {
                 } else if !refused {
                     // `EDYbS+`.
                     self.put_app_toast(
-                        "Uh oh! Something went wrong while updating this message request. Please wait a moment and try again."
+                        dc_intl::tr("Uh oh! Something went wrong while updating this message request. Please wait a moment and try again.")
                             .to_owned(),
                         false,
                         cx,
@@ -394,7 +395,7 @@ impl Root {
             }
             "reject-all" if !ok && !refused => {
                 self.put_app_toast(
-                    "Uh oh! Something went wrong while updating this message request. Please wait a moment and try again."
+                    dc_intl::tr("Uh oh! Something went wrong while updating this message request. Please wait a moment and try again.")
                         .to_owned(),
                     false,
                     cx,
@@ -652,7 +653,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child("Message Requests"),
+                    .child(dc_intl::tr("Message Requests")),
             )
             .child(
                 div()
@@ -662,14 +663,14 @@ impl Root {
                     .bg(color("--background-mod-strong")),
             )
             .child(div().flex_none().w(px(4.)))
-            .child(tab("mr-tab-requests", "Requests".to_owned(), Tab::Requests))
+            .child(tab("mr-tab-requests", dc_intl::tr("Requests").to_owned(), Tab::Requests))
             .child(tab(
                 "mr-tab-spam",
                 // `ulKXHp`, or `5jtrlZ` with the count.
                 if spam == 0 {
-                    "Spam".to_owned()
+                    dc_intl::t("ulKXHp").to_owned()
                 } else {
-                    format!("Spam ({spam})")
+                    dc_intl::msg!("5jtrlZ", count = spam)
                 },
                 Tab::Spam,
             ))
@@ -680,8 +681,8 @@ impl Root {
     fn mr_empty(&self) -> AnyElement {
         let note = match self.message_requests.tab {
             // `SXrqTf` and `hasFPQ`.
-            Tab::Requests => "There are no pending message requests. Here's Wumpus for now.",
-            Tab::Spam => "There are no spam requests. Here's Wumpus for now.",
+            Tab::Requests => dc_intl::tr("There are no pending message requests. Here's Wumpus for now."),
+            Tab::Spam => dc_intl::tr("There are no spam requests. Here's Wumpus for now."),
         };
         let art = self.images.get(ART_KEY).cloned();
         div()
@@ -775,7 +776,7 @@ impl Root {
                                 .cursor_pointer()
                                 .text_color(color("--text-link"))
                                 .on_click(cx.listener(|this, _, _, cx| this.mr_reject_all(cx)))
-                                .child("Clear All"),
+                                .child(dc_intl::tr("Clear All")),
                         )
                     }),
             )
@@ -803,7 +804,7 @@ impl Root {
         let busy =
             self.message_requests.busy.contains_key(&id) || self.stores.is_accepted_optimistic(id);
         let name = user.as_ref().map_or_else(
-            || "Unknown User".to_owned(),
+            || dc_intl::tr("Unknown User").to_owned(),
             |user| self.dm_display_name(user),
         );
         // `DiscordTag` with `showAccountIdentifier` (297413): the username follows, 5px on (`infoSpacing_PTA1Mz`), in
@@ -842,7 +843,7 @@ impl Root {
         // message is rendered content (`renderMessageContent` with `formatInline` and `noStyleAndInteraction`, `e5`
         // of module 793706): a mention reads as the person's name, an emoji as its picture.
         let (hover_text, replacement) = if preview.error {
-            ("Error loading message preview.".to_owned(), true)
+            (dc_intl::tr("Error loading message preview.").to_owned(), true)
         } else if !preview.loaded {
             (String::new(), false)
         } else {
@@ -851,7 +852,7 @@ impl Root {
                     Some(line) => (line.to_owned(), true),
                     None => (String::new(), false),
                 },
-                None => ("The last message was deleted.".to_owned(), true),
+                None => (dc_intl::tr("The last message was deleted.").to_owned(), true),
             }
         };
         let rendered = preview
@@ -926,7 +927,7 @@ impl Root {
                 .flex_none()
                 .ml_auto()
                 .child(
-                    small_button("mr-accept", "Accept DM", Tone::Secondary, !busy).on_click(
+                    small_button("mr-accept", dc_intl::tr("Accept DM"), Tone::Secondary, !busy).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.mr_accept(id, cx);
@@ -940,7 +941,7 @@ impl Root {
                         this.child(
                             small_button(
                                 "mr-report",
-                                "Report Spam",
+                                dc_intl::tr("Report Spam"),
                                 Tone::CriticalPrimary,
                                 preview.message.is_some(),
                             )
@@ -960,7 +961,7 @@ impl Root {
                 .flex_none()
                 .ml_auto()
                 .child(div().mr(px(16.)).child(
-                    small_button("mr-ignore", "Ignore", Tone::Secondary, !busy).on_click(
+                    small_button("mr-ignore", dc_intl::t("B2nygW"), Tone::Secondary, !busy).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.mr_reject(id, cx);
@@ -968,7 +969,7 @@ impl Root {
                     ),
                 ))
                 .child(
-                    small_button("mr-accept", "Accept DM", Tone::Primary, !busy).on_click(
+                    small_button("mr-accept", dc_intl::tr("Accept DM"), Tone::Primary, !busy).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.mr_accept(id, cx);
@@ -1109,7 +1110,7 @@ impl Root {
         if guilds.is_empty() {
             // `jpY0X5`.
             return (
-                text("No Mutual Servers".to_owned()).into_any_element(),
+                text(dc_intl::tr("No Mutual Servers").to_owned()).into_any_element(),
                 false,
             );
         }
@@ -1135,12 +1136,7 @@ impl Root {
                             .children(image.map(|image| img(image).size(px(16.)).rounded(px(5.))))
                     })),
             )
-            .child(text(if count == 1 {
-                // `eE3oep`.
-                "1 Mutual Server".to_owned()
-            } else {
-                format!("{count} Mutual Servers")
-            }));
+            .child(text(dc_intl::msg!("eE3oep", count = count)));
         (row.into_any_element(), true)
     }
 
@@ -1178,7 +1174,7 @@ impl Root {
             .and_then(|dm| self.stores.dm_recipient(dm))
             .cloned();
         let name = user.as_ref().map_or_else(
-            || "Unknown User".to_owned(),
+            || dc_intl::tr("Unknown User").to_owned(),
             |user| self.dm_display_name(user),
         );
         let busy = self.message_requests.busy.contains_key(&channel)
@@ -1255,7 +1251,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(name);
+                    .child(crate::emoji_font::name(name));
                 if let Some(user) = user.as_ref().filter(|_| !system_dm) {
                     let user_id = user.id;
                     let mut tip = self
@@ -1287,7 +1283,7 @@ impl Root {
                 div().pl(px(8.)).child(
                     self.with_tip(
                         "mr-panel-close",
-                        super::tooltip::Tip::text("Close", super::tooltip::Side::Bottom),
+                        super::tooltip::Tip::text(dc_intl::tr("Close"), super::tooltip::Side::Bottom),
                         close,
                         cx,
                     )
@@ -1311,13 +1307,13 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-default"))
-                        .child("Was this message spam? Let us know and help improve Discord\u{2019}s spam filtering."),
+                        .child(dc_intl::tr("Was this message spam? Let us know and help improve Discord\u{2019}s spam filtering.")),
                 )
                 .child(
                     div().ml(px(12.)).flex_none().child(
                         small_button(
                             "mr-not-spam",
-                            "Mark as Not Spam",
+                            dc_intl::tr("Mark as Not Spam"),
                             Tone::Secondary,
                             !busy,
                         )

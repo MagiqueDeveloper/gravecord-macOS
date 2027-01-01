@@ -47,7 +47,7 @@ impl Root {
             let field = cx.new(|cx| {
                 let mut ed = Editor::search(editor_style(), cx);
                 ed.set_keeps_text(true);
-                ed.set_placeholder(dc_intl::t("kMgj+e").to_owned());
+                ed.set_placeholder_key("kMgj+e");
                 ed
             });
             let sub = cx.subscribe(&field, |this, ed, event: &EditorEvent, cx| {
@@ -122,7 +122,7 @@ impl Root {
                             .text_size(px(10.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--white"))
-                            .child(acronym)
+                            .child(crate::emoji_font::name(acronym))
                             .into_any_element()
                     }
                 }
@@ -360,7 +360,7 @@ impl Root {
                     .child(self.text_with_link(
                         ENTRANCE_SOUNDS,
                         "Choose a Soundboard sound to automatically play whenever you join a voice channel. Right-click on a voice channel to join without playing your entrance sound. ",
-                        dc_intl::tr("Learn More"),
+                        "Learn More",
                         ".",
                         cx,
                         |_, cx| cx.open_url(SOUNDBOARD_GUIDE),
@@ -369,12 +369,12 @@ impl Root {
             .child(
                 div()
                     .mt(px(16.))
-                    .child(section(dc_intl::t("ref7Ki"), false, server)),
+                    .child(section(dc_intl::t("ref7Ki").to_owned(), false, server)),
             )
             .child(
                 div()
                     .mt(px(48.))
-                    .child(section("Choose a sound ", true, sound_button())),
+                    .child(section(dc_intl::format("I2TsYN", &[]), true, sound_button())),
             )
             .into_any_element()
     }
@@ -382,7 +382,7 @@ impl Root {
 
 /// `customizationSection_wRbpaT`: the title (`h5` eyebrow, 16px/20px medium, the Nitro wheel after it when the
 /// feature is Nitro's) and the control 8px under it.
-fn section(title: &'static str, nitro: bool, control: impl IntoElement) -> impl IntoElement {
+fn section(title: String, nitro: bool, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
         .flex_col()

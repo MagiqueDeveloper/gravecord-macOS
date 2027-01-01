@@ -173,6 +173,14 @@ pub(super) fn can_render(
     sound_guild.is_some_and(own) || (everywhere && (channel_guild.is_none() || external))
 }
 
+/// The soundmoji kept decoded, for the memory report.
+pub(super) fn decoded_held() -> crate::mem_size::Size {
+    decoded()
+        .lock()
+        .map(|sounds| crate::sounds::decoded_size(sounds.values()))
+        .unwrap_or_default()
+}
+
 /// The decoded sounds, by id.
 fn decoded() -> &'static DecodedSounds {
     static DECODED: OnceLock<DecodedSounds> = OnceLock::new();
@@ -461,7 +469,7 @@ impl Root {
                         .text_size(px(10.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--control-primary-text-default"))
-                        .child("BETA"),
+                        .child(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
                 )
                 .into_any_element()
         } else {
@@ -480,7 +488,7 @@ impl Root {
                         .text_size(px(10.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--control-primary-text-default"))
-                        .child("BETA"),
+                        .child(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
                 )
                 .child(
                     div()
@@ -772,6 +780,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

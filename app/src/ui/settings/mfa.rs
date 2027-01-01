@@ -336,7 +336,8 @@ pub(in crate::ui) fn backup_file(email: &str, codes: &[(String, bool)]) -> Strin
         })
         .collect();
     format!(
-        "These are your Discord backup codes for account {email}.  Keep them safe!\r\n\r\n{}",
+        "{}\r\n\r\n{}",
+        dc_intl::msg!("uYWwh/", email = email),
         lines.join("\r\n")
     )
 }

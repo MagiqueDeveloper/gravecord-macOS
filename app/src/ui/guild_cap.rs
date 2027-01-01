@@ -303,6 +303,7 @@ impl Root {
                     ),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }

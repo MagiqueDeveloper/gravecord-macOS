@@ -676,8 +676,12 @@ impl Root {
                     .items_start()
                     .px(px(8.))
                     .child(
-                        div()
-                            .id(("audio-name", salt))
+                        self.middle_click_link(
+                            div().id(("audio-name", salt)),
+                            attachment.url.as_str(),
+                            attachment.filename.as_str(),
+                            cx,
+                        )
                             .text_size(px(16.))
                             .line_height(px(16.))
                             .text_color(color("--text-link"))
@@ -750,7 +754,7 @@ impl Root {
                 .hover(|style| style.opacity(1.));
         }
         if own {
-            let (target, tip) = hover_button("audio-edit", "clips_pencil", "Modify Attachment");
+            let (target, tip) = hover_button("audio-edit", "clips_pencil", dc_intl::tr("Modify Attachment"));
             let (edit_message, edit_attachment) = (message.clone(), attachment.clone());
             let target = target.on_click(cx.listener(move |this, _, _, cx| {
                 this.open_modify_sent(&edit_message, &edit_attachment, cx);
@@ -764,7 +768,7 @@ impl Root {
         }
         if removable {
             let (target, tip) =
-                hover_button("audio-remove", "clips_trash", "Remove Message Attachment");
+                hover_button("audio-remove", "clips_trash", dc_intl::tr("Remove Message Attachment"));
             let (remove_message, remove_attachment) = (message.clone(), attachment.clone());
             let target = target.on_click(cx.listener(move |this, _, _, cx| {
                 this.open_remove_sent(&remove_message, &remove_attachment, cx);
@@ -777,7 +781,7 @@ impl Root {
             ));
         }
         {
-            let (target, tip) = hover_button("audio-download", "clips_download", "Download");
+            let (target, tip) = hover_button("audio-download", "clips_download", dc_intl::tr("Download"));
             let target = target.on_click(cx.listener(move |this, _, _, cx| {
                 this.download_attachment(&download, cx);
             }));

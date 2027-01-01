@@ -324,9 +324,9 @@ impl Root {
             .map(|page| page.title.clone())
             .or_else(|| embed?.title.as_deref().map(clean_title))
             .filter(|title| !title.is_empty())
-            .or_else(|| (!on_its_way).then(|| format!("Spotify {}", kind.label().to_lowercase())));
+            .or_else(|| (!on_its_way).then(|| dc_intl::msg!("spotify.some", kind = kind.label().to_lowercase())));
         let artist = if kind == Kind::Artist {
-            Some("Popular songs".to_owned())
+            Some(dc_intl::tr("Popular songs").to_owned())
         } else {
             page.map(|page| page.subtitle.clone())
                 .or_else(|| second_line(kind, embed?.description.as_deref()?))
@@ -340,11 +340,11 @@ impl Root {
             .or(artist);
         let sound = &face.sound;
         let note = match face.state {
-            State::Gone => Some("This link no longer works"),
-            State::Failed => Some("Could not reach Spotify"),
-            State::Usual if sound.loading => Some("Loading the preview"),
-            State::Usual if sound.failed => Some("The preview did not load"),
-            State::Usual if sound.silent => Some("The output device could not play it"),
+            State::Gone => Some(dc_intl::tr("This link no longer works")),
+            State::Failed => Some(dc_intl::tr("Could not reach Spotify")),
+            State::Usual if sound.loading => Some(dc_intl::tr("Loading the preview")),
+            State::Usual if sound.failed => Some(dc_intl::tr("The preview did not load")),
+            State::Usual if sound.silent => Some(dc_intl::tr("The output device could not play it")),
             State::Usual => None,
         };
         // Without an artist the note of a card that cannot play stands right under the title.
@@ -475,13 +475,13 @@ impl Root {
         let copy = GlyphButton {
             name: "copy",
             icon: "clips_link",
-            tip: "Copy Link",
+            tip: dc_intl::tr("Copy Link"),
             enabled: true,
         };
         let open = GlyphButton {
             name: "open",
             icon: "inventory_spotify",
-            tip: "Open in Spotify",
+            tip: dc_intl::tr("Open in Spotify"),
             enabled: true,
         };
         div()
@@ -494,7 +494,7 @@ impl Root {
                 copy,
                 move |this, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
-                    this.show_success_toast("Link Copied!".into(), cx);
+                    this.show_success_toast(dc_intl::tr("Link Copied!").into(), cx);
                 },
                 cx,
             ))
@@ -555,7 +555,7 @@ impl Root {
                 let link = face.link.clone();
                 return row.child(self.spotify_word_button(
                     face,
-                    "Try Again",
+                    dc_intl::tr("Try Again"),
                     move |this, cx| this.retry_spotify_page(&link, cx),
                     cx,
                 ));
@@ -568,7 +568,7 @@ impl Root {
                 .gap(px(10.))
                 .child(self.spotify_word_button(
                     face,
-                    "Open in Spotify",
+                    dc_intl::tr("Open in Spotify"),
                     move |this, cx| this.follow_link(&url, &url, cx),
                     cx,
                 ))
@@ -579,7 +579,7 @@ impl Root {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(white(QUIET))
-                        .child("No preview"),
+                        .child(dc_intl::tr("No preview")),
                 );
         }
         let time = |seconds: f64| {
@@ -625,9 +625,9 @@ impl Root {
             .as_ref()
             .and_then(|page| play::neighbour(&page.tracks, face.chosen, by));
         let (name, icon, tip) = if by < 0 {
-            ("previous", "player_previous", "Previous")
+            ("previous", "player_previous", dc_intl::tr("Previous"))
         } else {
-            ("next", "player_next", "Next")
+            ("next", "player_next", dc_intl::t("PDTjLN"))
         };
         let look = GlyphButton {
             name,
@@ -686,7 +686,7 @@ impl Root {
                 this.spotify_toggle(&link, cx);
                 cx.stop_propagation();
             }));
-        let tip = if active { "Pause" } else { "Play Preview" };
+        let tip = if active { dc_intl::tr("Pause") } else { dc_intl::tr("Play Preview") };
         self.with_tip(part, Tip::text(tip, Side::Top), button, cx)
             .into_any_element()
     }
@@ -890,10 +890,10 @@ impl Root {
         let device = self.spotify_whole_device()?;
         play::whole_song(face.link, face.page.as_deref()?, face.chosen)?;
         let word = match face.link.kind {
-            Kind::Track | Kind::Artist => "Play full song",
-            Kind::Episode | Kind::Show => "Play full episode",
-            Kind::Album => "Play full album",
-            Kind::Playlist => "Play full playlist",
+            Kind::Track | Kind::Artist => dc_intl::tr("Play full song"),
+            Kind::Episode | Kind::Show => dc_intl::tr("Play full episode"),
+            Kind::Album => dc_intl::tr("Play full album"),
+            Kind::Playlist => dc_intl::tr("Play full playlist"),
         };
         let part = face.part("whole");
         let button = div()
@@ -921,7 +921,7 @@ impl Root {
                 this.spotify_play_whole(&link, cx);
                 cx.stop_propagation();
             }));
-        let tip = Tip::body(Body::Text(format!("Plays on {device}").into()), Side::Top);
+        let tip = Tip::body(Body::Text(dc_intl::msg!("spotify.plays-on", device = device).into()), Side::Top);
         Some(self.with_tip(part, tip, button, cx).into_any_element())
     }
 
@@ -1097,7 +1097,7 @@ impl Root {
         let end = if playable {
             length(track)
         } else {
-            "No preview".to_owned()
+            dc_intl::tr("No preview").to_owned()
         };
         let row = div()
             .id(group.clone())

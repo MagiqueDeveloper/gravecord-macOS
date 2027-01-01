@@ -56,7 +56,7 @@ impl Root {
             .is_some_and(|followed| followed.user_id == user);
         items.push(Entry::Separator);
         items.push(Entry::Row(
-            Row::new(Act::PluginFollowVoiceUser, "Follow User").check(checked),
+            Row::new(Act::PluginFollowVoiceUser, dc_intl::tr("Follow User")).check(checked),
         ));
         items
     }

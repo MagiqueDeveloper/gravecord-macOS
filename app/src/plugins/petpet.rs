@@ -25,7 +25,7 @@ pub(crate) fn compose_gif(
     resolution: u32,
 ) -> Result<Vec<u8>, String> {
     let base = image::load_from_memory(base_bytes)
-        .map_err(|e| format!("Failed to decode input image: {e}"))?;
+        .map_err(|e| dc_intl::msg!("plugin.petpet.failed-to-decode-input-image", error = e))?;
     let res = resolution.clamp(32, MAX_RESOLUTION);
     let frame_delay = Delay::from_numer_denom_ms(u32::from(delay_ms.max(MIN_DELAY_MS)), 1);
 
@@ -51,7 +51,7 @@ pub(crate) fn compose_gif(
             let frame = Frame::from_parts(canvas, 0, 0, frame_delay);
             encoder
                 .encode_frame(frame)
-                .map_err(|e| format!("Failed to encode GIF frame {i}: {e}"))?;
+                .map_err(|e| dc_intl::msg!("plugin.petpet.failed-to-encode-gif-frame", i = i, error = e))?;
         }
     }
     Ok(gif_bytes)

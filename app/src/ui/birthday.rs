@@ -283,7 +283,7 @@ pub(super) fn underage_alert(message: Option<String>) -> super::chat_notices::Al
 }
 
 fn today() -> NaiveDate {
-    chrono::Local::now().date_naive()
+    dc_state::local_time::local_now().date_naive()
 }
 
 fn month_label_for(locale: &str, month: u32) -> &'static str {
@@ -1128,6 +1128,7 @@ impl Root {
                     .child(div().absolute().left(bounds.left()).top(top).child(list)),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }

@@ -143,22 +143,26 @@ thread_local! {
     static DIALOG: RefCell<Option<Dialog>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    DIALOG.with_borrow(Option::is_some)
+}
+
 impl Root {
     /// `/tags` and a command per tag, while the plugin is on.
     pub(in crate::ui) fn message_tags_commands(&self, tags_index: u16) -> Vec<Cmd> {
         if !on() {
             return Vec::new();
         }
-        let mut create = Opt::new("create", SUB_COMMAND, "Create a new tag", false);
+        let mut create = Opt::new("create", SUB_COMMAND, dc_intl::tr("Create a new tag"), false);
         create.options = Vec::new();
-        let list = Opt::new("list", SUB_COMMAND, "List all your tags", false);
-        let mut delete = Opt::new("delete", SUB_COMMAND, "Remove a tag by name", false);
-        delete.options = vec![Opt::new("tag-name", STRING, "The name of the tag", true)];
+        let list = Opt::new("list", SUB_COMMAND, dc_intl::tr("List all your tags"), false);
+        let mut delete = Opt::new("delete", SUB_COMMAND, dc_intl::tr("Remove a tag by name"), false);
+        delete.options = vec![Opt::new("tag-name", STRING, dc_intl::tr("The name of the tag"), true)];
         let mut out = vec![built_in(
             -2000,
             "tags",
             super::super::slash::Builtin::Plugin(tags_index),
-            "Manage all custom commands",
+            dc_intl::tr("Manage all custom commands"),
             vec![create, list, delete],
         )];
         for (index, tag) in load().values().enumerate() {
@@ -169,7 +173,7 @@ impl Root {
             options.push(Opt::new(
                 "ephemeral",
                 BOOLEAN,
-                "Whether the response should only be visible to you",
+                dc_intl::tr("Whether the response should only be visible to you"),
                 false,
             ));
             out.push(built_in(
@@ -203,7 +207,7 @@ impl Root {
                 if tags.remove(&name).is_none() {
                     self.clyde_says(
                         channel,
-                        &format!("A Tag with the name **{name}** does not exist!"),
+                        &dc_intl::msg!("plugin.message-tags.a-tag-with-the-name-does", name = name),
                         "Clyde",
                     );
                     return;
@@ -211,7 +215,7 @@ impl Root {
                 save(&tags);
                 self.clyde_says(
                     channel,
-                    &format!("Successfully deleted the tag **{name}**!"),
+                    &dc_intl::msg!("plugin.message-tags.successfully-deleted-the-tag", name = name),
                     "Clyde",
                 );
             }
@@ -222,7 +226,7 @@ impl Root {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let content = if content.is_empty() {
-                    "Woops! There are no tags yet, use `/tags create` to create one!".to_owned()
+                    dc_intl::tr("Woops! There are no tags yet, use `/tags create` to create one!").to_owned()
                 } else {
                     content
                 };
@@ -295,7 +299,7 @@ impl Root {
         cx.notify();
     }
 
-    fn close_tag_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_tag_dialog(&mut self, cx: &mut Context<Self>) {
         DIALOG.with(|dialog| dialog.borrow_mut().take());
         cx.notify();
     }
@@ -363,11 +367,9 @@ impl Root {
         let reserved = detected.iter().any(|(arg, _)| arg == "ephemeral");
         let exists = Some(&name_text) != editing.as_ref() && load().contains_key(&name_text);
         let notice = if reserved {
-            Some("The argument name \"ephemeral\" is reserved and cannot be used.".to_owned())
+            Some(dc_intl::tr("The argument name \"ephemeral\" is reserved and cannot be used.").to_owned())
         } else if exists {
-            Some(format!(
-                "A tag with the name \"{name_text}\" already exists and will be overwritten."
-            ))
+            Some(dc_intl::msg!("plugin.message-tags.a-tag-with-the-name-already", name_text = name_text))
         } else {
             None
         };
@@ -407,13 +409,13 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().child(heading("Name")).child(field(name, false)))
-            .child(div().child(heading("Response")).child(field(message, true)))
+            .child(div().child(heading(dc_intl::tr("Name"))).child(field(name, false)))
+            .child(div().child(heading(dc_intl::tr("Response"))).child(field(message, true)))
             .when(!detected.is_empty(), |this| {
                 this.child(
-                    div().child(heading("Detected Arguments")).children(detected.iter().map(|(arg, default)| {
+                    div().child(heading(dc_intl::tr("Detected Arguments"))).children(detected.iter().map(|(arg, default)| {
                         paragraph(match default {
-                            Some(default) => format!("— {arg} (default: {default})"),
+                            Some(default) => dc_intl::msg!("plugin.message-tags.default", arg = arg, default = default),
                             None => format!("— {arg}"),
                         })
                     })),
@@ -429,7 +431,7 @@ impl Root {
                     .text_size(px(14.))
                     .text_color(color("--text-default"))
                     .child(super::super::icon("circle_info", 16., "--text-muted"))
-                    .child("View Arguments guide")
+                    .child(dc_intl::tr("View Arguments guide"))
                     .on_click(cx.listener(|_, _, _, cx| {
                         DIALOG.with(|dialog| {
                             if let Some(open) = dialog.borrow_mut().as_mut() {
@@ -441,17 +443,17 @@ impl Root {
             )
             .when(guide, |this| {
                 this.child(paragraph(
-                    "Your response can include variables wrapped in double curly braces which will become command \
-                     arguments, for example Hello {{user}}."
-                        .to_owned(),
+                    dc_intl::t("plugin.message-tags.variables").to_owned(),
                 ))
                 .child(paragraph(
-                    "You can specify arguments with default values by using an equals sign, for example Hello {{user = pal}}."
-                        .to_owned(),
+                    dc_intl::t("plugin.message-tags.defaults").to_owned(),
                 ))
-                .child(paragraph(format!("Example Command response: {EXAMPLE}")))
-                .child(paragraph("Example usage: /greet user:@Clyde".to_owned()))
-                .child(paragraph("Example output: Hello @Clyde! I am feeling great.".to_owned()))
+                .child(paragraph(dc_intl::msg!(
+                    "plugin.message-tags.example",
+                    example = EXAMPLE
+                )))
+                .child(paragraph(dc_intl::tr("Example usage: /greet user:@Clyde").to_owned()))
+                .child(paragraph(dc_intl::tr("Example output: Hello @Clyde! I am feeling great.").to_owned()))
             })
             .children(notice.map(|text| {
                 div()
@@ -467,18 +469,18 @@ impl Root {
         let spec = modal::Spec {
             id: "message-tags-dialog",
             title: SharedString::from(if editing.is_some() {
-                "Edit Tag"
+                dc_intl::tr("Edit Tag")
             } else {
-                "Create New Tag"
+                dc_intl::tr("Create New Tag")
             }),
             subtitle: Some(
                 div()
                     .text_size(px(14.))
                     .text_color(color("--text-muted"))
                     .child(if editing.is_some() {
-                        "Edit your custom command."
+                        dc_intl::tr("Edit your custom command.")
                     } else {
-                        "Create a new tag which will be registered as a slash command."
+                        dc_intl::tr("Create a new tag which will be registered as a slash command.")
                     })
                     .into_any_element(),
             ),
@@ -486,13 +488,13 @@ impl Root {
             buttons: vec![
                 modal::button(
                     "message-tags-cancel",
-                    "Cancel",
+                    dc_intl::tr("Cancel"),
                     modal::Tone::Secondary,
                     |this, _, cx| this.close_tag_dialog(cx),
                 ),
                 modal::button(
                     "message-tags-save",
-                    if editing.is_some() { "Save" } else { "Create" },
+                    if editing.is_some() { dc_intl::tr("Save") } else { dc_intl::tr("Create") },
                     if ready {
                         modal::Tone::Primary
                     } else {
@@ -532,7 +534,7 @@ impl Root {
                     .text_size(px(16.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Registered Tags"),
+                    .child(dc_intl::tr("Registered Tags")),
             )
             .children(tags.into_iter().map(|tag| {
                 let (edit, delete) = (tag.clone(), tag.name.clone());
@@ -552,7 +554,7 @@ impl Root {
                             .text_size(px(16.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(tag.name.clone()),
+                            .child(crate::emoji_font::name(tag.name.clone())),
                     )
                     .child(
                         icon_button(
@@ -592,7 +594,7 @@ impl Root {
                     .text_size(px(14.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-primary-text-default"))
-                    .child("Create Tag")
+                    .child(dc_intl::tr("Create Tag"))
                     .on_click(cx.listener(|this, _, _, cx| this.open_tag_dialog(None, cx))),
             )
             .into_any_element()

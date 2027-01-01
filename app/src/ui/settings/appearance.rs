@@ -239,9 +239,9 @@ impl Root {
         );
         let hint =
             if !crate::plugins::bypassed() && crate::plugins::with(|p| p.is_on("ChannelTabs")) {
-                "Show the ChannelTabs bar and use its shortcuts. Your plugin settings stay saved."
+                dc_intl::tr("Show the ChannelTabs bar and use its shortcuts. Your plugin settings stay saved.")
             } else {
-                "Open servers, channels and DMs in tabs. Turning this off keeps your open tabs."
+                dc_intl::tr("Open servers, channels and DMs in tabs. Turning this off keeps your open tabs.")
             };
         div()
             .flex()
@@ -261,7 +261,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Desktop tabs"),
+                            .child(dc_intl::tr("Desktop tabs")),
                     )
                     .child(
                         div()
@@ -332,7 +332,7 @@ impl Root {
                                     .line_height(px(16.))
                                     .text_color(color("--text-link"))
                                     .hover(|style| style.underline())
-                                    .child("Change picture")
+                                    .child(dc_intl::tr("Change picture"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.pick_custom_icon(cx);
@@ -344,20 +344,12 @@ impl Root {
         });
         div().id("appearance-icon-set").flex().flex_col().gap(px(8.)).pb(px(24.))
             .text_size(px(16.)).line_height(px(20.)).text_color(color("--text-strong"))
-            .child(div().font_weight(FontWeight(600.)).child("Icon Set"))
+            .child(div().font_weight(FontWeight(600.)).child(dc_intl::tr("Icon Set")))
             .child(div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-subtle"))
                 .child(if cfg!(windows) {
-                    format!(
-                        "Choose {} or original icons, or your own picture for the Home button at the top left. Windows shortcuts keep the {} icon.",
-                        crate::branding::PRODUCT_NAME,
-                        crate::branding::PRODUCT_NAME
-                    )
+                    dc_intl::t("settings.icons-windows")
                 } else {
-                    format!(
-                        "Choose {} or original icons, or your own picture for the Home button at the top left. The app menu entry keeps the {} icon.",
-                        crate::branding::PRODUCT_NAME,
-                        crate::branding::PRODUCT_NAME
-                    )
+                    dc_intl::t("settings.icons-linux")
                 }))
             .child(icon_row().children(options)).into_any_element()
     }
@@ -370,7 +362,7 @@ impl Root {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("Select Icon".into()),
+                prompt: Some(dc_intl::tr("Select Icon").into()),
             },
             ICON_FILTERS,
             cx,
@@ -390,7 +382,7 @@ impl Root {
                 if kept {
                     crate::branding::custom_kept();
                 } else {
-                    this.put_app_toast("That picture could not be used".to_owned(), false, cx);
+                    this.put_app_toast(dc_intl::tr("That picture could not be used").to_owned(), false, cx);
                 }
                 cx.notify();
             });
@@ -938,7 +930,7 @@ impl Root {
                                         // `np0X/u`
                                         super::described(
                                             &[(
-                                                dc_intl::tr("Make Discord yours. Only with Nitro."),
+                                                "Make Discord yours. Only with Nitro.",
                                                 false,
                                             )],
                                             "--text-subtle",
@@ -951,14 +943,14 @@ impl Root {
                                             "appearance-themes-nitro".into(),
                                             &[
                                                 ("Unlock more themes with ", false),
-                                                (dc_intl::tr("Nitro"), true),
+                                                ("Nitro", true),
                                                 (".", false),
                                             ],
                                             "--text-subtle",
                                             Box::new(move |_, cx| {
                                                 let _ = root.update(cx, |this, cx| {
                                                     this.open_settings_section(
-                                                        dc_intl::tr("Nitro"),
+                                                        "Nitro",
                                                         cx,
                                                     );
                                                 });

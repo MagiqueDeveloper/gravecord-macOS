@@ -24,9 +24,22 @@ pub(in crate::ui) fn nodes(page: Page) -> &'static [Node] {
         Page::GameOverlay => GAMEOVERLAY,
         Page::ConnectedApps => CONNECTEDAPPS,
         Page::Developer => DEVELOPER,
+        Page::Gravecord => GRAVECORD,
         _ => &[],
     }
 }
+
+// Not in the pinned client: the switches of the Gravecord page, which `tester.rs` draws (`status_ring.rs`).
+const GRAVECORD: &[Node] = &[Node::Switch {
+    key: "gravecord_status_ring",
+    label: "Status ring around avatars",
+    badge: false,
+    description: &[(
+        "Shows the status as a colored ring around the avatar instead of the dot. Offline is a thin grey ring, and someone on mobile keeps the phone.",
+        false,
+    )],
+    on: false,
+}];
 
 const DATAPRIVACY: &[Node] = &[
     Node::Category {
@@ -216,12 +229,13 @@ const DATAPRIVACY: &[Node] = &[
                     key: "profile_privacy_to_activity_privacy_navigator",
                     label: "Activity Privacy",
                     badge: false,
+                    // The servers are read where the row is drawn (`privacy.rs`).
                     description: &[(
-                        "Control how your game and app activity is shared—what's visible and who sees it. You're sharing activity with gravecord fixture and 1 other server.",
+                        "Control how your game and app activity is shared—what's visible and who sees it.",
                         false,
                     )],
                     icon: Some("settings_lead_profile_privacy_to_activity_privacy_navigator"),
-                    value: "gf",
+                    value: "",
                     buttons: &[],
                     clickable: true,
                 }],

@@ -228,7 +228,7 @@ impl Root {
             if settings.output_volume {
                 let pct = amplitude_to_perceptual(prefs.output_gain(), 200);
                 let label = if settings.show_output_volume_header {
-                    "Output Volume".to_owned()
+                    dc_intl::tr("Output Volume").to_owned()
                 } else {
                     String::new()
                 };
@@ -252,7 +252,7 @@ impl Root {
             if settings.input_volume {
                 let pct = amplitude_to_perceptual(prefs.input_gain(), 100);
                 let label = if settings.show_input_volume_header {
-                    "Input Volume".to_owned()
+                    dc_intl::tr("Input Volume").to_owned()
                 } else {
                     String::new()
                 };
@@ -279,7 +279,7 @@ impl Root {
                 let current_label = current_id
                     .filter(|id| devices.contains(id))
                     .or_else(|| devices.first().cloned())
-                    .unwrap_or_else(|| "Default Output".to_owned());
+                    .unwrap_or_else(|| dc_intl::tr("Default Output").to_owned());
                 let list = devices.into_iter().map(|d| (d.clone(), d)).collect();
                 items.push(
                     self.vc_panel_device_selector(
@@ -287,7 +287,7 @@ impl Root {
                         Picker::Output,
                         settings
                             .show_output_device_header
-                            .then_some("Output Device"),
+                            .then_some(dc_intl::tr("Output Device")),
                         current_label,
                         list,
                         cx,
@@ -300,12 +300,12 @@ impl Root {
                 let current_label = current_id
                     .filter(|id| devices.contains(id))
                     .or_else(|| devices.first().cloned())
-                    .unwrap_or_else(|| "Default Input".to_owned());
+                    .unwrap_or_else(|| dc_intl::tr("Default Input").to_owned());
                 let list = devices.into_iter().map(|d| (d.clone(), d)).collect();
                 items.push(self.vc_panel_device_selector(
                     "vc-panel-input-dev",
                     Picker::Input,
-                    settings.show_input_device_header.then_some("Input Device"),
+                    settings.show_input_device_header.then_some(dc_intl::tr("Input Device")),
                     current_label,
                     list,
                     cx,
@@ -325,7 +325,7 @@ impl Root {
                 items.push(self.vc_panel_device_selector(
                     "vc-panel-camera-dev",
                     Picker::Camera,
-                    settings.show_video_device_header.then_some("Camera"),
+                    settings.show_video_device_header.then_some(dc_intl::t("F122Gz")),
                     current_label,
                     list,
                     cx,
@@ -364,7 +364,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-subtle"))
-                                .child("Voice Settings"),
+                                .child(dc_intl::tr("Voice Settings")),
                         )
                         .child(icon(
                             if expanded {

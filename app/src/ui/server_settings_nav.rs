@@ -164,7 +164,7 @@ pub(super) fn page_label(page: Page, facts: &NavFacts) -> &'static str {
         Page::Integrations => dc_intl::t("CIsNZw"),
         Page::AppDirectory => dc_intl::t("AKcFUj"),
         // `SwOlOR` is in a lazy catalog (module 591361) this client does not load: its en-US text.
-        Page::LinkedGameOrganization => "Linked Guild",
+        Page::LinkedGameOrganization => dc_intl::tr("Linked Guild"),
         Page::SafetySetup => dc_intl::t("suhY+Y"),
         Page::AuditLog => dc_intl::t("SPWLyT"),
         Page::Bans => dc_intl::t("ZbeITS"),

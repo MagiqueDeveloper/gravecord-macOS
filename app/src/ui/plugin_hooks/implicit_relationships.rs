@@ -115,7 +115,7 @@ impl Root {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.set_friends_tab(super::super::friends::FriendsTab::Implicit, window, cx);
                 }))
-                .child("Implicit")
+                .child(dc_intl::tr("Implicit"))
                 .into_any_element(),
         )
     }

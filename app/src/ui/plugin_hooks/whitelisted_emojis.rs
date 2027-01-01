@@ -134,9 +134,9 @@ impl Root {
         let label = entry.name;
         self.maybe_whitelist_toast(
             if added {
-                format!("Added :{label}: to emoji whitelist.")
+                dc_intl::msg!("plugin.whitelisted-emojis.added-to-emoji-whitelist", label = label)
             } else {
-                format!("Removed :{label}: from emoji whitelist.")
+                dc_intl::msg!("plugin.whitelisted-emojis.removed-from-emoji-whitelist", label = label)
             },
             true,
             cx,
@@ -165,7 +165,7 @@ impl Root {
         });
         let gname = guild.name.clone();
         self.maybe_whitelist_toast(
-            format!("Whitelisted {added} emojis from {gname}."),
+            dc_intl::msg!("plugin.whitelisted-emojis.whitelisted-emojis-from", added = added, gname = gname),
             true,
             cx,
         );
@@ -181,7 +181,7 @@ impl Root {
             }
             let ed = cx.new(|cx| {
                 let mut e = Editor::new(super::super::editor_style(), cx);
-                e.set_placeholder("Paste exported whitelist JSON array here...".to_owned());
+                e.set_placeholder(dc_intl::tr("Paste exported whitelist JSON array here...").to_owned());
                 e
             });
             *slot = Some(ed.clone());
@@ -201,7 +201,7 @@ impl Root {
                         div()
                             .text_size(px(13.))
                             .text_color(color("--text-muted"))
-                            .child(format!("{} whitelisted emojis", entries.len())),
+                            .child(dc_intl::msg!("plugin.whitelisted-emojis.whitelisted-emojis", entries = entries.len())),
                     )
                     .child(
                         div()
@@ -209,28 +209,28 @@ impl Root {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                super::action_chip("wl-emoji-export", "Export JSON", true, false)
+                                super::action_chip("wl-emoji-export", dc_intl::tr("Export JSON"), true, false)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let payload = ensure_list(|wl| {
                                             serde_json::to_string_pretty(wl).unwrap_or_default()
                                         });
                                         cx.write_to_clipboard(ClipboardItem::new_string(payload));
                                         this.maybe_whitelist_toast(
-                                            "Copied emoji whitelist JSON to clipboard.".to_owned(),
+                                            dc_intl::tr("Copied emoji whitelist JSON to clipboard.").to_owned(),
                                             true,
                                             cx,
                                         );
                                     })),
                             )
                             .child(
-                                super::action_chip("wl-emoji-reset", "Reset", false, false)
+                                super::action_chip("wl-emoji-reset", dc_intl::tr("Reset"), false, false)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         ensure_list(|wl| {
                                             wl.clear();
                                             save_list(wl);
                                         });
                                         this.maybe_whitelist_toast(
-                                            "Cleared whitelisted emojis.".to_owned(),
+                                            dc_intl::tr("Cleared whitelisted emojis.").to_owned(),
                                             true,
                                             cx,
                                         );
@@ -257,7 +257,7 @@ impl Root {
                             .child(import_ed.clone()),
                     )
                     .child(
-                        super::action_chip("wl-emoji-import", "Import", false, false).on_click(
+                        super::action_chip("wl-emoji-import", dc_intl::t("90bIv9"), false, false).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 let raw = import_ed.read(cx).text().to_owned();
                                 match parse_import(&raw) {
@@ -273,7 +273,7 @@ impl Root {
                                         });
                                         import_ed.update(cx, |ed, _| ed.set_text(""));
                                         this.maybe_whitelist_toast(
-                                            format!("Imported {count} whitelisted emojis."),
+                                            dc_intl::msg!("plugin.whitelisted-emojis.imported-whitelisted-emojis", count = count),
                                             true,
                                             cx,
                                         );
@@ -281,7 +281,7 @@ impl Root {
                                     }
                                     Err(err) => {
                                         this.maybe_whitelist_toast(
-                                            format!("Invalid whitelist JSON: {err}"),
+                                            dc_intl::msg!("plugin.whitelisted-emojis.invalid-whitelist-json", err = err),
                                             false,
                                             cx,
                                         );

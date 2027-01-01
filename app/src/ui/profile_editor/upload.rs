@@ -31,21 +31,25 @@ fn size_text(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
         let megabytes = bytes as f64 / (1024. * 1024.);
         if (megabytes - megabytes.round()).abs() < 0.005 {
-            format!("{} MB", megabytes.round() as u64)
+            dc_intl::msg!("cS889N", size = megabytes.round() as u64)
         } else {
-            format!("{megabytes:.2} MB")
+            dc_intl::msg!("size.megabytes", size = dc_intl::fixed(megabytes, 2))
         }
     } else {
-        format!("{:.2} KB", bytes as f64 / 1024.)
+        dc_intl::msg!("size.kilobytes", size = dc_intl::fixed(bytes as f64 / 1024., 2))
     }
 }
 
 /// The `q0rsrZ` error text with its sizes filled in, headed by the `/tGlcj` title.
 pub(super) fn too_big(bytes: usize) -> String {
     format!(
-        "Your files are too powerful. After cropping, this image is {}. The max file size is {}.",
-        size_text(bytes),
-        size_text(MAX_BYTES)
+        "{}. {}",
+        dc_intl::tr("Your files are too powerful"),
+        dc_intl::msg!(
+            "q0rsrZ",
+            fileSize = size_text(bytes),
+            maxSize = size_text(MAX_BYTES)
+        )
     )
 }
 

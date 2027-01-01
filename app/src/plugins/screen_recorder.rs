@@ -85,11 +85,11 @@ pub(crate) fn write_recording_mp4(
     let first_key = frames
         .iter()
         .position(|(_, f)| f.keyframe)
-        .ok_or_else(|| "Recording captured no video keyframes.".to_owned())?;
+        .ok_or_else(|| dc_intl::tr("Recording captured no video keyframes.").to_owned())?;
     let relevant = &frames[first_key..];
     let (sps, pps) = extract_parameter_sets(&relevant[0].1.data)
-        .ok_or_else(|| "Recording keyframe has no H.264 parameter sets.".to_owned())?;
-    let info = sps::parse(&sps).ok_or_else(|| "Could not parse recording H.264 SPS.".to_owned())?;
+        .ok_or_else(|| dc_intl::tr("Recording keyframe has no H.264 parameter sets.").to_owned())?;
+    let info = sps::parse(&sps).ok_or_else(|| dc_intl::tr("Could not parse recording H.264 SPS.").to_owned())?;
 
     let mut samples = Vec::with_capacity(relevant.len());
     for (idx, (_, frame)) in relevant.iter().enumerate() {
@@ -115,7 +115,7 @@ pub(crate) fn write_recording_mp4(
         });
     }
     if samples.is_empty() {
-        return Err("Recording produced no video samples.".to_owned());
+        return Err(dc_intl::tr("Recording produced no video samples.").to_owned());
     }
 
     let video = VideoInput {
@@ -135,7 +135,7 @@ pub(crate) fn write_recording_mp4(
         }]
     };
 
-    fs::create_dir_all(output_dir).map_err(|e| format!("Could not create folder: {e}"))?;
+    fs::create_dir_all(output_dir).map_err(|e| dc_intl::msg!("plugin.screen-recorder.could-not-create-folder", error = e))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
@@ -156,7 +156,7 @@ pub(crate) fn write_recording_mp4(
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&part);
-        return Err(format!("Failed to write recording MP4: {err}"));
+        return Err(dc_intl::msg!("plugin.screen-recorder.failed-to-write-recording-mp4", err = err));
     }
     Ok(path)
 }

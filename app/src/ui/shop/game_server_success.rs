@@ -52,7 +52,7 @@ impl GameServerSuccessModal {
             if !formatted.trim().is_empty() {
                 return formatted.replace("**", "");
             }
-            return format!("Your subscription will change starting on {date}.");
+            return dc_intl::msg!("+y0Tjy", renewalDate = date);
         }
         gs_copy(
             "H9ti8H",
@@ -302,6 +302,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

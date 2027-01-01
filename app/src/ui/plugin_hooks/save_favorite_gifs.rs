@@ -51,7 +51,7 @@ impl Root {
     pub(in crate::ui) fn save_favorite_gifs_export(&mut self, cx: &mut Context<Self>) {
         let favs = self.favorite_gif_list();
         if favs.is_empty() {
-            self.put_app_toast("No favorite GIFs to export.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No favorite GIFs to export.").to_owned(), false, cx);
             return;
         }
         let body = format_gif_urls(favs.iter().map(|g| g.url.as_str()));
@@ -61,7 +61,7 @@ impl Root {
     pub(in crate::ui) fn save_working_favorite_gifs_export(&mut self, cx: &mut Context<Self>) {
         let favs = self.favorite_gif_list();
         if favs.is_empty() {
-            self.put_app_toast("No favorite GIFs to check.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No favorite GIFs to check.").to_owned(), false, cx);
             return;
         }
         let total = favs.len();
@@ -86,7 +86,7 @@ impl Root {
             st.token
         });
         let _ = token;
-        self.put_app_toast(format!("Checking {total} favorite GIFs..."), true, cx);
+        self.put_app_toast(dc_intl::msg!("plugin.save-favorite-gifs.checking-favorite-gifs", total = total), true, cx);
     }
 
     pub(in crate::ui) fn save_favorite_gifs_answered(
@@ -113,7 +113,7 @@ impl Root {
         });
         if let Some(urls) = finished {
             if urls.is_empty() {
-                self.put_app_toast("No working favorite GIFs found.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("No working favorite GIFs found.").to_owned(), false, cx);
             } else {
                 let count = urls.len();
                 let body = format_gif_urls(urls.iter().map(String::as_str));
@@ -147,12 +147,12 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => this.put_app_toast(
-                        format!("Saved {count} GIF URLs to {display}."),
+                        dc_intl::msg!("plugin.save-favorite-gifs.saved-gif-urls-to", count = count, display = display),
                         true,
                         cx,
                     ),
                     Err(err) => {
-                        this.put_app_toast(format!("Failed to save GIFs: {err}"), false, cx)
+                        this.put_app_toast(dc_intl::msg!("plugin.save-favorite-gifs.failed-to-save-gifs", err = err), false, cx)
                     }
                 }
                 cx.notify();
@@ -167,13 +167,13 @@ impl Root {
             .items_center()
             .gap(px(8.))
             .child(
-                super::action_chip("save-gifs-all", "Export Favorite GIFs (.txt)", true, false)
+                super::action_chip("save-gifs-all", dc_intl::tr("Export Favorite GIFs (.txt)"), true, false)
                     .on_click(cx.listener(|this, _, _, cx| this.save_favorite_gifs_export(cx))),
             )
             .child(
                 super::action_chip(
                     "save-gifs-working",
-                    "Export Working GIFs (.txt)",
+                    dc_intl::tr("Export Working GIFs (.txt)"),
                     false,
                     false,
                 )

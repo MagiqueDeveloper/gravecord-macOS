@@ -17,6 +17,9 @@
 //! - [`string`]: `intl.string`, the message reserialized (rich-text tags as markdown).
 //! - [`parts::parts`]: a text drawn in parts (words, links, bold words), as the whole message they make.
 //! - [`humanize`]: moment's `duration.humanize()` in the locale's moment words ("2 minutes", "a day ago").
+//!
+//! Texts the official catalogs do not have are gravecord's own messages (`data/own/<locale>.txt`, [`own_texts`]), read
+//! by the same lookups after the official ones: their keys have a dot (`t("update.checking")`).
 
 mod ast;
 mod chunk;
@@ -25,6 +28,11 @@ mod format;
 mod hash;
 mod locale_data;
 mod memo;
+mod number_tables;
+mod numbers;
+#[cfg(test)]
+mod own;
+mod own_texts;
 pub mod parts;
 mod relative;
 mod reverse;
@@ -42,6 +50,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use memo::Memo;
+use own_texts::own;
 use std::sync::{OnceLock, RwLock};
 
 /// The default locale of every loader (`DEFAULT_LOCALE`, module 461217).
@@ -389,11 +398,21 @@ const EN_US_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/en-US.json"));
 /// Pre-sorted compact entry index emitted by `build.rs` into `.rdata` so `en_us()` loads with zero heap allocation.
 static EN_US_ENTRIES: &[Entry] = include!(concat!(env!("OUT_DIR"), "/en-US-entries.rs"));
 
+/// The en-US texts of gravecord's own messages, in the same form.
+const OWN_EN_US_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/own-en-US.json"));
+/// The own en-US messages that are plain text, as (text, key) sorted by the text's bytes.
+static OWN_TEXTS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/own-texts.rs"));
+
+/// The en-US catalogs' JSON: the official one and the own one.
+pub fn en_us_json() -> [&'static str; 2] {
+    [EN_US_JSON, OWN_EN_US_JSON]
+}
+
 fn en_us() -> &'static Catalog {
     static EN_US: OnceLock<Catalog> = OnceLock::new();
     EN_US.get_or_init(|| Catalog {
         formatters: locale_data::formatters(DEFAULT_LOCALE),
-        sources: Cow::Borrowed(&[EN_US_JSON]),
+        sources: Cow::Borrowed(&[EN_US_JSON, OWN_EN_US_JSON]),
         overflow: Box::default(),
         entries: Cow::Borrowed(EN_US_ENTRIES),
         parsed: ParsedCache::default(),
@@ -553,13 +572,24 @@ fn message_in(
     entry_in(locale, catalog, key).map(|(locale, _, message)| (locale, message))
 }
 
+/// The locale's own message of a key, the official one before gravecord's, with the catalog's copy of the key.
+fn translated(
+    locale: &str,
+    catalog: Option<&'static Catalog>,
+    key: &str,
+) -> Option<(&'static str, &'static Message)> {
+    catalog
+        .and_then(|catalog| catalog.get_with_key(key))
+        .or_else(|| own(locale)?.get_with_key(key))
+}
+
 /// [`message_in`] with the catalog's own copy of the key.
 fn entry_in(
     locale: &'static str,
     catalog: Option<&'static Catalog>,
     key: &str,
 ) -> Option<(&'static str, &'static str, &'static Message)> {
-    if let Some((key, found)) = catalog.and_then(|catalog| catalog.get_with_key(key)) {
+    if let Some((key, found)) = translated(locale, catalog, key) {
         return Some((locale, key, found));
     }
     let found = en_us().get_with_key(key);
@@ -656,6 +686,31 @@ pub fn format_runs(key: &str, values: &Args<'_>) -> Vec<(String, Option<Box<str>
     }
 }
 
+/// [`format_runs`] with the address of each run: a `$link` tag names it in its control part (`<$link>text</$link>`
+/// with `privacyPolicyURL`), and the links of a message come in another order in some languages.
+pub fn link_runs(key: &str, values: &Args<'_>) -> Vec<(String, Option<Box<str>>, Option<String>)> {
+    let Some((locale, message)) = message(key) else {
+        return Vec::new();
+    };
+    let formatters = locale_data::formatters(locale);
+    let mut out = Vec::new();
+    for node in &message.nodes {
+        let address = match node {
+            Node::Tag {
+                control: Some(control),
+                ..
+            } => Some(format::plain(control, values, formatters)),
+            _ => None,
+        };
+        out.extend(
+            format::runs(std::slice::from_ref(node), values, formatters)
+                .into_iter()
+                .map(|(text, tag)| (text, tag, address.clone())),
+        );
+    }
+    out
+}
+
 /// `intl.string`: the message reserialized, rich-text tags as markdown and placeholders as `{name}`.
 pub fn string(key: &str) -> Cow<'static, str> {
     match message(key) {
@@ -670,6 +725,41 @@ pub fn string(key: &str) -> Cow<'static, str> {
 /// A number as `Intl.NumberFormat` writes it in the current locale (`intl.data.formatNumber`).
 pub fn number(value: f64) -> String {
     locale_data::formatters(locale()).number(value, None)
+}
+
+pub use numbers::{
+    compact_in, count_in, currency_in, currency_symbol_in, fixed_in, narrow_duration_in, percent_in,
+};
+
+/// A whole number in the current locale: `toLocaleString` of a count.
+pub fn count(value: impl TryInto<i64>) -> String {
+    count_in(locale(), value.try_into().unwrap_or(i64::MAX))
+}
+
+/// A number with exactly `digits` fraction digits in the current locale.
+pub fn fixed(value: f64, digits: u8) -> String {
+    fixed_in(locale(), value, digits)
+}
+
+/// Percent in the current locale, from percent (`30.`), not from the share: module 118751 `l9`. A place where the
+/// official client writes a plain `%` in every language keeps that.
+pub fn percent(points: f64) -> String {
+    percent_in(locale(), points, 0)
+}
+
+/// `Intl.NumberFormat`'s short compact notation in the current locale: `1.2K`.
+pub fn compact(value: f64) -> String {
+    compact_in(locale(), value, None)
+}
+
+/// The power of ten [`compact`] divides a number by: 3 for thousands in English, 4 in Japanese.
+pub fn compact_power(value: f64) -> i32 {
+    numbers::compact_unit(locale(), value).0
+}
+
+/// `Intl.DurationFormat`'s narrow style in the current locale: `1h 22m 12s`.
+pub fn narrow_duration(ms: u64) -> String {
+    narrow_duration_in(locale(), ms)
 }
 
 /// CSS `text-transform: uppercase` in the current locale. The root element's `lang` is the locale (module 446269
@@ -690,6 +780,21 @@ pub fn uppercase_in(code: &str, text: &str) -> String {
             .collect()
     } else {
         text.to_uppercase()
+    }
+}
+
+/// `text` in small letters by the rules of the current language.
+pub fn lowercase(text: &str) -> String {
+    lowercase_in(locale(), text)
+}
+
+/// [`lowercase`] in a given locale.
+pub fn lowercase_in(code: &str, text: &str) -> String {
+    let language = code.split('-').next().unwrap_or(code);
+    if matches!(language, "tr" | "az") {
+        text.replace('\u{130}', "i").replace('I', "\u{131}").to_lowercase()
+    } else {
+        text.to_lowercase()
     }
 }
 
@@ -736,12 +841,9 @@ pub fn template_key(skeleton_text: &str) -> Option<&'static str> {
     static TEMPLATES: OnceLock<std::collections::HashMap<String, &'static str>> = OnceLock::new();
     let templates = TEMPLATES.get_or_init(|| {
         let mut map = std::collections::HashMap::new();
-        en_us().each_message(|key, message| {
-            let mut text = String::new();
-            skeleton(&message.nodes, &mut text);
-            if text.contains(TEMPLATE_HOLE) && !map.contains_key(&text) {
-                let key: &'static str = Box::leak(key.to_owned().into_boxed_str());
-                map.insert(text, key);
+        each_skeleton(&mut |key, text| {
+            if text.contains(TEMPLATE_HOLE) && !map.contains_key(text) {
+                map.insert(text.to_owned(), key);
             }
         });
         map
@@ -749,21 +851,111 @@ pub fn template_key(skeleton_text: &str) -> Option<&'static str> {
     templates.get(skeleton_text).copied()
 }
 
+/// Calls `each` with the key of every en-US message and its words: without its tags, each run of values a
+/// [`TEMPLATE_HOLE`].
+pub fn each_skeleton(each: &mut dyn FnMut(&'static str, &str)) {
+    en_us().each_message(|key, message| {
+        let mut text = String::new();
+        skeleton(&message.nodes, &mut text);
+        each(Box::leak(key.to_owned().into_boxed_str()), &text);
+    });
+}
+
+/// Calls `each` with the key of every en-US message that counts or chooses, and its words in each of its forms: `# vote`
+/// and `# votes`, each run of values a [`TEMPLATE_HOLE`].
+pub fn each_form(each: &mut dyn FnMut(&'static str, &str)) {
+    fn names<'a>(nodes: &'a [Node], out: &mut Vec<&'a str>) {
+        for node in nodes {
+            match node {
+                Node::Select(_, options) | Node::Plural { options, .. } => {
+                    for (name, nodes) in options {
+                        if !out.contains(&&**name) {
+                            out.push(name);
+                        }
+                        names(nodes, out);
+                    }
+                }
+                Node::Tag { children, .. } => names(children, out),
+                _ => {}
+            }
+        }
+    }
+    fn form(nodes: &[Node], chosen: &str, out: &mut String) {
+        for node in nodes {
+            match node {
+                Node::Text(text) => out.push_str(text),
+                Node::Tag { children, .. } => form(children, chosen, out),
+                Node::Select(_, options) | Node::Plural { options, .. } => {
+                    let named = |name: &str| options.iter().find(|(known, _)| &**known == name);
+                    if let Some((_, nodes)) = named(chosen).or_else(|| named("other")).or(options.last()) {
+                        form(nodes, chosen, out);
+                    }
+                }
+                _ if out.ends_with(TEMPLATE_HOLE) => {}
+                _ => out.push(TEMPLATE_HOLE),
+            }
+        }
+    }
+    en_us().each_message(|key, message| {
+        let mut chosen = Vec::new();
+        names(&message.nodes, &mut chosen);
+        if chosen.is_empty() {
+            return;
+        }
+        let key: &'static str = Box::leak(key.to_owned().into_boxed_str());
+        for name in chosen {
+            let mut text = String::new();
+            form(&message.nodes, name, &mut text);
+            each(key, &text);
+        }
+    });
+}
+
+/// Calls `each` with the key and every piece of plain words of the en-US messages that are more than one text: what
+/// stands before, inside and after their tags, values and choices.
+pub fn each_piece(each: &mut dyn FnMut(&'static str, &str)) {
+    fn walk(nodes: &[Node], key: &'static str, each: &mut dyn FnMut(&'static str, &str)) {
+        for node in nodes {
+            match node {
+                Node::Text(text) => each(key, text),
+                Node::Tag { children, .. } => walk(children, key, each),
+                Node::Select(_, options) | Node::Plural { options, .. } => {
+                    for (_, nodes) in options {
+                        walk(nodes, key, each);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    en_us().each_message(|key, message| {
+        if message.nodes.len() > 1 || !matches!(message.nodes.first(), Some(Node::Text(_))) {
+            walk(&message.nodes, Box::leak(key.to_owned().into_boxed_str()), each);
+        }
+    });
+}
+
+/// The literal en-US messages that read `text`: the official ones, or gravecord's own when there is none.
+fn literals_of(text: &str) -> &'static [(&'static str, &'static str)] {
+    [reverse::REVERSE, OWN_TEXTS]
+        .into_iter()
+        .map(|table| {
+            let rest = &table[table.partition_point(|(known, _)| *known < text)..];
+            let same = rest.iter().take_while(|(known, _)| *known == text).count();
+            &rest[..same]
+        })
+        .find(|same| !same.is_empty())
+        .unwrap_or_default()
+}
+
 /// The keys of the literal en-US messages whose text is `text`, in catalog order.
 pub fn keys_of(text: &str) -> impl Iterator<Item = &'static str> {
-    let table = reverse::REVERSE;
-    let start = table.partition_point(|(known, _)| *known < text);
-    table[start..]
-        .iter()
-        .take_while(move |(known, _)| *known == text)
-        .map(|(_, key)| *key)
+    literals_of(text).iter().map(|(_, key)| *key)
 }
 
 /// The table's own copy of a literal en-US message's text.
 fn known_text(text: &str) -> Option<&'static str> {
-    let table = reverse::REVERSE;
-    let start = table.partition_point(|(known, _)| *known < text);
-    table.get(start).map(|(known, _)| *known).filter(|known| *known == text)
+    literals_of(text).first().map(|(known, _)| *known)
 }
 
 /// What [`tr`] does with a literal in a locale.
@@ -778,18 +970,18 @@ pub enum Resolved<'a> {
     Ambiguous(&'a str),
 }
 
-fn resolve<'a>(text: &'a str, catalog: Option<&'static Catalog>) -> Resolved<'a> {
+fn resolve<'a>(text: &'a str, locale: &str, catalog: Option<&'static Catalog>) -> Resolved<'a> {
     let mut keys = keys_of(text).peekable();
     if keys.peek().is_none() {
         return Resolved::Unknown;
     }
-    let translation = |key: &str| -> &'a str {
-        catalog
-            .and_then(|catalog| catalog.get(key))
-            .and_then(|message| message.text.as_deref())
-            .unwrap_or(text)
-    };
-    let translations: Vec<&'a str> = keys.map(translation).collect();
+    // A key the locale has not translated says nothing about the text, so it does not count for English.
+    let translations: Vec<&'a str> = keys
+        .filter_map(|key| translated(locale, catalog, key)?.1.text.as_deref())
+        .collect();
+    if translations.is_empty() {
+        return Resolved::One(text);
+    }
     if translations.iter().all(|found| *found == translations[0]) {
         return Resolved::One(translations[0]);
     }
@@ -827,7 +1019,7 @@ pub fn tr(text: &str) -> &str {
             debug_once(|| format!("tr: no en-US message reads {text:?}"));
             return None;
         };
-        let found = match resolve(known, catalog) {
+        let found = match resolve(known, locale, catalog) {
             Resolved::Unknown => return None,
             Resolved::One(found) => found,
             Resolved::Ambiguous(found) => {
@@ -904,6 +1096,15 @@ macro_rules! t {
     };
     ($key:literal, $($name:ident = $value:expr),+ $(,)?) => {
         $crate::format($key, &[$((stringify!($name), $crate::Arg::from($value))),+])
+    };
+}
+
+/// `msg!("key", name = value, ...)` is [`format`] with anything that prints as a value, taken by reference as
+/// `format!` does: `msg!("LM4ufZ", members = count)`.
+#[macro_export]
+macro_rules! msg {
+    ($key:expr, $($name:ident = $value:expr),+ $(,)?) => {
+        $crate::format($key, &[$((stringify!($name), $crate::Arg::shown(&$value))),+])
     };
 }
 

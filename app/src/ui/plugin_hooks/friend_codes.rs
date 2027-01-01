@@ -1,6 +1,7 @@
 //! FriendCodes (`src/equicordplugins/friendCodes/index.tsx`, GPL-3.0-or-later):
 //! Friend Codes generator, listing, clipboard copy, and revoke panel inside the Add Friend view.
 
+use dc_state::local_time::ToLocal as _;
 use super::super::{Root, color};
 use crate::net::Request;
 use crate::plugins::State;
@@ -56,12 +57,23 @@ fn parse_invite(v: &Value) -> Option<FriendInvite> {
 pub(crate) fn format_invite_meta(inv: &FriendInvite) -> String {
     let exp = chrono::DateTime::parse_from_rfc3339(&inv.expires_at)
         .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
+            let local = dt.to_local();
+            if dc_intl::locale() == dc_intl::DEFAULT_LOCALE {
+                return local.format("%Y-%m-%d %H:%M").to_string();
+            }
+            format!(
+                "{} {}",
+                super::super::timestamps::date_words(local.date_naive(), "yMMMd"),
+                super::super::timestamps::time_words(local.time())
+            )
         })
-        .unwrap_or_else(|_| "Soon".to_owned());
-    format!("Expires {exp} \u{2022} {}/{} uses", inv.uses, inv.max_uses)
+        .unwrap_or_else(|_| dc_intl::tr("Soon").to_owned());
+    dc_intl::msg!(
+        "plugin.friend-codes.expires",
+        time = exp,
+        uses = inv.uses,
+        max = inv.max_uses
+    )
 }
 
 impl Root {
@@ -101,14 +113,14 @@ impl Root {
         if key == CREATE_KEY {
             if let Some(inv) = parse_invite(&body["body"]).or_else(|| parse_invite(body)) {
                 CACHE.with(|c| c.borrow_mut().invites.push(inv));
-                self.put_app_toast("Created Friend Code!".to_owned(), true, cx);
+                self.put_app_toast(dc_intl::tr("Created Friend Code!").to_owned(), true, cx);
             }
             cx.notify();
             return true;
         }
         if key == REVOKE_KEY {
             CACHE.with(|c| c.borrow_mut().invites.clear());
-            self.put_app_toast("Revoked all Friend Codes.".to_owned(), true, cx);
+            self.put_app_toast(dc_intl::tr("Revoked all Friend Codes.").to_owned(), true, cx);
             cx.notify();
             return true;
         }
@@ -150,7 +162,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--text-strong"))
-                                .child(format!("Your Friend Codes \u{2014} {}", invites.len())),
+                                .child(dc_intl::msg!("plugin.friend-codes.your-friend-codes", count = invites.len())),
                         )
                         .child(
                             div()
@@ -160,7 +172,7 @@ impl Root {
                                 .child(
                                     super::action_chip(
                                         "fc-create",
-                                        "Create Friend Code",
+                                        dc_intl::tr("Create Friend Code"),
                                         true,
                                         false,
                                     )
@@ -177,7 +189,7 @@ impl Root {
                                 )
                                 .when(!invites.is_empty(), |row| {
                                     row.child(
-                                        super::action_chip("fc-revoke", "Revoke All", false, true)
+                                        super::action_chip("fc-revoke", dc_intl::tr("Revoke All"), false, true)
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 let _ = this.requests.send(Request::Rest {
                                                     key: Some(REVOKE_KEY.to_owned()),
@@ -195,7 +207,7 @@ impl Root {
                         div()
                             .text_size(px(13.))
                             .text_color(color("--text-muted"))
-                            .child("Loading..."),
+                            .child(dc_intl::tr("Loading...")),
                     )
                 })
                 .when(!loading && invites.is_empty(), |col| {
@@ -203,7 +215,7 @@ impl Root {
                         div()
                             .text_size(px(13.))
                             .text_color(color("--text-muted"))
-                            .child("You don't have any friend codes yet."),
+                            .child(dc_intl::tr("You don't have any friend codes yet.")),
                     )
                 })
                 .when(!invites.is_empty(), |col| {
@@ -249,7 +261,7 @@ impl Root {
                                 .child(
                                     super::action_chip(
                                         SharedString::from(format!("fc-copy-{code_copy}")),
-                                        if copied { "Copied!" } else { "Copy" },
+                                        if copied { dc_intl::tr("Copied!") } else { dc_intl::tr("Copy") },
                                         !copied,
                                         false,
                                     )

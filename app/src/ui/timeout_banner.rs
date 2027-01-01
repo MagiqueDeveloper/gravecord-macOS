@@ -48,11 +48,11 @@ pub(super) fn countdown(now_ms: i64, deadline_ms: i64) -> String {
     };
     let mut parts = Vec::with_capacity(4);
     if days != 0 {
-        parts.push(format!("{days:02}d"));
+        parts.push(format!("{days:02}{}", dc_intl::t("QJyuxY")));
     }
-    parts.push(format!("{hours:02}h"));
-    parts.push(format!("{minutes:02}m"));
-    parts.push(format!("{seconds:02}s"));
+    parts.push(format!("{hours:02}{}", dc_intl::t("1LyF1h")));
+    parts.push(format!("{minutes:02}{}", dc_intl::t("n7dksO")));
+    parts.push(format!("{seconds:02}{}", dc_intl::t("6m/6nM")));
     parts.join(" ")
 }
 

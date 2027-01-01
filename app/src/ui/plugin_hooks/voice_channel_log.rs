@@ -2,6 +2,7 @@
 //! server mutes, cameras, streams, activities and soundboard sounds of the call this account is in, until the app
 //! closes, and shows them in a dialog from the title bar and from a voice channel's menu.
 
+use dc_state::local_time::ToLocal as _;
 use super::super::emoji_popout::Kind as Emoji;
 use super::super::tooltip::{Body, Side, Tip};
 use super::super::{Root, avatar_source, color, icon, modal};
@@ -30,6 +31,10 @@ struct LogState {
 
 thread_local! {
     static STATE: RefCell<LogState> = RefCell::new(LogState::default());
+}
+
+pub(super) fn is_open() -> bool {
+    STATE.with_borrow(|state| state.modal_channel.is_some())
 }
 
 fn read_in(state: &State) -> Option<(LogFilters, String, f32)> {
@@ -80,7 +85,7 @@ fn now_ms() -> i64 {
 fn local(ms: i64) -> chrono::DateTime<chrono::Local> {
     chrono::DateTime::from_timestamp_millis(ms)
         .unwrap_or_default()
-        .with_timezone(&chrono::Local)
+        .to_local()
 }
 
 fn id_of(value: &Value) -> Option<Id> {
@@ -293,7 +298,7 @@ impl Root {
         Some(
             self.with_tip(
                 "voice-channel-log-tip",
-                Tip::text("Voice Channel Logs", Side::Bottom),
+                Tip::text(dc_intl::tr("Voice Channel Logs"), Side::Bottom),
                 button,
                 cx,
             )
@@ -359,18 +364,18 @@ impl Root {
                 .justify_center()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("No logs to display.")
+                .child(dc_intl::tr("No logs to display."))
         } else {
             div().py(px(8.)).flex().flex_col().children(rows)
         };
         let spec = modal::Spec {
             id: "voice-channel-log",
-            title: format!("{name} logs").into(),
+            title: dc_intl::msg!("plugin.voice-channel-log.title", name = name).into(),
             subtitle: None,
             body: Some(body.into_any_element()),
             buttons: vec![modal::button(
                 "voice-channel-log-clear",
-                "Clear logs",
+                dc_intl::tr("Clear logs"),
                 modal::Tone::Critical,
                 move |_, _, cx| {
                     STATE.with_borrow_mut(|state| state.by_channel.remove(&channel_id));
@@ -397,7 +402,7 @@ impl Root {
     ) -> AnyElement {
         let user = entry.user_id;
         let known = self.stores.users.get(&user);
-        let name = known.map_or_else(|| "Unknown".to_owned(), |user| user.display_name().to_owned());
+        let name = known.map_or_else(|| dc_intl::t("yWkgeO").to_owned(), |user| user.display_name().to_owned());
         let picture = guild
             .and_then(|guild| self.stores.members.get(guild, user)?.avatar_url(guild))
             .map(|url| (format!("vcl-avatar:{url}"), url))
@@ -413,7 +418,7 @@ impl Root {
             .app
             .as_ref()
             .and_then(|app| self.activities.names.get(app).cloned())
-            .unwrap_or_else(|| "Unknown activity".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Unknown activity").to_owned());
         let text = describe(entry.kind, &app);
         let avatar = div()
             .id(SharedString::from(format!("vcl-avatar-{ix}")))
@@ -437,7 +442,7 @@ impl Root {
             let saved = sound.clone();
             actions.push(self.voice_channel_log_action(
                 format!("vcl-play-{ix}"),
-                "Play sound",
+                dc_intl::tr("Play sound"),
                 "plugin_vcl_play",
                 move |this, _| {
                     let volume = settings().map_or(0.5, |(_, _, volume)| f64::from(volume));
@@ -447,7 +452,7 @@ impl Root {
             ));
             actions.push(self.voice_channel_log_action(
                 format!("vcl-save-{ix}"),
-                "Save sound",
+                dc_intl::tr("Save sound"),
                 "plugin_vcl_save",
                 move |this, cx| {
                     let kind = settings().map_or_else(|| ".ogg".to_owned(), |(_, kind, _)| kind);
@@ -459,7 +464,7 @@ impl Root {
         if let Some(app) = entry.app.as_ref().and_then(|app| app.parse::<Id>().ok()) {
             actions.push(self.voice_channel_log_action(
                 format!("vcl-app-{ix}"),
-                "View activity",
+                dc_intl::tr("View activity"),
                 "plugin_vcl_view",
                 move |this, cx| {
                     close_modal();
@@ -547,7 +552,7 @@ impl Root {
                                 close_modal();
                                 this.open_full_profile(user, window, cx);
                             }))
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     .child(
                         div()
@@ -623,7 +628,7 @@ fn date_line(date: &str) -> AnyElement {
         .font_weight(FontWeight(700.))
         .text_color(color("--text-muted"))
         .child(line())
-        .child(div().px(px(8.)).child(date.to_uppercase()))
+        .child(div().px(px(8.)).child(dc_intl::uppercase(date)))
         .child(line())
         .into_any_element()
 }

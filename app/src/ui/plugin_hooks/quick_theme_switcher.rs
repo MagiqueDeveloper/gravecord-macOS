@@ -168,7 +168,7 @@ impl Root {
         if let Some(target) = target {
             self.quick_apply_theme_target(&target);
             if cfg.show_notifications {
-                self.put_app_toast(format!("Theme: {}", target.display_name()), true, cx);
+                self.put_app_toast(dc_intl::msg!("plugin.quick-theme-switcher.theme", display_name = dc_intl::tr(target.display_name())), true, cx);
             }
             cx.notify();
         }
@@ -196,7 +196,7 @@ impl Root {
         if ks.modifiers.alt && matches!(ks.key.as_str(), "right" | "left" | "up" | "down" | "r") {
             let list = self.refresh_quick_themes(&cfg);
             if cfg.show_notifications {
-                self.put_app_toast(format!("Reloaded {} themes", list.len()), true, cx);
+                self.put_app_toast(dc_intl::msg!("plugin.quick-theme-switcher.reloaded-themes", list = list.len()), true, cx);
             }
             cx.notify();
             return true;
@@ -216,7 +216,7 @@ impl Root {
                     theme_proto: 3,
                 });
                 if cfg.show_notifications {
-                    self.put_app_toast("Reset theme to Dark".to_owned(), true, cx);
+                    self.put_app_toast(dc_intl::tr("Reset theme to Dark").to_owned(), true, cx);
                 }
                 cx.notify();
                 true
@@ -250,9 +250,7 @@ impl Root {
                             "Cmd+Shift+Left/Right (or Ctrl+Shift+Left/Right while typing) cycles themes; Cmd+Shift+Down resets to Dark; Cmd+Shift+Option reloads ({local_count} local JSON files loaded)."
                         )
                     } else {
-                        format!(
-                            "Ctrl+Shift+Left/Right cycles themes; Ctrl+Shift+Down resets to Dark; Ctrl+Shift+Alt reloads ({local_count} local JSON files loaded)."
-                        )
+                        dc_intl::msg!("plugin.quick-theme-switcher.ctrl-shift-left-right-cycles-themes", local_count = local_count)
                     }),
             )
             .child(
@@ -261,17 +259,17 @@ impl Root {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        super::action_chip("qts-prev", "Prev Theme", false, false).on_click(
+                        super::action_chip("qts-prev", dc_intl::tr("Prev Theme"), false, false).on_click(
                             cx.listener(|this, _, _, cx| this.quick_theme_cycle(false, cx)),
                         ),
                     )
                     .child(
-                        super::action_chip("qts-next", "Next Theme", true, false).on_click(
+                        super::action_chip("qts-next", dc_intl::tr("Next Theme"), true, false).on_click(
                             cx.listener(|this, _, _, cx| this.quick_theme_cycle(true, cx)),
                         ),
                     )
                     .child(
-                        super::action_chip("qts-save-local", "Save Current Custom", false, false)
+                        super::action_chip("qts-save-local", dc_intl::tr("Save Current Custom"), false, false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_current_custom_theme_file(cx);
                             })),

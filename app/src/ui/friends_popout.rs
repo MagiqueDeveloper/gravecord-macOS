@@ -144,7 +144,7 @@ impl Root {
                 let user = self.stores.users.get(&uid);
                 let name = user
                     .map(|u| u.display_name().to_owned())
-                    .unwrap_or_else(|| format!("User {uid}"));
+                    .unwrap_or_else(|| dc_intl::msg!("cards.user", id = uid));
                 let game_name = self.stores.presence.get(uid, None).and_then(|p| {
                     p.visible_activities()
                         .iter()
@@ -217,9 +217,9 @@ impl Root {
                         .text_color(color("--text-muted"))
                         .text_center()
                         .child(match tab {
-                            FriendsPopoutTab::Online => "No friends online right now.",
-                            FriendsPopoutTab::All => "No friends added yet.",
-                            FriendsPopoutTab::Pending => "No pending friend requests.",
+                            FriendsPopoutTab::Online => dc_intl::tr("No friends online right now."),
+                            FriendsPopoutTab::All => dc_intl::tr("No friends added yet."),
+                            FriendsPopoutTab::Pending => dc_intl::tr("No pending friend requests."),
                         }),
                 )
                 .into_any_element()
@@ -248,8 +248,8 @@ impl Root {
                             .to_uppercase()
                             .to_string();
                         let sub = game_name.clone().unwrap_or_else(|| match kind {
-                            3 => "Incoming Friend Request".to_owned(),
-                            4 => "Outgoing Friend Request".to_owned(),
+                            3 => dc_intl::tr("Incoming Friend Request").to_owned(),
+                            4 => dc_intl::tr("Outgoing Friend Request").to_owned(),
                             _ => status.clone(),
                         });
                         let invite_game = game_name.clone();
@@ -321,7 +321,7 @@ impl Root {
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(color("--text-strong"))
                                                     .truncate()
-                                                    .child(name),
+                                                    .child(crate::emoji_font::name(name)),
                                             )
                                             .child(
                                                 div()
@@ -506,20 +506,20 @@ impl Root {
                             .child(tab_pill(
                                 FriendsPopoutTab::Online,
                                 "fp-tab-online",
-                                "Online".to_owned(),
+                                dc_intl::t("WbGtnH").to_owned(),
                             ))
                             .child(tab_pill(
                                 FriendsPopoutTab::All,
                                 "fp-tab-all",
-                                "All".to_owned(),
+                                dc_intl::t("E407b7").to_owned(),
                             ))
                             .child(tab_pill(
                                 FriendsPopoutTab::Pending,
                                 "fp-tab-pending",
                                 if pending_count > 0 {
-                                    format!("Pending ({pending_count})")
+                                    dc_intl::msg!("Wo+zL0", count = pending_count)
                                 } else {
-                                    "Pending".to_owned()
+                                    dc_intl::tr("Pending").to_owned()
                                 },
                             )),
                     ),
@@ -543,6 +543,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }

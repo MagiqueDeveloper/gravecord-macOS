@@ -137,7 +137,7 @@ impl Root {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child(format!("{pct}%")),
+                                    .child(dc_intl::percent(f64::from(pct))),
                             )
                             .child(
                                 div()
@@ -342,7 +342,7 @@ impl Root {
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--text-strong"))
-                                .child(format!("{pct}%")),
+                                .child(dc_intl::percent(f64::from(pct))),
                         )
                         .child(
                             div()
@@ -546,6 +546,7 @@ impl Root {
                     .children(unenrolled_modal),
             )
             .with_priority(95)
+            .stacked()
             .into_any_element(),
         )
     }

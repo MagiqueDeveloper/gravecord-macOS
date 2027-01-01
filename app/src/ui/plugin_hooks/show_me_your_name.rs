@@ -419,7 +419,7 @@ impl Root {
         let in_guild = guild_id.is_some();
         let nick = guild_id
             .and_then(|g| self.stores.members.get(g, user.id))
-            .and_then(|m| m.nick.as_deref());
+            .and_then(|m| m.shown_nick());
         let friend = self.stores.friend_nickname(user.id);
         let custom = custom_nickname(user.id);
         let streamer_mode = self.pref_on("streamer_mode", false);
@@ -584,8 +584,8 @@ impl Root {
     }
 
     pub(in crate::ui) fn show_me_your_name_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let uid_ed = card_editor(|s| &mut s.user_id, "User ID", cx);
-        let nick_ed = card_editor(|s| &mut s.nickname, "Custom nickname", cx);
+        let uid_ed = card_editor(|s| &mut s.user_id, dc_intl::tr("User ID"), cx);
+        let nick_ed = card_editor(|s| &mut s.nickname, dc_intl::tr("Custom nickname"), cx);
         let entries = all_custom_nicknames();
         let mut rows = Vec::new();
         for (uid, nick) in entries {
@@ -611,7 +611,7 @@ impl Root {
                     .child(
                         action_chip(
                             SharedString::from(format!("smyn-rm-{uid}")),
-                            "Remove",
+                            dc_intl::t("N86XcP"),
                             false,
                             false,
                         )
@@ -635,7 +635,7 @@ impl Root {
                     .text_size(px(13.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Custom Nicknames ({custom})"),
+                    .child(dc_intl::tr("Custom Nicknames ({custom})")),
             )
             .child(
                 div()
@@ -668,7 +668,7 @@ impl Root {
                             .items_center()
                             .child(nick_ed),
                     )
-                    .child(action_chip("smyn-add-nick", "Save", true, false).on_click(
+                    .child(action_chip("smyn-add-nick", dc_intl::tr("Save"), true, false).on_click(
                         cx.listener(move |_, _, _, cx| {
                             let raw_id = add_uid.read(cx).text().trim().to_owned();
                             let nick = add_nick.read(cx).text().trim().to_owned();

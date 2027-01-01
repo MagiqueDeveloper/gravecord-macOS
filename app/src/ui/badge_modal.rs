@@ -1,6 +1,7 @@
 //! The badge directory modal (module 319842) and what it reads: the catalog of a user's badges,
 //! `GET /users/{id}/badges` (`USER_BADGES`, module 682618 `RS`; `@me` for the signed-in user).
 
+use dc_state::local_time::ToLocal as _;
 use super::tooltip::{Body, Side, Tip};
 use super::{Root, avatar_source, color, icon};
 use crate::net::Request;
@@ -170,9 +171,7 @@ pub(super) fn badge_description(body: &Value, id: &str, description: &str) -> St
             .as_str()
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
             .map(|date| {
-                date.with_timezone(&chrono::Local)
-                    .format("%b %-d, %Y")
-                    .to_string()
+                super::timestamps::date_words(date.to_local().date_naive(), "yMMMd")
             })
     };
     let with_date = |key: &'static str, date: String| {
@@ -278,14 +277,8 @@ fn obtained_at(badge: &Value) -> Option<&str> {
 /// `M/D/YY` of an ISO time in the local zone, the `date` `short` format of the en-US strings.
 fn short_date(iso: &str) -> Option<String> {
     let time = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
-    let local = time.with_timezone(&chrono::Local);
-    use chrono::Datelike;
-    Some(format!(
-        "{}/{}/{:02}",
-        local.month(),
-        local.day(),
-        local.year() % 100
-    ))
+    let local = time.to_local();
+    Some(super::timestamps::date_words(local.date_naive(), "yyMd"))
 }
 
 /// Whether a catalog icon URL points to an image format our pipeline decodes (skipping WebM/MP4/JSON/Rive).
@@ -1209,6 +1202,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(5)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1377,7 +1371,7 @@ impl Root {
                             .text_color(color("--text-subtle"))
                             .child(eyebrow)
                     }))
-                    .child(title.to_uppercase()),
+                    .child(dc_intl::uppercase(&title)),
             )
             .child(accessory);
 
@@ -1982,6 +1976,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2182,6 +2177,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

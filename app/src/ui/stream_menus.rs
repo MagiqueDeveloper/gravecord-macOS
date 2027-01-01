@@ -57,7 +57,7 @@ pub(super) const STREAM_RESOLUTIONS: [Resolution; 5] = [
 
 /// `bW+JCW`: "15 FPS".
 pub(super) fn frame_rate_label(fps: u32) -> String {
-    format!("{fps} FPS")
+    dc_intl::msg!("bW+JCW", value = fps)
 }
 
 fn frame_rate_shows_premium(prefs: &Prefs, account: go_live::Account, fps: u32) -> bool {
@@ -744,7 +744,7 @@ impl Root {
             rows.push(match row {
                 CameraRow::Devices => go_live::caret_row_with(
                     CAMERA_ROW,
-                    dc_intl::tr("Camera"),
+                    dc_intl::t("F122Gz"),
                     devices
                         .iter()
                         .find(|device| Some(&device.id) == chosen.as_ref())

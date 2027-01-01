@@ -854,7 +854,9 @@ impl Root {
     }
 
     pub(super) fn profile_effect_hovered(&self, key: &str) -> bool {
+        // An open status bubble takes the pointer from the profile it lies on.
         self.profile_effects.borrow().hovered.contains(key)
+            || self.status_bubbles.borrow().covers(key)
     }
 
     /// The pointer entered or left the profile that `key` names.

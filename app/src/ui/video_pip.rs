@@ -372,7 +372,7 @@ pub(super) struct VideoPip {
     /// An idle check is waiting.
     idle_check: bool,
     /// `openPosition` and the width of each kind of window, read from storage the first time.
-    place: Option<(Corner, [f32; 2])>,
+    place: std::cell::Cell<Option<(Corner, [f32; 2])>>,
     /// Last rendered top-left corner so mid-flight re-grabs never jump.
     drawn_at: std::cell::Cell<Option<(f32, f32)>>,
     drag: Option<Drag>,
@@ -499,9 +499,10 @@ impl Root {
         }
     }
 
-    /// `openPosition` and the widths of `PictureInPictureStore` (the defaults when nothing is stored).
+    /// `openPosition` and the widths of `PictureInPictureStore` (the defaults when nothing is stored), read once: from
+    /// then on only a drag or a resize of this window changes them.
     fn pip_places(&self) -> (Corner, [f32; 2]) {
-        if let Some(place) = self.video_pip.place {
+        if let Some(place) = self.video_pip.place.get() {
             return place;
         }
         let stored = crate::storage::get(STORE).unwrap_or(serde_json::Value::Null);
@@ -514,10 +515,12 @@ impl Root {
                 .as_f64()
                 .map_or(WIDTH, |w| w as f32)
         };
-        (
+        let place = (
             corner,
             [width(PipWindowKind::Video), width(PipWindowKind::Activity)],
-        )
+        );
+        self.video_pip.place.set(Some(place));
+        place
     }
 
     fn pip_place(&self, kind: PipWindowKind) -> (Corner, f32) {
@@ -528,7 +531,7 @@ impl Root {
     fn pip_store(&mut self, kind: PipWindowKind, corner: Corner, width: f32) {
         let (_, mut widths) = self.pip_places();
         widths[kind as usize] = width;
-        self.video_pip.place = Some((corner, widths));
+        self.video_pip.place.set(Some((corner, widths)));
         let stored = crate::storage::get(STORE).unwrap_or(serde_json::Value::Null);
         let camera = stored["pipWidths"]["1"].as_f64().unwrap_or(160.);
         crate::storage::set(
@@ -1000,7 +1003,7 @@ impl Root {
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(dark("--text-overlay-light"))
-                .child(user.display_name().to_owned())
+                .child(crate::emoji_font::name(user.display_name().to_owned()))
         });
         let controls_vis = super::motion::value(
             super::motion::key("video-pip:controls"),

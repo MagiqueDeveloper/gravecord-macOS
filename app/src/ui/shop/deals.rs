@@ -435,6 +435,9 @@ const MONTHS: [(&str, &str); 12] = [
 /// the whole month name ("Dec. 5", "May 5"), in the zone `zone` (the client's own).
 pub fn reveal_date_label<Tz: TimeZone>(at: i64, zone: &Tz) -> Option<String> {
     let date = zone.timestamp_millis_opt(at).single()?;
+    if dc_intl::locale() != dc_intl::DEFAULT_LOCALE {
+        return Some(crate::ui::timestamps::date_words(date.date_naive(), "MMMd"));
+    }
     let (short, long) = MONTHS[date.month0() as usize];
     let month = if short == long {
         short.to_owned()

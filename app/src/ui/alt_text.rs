@@ -99,7 +99,7 @@ impl Root {
                 }),
             )
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child("ALT");
+            .child(dc_intl::tr("ALT"));
         let popout = shown.then(|| {
             div()
                 .id(SharedString::from(format!("alt-popout-{key}")))
@@ -136,7 +136,7 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
-                        .child("Image Description (Alt Text)"),
+                        .child(dc_intl::tr("Image Description (Alt Text)")),
                 )
                 .child(
                     div()

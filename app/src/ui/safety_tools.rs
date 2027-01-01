@@ -522,6 +522,7 @@ impl Root {
                         .child(card),
                 )
                 .with_priority(98)
+                .stacked()
                 .into_any_element(),
             );
         }

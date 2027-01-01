@@ -99,7 +99,7 @@ pub(in crate::ui) fn gif_provider_badge(id: &str, url: &str) -> Option<&'static 
 
 /// The search field's placeholder ("Klipy" turned into the provider's name).
 pub(in crate::ui) fn gif_provider_placeholder() -> Option<String> {
-    gif_provider().map(|provider| format!("Search {}", provider.label()))
+    gif_provider().map(|provider| dc_intl::msg!("plugin.gif-provider-switcher.search", name = provider.label()))
 }
 
 #[cfg(test)]

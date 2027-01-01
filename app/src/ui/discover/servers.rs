@@ -253,7 +253,7 @@ impl Root {
             .as_ref()
             .map(|results| results.query.clone())
             .unwrap_or_default();
-        format!("Search results for \"{query}\"")
+        dc_intl::msg!("zHdzqW", query = query)
     }
 
     // ---- lurking ----
@@ -338,9 +338,9 @@ impl Root {
         // Module 778858's error handling: paused invites and bans have their own wording.
         self.discover.notice = Some(
             match code {
-                Some(180_000) => "Invites to this server are currently paused.",
-                Some(40_007) => "Uh-oh. Looks like you've been banned.",
-                _ => "Something went wrong. Try again.",
+                Some(180_000) => dc_intl::tr("Invites to this server are currently paused."),
+                Some(40_007) => dc_intl::t("GzD/aa"),
+                _ => dc_intl::tr("Something went wrong. Try again."),
             }
             .to_owned(),
         );
@@ -439,8 +439,8 @@ impl Root {
             }
             Load::Failed => {
                 page = page.child(self.discover_message(
-                    "Something went wrong",
-                    "We couldn't load servers. Try again.",
+                    dc_intl::tr("Something went wrong"),
+                    dc_intl::tr("We couldn't load servers. Try again."),
                     Some("discover-servers-retry"),
                     cx,
                 ));
@@ -483,7 +483,7 @@ impl Root {
                             this.discover_retry();
                             cx.notify();
                         }))
-                        .child("Try again"),
+                        .child(dc_intl::t("hxmQ/e")),
                 )
             })
             .into_any_element()
@@ -521,7 +521,7 @@ impl Root {
         };
         let category_name = |id: i64| -> String {
             if id == -1 {
-                return "All".to_owned();
+                return dc_intl::t("Omu0fS").to_owned();
             }
             self.discover
                 .servers
@@ -539,7 +539,7 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(text(14., 18., 500., "--text-muted").child("Show"))
+            .child(text(14., 18., 500., "--text-muted").child(dc_intl::tr("Show")))
             .child(
                 div()
                     .id("discover-show")
@@ -575,7 +575,7 @@ impl Root {
             )
             .when(menu == Menu::Show, |this| {
                 let mut items: Vec<(i64, String, u64)> =
-                    vec![(-1, "All".to_owned(), results.all_total)];
+                    vec![(-1, dc_intl::t("Omu0fS").to_owned(), results.all_total)];
                 for (id, count) in &results.counts {
                     items.push((*id, category_name(*id), *count));
                 }
@@ -847,19 +847,19 @@ impl Root {
             let named = (results.category != -1).then(|| category_name(results.category));
             let (heading, body) = match named {
                 Some(name) => (
-                    format!("No results found in {name}"),
-                    "Try searching for something else or see results from all categories.",
+                    dc_intl::msg!("+1WAFb", categoryName = name),
+                    dc_intl::t("JaLoFF"),
                 ),
                 None => (
-                    "No results found".to_owned(),
-                    "Try searching for something else.",
+                    dc_intl::t("Ivw1Is").to_owned(),
+                    dc_intl::tr("Try searching for something else."),
                 ),
             };
             page = page.child(self.discover_message(&heading, body, None, cx));
         } else if results.failed && results.guilds.is_empty() {
             page = page.child(self.discover_message(
-                "Something went wrong",
-                "We couldn't load servers. Try again.",
+                dc_intl::tr("Something went wrong"),
+                dc_intl::tr("We couldn't load servers. Try again."),
                 Some("discover-results-retry"),
                 cx,
             ));
@@ -1010,7 +1010,7 @@ impl Root {
                                         text(16., 20., 600., "--text-strong")
                                             .min_w(px(0.))
                                             .truncate()
-                                            .child(card.name.clone()),
+                                            .child(crate::emoji_font::name(card.name.clone())),
                                     ),
                             )
                             .child(
@@ -1032,13 +1032,13 @@ impl Root {
                                     .children(card.online.map(|count| {
                                         counts(
                                             "--green-360",
-                                            format!("{} Online", data::group_digits(count)),
+                                            dc_intl::msg!("LC+S+m", membersOnline = data::group_digits(count)),
                                         )
                                     }))
                                     .children(card.members.map(|count| {
                                         counts(
                                             "--primary-300",
-                                            format!("{} Members", data::group_digits(count)),
+                                            dc_intl::msg!("LM4ufZ", members = data::group_digits(count)),
                                         )
                                     })),
                             ),
@@ -1079,7 +1079,7 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(text(14., 18., 600., "--text-strong").child("Loading...")),
+                                .child(text(14., 18., 600., "--text-strong").child(dc_intl::tr("Loading..."))),
                         )
                     }),
             )

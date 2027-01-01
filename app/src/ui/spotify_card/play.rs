@@ -82,14 +82,11 @@ fn refusal(reply: &Reply) -> Option<String> {
     match reply {
         Reply::Played => None,
         Reply::PremiumRequired | Reply::Failed(FailureReason::PremiumRequired) => {
-            Some("Spotify Premium is required to play full songs.".to_owned())
+            Some(dc_intl::tr("Spotify Premium is required to play full songs.").to_owned())
         }
-        Reply::RateLimited(wait) => Some(format!(
-            "Spotify is rate limiting requests. Try again in {}s.",
-            wait.as_secs().max(1)
-        )),
+        Reply::RateLimited(wait) => Some(dc_intl::msg!("spotify.limited", secs = wait.as_secs().max(1))),
         Reply::Failed(reason) => Some(crate::ui::spotify_activity::failure_toast_message(*reason)),
-        _ => Some("Spotify could not play this.".to_owned()),
+        _ => Some(dc_intl::tr("Spotify could not play this.").to_owned()),
     }
 }
 
@@ -362,7 +359,7 @@ impl Root {
             .take_if(|(asked, _)| *asked == request)
         {
             match refusal(reply) {
-                None => self.show_success_toast(format!("Playing on {device}"), cx),
+                None => self.show_success_toast(dc_intl::msg!("A17aM8", platform = device), cx),
                 Some(why) => self.put_app_toast(why, false, cx),
             }
         }

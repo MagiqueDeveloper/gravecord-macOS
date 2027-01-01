@@ -253,9 +253,9 @@ impl Root {
             .unwrap_or_default();
         if roles.is_empty() && cfg!(feature = "capture") {
             roles = vec![
-                (8001, "Moderators".to_owned(), rgba(0x57f287ff)),
-                (8002, "Contributors".to_owned(), rgba(0xfee75cff)),
-                (8003, "Members".to_owned(), rgba(0x5865f2ff)),
+                (8001, dc_intl::tr("Moderators").to_owned(), rgba(0x57f287ff)),
+                (8002, dc_intl::tr("Contributors").to_owned(), rgba(0xfee75cff)),
+                (8003, dc_intl::tr("Members").to_owned(), rgba(0x5865f2ff)),
             ];
         }
 
@@ -534,6 +534,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

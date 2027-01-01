@@ -170,7 +170,7 @@ pub fn create_collection(
 ) -> Result<Collection, String> {
     let full_name = ensure_prefix(name, prefix);
     if strip_prefix(&full_name, prefix).trim().is_empty() {
-        return Err("Collection name cannot be empty.".to_owned());
+        return Err(dc_intl::tr("Collection name cannot be empty.").to_owned());
     }
     let mut guard = STORE.lock().map_err(|_| "Store lock poisoned".to_owned())?;
     if guard
@@ -178,7 +178,7 @@ pub fn create_collection(
         .iter()
         .any(|c| c.name.eq_ignore_ascii_case(&full_name))
     {
-        return Err("A collection with that name already exists.".to_owned());
+        return Err(dc_intl::tr("A collection with that name already exists.").to_owned());
     }
     let ts = now_ms();
     let col = Collection {
@@ -196,10 +196,10 @@ pub fn create_collection(
 pub fn rename_collection(old_name: &str, new_name: &str, prefix: &str) -> Result<String, String> {
     let clean = strip_prefix(new_name, prefix).trim().to_owned();
     if clean.is_empty() {
-        return Err("Collection name cannot be empty.".to_owned());
+        return Err(dc_intl::tr("Collection name cannot be empty.").to_owned());
     }
     if clean.chars().count() >= 25 {
-        return Err("Name can't be longer than 24 characters.".to_owned());
+        return Err(dc_intl::tr("Name can't be longer than 24 characters.").to_owned());
     }
     let full_new = ensure_prefix(&clean, prefix);
     let mut guard = STORE.lock().map_err(|_| "Store lock poisoned".to_owned())?;
@@ -209,13 +209,13 @@ pub fn rename_collection(old_name: &str, new_name: &str, prefix: &str) -> Result
             .iter()
             .any(|c| c.name.eq_ignore_ascii_case(&full_new))
     {
-        return Err("A collection with that name already exists.".to_owned());
+        return Err(dc_intl::tr("A collection with that name already exists.").to_owned());
     }
     let col = guard
         .collections
         .iter_mut()
         .find(|c| c.name == old_name)
-        .ok_or_else(|| "Collection not found.".to_owned())?;
+        .ok_or_else(|| dc_intl::tr("Collection not found.").to_owned())?;
     col.name = full_new.clone();
     col.last_updated = now_ms();
     save_to_disk(&guard);
@@ -342,7 +342,7 @@ pub fn parse_store_bytes(bytes: &[u8]) -> Result<CollectionStore, String> {
     if let Ok(cols) = serde_json::from_slice::<Vec<Collection>>(bytes) {
         return Ok(CollectionStore { collections: cols });
     }
-    Err("Invalid GIF collections JSON.".to_owned())
+    Err(dc_intl::tr("Invalid GIF collections JSON.").to_owned())
 }
 
 pub fn import_json(raw: &str, collection_prefix: &str, item_prefix: &str) -> Result<usize, String> {

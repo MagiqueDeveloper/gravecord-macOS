@@ -27,8 +27,8 @@ jobs:
           # Left out: a clock that needs a free core, and three players that need the VP9 decoder of a desktop Windows.
           - name: tests
             run: >-
-              cargo test --locked --no-fail-fast -p gravecord -p dc-detect -p dc-hotkey -p dc-overlay -p dc-state
-              -p dc-voice --features gravecord/capture --
+              cargo test --locked --no-fail-fast -p gravecord -p dc-detect -p dc-hotkey -p dc-intl -p dc-overlay
+              -p dc-state -p dc-themes -p dc-tokens -p dc-voice --features gravecord/capture --
               --skip ticks_stay_on_a_steady_20_ms_cadence_under_load
               --skip progressive_playback_starts_before_download_completes_for_every_streamable_format
               --skip streams_without_a_length_in_their_header_play_on_past_the_download_edge
@@ -36,7 +36,7 @@ jobs:
           - name: tests of the window backend
             run: cargo test --locked -p gpui_windows --lib -- --include-ignored
           - name: clippy with capture
-            run: cargo clippy --locked --no-deps --all-targets -p gravecord -p dc-detect -p dc-hotkey -p dc-media -p dc-overlay -p dc-state -p dc-voice --features gravecord/capture -- -D warnings
+            run: cargo clippy --locked --no-deps --all-targets -p gravecord -p dc-detect -p dc-hotkey -p dc-intl -p dc-media -p dc-overlay -p dc-state -p dc-themes -p dc-tokens -p dc-voice --features gravecord/capture -- -D warnings
           - name: clippy of the release app
             run: cargo clippy --locked --no-deps -p gravecord -- -D warnings
           # A debug build of gpui reads its shaders from the checkout as it starts; this one has to start elsewhere.

@@ -17,7 +17,7 @@ pub(super) fn place_line(
     guild: Option<&str>,
 ) -> String {
     let mut place = match thread_parent {
-        Some(parent) => format!("\"{channel}\" in #{parent}"),
+        Some(parent) => dc_intl::msg!("plugin.notification-title.in", channel = channel, parent = parent),
         None if guild.is_some() => format!("#{channel}"),
         None => channel.to_owned(),
     };
@@ -32,7 +32,7 @@ impl Root {
     fn notification_name(&self, guild: Option<Id>, user: &User) -> String {
         guild
             .and_then(|guild| self.stores.members.get(guild, user.id))
-            .and_then(|member| member.nick.clone())
+            .and_then(|member| member.shown_nick().map(str::to_owned))
             .unwrap_or_else(|| self.dm_display_name(user))
     }
 

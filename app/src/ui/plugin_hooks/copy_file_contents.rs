@@ -21,11 +21,11 @@ pub(in crate::ui) fn enabled() -> bool {
 
 pub(in crate::ui) fn button_tooltip(has_text: bool, copied: bool) -> &'static str {
     if copied {
-        "Copied!"
+        dc_intl::tr("Copied!")
     } else if has_text {
-        "Copy File Contents"
+        dc_intl::tr("Copy File Contents")
     } else {
-        "Loading file contents..."
+        dc_intl::tr("Loading file contents...")
     }
 }
 
@@ -65,12 +65,12 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let Some(content) = text.clone() else {
-                    this.put_app_toast("File contents are still loading.".to_owned(), false, cx);
+                    this.put_app_toast(dc_intl::tr("File contents are still loading.").to_owned(), false, cx);
                     return;
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(content));
                 this.copied_file_attachment = Some((att_id, Instant::now()));
-                this.show_success_toast("Copied to clipboard".to_owned(), cx);
+                this.show_success_toast(dc_intl::tr("Copied to clipboard").to_owned(), cx);
                 cx.spawn(async move |root, cx| {
                     cx.background_executor().timer(COPIED_HOLD).await;
                     let _ = root.update(cx, |this, cx| {

@@ -196,11 +196,11 @@ impl Pending {
         Self {
             id: "fake-nitro-embed-modal",
             // Plugin text, not a Discord string: the test that every adopted literal is an en-US message skips it.
-            title: "Hold on!".to_owned(),
-            before: FAKE_NITRO_EMBED_NOTICE.to_owned(),
+            title: dc_intl::tr("Hold on!").to_owned(),
+            before: dc_intl::tr(FAKE_NITRO_EMBED_NOTICE).to_owned(),
             name: String::new(),
             after: String::new(),
-            confirm: "Send Anyway".to_owned(),
+            confirm: dc_intl::tr("Send Anyway").to_owned(),
             critical: false,
             check: true,
             then: Some(Then::SendText { channel, content }),
@@ -229,8 +229,8 @@ impl Pending {
         Self {
             id: "fake-nitro-attach-modal",
             // Plugin text, not a Discord string: the test that every adopted literal is an en-US message skips it.
-            title: "Hold on!".to_owned(),
-            before: FAKE_NITRO_ATTACH_NOTICE.to_owned(),
+            title: dc_intl::tr("Hold on!").to_owned(),
+            before: dc_intl::tr(FAKE_NITRO_ATTACH_NOTICE).to_owned(),
             name: String::new(),
             after: String::new(),
             confirm: dc_intl::tr("OK").to_owned(),
@@ -355,7 +355,7 @@ impl Root {
                                     if let Some(request) = confirmed_removal(id, action, current) {
                                         let _ = this.requests.send(request);
                                     } else {
-                                        this.put_app_toast("The thread or your permissions changed. Open the menu again.".to_owned(), false, cx);
+                                        this.put_app_toast(dc_intl::tr("The thread or your permissions changed. Open the menu again.").to_owned(), false, cx);
                                     }
                                 }
                                 Then::Send(request) => {

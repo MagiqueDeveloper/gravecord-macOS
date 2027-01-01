@@ -1000,6 +1000,12 @@ fn a_change_of_the_rows_keeps_a_scrolled_up_view_where_it_is() {
             let refused = json!({"ok": false, "status": 400, "body": {"code": 200000}});
             root.edit_answered(&format!("{DM}:{}", LAST - 38), &refused, cx);
             assert_eq!(root.scroll_anchor(), place, "an edit refused");
+            assert!(root.app_toast.is_none(), "AutoMod's notice stands under the message");
+            let limited = json!({"ok": false, "status": 429, "body": {"message": "You are being rate limited."}});
+            root.edit_answered(&format!("{DM}:{}", LAST - 38), &limited, cx);
+            assert_eq!(root.scroll_anchor(), place, "an edit that came too soon");
+            let toast = root.app_toast.take().expect("the refusal is said");
+            assert!(toast.critical && toast.message.ends_with("You are being rate limited."));
             root.set_relationship(OTHER + 50, true, cx);
             assert_eq!(root.scroll_anchor(), place, "somebody blocked");
         });

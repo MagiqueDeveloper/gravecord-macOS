@@ -212,17 +212,9 @@ pub fn parse_search(body: &Value) -> SearchPage {
     }
 }
 
-/// `toLocaleString`: digits in groups of three.
+/// `toLocaleString` of a count.
 pub fn group_digits(count: u64) -> String {
-    let digits = count.to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
+    dc_intl::count(count)
 }
 
 /// The languages of `getLanguages()` (module 416678) in its order, without `en-GB`: the code and the name the select
@@ -286,7 +278,7 @@ pub fn language_name(code: &str) -> &'static str {
     LANGUAGES
         .iter()
         .find(|(known, _)| *known == code)
-        .map_or("English", |(_, name)| name)
+        .map_or(dc_intl::t("LQLMGP"), |(_, name)| dc_intl::tr(name))
 }
 
 /// The tabs of the Servers page in order (`jR` labels, `Ub` categories of module 965660): Home lists the featured
@@ -316,21 +308,21 @@ impl ServersTab {
     /// The tab's label (`jR`).
     pub fn label(self) -> &'static str {
         match self {
-            ServersTab::Home => "Home",
-            ServersTab::Gaming => "Gaming",
-            ServersTab::Music => "Music",
-            ServersTab::Entertainment => "Entertainment",
-            ServersTab::Tech => "Science & Tech",
-            ServersTab::Education => "Education",
-            ServersTab::Hubs => "Student Hubs",
+            ServersTab::Home => dc_intl::tr("Home"),
+            ServersTab::Gaming => dc_intl::t("CD/USA"),
+            ServersTab::Music => dc_intl::tr("Music"),
+            ServersTab::Entertainment => dc_intl::t("gSbmdt"),
+            ServersTab::Tech => dc_intl::tr("Science & Tech"),
+            ServersTab::Education => dc_intl::t("Gy9woq"),
+            ServersTab::Hubs => dc_intl::tr("Student Hubs"),
         }
     }
 
     /// The hero's title (`kc`).
     pub fn hero_title(self) -> &'static str {
         match self {
-            ServersTab::Home => "Find your community on Discord",
-            ServersTab::Hubs => "Join the Student Hub for your school",
+            ServersTab::Home => dc_intl::t("OlDfzP"),
+            ServersTab::Hubs => dc_intl::tr("Join the Student Hub for your school"),
             other => other.label(),
         }
     }
@@ -338,18 +330,18 @@ impl ServersTab {
     /// The hero's description (`Ot`).
     pub fn hero_description(self) -> &'static str {
         match self {
-            ServersTab::Home => "From gaming, to music, to learning, there's a place for you.",
+            ServersTab::Home => dc_intl::tr("From gaming, to music, to learning, there's a place for you."),
             ServersTab::Gaming => {
-                "Get updates, connect with developers, and chat with other players."
+                dc_intl::tr("Get updates, connect with developers, and chat with other players.")
             }
             ServersTab::Music => {
-                "Get updates, connect with artists, and chat with other music fans."
+                dc_intl::tr("Get updates, connect with artists, and chat with other music fans.")
             }
-            ServersTab::Entertainment => "Connect with your favorite creators and their fans.",
-            ServersTab::Tech => "Connect with developers, aficionados, and technology brands.",
-            ServersTab::Education => "Connect with students, teachers, and learning centers.",
+            ServersTab::Entertainment => dc_intl::tr("Connect with your favorite creators and their fans."),
+            ServersTab::Tech => dc_intl::tr("Connect with developers, aficionados, and technology brands."),
+            ServersTab::Education => dc_intl::tr("Connect with students, teachers, and learning centers."),
             ServersTab::Hubs => {
-                "Meet classmates from your school, discover communities, and share your servers."
+                dc_intl::tr("Meet classmates from your school, discover communities, and share your servers.")
             }
         }
     }
@@ -357,12 +349,12 @@ impl ServersTab {
     /// The section heading above the list (`UW`); the Student Hubs page has its own sections.
     pub fn section_title(self) -> Option<&'static str> {
         match self {
-            ServersTab::Home => Some("Featured Servers"),
-            ServersTab::Gaming => Some("Popular Gaming Servers"),
-            ServersTab::Music => Some("Popular Music Servers"),
-            ServersTab::Entertainment => Some("Popular Entertainment Servers"),
-            ServersTab::Tech => Some("Popular Science & Tech Servers"),
-            ServersTab::Education => Some("Popular Education Servers"),
+            ServersTab::Home => Some(dc_intl::tr("Featured Servers")),
+            ServersTab::Gaming => Some(dc_intl::tr("Popular Gaming Servers")),
+            ServersTab::Music => Some(dc_intl::tr("Popular Music Servers")),
+            ServersTab::Entertainment => Some(dc_intl::tr("Popular Entertainment Servers")),
+            ServersTab::Tech => Some(dc_intl::tr("Popular Science & Tech Servers")),
+            ServersTab::Education => Some(dc_intl::tr("Popular Education Servers")),
             ServersTab::Hubs => None,
         }
     }

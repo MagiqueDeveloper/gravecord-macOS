@@ -245,13 +245,15 @@ impl Root {
             // `y5MwJy`: "Copy Username", delay 0ms (`993382.js`).
             Tip::body(Body::Legacy(dc_intl::t("y5MwJy").into()), Side::Top)
         };
+        // An open status bubble takes the pointer from the popout it lies on.
+        let under_bubble = self.status_bubbles.borrow().covers("status-popout");
         // `copyButton_hpQ_E_`: a 24px button around the 16px icon.
         let btn = div()
             .id(KEY)
             .size(px(24.))
             .rounded_full()
             // `.copyButton_hpQ_E_{opacity:0}`, `.visible` while the popout is hovered or focused.
-            .opacity(0.)
+            .opacity(if under_bubble { 1. } else { 0. })
             .group_hover("status-popout", |style| style.opacity(1.))
             .flex()
             .items_center()

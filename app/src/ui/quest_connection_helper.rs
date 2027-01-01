@@ -54,7 +54,7 @@ impl Root {
             .find(|q| q.id == quest_id)
             .map(|q| q.config.game_title.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Quest Game".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Quest Game").to_owned());
         if refresh {
             let _ = self.requests.send(console_start_request(quest_id));
         }
@@ -165,10 +165,7 @@ impl Root {
                                                     .text_size(px(13.))
                                                     .line_height(px(18.))
                                                     .text_color(color("--text-muted"))
-                                                    .child(format!(
-                                                        "Verify how {} is connected to track your Quest progress.",
-                                                        modal.game_title
-                                                    )),
+                                                    .child(dc_intl::msg!("quest.connected", name = modal.game_title)),
                                             ),
                                     )
                                     .child(
@@ -431,6 +428,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

@@ -12,6 +12,9 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+// MiddleClickTweaks may keep a middle click from opening anything (`plugin_hooks/middle_click_tweaks.rs`).
+pub(super) use super::plugin_hooks::{Anchor, middle_click_opens};
+
 /// Renders `dc_intl::format_runs` segments into a single wrapping [`StyledText`], bolding `$b` runs.
 fn styled_intl_runs(runs: Vec<(String, Option<Box<str>>)>) -> StyledText {
     let mut full = String::new();
@@ -266,6 +269,66 @@ impl Root {
     /// A click on a link in rendered chat markdown. `label` is the link's visible text.
     pub(super) fn follow_link(&mut self, url: &str, label: &str, cx: &mut Context<Self>) {
         self.follow_link_inner(url, label, true, cx);
+    }
+
+    /// A middle click on a link of a message: MaskedLink's `onAuxClick` (module 9578) does what its `onClick` does.
+    pub(super) fn middle_follow_link(&mut self, url: &str, label: &str, cx: &mut Context<Self>) {
+        if middle_click_opens(Anchor::Link) {
+            self.follow_link(url, label, cx);
+        }
+    }
+
+    /// Makes a middle click on `anchor`, an element of a message that is a link to `url`, follow it.
+    pub(super) fn middle_click_link<E: gpui::StatefulInteractiveElement>(
+        &self,
+        anchor: E,
+        url: impl Into<String>,
+        label: impl Into<String>,
+        cx: &Context<Self>,
+    ) -> E {
+        let (url, label) = (url.into(), label.into());
+        self.on_middle_click(anchor, cx, move |this, cx| {
+            this.middle_follow_link(&url, &label, cx);
+        })
+    }
+
+    /// Makes a middle click on `picture` open the file at `url` in the browser. The official picture lies under a plain
+    /// anchor to it (`originalLink`, module 251843) that handles the left button only: the rest is the browser's.
+    pub(super) fn middle_click_media<E: gpui::StatefulInteractiveElement>(
+        &self,
+        picture: E,
+        url: impl Into<String>,
+        cx: &Context<Self>,
+    ) -> E {
+        let url = url.into();
+        if !matches!(protocol_of(&url).as_str(), "http:" | "https:") {
+            return picture;
+        }
+        self.on_middle_click(picture, cx, move |_, cx| {
+            if middle_click_opens(Anchor::Media) {
+                cx.open_url(&url);
+            }
+        })
+    }
+
+    /// A middle press and release on `element`. Held or dragged it autoscrolls instead, as on a link in a text.
+    fn on_middle_click<E: gpui::StatefulInteractiveElement>(
+        &self,
+        element: E,
+        cx: &Context<Self>,
+        open: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> E {
+        element
+            .on_mouse_down(MouseButton::Middle, |event, _, _| {
+                super::autoscroll::press_on_link(event.position);
+            })
+            .on_aux_click(
+                self.on_row(cx, move |this, event: &gpui::ClickEvent, _, cx| {
+                    if event.is_middle_click() && !super::autoscroll::press_taken() {
+                        open(this, cx);
+                    }
+                }),
+            )
     }
 
     /// A click on an external link outside chat (profile bios, connections, activity cards, game profiles):
@@ -637,7 +700,7 @@ impl Root {
                         cx.notify();
                     }))
                     .child(modal.posed(pose)),
-            )
+            ).stacked()
             // Above every profile, popout, settings, shop, and context-menu layer (1..=110),
             // under the system titlebar (125) and tooltips (200+).
             .with_priority(120)

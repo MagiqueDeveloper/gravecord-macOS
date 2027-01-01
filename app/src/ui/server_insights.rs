@@ -72,32 +72,12 @@ fn merge_stats(stats: &mut std::collections::HashMap<&'static str, Stat>, rows: 
     }
 }
 
-/// `s_`, in en-US: one decimal only when the number has one, millions abbreviated.
+/// `s_`: one decimal only when the number has one, millions abbreviated.
 fn format_stat(value: f64) -> String {
     if value >= 1_000_000. {
-        return format!("{}M", format_stat(value / 1_000_000.));
+        return dc_intl::compact_in(dc_intl::locale(), value, Some(1));
     }
-    let rounded = (value * 10.).round() / 10.;
-    let text = if rounded.fract() != 0. {
-        format!("{rounded:.1}")
-    } else {
-        format!("{rounded:.0}")
-    };
-    let (whole, part) = text
-        .split_once('.')
-        .map_or((text.as_str(), None), |(whole, part)| (whole, Some(part)));
-    let digits: Vec<char> = whole.chars().collect();
-    let mut grouped = String::new();
-    for (index, digit) in digits.iter().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(*digit);
-    }
-    match part {
-        Some(part) => format!("{grouped}.{part}"),
-        None => grouped,
-    }
+    dc_intl::number((value * 10.).round() / 10.)
 }
 
 /// `ck`: the big number and the line under it.
@@ -107,9 +87,9 @@ fn stat_lines(stat: Stat, percent: bool) -> (Option<String>, Option<String>) {
         .map(|value| format!("{}{}", format_stat(value), if percent { "%" } else { "" }));
     let sub = match (stat.change, stat.value) {
         (Some(change), _) if !change.is_nan() => {
-            Some(format!("{}% since last week", format_stat(change.abs())))
+            Some(dc_intl::msg!("nskeMw", percentage = format_stat(change.abs())))
         }
-        (_, Some(_)) => Some("From the most recent week".to_owned()),
+        (_, Some(_)) => Some(dc_intl::tr("From the most recent week").to_owned()),
         _ => None,
     };
     (number, sub)
@@ -245,9 +225,9 @@ impl Root {
         let state = &open.insights;
         let too_small = self.insights_too_small(guild, state.members);
         let notice = if too_small || state.error == Some(NOT_ENOUGH_MEMBERS) {
-            Some((NOT_READY, false))
+            Some((dc_intl::tr(NOT_READY), false))
         } else if state.error.is_some() {
-            Some((BROKE, true))
+            Some((dc_intl::tr(BROKE), true))
         } else {
             None
         };
@@ -260,29 +240,29 @@ impl Root {
                 .flex_wrap()
                 .child(self.insight_card(
                     0,
-                    "Weekly Visitors",
-                    Some("A member who has clicked into the server and viewed a channel."),
+                    dc_intl::tr("Weekly Visitors"),
+                    Some(dc_intl::tr("A member who has clicked into the server and viewed a channel.")),
                     stat_lines(stat("visitors"), false),
                     cx,
                 ))
                 .child(self.insight_card(
                     1,
-                    "Weekly Communicators",
-                    Some("A visitor who talked (voice or text)."),
+                    dc_intl::tr("Weekly Communicators"),
+                    Some(dc_intl::tr("A visitor who talked (voice or text).")),
                     stat_lines(stat("communicators"), false),
                     cx,
                 ))
                 .child(self.insight_card(
                     2,
-                    "Weekly New Members",
+                    dc_intl::tr("Weekly New Members"),
                     None,
                     stat_lines(stat("new_members"), false),
                     cx,
                 ))
                 .child(self.insight_card(
                     3,
-                    "Weekly New Member Retention",
-                    Some("Percentage of new members that still came back to the server the week after joining."),
+                    dc_intl::tr("Weekly New Member Retention"),
+                    Some(dc_intl::tr("Percentage of new members that still came back to the server the week after joining.")),
                     stat_lines(stat("pct_retained"), true),
                     cx,
                 ))
@@ -297,7 +277,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Server Insights"),
+                    .child(dc_intl::tr("Server Insights")),
             )
             .child(
                 div()
@@ -306,11 +286,11 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("We\u{2019}ve put together a bunch of helpful data to help you better run your community. Learn how active your community is, where new members are coming from, and much more. Use what you learn to make informed decisions to improve your server\u{2019}s engagement!")
+                    .children(super::message_text::paragraphs("NIZ60a", &[]).into_iter().next())
                     .child(
                         div()
                             .mt(px(14.))
-                            .child("Analytics about Announcement Channels, Server Discovery, and Welcome Screen also live here."),
+                            .children(super::message_text::paragraphs("NIZ60a", &[]).into_iter().nth(1)),
                     ),
             )
             .children(notice.map(|(text, critical)| {
@@ -338,7 +318,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
-                            .child("Server Insights is hosted on a separate website so that it\u{2019}s easier to share links and browse cross platform."),
+                            .child(dc_intl::tr("Server Insights is hosted on a separate website so that it\u{2019}s easier to share links and browse cross platform.")),
                     )
                     .child(
                         div()
@@ -358,7 +338,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-primary-text-default"))
-                            .child("Go to Server Insights")
+                            .child(dc_intl::tr("Go to Server Insights"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.press_insights(guild);
                                 cx.notify();
@@ -465,7 +445,7 @@ impl Root {
                     .when(!available, |this| {
                         this.text_color(color("--interactive-text-default"))
                     })
-                    .child(number.unwrap_or_else(|| "N/A".to_owned())),
+                    .child(number.unwrap_or_else(|| dc_intl::tr("N/A").to_owned())),
             )
             .child(
                 div()

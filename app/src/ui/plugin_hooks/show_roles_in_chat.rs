@@ -162,7 +162,7 @@ impl Root {
                     .line_height(px(14.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-default"))
-                    .child(role_name.clone()),
+                    .child(crate::emoji_font::name(role_name.clone())),
             );
         Some(
             self.with_tip(
@@ -188,9 +188,9 @@ impl Root {
             _ => return items,
         };
         let label = if is_role_excluded(role_id) {
-            "Show Role in Chat"
+            dc_intl::tr("Show Role in Chat")
         } else {
-            "Hide Role in Chat"
+            dc_intl::tr("Hide Role in Chat")
         };
         items.push(Entry::Separator);
         items.push(Entry::Row(Row::new(Act::PluginToggleChatRole, label)));
@@ -207,14 +207,14 @@ impl Root {
         let mut out = vec![Entry::Row(Row::new(
             Act::PluginToggleChatRole,
             if excluded_now {
-                "Show Role in Chat"
+                dc_intl::tr("Show Role in Chat")
             } else {
-                "Hide Role in Chat"
+                dc_intl::tr("Hide Role in Chat")
             },
         ))];
         if !self.show_roles_hidden_list(guild_id, user_id).is_empty() {
             out.push(Entry::Row(
-                Row::new(Act::PluginUnhideChatRoles, "Unhide Roles in Chat").caret(),
+                Row::new(Act::PluginUnhideChatRoles, dc_intl::tr("Unhide Roles in Chat")).caret(),
             ));
         }
         out

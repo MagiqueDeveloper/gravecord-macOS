@@ -349,7 +349,7 @@ impl Root {
 
     fn stage_chat_button(&self, channel: Id, cx: &mut Context<Self>) -> AnyElement {
         let open = self.vv.chat_open.contains(&channel);
-        let tip = if open { "Hide Chat" } else { "Open Chat" };
+        let tip = if open { dc_intl::tr("Hide Chat") } else { dc_intl::tr("Open Chat") };
         let tint = if open {
             "--interactive-icon-active"
         } else {
@@ -479,7 +479,7 @@ impl Root {
                     })
                     .unwrap_or_else(|| dc_state::User {
                         id: state.user_id,
-                        username: format!("Speaker {}", state.user_id),
+                        username: dc_intl::msg!("stage.speaker", id = state.user_id),
                         ..Default::default()
                     });
                 speakers.push((user, self.voice_member_speaking(state)));
@@ -624,7 +624,7 @@ impl Root {
                                                             .line_height(px(16.))
                                                             .font_weight(FontWeight(500.))
                                                             .text_color(color("--white"))
-                                                            .child(display),
+                                                            .child(crate::emoji_font::name(display)),
                                                     )
                                             },
                                         )),
@@ -877,7 +877,7 @@ impl Root {
                                             .line_height(px(40.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
-                                            .child("Waiting for the Stage to start"),
+                                            .child(dc_intl::tr("Waiting for the Stage to start")),
                                     )
                                     .child(
                                         div()
@@ -886,7 +886,7 @@ impl Root {
                                             .line_height(px(24.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-default"))
-                                            .child("What will you be talking about today?"),
+                                            .child(dc_intl::tr("What will you be talking about today?")),
                                     ),
                             )
                             .child(
@@ -906,8 +906,8 @@ impl Root {
                                         self.stage_card(
                                             "stage-start-card",
                                             "stage_channel",
-                                            "Start the Stage",
-                                            "Pick a topic to start the conversation.",
+                                            dc_intl::tr("Start the Stage"),
+                                            dc_intl::tr("Pick a topic to start the conversation."),
                                             cx.listener(move |this, _, _, cx| {
                                                 this.open_start_stage(target, cx)
                                             }),
@@ -917,8 +917,8 @@ impl Root {
                                         self.stage_card(
                                             "stage-event-card",
                                             "events",
-                                            "Create Event",
-                                            "Schedule a Stage for a future date.",
+                                            dc_intl::tr("Create Event"),
+                                            dc_intl::tr("Schedule a Stage for a future date."),
                                             cx.listener(move |this, _, window, cx| {
                                                 this.open_create_event(window, cx)
                                             }),
@@ -927,8 +927,8 @@ impl Root {
                                     .child(self.stage_card(
                                         "stage-join-card",
                                         "mic",
-                                        "Continue without starting",
-                                        "For mic checks. Start when you're ready.",
+                                        dc_intl::tr("Continue without starting"),
+                                        dc_intl::tr("For mic checks. Start when you're ready."),
                                         cx.listener(move |this, _, _, cx| {
                                             // The first visit shows the welcome first; "Got it!" joins.
                                             // Module 940518: the welcome opens while the key `HasBeenInStageChannel`
@@ -1240,7 +1240,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child(user.display_name().to_owned()),
+                        .child(crate::emoji_font::name(user.display_name().to_owned())),
                 )
                 .into_any_element()
         };
@@ -1536,7 +1536,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--red-new-28"))
-                                .child("End Stage for Everyone"),
+                                .child(dc_intl::tr("End Stage for Everyone")),
                         ),
                 )
         });
@@ -1882,8 +1882,8 @@ impl Root {
                             div().w(px(400.)).child(self.stage_card(
                                 "stage-prelive-start-card",
                                 "stage_channel",
-                                "Start the Stage",
-                                "Pick a topic to start the conversation.",
+                                dc_intl::tr("Start the Stage"),
+                                dc_intl::tr("Pick a topic to start the conversation."),
                                 cx.listener(move |this, _, _, cx| {
                                     this.open_start_stage(target, cx)
                                 }),
@@ -2194,7 +2194,7 @@ impl Root {
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
             // `ZwWruY`.
-            editor.set_placeholder("The debate is over: diet is better than regular".to_owned());
+            editor.set_placeholder_message("The debate is over: diet is better than regular");
             editor.set_text(&topic);
             editor
         });
@@ -2276,7 +2276,7 @@ impl Root {
             open.error = Some(
                 body["body"]["message"]
                     .as_str()
-                    .unwrap_or("Something went wrong")
+                    .unwrap_or(dc_intl::tr("Something went wrong"))
                     .to_owned(),
             );
         }
@@ -2308,11 +2308,11 @@ impl Root {
         );
         let pose = super::motion::modal_pose("start-stage-modal");
         let (title, subtitle) = if open.editing {
-            ("Edit Stage", "Change the topic")
+            (dc_intl::tr("Edit Stage"), dc_intl::tr("Change the topic"))
         } else {
             (
-                "What will you be talking about?",
-                "Write a topic to start your Stage.",
+                dc_intl::tr("What will you be talking about?"),
+                dc_intl::tr("Write a topic to start your Stage."),
             )
         };
         let header = div()
@@ -2504,7 +2504,7 @@ impl Root {
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
                     // `5FPBOB`, with the required mark.
-                    .child("Stage Topic")
+                    .child(dc_intl::tr("Stage Topic"))
                     .child(
                         div()
                             .ml(px(4.))
@@ -2565,7 +2565,7 @@ impl Root {
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
                             // `Pe+Pwp`.
-                            .child("Notify @everyone"),
+                            .child(dc_intl::t("Pe+Pwp")),
                     )
             })))
             .child(
@@ -2576,7 +2576,7 @@ impl Root {
                     .child(div().w(px(100.)).flex().child(modal::footer_button(
                         modal::button(
                             "start-stage-cancel",
-                            "Cancel",
+                            dc_intl::t("ETE/oC"),
                             modal::Tone::Secondary,
                             |this, _, _| {
                                 this.start_stage = None;
@@ -2588,9 +2588,9 @@ impl Root {
                         modal::button(
                             "start-stage-submit",
                             if open.editing {
-                                "Save Changes"
+                                dc_intl::tr("Save Changes")
                             } else {
-                                "Start Stage"
+                                dc_intl::tr("Start Stage")
                             },
                             if empty || over {
                                 modal::Tone::PrimaryDisabled
@@ -2671,6 +2671,7 @@ impl Root {
                     .child(panel),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2682,17 +2683,17 @@ impl Root {
         Some(modal::render_small(
             modal::Spec {
                 id: "stage-end-modal",
-                title: "Are you sure you want to end the Stage for everyone?".into(),
+                title: dc_intl::tr("Are you sure you want to end the Stage for everyone?").into(),
                 subtitle: Some(
                     div()
-                        .child("The Stage will end immediately.")
+                        .child(dc_intl::tr("The Stage will end immediately."))
                         .into_any_element(),
                 ),
                 body: None,
                 buttons: vec![
                     modal::button(
                         "stage-end-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         modal::Tone::Secondary,
                         |this, _, _| {
                             this.stage_end_confirm = None;
@@ -2700,7 +2701,7 @@ impl Root {
                     ),
                     modal::button(
                         "stage-end-confirm",
-                        "End Stage",
+                        dc_intl::tr("End Stage"),
                         modal::Tone::Critical,
                         move |this, _, cx| {
                             this.stage_end_confirm = None;
@@ -2797,7 +2798,7 @@ impl Root {
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Welcome to Stages!"),
+                    .child(dc_intl::tr("Welcome to Stages!")),
             );
         let body = div()
             .flex_none()
@@ -2805,17 +2806,17 @@ impl Root {
             .child(bullet(
                 "mic_muted",
                 "--text-feedback-critical",
-                "Your mic will be muted unless you are invited to speak.",
+                dc_intl::tr("Your mic will be muted unless you are invited to speak."),
             ))
             .child(bullet(
                 "voice_disconnect",
                 "--white",
-                "You can leave and rejoin anytime without making noise.",
+                dc_intl::tr("You can leave and rejoin anytime without making noise."),
             ))
             .child(bullet(
                 "system_hand",
                 "--white",
-                "Request to speak to join the conversation!",
+                dc_intl::tr("Request to speak to join the conversation!"),
             ));
         let got_it = move |this: &mut Self, cx: &mut Context<Self>| {
             this.stage_welcome = None;
@@ -2855,7 +2856,7 @@ impl Root {
                     modal::footer_button(
                         modal::button(
                             "stage-welcome-got-it",
-                            "Got it!",
+                            dc_intl::t("moIhI0"),
                             modal::Tone::Primary,
                             move |this, _, cx| got_it(this, cx),
                         ),
@@ -2903,6 +2904,7 @@ impl Root {
                     .child(panel),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2960,7 +2962,7 @@ impl Root {
                                 .line_height(px(16.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-feedback-positive"))
-                                .child("Live Now"),
+                                .child(dc_intl::tr("Live Now")),
                         )
                         .child(
                             div()
@@ -3010,7 +3012,7 @@ impl Root {
                         .child(
                             div()
                                 .ml(px(2.))
-                                .child(line(format!("{audience} in audience"))),
+                                .child(line(dc_intl::msg!("+v2pN2", count = audience))),
                         ),
                 )
                 .into_any_element(),

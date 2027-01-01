@@ -7,6 +7,7 @@
 //! which is what keeps snowflakes exact.
 
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use thiserror::Error;
 
 const VERSION: u8 = 131;
@@ -145,6 +146,70 @@ pub fn unpack(bytes: &[u8]) -> Result<Value, EtfError> {
     reader.value(0)
 }
 
+/// What to read of a value. Everything else is stepped over without being built.
+#[derive(Clone, Copy, Debug)]
+pub enum Part {
+    Whole,
+    /// These keys of an object, or of every object in a list. An object keeps only the keys named here; a value that is
+    /// neither is read whole.
+    Keys(&'static [(&'static str, Part)]),
+}
+
+/// A gateway frame read in parts.
+#[derive(Debug, Default, PartialEq)]
+pub struct Frame {
+    pub op: Option<u64>,
+    pub seq: Option<u64>,
+    /// The event's name, empty for a frame that is no dispatch.
+    pub name: String,
+    /// `None` for an event `wanted` gave no part of.
+    pub data: Option<Value>,
+}
+
+/// Reads a gateway frame. The `d` of a dispatch is read as far as `wanted` says for the event's name; that of any other
+/// frame is read whole.
+pub fn unpack_frame(
+    bytes: &[u8],
+    wanted: impl Fn(&str) -> Option<Part>,
+) -> Result<Frame, EtfError> {
+    let mut reader = Reader {
+        bytes,
+        at: usize::from(bytes.first() == Some(&VERSION)),
+    };
+    let mut frame = Frame::default();
+    let mut data = None;
+    if reader.u8()? != MAP {
+        return Err(EtfError::UnexpectedTag(bytes[reader.at - 1]));
+    }
+    let count = reader.u32()?;
+    for _ in 0..reader.count(count)? {
+        match reader.key()?.as_ref() {
+            "op" => frame.op = reader.value(1)?.as_u64(),
+            "s" => frame.seq = reader.value(1)?.as_u64(),
+            "t" => {
+                if let Value::String(name) = reader.value(1)? {
+                    frame.name = name;
+                }
+            }
+            "d" => {
+                data = Some(reader.at);
+                reader.skip()?;
+            }
+            _ => reader.skip()?,
+        }
+    }
+    let part = if frame.op == Some(0) {
+        wanted(&frame.name)
+    } else {
+        Some(Part::Whole)
+    };
+    if let (Some(at), Some(part)) = (data, part) {
+        reader.at = at;
+        frame.data = Some(reader.part(part, 1)?);
+    }
+    Ok(frame)
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -229,6 +294,111 @@ impl<'a> Reader<'a> {
         } else {
             text
         }))
+    }
+
+    /// An object's key, without a copy where the bytes are the text already.
+    fn key(&mut self) -> Result<Cow<'a, str>, EtfError> {
+        let start = self.at;
+        let raw = match self.u8()? {
+            BINARY => {
+                let length = self.u32()?;
+                self.take(length)?
+            }
+            SMALL_ATOM | SMALL_ATOM_UTF8 => {
+                let length = self.u8()? as usize;
+                self.take(length)?
+            }
+            _ => &[0xff],
+        };
+        match std::str::from_utf8(raw) {
+            Ok(text) => Ok(Cow::Borrowed(text)),
+            Err(_) => {
+                self.at = start;
+                Ok(Cow::Owned(key_text(self.value(0)?)))
+            }
+        }
+    }
+
+    /// Steps over one value of any depth.
+    fn skip(&mut self) -> Result<(), EtfError> {
+        let mut left = 1usize;
+        while left > 0 {
+            left -= 1;
+            let tag = self.u8()?;
+            let bytes = match tag {
+                NEW_FLOAT => 8,
+                SMALL_INTEGER => 1,
+                INTEGER => 4,
+                ATOM | ATOM_UTF8 | STRING => self.u16()?,
+                SMALL_ATOM | SMALL_ATOM_UTF8 => self.u8()? as usize,
+                BINARY => self.u32()?,
+                // The number of bits in the last byte, or the sign, stands before the bytes.
+                BIT_BINARY | LARGE_BIG => self.u32()?.saturating_add(1),
+                SMALL_BIG => self.u8()? as usize + 1,
+                NIL => 0,
+                SMALL_TUPLE => {
+                    left += self.u8()? as usize;
+                    0
+                }
+                LARGE_TUPLE => {
+                    let count = self.u32()?;
+                    left += self.count(count)?;
+                    0
+                }
+                // The tail follows the items.
+                LIST => {
+                    let count = self.u32()?;
+                    left += self.count(count)? + 1;
+                    0
+                }
+                MAP => {
+                    let count = self.u32()?;
+                    left += self.count(count)? * 2;
+                    0
+                }
+                other => return Err(EtfError::UnexpectedTag(other)),
+            };
+            self.take(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn part(&mut self, part: Part, depth: usize) -> Result<Value, EtfError> {
+        let Part::Keys(keys) = part else {
+            return self.value(depth);
+        };
+        if depth > MAX_DEPTH {
+            return Err(EtfError::TooDeep);
+        }
+        match self.bytes.get(self.at) {
+            Some(&MAP) => {
+                self.at += 1;
+                let count = self.u32()?;
+                let mut map = Map::new();
+                for _ in 0..self.count(count)? {
+                    let key = self.key()?;
+                    match keys.iter().find(|(name, _)| *name == key) {
+                        Some((name, part)) => {
+                            map.insert((*name).to_owned(), self.part(*part, depth + 1)?);
+                        }
+                        None => self.skip()?,
+                    }
+                }
+                Ok(Value::Object(map))
+            }
+            Some(&LIST) => {
+                self.at += 1;
+                let count = self.u32()?;
+                let count = self.count(count)?;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(self.part(part, depth + 1)?);
+                }
+                self.skip()?;
+                Ok(Value::Array(items))
+            }
+            _ => self.value(depth),
+        }
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, EtfError> {
@@ -523,5 +693,87 @@ mod tests {
             nested.extend_from_slice(&[108, 0, 0, 0, 1]);
         }
         assert_eq!(unpack(&nested), Err(EtfError::TooDeep));
+    }
+
+    const GUILD: Part = Part::Keys(&[
+        ("id", Part::Whole),
+        ("channels", Part::Keys(&[("id", Part::Whole), ("name", Part::Whole)])),
+    ]);
+
+    fn guilds_of_ready(name: &str) -> Option<Part> {
+        (name == "READY").then_some(Part::Keys(&[("guilds", GUILD)]))
+    }
+
+    #[test]
+    fn a_frame_keeps_the_parts_asked_for_and_steps_over_the_rest() {
+        let frame = pack(&json!({
+            "t": "READY", "s": 7, "op": 0,
+            "d": {
+                "users": [{"id": "1", "tags": [1, 2.5, -3, null, true]}],
+                "guilds": [
+                    {"id": "10", "emojis": [{"id": "5"}], "channels": [{"id": "20", "topic": "x", "name": "chat"}], "big": 9007199254740991u64},
+                    {"id": "11", "channels": []},
+                ],
+                "after": {},
+            },
+        }));
+        let read = unpack_frame(&frame, guilds_of_ready).unwrap();
+        assert_eq!((read.op, read.seq, read.name.as_str()), (Some(0), Some(7), "READY"));
+        assert_eq!(
+            read.data.unwrap(),
+            json!({"guilds": [
+                {"id": "10", "channels": [{"id": "20", "name": "chat"}]},
+                {"id": "11", "channels": []},
+            ]})
+        );
+    }
+
+    #[test]
+    fn an_event_nobody_wants_is_named_and_not_read() {
+        let frame = pack(&json!({"t": "PRESENCE_UPDATE", "s": 8, "op": 0, "d": {"user": {"id": "1"}}}));
+        let read = unpack_frame(&frame, guilds_of_ready).unwrap();
+        assert_eq!((read.seq, read.name.as_str()), (Some(8), "PRESENCE_UPDATE"));
+        assert_eq!(read.data, None);
+        // A frame that is no dispatch is read whole.
+        let hello = pack(&json!({"t": null, "s": null, "op": 10, "d": {"heartbeat_interval": 41250}}));
+        let read = unpack_frame(&hello, |_| None).unwrap();
+        assert_eq!((read.op, read.data), (Some(10), Some(json!({"heartbeat_interval": 41250}))));
+    }
+
+    #[test]
+    fn every_kind_of_value_is_stepped_over() {
+        // A map of one key to skip with each tag the reader knows, then one to keep.
+        let values: [&[u8]; 16] = [
+            &[NEW_FLOAT, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[SMALL_INTEGER, 1],
+            &[INTEGER, 0, 0, 0, 1],
+            &[ATOM, 0, 1, b'a'],
+            &[ATOM_UTF8, 0, 1, b'a'],
+            &[SMALL_ATOM, 1, b'a'],
+            &[SMALL_ATOM_UTF8, 1, b'a'],
+            &[SMALL_TUPLE, 1, NIL],
+            &[LARGE_TUPLE, 0, 0, 0, 1, NIL],
+            &[NIL],
+            &[STRING, 0, 2, 1, 2],
+            &[LIST, 0, 0, 0, 1, NIL, NIL],
+            &[BINARY, 0, 0, 0, 1, b'a'],
+            &[BIT_BINARY, 0, 0, 0, 1, 3, 7],
+            &[SMALL_BIG, 5, 0, 1, 2, 3, 4, 5],
+            &[LARGE_BIG, 0, 0, 0, 5, 1, 1, 2, 3, 4, 5],
+        ];
+        for value in values {
+            let mut bytes = vec![VERSION, MAP, 0, 0, 0, 2];
+            pack_binary("skipped", &mut bytes);
+            bytes.extend_from_slice(value);
+            pack_atom("op", &mut bytes);
+            bytes.extend_from_slice(&[SMALL_INTEGER, 11]);
+            let read = unpack_frame(&bytes, |_| None);
+            assert_eq!(read.map(|frame| frame.op), Ok(Some(11)), "tag {}", value[0]);
+            // Cut anywhere, it is an error and no panic.
+            for end in 0..bytes.len() {
+                assert!(unpack_frame(&bytes[..end], |_| None).is_err());
+            }
+        }
+        assert_eq!(unpack_frame(&[VERSION, NIL], |_| None), Err(EtfError::UnexpectedTag(NIL)));
     }
 }

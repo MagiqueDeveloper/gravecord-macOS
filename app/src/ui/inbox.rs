@@ -4,6 +4,7 @@
 //! 12px-round cards. Reminders and bookmarks come from `GET /users/@me/saved-messages` (each result carries its
 //! message), mentions from `GET /users/@me/mentions?limit=25&roles=true&everyone=true`.
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, avatar_source, color, icon};
 use crate::parity::Parity;
 use dc_state::{Guild, Id, Message};
@@ -976,7 +977,7 @@ impl Root {
                         )
                     })
                     .when(guild.is_some_and(|guild| guild.icon.is_none()), |this| {
-                        this.child(acronym)
+                        this.child(crate::emoji_font::name(acronym))
                     })
                     .when(guild.is_none() && dm_channel.is_some_and(|dm| self.stores.dm_recipient(dm).is_none()), |this| {
                         this.child(icon("roles_group", 16., "--channels-default"))
@@ -1001,7 +1002,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-default"))
-                                    .child(name),
+                                    .child(crate::emoji_font::name(name)),
                             ),
                     )
                     .when(!place.is_empty(), |this| {
@@ -1010,7 +1011,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(color("--text-default"))
-                                .child(place),
+                                .child(crate::emoji_font::name(place)),
                         )
                     }),
             )
@@ -1103,7 +1104,7 @@ impl Root {
             .or_else(|| self.images.get(&avatar_source(&message.author).0))
             .cloned();
         let time = if row_kind == MessageRow::Scheduled {
-            super::header_time(message.local_time(), chrono::Local::now())
+            super::header_time(message.local_time(), dc_state::local_time::local_now())
         } else {
             super::settings::prefs::clock(&message.local_time())
         };
@@ -1156,7 +1157,11 @@ impl Root {
                                 message.author.id,
                                 "--text-strong",
                             ))
-                            .child(self.guild_display_name_in(guild, &message.author)),
+                            .child(self.message_name_in(
+                                guild,
+                                format!("inbox-name-{}", message.id),
+                                &message.author,
+                            )),
                     )
                     .children(self.message_author_tag(message, cx))
                     .child(
@@ -1577,7 +1582,7 @@ impl Root {
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-muted"))
                                             .child(
-                                                chrono::Local::now()
+                                                dc_state::local_time::local_now()
                                                     .format("%-I:%M %p")
                                                     .to_string(),
                                             ),
@@ -1688,10 +1693,10 @@ impl Root {
             .filter(|(error, _)| *error)
             .map(|(_, message)| message);
         let status = if let Some(message) = error {
-            dc_intl::tr(message).to_string()
+            message.to_owned()
         } else {
             chrono::DateTime::parse_from_rfc3339(&time)
-                .map(|stamp| scheduled_status(stamp.with_timezone(&chrono::Local)))
+                .map(|stamp| scheduled_status(stamp.to_local()))
                 .unwrap_or(time)
         };
         let header = match preview.as_ref() {
@@ -1834,7 +1839,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-muted"))
-                            .child(channel),
+                            .child(crate::emoji_font::name(channel)),
                     ),
             )
             .into_any_element();
@@ -2090,7 +2095,7 @@ impl Root {
                 )
                 .into_any_element(),
         );
-        let date = first.local_time().format("%B %-d, %Y").to_string();
+        let date = super::timestamps::date_words(first.local_time().date_naive(), "yMMMMd");
         Some(
             div()
                 .mb(px(16.))
@@ -2256,8 +2261,8 @@ impl Root {
                 list.sort_by(|a, b| a.1.cmp(&b.1));
                 if list.is_empty() {
                     return vec![self.inbox_empty(
-                        "No reminders",
-                        "Right-click any message and pick Remind Me to get a nudge later.",
+                        dc_intl::tr("No reminders"),
+                        dc_intl::tr("Right-click any message and pick Remind Me to get a nudge later."),
                     )];
                 }
                 list.iter()
@@ -2508,7 +2513,7 @@ impl Root {
         .chain(self.keyword_notify_tab().then(|| {
             (
                 InboxTab::Keywords,
-                super::plugin_hooks::KEYWORD_TAB_LABEL.to_owned(),
+                dc_intl::tr(super::plugin_hooks::KEYWORD_TAB_LABEL).to_owned(),
             )
         }))
         .map(|(which, label)| {
@@ -2814,7 +2819,7 @@ impl Root {
     /// The snooze menu under the card's button: its label, the times of the reminder menu and Custom...
     pub(super) fn snooze_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (channel, message, overdue, at) = self.snooze_menu?;
-        let now = chrono::Local::now();
+        let now = dc_state::local_time::local_now();
         let item = |id: SharedString, text: &'static str| {
             div()
                 .id(id)

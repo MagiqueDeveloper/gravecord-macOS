@@ -1006,7 +1006,7 @@ impl Root {
                     .mr(px(2.))
                     .child(super::icon("stage_channel", 14., "--text-subtle")),
             )
-            .child(name);
+            .child(crate::emoji_font::name(name));
         self.graphic_modal(
             super::graphic_modal::Spec {
                 id: "stage-invited-to-speak-modal",
@@ -1288,7 +1288,7 @@ impl Root {
                                 div()
                                     .min_w_0()
                                     .text_color(color("--text-default"))
-                                    .child(name),
+                                    .child(crate::emoji_font::name(name)),
                             )
                             .child(
                                 div()

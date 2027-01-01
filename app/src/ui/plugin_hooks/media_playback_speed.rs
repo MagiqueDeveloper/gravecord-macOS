@@ -91,9 +91,9 @@ pub(in crate::ui) fn format_rate(rate: f32) -> String {
     if (rate - rate.round()).abs() < 0.01 {
         format!("{}x", rate.round() as i32)
     } else if ((rate * 10.0) - (rate * 10.0).round()).abs() < 0.01 {
-        format!("{rate:.1}x")
+        format!("{}x", dc_intl::fixed(rate.into(), 1))
     } else {
-        format!("{rate:.2}x")
+        format!("{}x", dc_intl::fixed(rate.into(), 2))
     }
 }
 

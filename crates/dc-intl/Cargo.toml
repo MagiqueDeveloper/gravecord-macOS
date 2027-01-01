@@ -14,6 +14,7 @@ icu_provider.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tracing.workspace = true
+zstd.workspace = true
 
 [build-dependencies]
 zstd.workspace = true

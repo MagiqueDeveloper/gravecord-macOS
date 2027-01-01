@@ -29,14 +29,10 @@ impl GuildRoomBackground {
     }
 
     pub(crate) fn display_name(self) -> String {
-        if dc_intl::has_key("3xb4VY") {
-            dc_intl::format(
-                "3xb4VY",
-                &[("number", dc_intl::Arg::Num(f64::from(self.number())))],
-            )
-        } else {
-            format!("Living Room {}", self.number())
-        }
+        dc_intl::format(
+            "3xb4VY",
+            &[("number", dc_intl::Arg::Num(f64::from(self.number())))],
+        )
     }
 
     pub(crate) fn aspect_ratio(self) -> f32 {
@@ -380,6 +376,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

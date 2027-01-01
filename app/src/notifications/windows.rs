@@ -1,6 +1,6 @@
 //! WinRT toast delivery on a dedicated apartment. Capture runs never construct this worker.
 use super::taskbar::Taskbar;
-use super::{APP_ID, Command, Notice, toast_xml};
+use super::{APP_ID, Command, Notice, Place, toast_xml};
 use crate::net::Update;
 use std::{
     collections::{HashMap, VecDeque},
@@ -25,14 +25,19 @@ fn show(
     updates: &UnboundedSender<Update>,
 ) -> windows::core::Result<ToastNotification> {
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from(toast_xml(&notice.title, &notice.body, icon)))?;
+    let account_line = notice.account_line.as_deref();
+    xml.LoadXml(&HSTRING::from(toast_xml(&notice.title, &notice.body, account_line, icon)))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     toast.SetTag(&HSTRING::from(format!("{:x}", notice.message)))?;
-    toast.SetGroup(&HSTRING::from(format!("{:x}", notice.channel)))?;
+    let (account, channel) = notice.place();
+    let group = match account {
+        Some(account) => format!("{account:x}-{channel:x}"),
+        None => format!("{channel:x}"),
+    };
+    toast.SetGroup(&HSTRING::from(group))?;
     let updates = updates.clone();
-    let channel = notice.channel;
     toast.Activated(&TypedEventHandler::new(move |_, _| {
-        let _ = updates.send(Update::NotificationClicked(channel));
+        let _ = updates.send(Update::clicked(account, channel));
         Ok(())
     }))?;
     notifier.Show(&toast)?;
@@ -66,7 +71,7 @@ pub(super) fn run(
         if let Ok(history) = ToastNotificationManager::History() {
             let _ = history.ClearWithId(&HSTRING::from(APP_ID));
         }
-        let mut shown: HashMap<u64, VecDeque<ToastNotification>> = HashMap::new();
+        let mut shown: HashMap<Place, VecDeque<ToastNotification>> = HashMap::new();
         let mut taskbar: Option<Taskbar> = None;
         let mut applied_generation = 0;
         for command in commands {
@@ -109,10 +114,10 @@ pub(super) fn run(
                     let Some(notifier) = &notifier else {
                         continue;
                     };
-                    let channel = notice.channel;
+                    let place = notice.place();
                     match show(notifier, notice, icon.as_deref(), &updates) {
                         Ok(toast) => {
-                            let queue = shown.entry(channel).or_default();
+                            let queue = shown.entry(place).or_default();
                             queue.push_back(toast);
                             while queue.len() > 20 {
                                 if let Some(old) = queue.pop_front() {
@@ -125,11 +130,11 @@ pub(super) fn run(
                         }
                     }
                 }
-                Command::Clear(channel) => {
+                Command::Clear(place) => {
                     let Some(notifier) = &notifier else {
                         continue;
                     };
-                    if let Some(queue) = shown.remove(&channel) {
+                    if let Some(queue) = shown.remove(&place) {
                         for toast in queue {
                             let _ = notifier.Hide(&toast);
                         }

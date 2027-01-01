@@ -70,7 +70,7 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 cx.write_to_clipboard(ClipboardItem::new_string(color_string(rgb)));
-                this.show_success_toast("Copied to clipboard!".to_owned(), cx);
+                this.show_success_toast(dc_intl::tr("Copied to clipboard!").to_owned(), cx);
             }))
             .into_any_element()
     }

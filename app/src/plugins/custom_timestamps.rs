@@ -80,37 +80,8 @@ pub(crate) fn reset_formats() -> Formats {
 
 /// Returns a relative description matching Moment's `fromNow` style.
 pub(crate) fn relative_phrase(local: DateTime<Local>, now: DateTime<Local>) -> String {
-    let diff = now.timestamp() - local.timestamp();
-    let future = diff < 0;
-    let abs = diff.unsigned_abs();
-    let unit = if abs < 45 {
-        "a few seconds".to_owned()
-    } else if abs < 90 {
-        "a minute".to_owned()
-    } else if abs < 45 * 60 {
-        format!("{} minutes", (abs + 30) / 60)
-    } else if abs < 90 * 60 {
-        "an hour".to_owned()
-    } else if abs < 22 * 3600 {
-        format!("{} hours", (abs + 1800) / 3600)
-    } else if abs < 36 * 3600 {
-        "a day".to_owned()
-    } else if abs < 26 * 86400 {
-        format!("{} days", (abs + 43200) / 86400)
-    } else if abs < 45 * 86400 {
-        "a month".to_owned()
-    } else if abs < 320 * 86400 {
-        format!("{} months", ((abs / 86400) + 15) / 30)
-    } else if abs < 548 * 86400 {
-        "a year".to_owned()
-    } else {
-        format!("{} years", ((abs / 86400) + 182) / 365)
-    };
-    if future {
-        format!("in {unit}")
-    } else {
-        format!("{unit} ago")
-    }
+    let millis = (local.timestamp() - now.timestamp()) * 1000;
+    dc_intl::humanize_rounded(dc_intl::locale(), millis, true, false)
 }
 
 fn calendar_template(local: DateTime<Local>, now: DateTime<Local>, formats: &Formats) -> &str {
@@ -147,6 +118,18 @@ pub(crate) fn format_moment(
     format_moment_inner(template, local, now, formats, 0)
 }
 
+/// One of Moment's long-date tokens as the interface locale writes it.
+fn long_token(token: &str, local: DateTime<Local>) -> String {
+    use crate::ui::timestamps::{date_words, long};
+    let time = || long("LT", &local);
+    match token {
+        "llll" => format!("{} {}", date_words(local.date_naive(), "yMMMEd"), time()),
+        "lll" => format!("{} {}", date_words(local.date_naive(), "yMMMd"), time()),
+        "ll" => date_words(local.date_naive(), "yMMMd"),
+        _ => long(token, &local),
+    }
+}
+
 fn format_moment_inner(
     template: &str,
     local: DateTime<Local>,
@@ -161,10 +144,10 @@ fn format_moment_inner(
     };
     let am_upper = if hour24 < 12 { "AM" } else { "PM" };
     let am_lower = if hour24 < 12 { "am" } else { "pm" };
-    let month_full = local.format("%B").to_string();
-    let month_short = local.format("%b").to_string();
-    let weekday_full = local.format("%A").to_string();
-    let weekday_short = local.format("%a").to_string();
+    let month_full = crate::ui::timestamps::date_words(local.date_naive(), "MMMM");
+    let month_short = crate::ui::timestamps::date_words(local.date_naive(), "MMM");
+    let weekday_full = crate::ui::timestamps::date_words(local.date_naive(), "EEEE");
+    let weekday_short = crate::ui::timestamps::date_words(local.date_naive(), "EEE");
     let weekday_min: String = weekday_short.chars().take(2).collect();
 
     let mut out = String::with_capacity(template.len() * 2);
@@ -186,7 +169,11 @@ fn format_moment_inner(
         if rest.starts_with('[')
             && let Some(end) = rest.find(']')
         {
-            out.push_str(&rest[1..end]);
+            out.push_str(match &rest[1..end] {
+                "Today at" => dc_intl::tr("Today at"),
+                "Yesterday at" => dc_intl::tr("Yesterday at"),
+                other => other,
+            });
             rest = &rest[end + 1..];
             continue;
         }
@@ -202,6 +189,11 @@ fn format_moment_inner(
             ("LT", "h:mm A"),
         ];
         if let Some((tok, expanded)) = tokens.iter().find(|(t, _)| rest.starts_with(t)) {
+            if dc_intl::locale() != dc_intl::DEFAULT_LOCALE {
+                out.push_str(&long_token(tok, local));
+                rest = &rest[tok.len()..];
+                continue;
+            }
             out.push_str(&format_moment_inner(
                 expanded,
                 local,

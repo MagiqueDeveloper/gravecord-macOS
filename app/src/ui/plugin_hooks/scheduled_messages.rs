@@ -167,9 +167,9 @@ impl Root {
         }
         if cfg.show_notifications {
             let notice = if sent_count == 1 {
-                "Sent 1 scheduled message.".to_owned()
+                dc_intl::tr("Sent 1 scheduled message.").to_owned()
             } else {
-                format!("Sent {sent_count} scheduled messages.")
+                dc_intl::msg!("plugin.scheduled-messages.sent-scheduled-messages", sent_count = sent_count)
             };
             self.show_success_toast(notice, cx);
         }
@@ -243,9 +243,9 @@ impl Root {
                 "scheduled-messages",
                 Tip::text(
                     if active {
-                        "Schedule Mode ON (Right-click to view queue)"
+                        dc_intl::tr("Schedule Mode ON (Right-click to view queue)")
                     } else {
-                        "Schedule Message (Right-click to view queue)"
+                        dc_intl::tr("Schedule Message (Right-click to view queue)")
                     },
                     Side::Top,
                 ),
@@ -286,7 +286,7 @@ impl Root {
             let mut ed = Editor::new(style, cx);
             ed.set_keeps_text(true);
             ed.set_single_line(true);
-            ed.set_placeholder("e.g. 15m, 2h, 18:30, or YYYY-MM-DD HH:MM".to_owned());
+            ed.set_placeholder(dc_intl::tr("e.g. 15m, 2h, 18:30, or YYYY-MM-DD HH:MM").to_owned());
             ed.set_text("15m");
             ed
         });
@@ -326,7 +326,7 @@ impl Root {
         self.ensure_scheduled_messages_loop(cx);
         if plugins::with(read_in).is_some_and(|cfg| cfg.show_notifications) {
             self.show_success_toast(
-                format!("Message scheduled for {}", format_time_label(ts_ms)),
+                dc_intl::msg!("plugin.scheduled-messages.message-scheduled-for", format_time_label = format_time_label(ts_ms)),
                 cx,
             );
         }
@@ -345,15 +345,6 @@ impl Root {
         self.ensure_scheduled_messages_loop(cx);
         UI.with(|u| u.borrow_mut().view_open = true);
         cx.notify();
-    }
-
-    pub(in crate::ui) fn scheduled_messages_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if !is_open() {
-            return false;
-        }
-        close_modals();
-        cx.notify();
-        true
     }
 
     pub(in crate::ui) fn scheduled_phantom_row(
@@ -394,7 +385,7 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--brand-400"))
                             .child(icon("cp_schedule", 14., "--brand-400"))
-                            .child(div().min_w_0().child(format!("Scheduled for {when_label}"))),
+                            .child(div().min_w_0().child(dc_intl::msg!("PTebCR", startTime = when_label))),
                     )
                     .child(
                         div()
@@ -412,7 +403,7 @@ impl Root {
                     .child(
                         action_chip(
                             SharedString::from(format!("phantom-send-{}", item.id)),
-                            "Send Now",
+                            dc_intl::tr("Send Now"),
                             true,
                             false,
                         )
@@ -426,7 +417,7 @@ impl Root {
                     .child(
                         action_chip(
                             SharedString::from(format!("phantom-cancel-{}", item.id)),
-                            "Cancel",
+                            dc_intl::tr("Cancel"),
                             false,
                             false,
                         )
@@ -456,11 +447,11 @@ impl Root {
         if let Some((input, content, error)) = time_info {
             let input_ref = input.clone();
             let presets = [
-                ("In 5 min", 5 * 60_000i64),
-                ("In 15 min", 15 * 60_000i64),
-                ("In 1 hour", 3_600_000i64),
-                ("In 3 hours", 3 * 3_600_000i64),
-                ("In 24 hours", 86_400_000i64),
+                (dc_intl::tr("In 5 min"), 5 * 60_000i64),
+                (dc_intl::tr("In 15 min"), 15 * 60_000i64),
+                (dc_intl::tr("In 1 hour"), 3_600_000i64),
+                (dc_intl::tr("In 3 hours"), 3 * 3_600_000i64),
+                (dc_intl::tr("In 24 hours"), 86_400_000i64),
             ];
             let preset_row =
                 div()
@@ -497,7 +488,7 @@ impl Root {
                         .text_size(px(12.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Or enter delay/time (e.g. 15m, 2h, 18:30, 2026-12-01 09:00)"),
+                        .child(dc_intl::tr("Or enter delay/time (e.g. 15m, 2h, 18:30, 2026-12-01 09:00)")),
                 )
                 .child(
                     div()
@@ -520,17 +511,17 @@ impl Root {
             return Some(modal::render(
                 Spec {
                     id: "schedule-time-modal",
-                    title: "Schedule Message".into(),
+                    title: dc_intl::tr("Schedule Message").into(),
                     subtitle: None,
                     body: Some(body.into_any_element()),
                     buttons: vec![
-                        modal::button("sched-cancel", "Cancel", Tone::Secondary, |_, _, cx| {
+                        modal::button("sched-cancel", dc_intl::tr("Cancel"), Tone::Secondary, |_, _, cx| {
                             UI.with(|u| u.borrow_mut().time_modal = None);
                             cx.notify();
                         }),
                         modal::button(
                             "sched-confirm",
-                            "Schedule",
+                            dc_intl::tr("Schedule"),
                             Tone::Primary,
                             move |this, _, cx| {
                                 let text = input_ref.read(cx).text().to_owned();
@@ -540,7 +531,7 @@ impl Root {
                                         UI.with(|u| {
                                             if let Some(m) = u.borrow_mut().time_modal.as_mut() {
                                                 m.error = Some(
-                                                    "Enter a future time like 15m, 18:30, or YYYY-MM-DD HH:MM."
+                                                    dc_intl::tr("Enter a future time like 15m, 18:30, or YYYY-MM-DD HH:MM.")
                                                         .into(),
                                                 );
                                             }
@@ -600,7 +591,7 @@ impl Root {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
-                                            .child(ch_name),
+                                            .child(crate::emoji_font::name(ch_name)),
                                     )
                                     .child(
                                         div()
@@ -624,7 +615,7 @@ impl Root {
                             .child(
                                 action_chip(
                                     SharedString::from(format!("sched-list-send-{}", item.id)),
-                                    "Send Now",
+                                    dc_intl::tr("Send Now"),
                                     true,
                                     false,
                                 )
@@ -640,7 +631,7 @@ impl Root {
                             .child(
                                 action_chip(
                                     SharedString::from(format!("sched-list-del-{}", item.id)),
-                                    "Cancel",
+                                    dc_intl::tr("Cancel"),
                                     false,
                                     false,
                                 )
@@ -662,7 +653,7 @@ impl Root {
                 .justify_center()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("No scheduled messages queued.")
+                .child(dc_intl::tr("No scheduled messages queued."))
                 .into_any_element()
         } else {
             div()
@@ -678,12 +669,12 @@ impl Root {
         Some(modal::render_large(
             Spec {
                 id: "scheduled-messages-modal",
-                title: "Scheduled Messages".into(),
+                title: dc_intl::tr("Scheduled Messages").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![modal::button(
                     "sched-list-close",
-                    "Close",
+                    dc_intl::tr("Close"),
                     Tone::Secondary,
                     |_, _, cx| {
                         UI.with(|u| u.borrow_mut().view_open = false);
@@ -716,7 +707,7 @@ impl Root {
                 return format!("{} / {}", guild.name, th.name);
             }
         }
-        format!("Channel {channel_id}")
+        dc_intl::msg!("plugin.scheduled-messages.channel", channel_id = channel_id)
     }
 
     pub(in crate::ui) fn scheduled_messages_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -730,7 +721,7 @@ impl Root {
                 div()
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
-                    .child(format!("{count} queued scheduled messages")),
+                    .child(dc_intl::msg!("plugin.scheduled-messages.queued-scheduled-messages", count = count)),
             )
             .child(
                 div()
@@ -738,14 +729,14 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        action_chip("sched-flush-now", "Send Due Now", false, count == 0).on_click(
+                        action_chip("sched-flush-now", dc_intl::tr("Send Due Now"), false, count == 0).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.flush_due_scheduled_messages(cx);
                             }),
                         ),
                     )
                     .child(
-                        action_chip("sched-card-view", "View Scheduled", true, false).on_click(
+                        action_chip("sched-card-view", dc_intl::tr("View Scheduled"), true, false).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.open_scheduled_messages_list(window, cx);
                             }),

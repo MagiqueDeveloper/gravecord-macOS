@@ -119,10 +119,11 @@ impl Sticker {
 
     /// `j` in module 148355: the label a screen reader and the message tooltip read.
     pub fn alt_text(&self) -> String {
-        match self.description.as_deref() {
-            Some(description) => format!("Sticker, {}, {description}", self.name),
-            None => format!("Sticker, {}", self.name),
-        }
+        let shown = match self.description.as_deref() {
+            Some(description) => format!("{}, {description}", self.name),
+            None => self.name.clone(),
+        };
+        dc_intl::format("rk6pOw", &[("stickerName", shown.into())])
     }
 }
 

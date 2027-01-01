@@ -29,6 +29,10 @@ thread_local! {
     static DIALOG: RefCell<Option<OpenDialog>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    DIALOG.with_borrow(Option::is_some)
+}
+
 fn on_in(state: &State) -> bool {
     state.is_on(ID)
 }
@@ -98,7 +102,7 @@ impl Root {
         };
         let editor = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
-            ed.set_placeholder("New Category".to_owned());
+            ed.set_placeholder_message("New Category");
             ed.set_text(&name);
             ed
         });
@@ -153,7 +157,7 @@ impl Root {
         let Some(overwrites) = overwrites else {
             DIALOG.with(|cell| {
                 if let Some(d) = cell.borrow_mut().as_mut() {
-                    d.error = Some("The original category no longer exists.".to_owned());
+                    d.error = Some(dc_intl::tr("The original category no longer exists.").to_owned());
                 }
             });
             cx.notify();
@@ -167,7 +171,7 @@ impl Root {
             body: Some(body),
         });
         close();
-        self.put_app_toast("Category created.".to_owned(), true, cx);
+        self.put_app_toast(dc_intl::tr("Category created.").to_owned(), true, cx);
     }
 
     pub(in crate::ui) fn duplicate_category_dialog(
@@ -209,7 +213,7 @@ impl Root {
                             .text_size(px(12.))
                             .font_weight(FontWeight(700.))
                             .text_color(color("--text-muted"))
-                            .child("CATEGORY NAME"),
+                            .child(dc_intl::uppercase(dc_intl::t("OCAkGP"))),
                     )
                     .child(
                         div()
@@ -250,14 +254,14 @@ impl Root {
                                     .text_size(px(15.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child("Copy Permissions"),
+                                    .child(dc_intl::tr("Copy Permissions")),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-muted"))
-                                    .child("Copy the original category's permissions to the new category."),
+                                    .child(dc_intl::tr("Copy the original category's permissions to the new category.")),
                             ),
                     )
                     .child(switch(copy_permissions)),
@@ -266,17 +270,17 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "duplicate-category-modal",
-                title: "Duplicate Category".into(),
+                title: dc_intl::tr("Duplicate Category").into(),
                 subtitle: None,
                 body: Some(body.into_any_element()),
                 buttons: vec![
-                    modal::button("dup-cat-cancel", "Cancel", Tone::Secondary, |_, _, cx| {
+                    modal::button("dup-cat-cancel", dc_intl::tr("Cancel"), Tone::Secondary, |_, _, cx| {
                         close();
                         cx.notify();
                     }),
                     modal::button(
                         "dup-cat-create",
-                        "Create Category",
+                        dc_intl::tr("Create Category"),
                         if valid {
                             Tone::Primary
                         } else {

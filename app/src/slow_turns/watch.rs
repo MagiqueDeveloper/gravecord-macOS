@@ -95,15 +95,44 @@ fn run(thread: u32) {
     }
 }
 
-/// What was seen since `from`, as the end of a line, and forgets all of it.
-pub(super) fn seen_since(from: Instant) -> String {
+/// How often the process had to be given a page of memory (a page fault), from the disk or not. Many of them that did not
+/// come from the disk say that memory is taken and given back all the time, which holds every thread up.
+pub(super) mod faults {
+    use std::cell::Cell;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    thread_local! {
+        /// The count at the last two reads.
+        static READS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Reads the count: a third of a microsecond.
+    pub(crate) fn read() {
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: the process's own handle, and a local of the size given.
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) }.is_ok() {
+            READS.set((READS.get().1, counters.PageFaultCount));
+        }
+    }
+
+    /// How many there were between the last two reads: the beginning and the end of a slow turn.
+    pub(crate) fn between_reads() -> u32 {
+        let (from, to) = READS.get();
+        to.wrapping_sub(from)
+    }
+}
+
+/// What was seen since `from`, as the end of a line with the page faults of the turn, and forgets all of it.
+pub(super) fn seen_since(from: Instant, faults: u32) -> String {
     let mut seen = std::mem::take(&mut *SEEN.lock().unwrap_or_else(PoisonError::into_inner));
     seen.retain(|(at, _)| *at >= from);
     let looks: Vec<Look> = seen.iter().map(|(_, look)| *look).collect();
-    describe(&looks)
+    describe(&looks, faults)
 }
 
-fn describe(seen: &[Look]) -> String {
+fn describe(seen: &[Look], faults: u32) -> String {
     let mut counts: Vec<(Doing, usize)> = Vec::new();
     for look in seen {
         match counts.iter_mut().find(|(known, _)| *known == look.doing) {
@@ -111,23 +140,28 @@ fn describe(seen: &[Look]) -> String {
             None => counts.push((look.doing, 1)),
         }
     }
-    if counts.is_empty() {
-        return String::new();
-    }
+    let mut text = String::new();
     counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-    let mut text = format!(". Seen {} times:", seen.len());
+    if !counts.is_empty() {
+        let _ = write!(text, ". Seen {} times:", seen.len());
+    }
     for (index, (doing, count)) in counts.iter().enumerate() {
         let comma = if index == 0 { "" } else { "," };
         let _ = write!(text, "{comma} {} {count}", doing.name());
     }
-    if let [first, .., last] = seen
-        && last.read != first.read
-    {
-        let read = last.read.wrapping_sub(first.read);
+    let read = match seen {
+        [first, .., last] => last.read.wrapping_sub(first.read),
+        _ => 0,
+    };
+    if faults.max(read) > 0 {
         let _ = write!(
             text,
-            ". In between the program waited for memory from the disk {read} times"
+            ". Page faults of the program meanwhile: {}",
+            faults.max(read)
         );
+    }
+    if read > 0 {
+        let _ = write!(text, ", at least {read} of them read from the disk");
     }
     text
 }
@@ -140,17 +174,37 @@ mod tests {
     fn a_line_ends_with_what_was_seen_most_first() {
         let look = |doing, read| Look { doing, read };
         assert_eq!(
-            describe(&[
-                look(Doing::Running, 7),
-                look(Doing::Disk, 7),
-                look(Doing::Disk, 7)
-            ]),
+            describe(
+                &[
+                    look(Doing::Running, 7),
+                    look(Doing::Disk, 7),
+                    look(Doing::Disk, 7)
+                ],
+                0
+            ),
             ". Seen 3 times: the disk or a driver 2, running 1"
         );
         assert_eq!(
-            describe(&[look(Doing::Disk, 7), look(Doing::Disk, 319)]),
-            ". Seen 2 times: the disk or a driver 2. In between the program waited for memory from the disk 312 times"
+            describe(&[look(Doing::Disk, 7), look(Doing::Disk, 319)], 350),
+            ". Seen 2 times: the disk or a driver 2. Page faults of the program meanwhile: 350, at least 312 of them read from the disk"
         );
-        assert_eq!(describe(&[]), "");
+        assert_eq!(
+            describe(&[], 10_700),
+            ". Page faults of the program meanwhile: 10700"
+        );
+        assert_eq!(describe(&[], 0), "");
+    }
+
+    #[test]
+    fn the_page_faults_of_a_turn_are_counted() {
+        const PAGES: usize = 2000;
+        faults::read();
+        let mut fresh: Vec<u8> = Vec::with_capacity(PAGES * 4096);
+        for page in fresh.spare_capacity_mut().chunks_mut(4096) {
+            page[0].write(1);
+        }
+        faults::read();
+        let counted = faults::between_reads();
+        assert!(counted as usize >= PAGES * 9 / 10, "{counted} page faults");
     }
 }

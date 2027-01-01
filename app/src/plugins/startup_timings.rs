@@ -11,14 +11,14 @@ pub(crate) struct TimingRow {
 
 pub(crate) fn stage_label(stage: &str) -> String {
     match stage {
-        "process_start" => "Process Start".to_owned(),
-        "window_created" | "window" => "Window Created".to_owned(),
-        "first_frame" | "frame" => "First Frame Painted".to_owned(),
-        "cache_read" | "start_cache" => "Start Cache Read".to_owned(),
-        "gateway_hello" | "hello" => "Gateway Hello".to_owned(),
-        "gateway_ready" | "ready" => "Gateway Ready".to_owned(),
-        "messages" | "channel_messages" => "Initial Channel Messages".to_owned(),
-        "images" => "Initial Images".to_owned(),
+        "process_start" => dc_intl::tr("Process Start").to_owned(),
+        "window_created" | "window" => dc_intl::tr("Window Created").to_owned(),
+        "first_frame" | "frame" => dc_intl::tr("First Frame Painted").to_owned(),
+        "cache_read" | "start_cache" => dc_intl::tr("Start Cache Read").to_owned(),
+        "gateway_hello" | "hello" => dc_intl::tr("Gateway Hello").to_owned(),
+        "gateway_ready" | "ready" => dc_intl::tr("Gateway Ready").to_owned(),
+        "messages" | "channel_messages" => dc_intl::tr("Initial Channel Messages").to_owned(),
+        "images" => dc_intl::tr("Initial Images").to_owned(),
         other => other.replace('_', " "),
     }
 }

@@ -95,7 +95,7 @@ pub(crate) fn provider_display_name(key: &str) -> &'static str {
     PROVIDERS
         .iter()
         .find(|(k, _)| *k == key)
-        .map_or("Other", |(_, name)| *name)
+        .map_or(dc_intl::tr("Other"), |(_, name)| *name)
 }
 
 /// Parse an `api.song.link/v1-alpha.1/links` JSON body into title/artist metadata and platform links.

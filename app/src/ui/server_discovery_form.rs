@@ -165,14 +165,14 @@ impl Root {
                     .gap(px(32.))
                     .child(
                         div()
-                            .child(section_header("Profile"))
-                            .child(section_lead("This is how your server will look in Discovery.")),
+                            .child(section_header(dc_intl::tr("Profile")))
+                            .child(section_lead(dc_intl::tr("This is how your server will look in Discovery."))),
                     )
                     .child(
                         div()
-                            .child(sub_header("Banner", false))
+                            .child(sub_header(dc_intl::tr("Banner"), false))
                             .child(section_lead(
-                                "Choose your server's banner. The recommended minimum size is 1920x1080 and recommended aspect ratio is 16:9.",
+                                dc_intl::tr("Choose your server's banner. The recommended minimum size is 1920x1080 and recommended aspect ratio is 16:9."),
                             ))
                             .child(
                                 div()
@@ -181,7 +181,7 @@ impl Root {
                                     .flex()
                                     .gap(px(8.))
                                     .child(
-                                        small_button("discovery-upload", "Upload").on_click(
+                                        small_button("discovery-upload", dc_intl::t("3UB9ad")).on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.discovery_pick_splash(cx)
                                             }),
@@ -207,7 +207,7 @@ impl Root {
                                                 .text_color(color(
                                                     "--control-critical-secondary-text-default",
                                                 ))
-                                                .child("Remove")
+                                                .child(dc_intl::t("N86XcP"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.discovery_remove_splash(cx)
                                                 })),
@@ -217,9 +217,9 @@ impl Root {
                     )
                     .child(
                         div()
-                            .child(sub_header("Description", needed))
+                            .child(sub_header(dc_intl::tr("Description"), needed))
                             .child(section_lead(
-                                "How did your server get started, and what makes your crew special?",
+                                dc_intl::tr("How did your server get started, and what makes your crew special?"),
                             ))
                             .child(
                                 div()
@@ -254,16 +254,16 @@ impl Root {
             .gap(px(32.))
             .child(
                 div()
-                    .child(section_header("Server Category"))
+                    .child(section_header(dc_intl::tr("Server Category")))
                     .child(section_lead(
-                        "Help people find your server in search results",
+                        dc_intl::tr("Help people find your server in search results"),
                     )),
             )
             .child(
                 div()
-                    .child(sub_header("Category", needed))
+                    .child(sub_header(dc_intl::tr("Category"), needed))
                     .child(section_lead(
-                        "Choose a subject area that best fits your server.",
+                        dc_intl::tr("Choose a subject area that best fits your server."),
                     ))
                     .child(div().mt(px(16.)).child(self.discovery_select(
                         Select::Category,
@@ -274,9 +274,9 @@ impl Root {
             )
             .child(
                 div()
-                    .child(sub_header("Subcategories", false))
+                    .child(sub_header(dc_intl::tr("Subcategories"), false))
                     .child(section_lead(
-                        "Get more specific, if you want. You can add up to 5.",
+                        dc_intl::tr("Get more specific, if you want. You can add up to 5."),
                     ))
                     .child(
                         div().mt(px(16.)).child(
@@ -319,7 +319,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child("Tags")
+                                    .child(dc_intl::tr("Tags"))
                                     .when(needed, |this| {
                                         this.child(
                                             div()
@@ -335,7 +335,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-subtle"))
-                                    .child("In Server Discovery, you can search by name, description, and tags. You can add up to 10."),
+                                    .child(dc_intl::tr("In Server Discovery, you can search by name, description, and tags. You can add up to 10.")),
                             ),
                     )
                     .child(self.discovery_tag_field(cx))
@@ -356,7 +356,7 @@ impl Root {
                     .collect();
                 (!suggestions.is_empty()).then(|| {
                     div()
-                        .child(sub_header("Popular Tags", false).mb(px(0.)))
+                        .child(sub_header(dc_intl::tr("Popular Tags"), false).mb(px(0.)))
                         .child(
                             div()
                                 .mt(px(16.))
@@ -406,9 +406,9 @@ impl Root {
         let emoji_on = discovery.meta.emoji;
         let emoji = div()
             .max_w(px(612.))
-            .child(section_header("Show Emoji/Sticker Info When Clicked"))
+            .child(section_header(dc_intl::tr("Show Emoji/Sticker Info When Clicked")))
             .child(section_lead(
-                "This allows info to appear when clicking on a custom emoji or sticker from your server in any chat. Users will be able to see and join your server via the information that is displayed.",
+                dc_intl::tr("This allows info to appear when clicking on a custom emoji or sticker from your server in any chat. Users will be able to see and join your server via the information that is displayed."),
             ))
             .child(
                 div().mt(px(16.)).flex().child(
@@ -432,9 +432,9 @@ impl Root {
                                 .text_color(gpui::white())
                         })
                         .child(if emoji_on {
-                            "Disable Emoji/Sticker Information"
+                            dc_intl::tr("Disable Emoji/Sticker Information")
                         } else {
-                            "Enable Emoji/Sticker Information"
+                            dc_intl::tr("Enable Emoji/Sticker Information")
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.discovery_set_emoji(!emoji_on, cx)
@@ -455,7 +455,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Server Primary Language"),
+                            .child(dc_intl::tr("Server Primary Language")),
                     )
                     .child(
                         div()
@@ -463,7 +463,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-subtle"))
-                            .child("Discord will prioritize this server in search to users who speak the selected language."),
+                            .child(dc_intl::tr("Discord will prioritize this server in search to users who speak the selected language.")),
                     ),
             )
             .child(self.discovery_language_field(cx));
@@ -560,7 +560,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--white"))
-                            .child(acronym),
+                            .child(crate::emoji_font::name(acronym)),
                     ),
             )
             .child(
@@ -599,7 +599,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-default"))
-                                    .child(format!("{} Members", discovery.members)),
+                                    .child(dc_intl::msg!("LM4ufZ", members = discovery.members)),
                             ),
                     ),
             )
@@ -713,7 +713,7 @@ impl Root {
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .text_color(color("--input-placeholder-text-default"))
-                                .child("Select..."),
+                                .child(dc_intl::tr("Select...")),
                         )
                     })
                     .children(
@@ -1127,16 +1127,16 @@ impl Root {
         let boxes = open.discovery.agreement?;
         let rows = [
             (
-                "Foster a healthy and positive environment",
-                "Create a welcoming space where harassment, toxicity, and illegal activity is not promoted or tolerated.",
+                dc_intl::tr("Foster a healthy and positive environment"),
+                dc_intl::tr("Create a welcoming space where harassment, toxicity, and illegal activity is not promoted or tolerated."),
             ),
             (
-                "Do not host graphic or sexual content",
-                "All server content must be appropriate for ages 13+.",
+                dc_intl::tr("Do not host graphic or sexual content"),
+                dc_intl::tr("All server content must be appropriate for ages 13+."),
             ),
             (
-                "Comply with Discord's Community Guidelines and Discovery Guidelines",
-                "Violating our policies may result in penalties against your server, including removal from Discovery.",
+                dc_intl::tr("Comply with Discord's Community Guidelines and Discovery Guidelines"),
+                dc_intl::tr("Violating our policies may result in penalties against your server, including removal from Discovery."),
             ),
         ];
         let close = |this: &mut Root| {
@@ -1148,27 +1148,22 @@ impl Root {
                 discovery.agreement = None;
             }
         };
-        let before = "Before you can list your server on Discovery, you must agree to rules to help keep Server Discovery safe for everyone. See Discord's ";
-        let (first, second) = ("Community Guidelines", "Discovery Guidelines");
-        let text = format!("{before}{first} and {second} for more information.");
-        let first_range = before.len()..before.len() + first.len();
-        let second_start = before.len() + first.len() + " and ".len();
-        let second_range = second_start..second_start + second.len();
-        let link = gpui::HighlightStyle {
-            color: Some(color("--text-link").into()),
-            ..Default::default()
-        };
-        let styled = gpui::StyledText::new(text)
-            .with_highlights([(first_range.clone(), link), (second_range.clone(), link)]);
-        let subtitle = gpui::InteractiveText::new("discovery-agreement-links", styled)
-            .on_click(vec![first_range, second_range], |index, _, cx| {
-                cx.open_url(if index == 0 {
-                    "https://support.discord.com/hc/en-us/articles/360035969312"
-                } else {
-                    "https://support.discord.com/hc/en-us/articles/4409308485271"
-                });
-            })
-            .into_any_element();
+        let subtitle = super::message_text::linked_message(
+            "discovery-agreement-links",
+            "JLUVfo",
+            &[
+                (
+                    "onCommunityGuidelinesClick",
+                    "https://support.discord.com/hc/en-us/articles/360035969312".into(),
+                ),
+                (
+                    "onDiscoveryGuidelinesClick",
+                    "https://support.discord.com/hc/en-us/articles/4409308485271".into(),
+                ),
+            ],
+            |url, _, cx| cx.open_url(url),
+        )
+        .into_any_element();
         let body = div()
             .w_full()
             .flex()
@@ -1226,12 +1221,12 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "discovery-agreement-modal",
-                title: "Agree to rules".into(),
+                title: dc_intl::tr("Agree to rules").into(),
                 subtitle: Some(subtitle),
                 body: Some(body),
                 buttons: vec![super::modal::button(
                     "discovery-agreement-list",
-                    "List on Discovery",
+                    dc_intl::tr("List on Discovery"),
                     if ready {
                         super::modal::Tone::Primary
                     } else {

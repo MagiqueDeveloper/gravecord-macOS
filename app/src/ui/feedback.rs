@@ -202,7 +202,7 @@ fn problem(value: &'static str, label: &'static str) -> Problem {
 fn other() -> Problem {
     Problem {
         value: "FREEFORM",
-        label: "Other",
+        label: dc_intl::t("emlT91"),
         freeform: true,
     }
 }
@@ -217,20 +217,20 @@ fn categories(kind: Kind, rng: &mut impl rand::Rng) -> Vec<Category> {
             problems: vec![
                 problem(
                     "BAD_OUTLINE",
-                    "The outline on my body was fuzzy or had a halo",
+                    dc_intl::tr("The outline on my body was fuzzy or had a halo"),
                 ),
                 problem(
                     "BACKGROUND_DETECTION_ACCURACY",
-                    "The background detection was not accurate",
+                    dc_intl::tr("The background detection was not accurate"),
                 ),
-                problem("FLICKERING", "I saw flickering objects on the screen"),
+                problem("FLICKERING", dc_intl::tr("I saw flickering objects on the screen")),
                 problem(
                     "BACKGROUND_DETECTION_LAG",
-                    "Background detection was laggy when I moved",
+                    dc_intl::tr("Background detection was laggy when I moved"),
                 ),
                 Problem {
                     value: "OTHER",
-                    label: "Other",
+                    label: dc_intl::t("emlT91"),
                     freeform: true,
                 },
             ],
@@ -240,26 +240,26 @@ fn categories(kind: Kind, rng: &mut impl rand::Rng) -> Vec<Category> {
         // Module 121847's past-tense problems (ADS only for an application that shows ads), shuffled with OTHER
         // last (`ed` of module 930932); OTHER, ADS and NOT_FUN take the text box.
         let mut problems = vec![
-            problem("FAILED_LOAD", "Activity didn't load properly"),
-            problem("LAGGING", "Activity was lagging or freezing"),
-            problem("CONFUSING", "Activity controls were confusing"),
+            problem("FAILED_LOAD", dc_intl::tr("Activity didn't load properly")),
+            problem("LAGGING", dc_intl::tr("Activity was lagging or freezing")),
+            problem("CONFUSING", dc_intl::tr("Activity controls were confusing")),
             Problem {
                 value: "NOT_FUN",
-                label: "Activity was not fun",
+                label: dc_intl::tr("Activity was not fun"),
                 freeform: true,
             },
         ];
         if ads {
             problems.push(Problem {
                 value: "ADS",
-                label: "Activity included ads",
+                label: dc_intl::tr("Activity included ads"),
                 freeform: true,
             });
         }
         problems.shuffle(rng);
         problems.push(Problem {
             value: "OTHER",
-            label: "Other",
+            label: dc_intl::t("emlT91"),
             freeform: true,
         });
         return vec![Category {
@@ -270,14 +270,14 @@ fn categories(kind: Kind, rng: &mut impl rand::Rng) -> Vec<Category> {
     if kind == Kind::Block {
         // `A4` of module 14594, shuffled with SOMETHING_ELSE (the text box) last.
         let mut problems = vec![
-            problem("confusion", "I'm not sure what blocking actually does"),
-            problem("does_not_achieve_wants", "Blocking doesn't do what I want"),
-            problem("hard_to_access", "It is hard to find how to block someone"),
+            problem("confusion", dc_intl::tr("I'm not sure what blocking actually does")),
+            problem("does_not_achieve_wants", dc_intl::tr("Blocking doesn't do what I want")),
+            problem("hard_to_access", dc_intl::tr("It is hard to find how to block someone")),
         ];
         problems.shuffle(rng);
         problems.push(Problem {
             value: "something_else",
-            label: "Something else",
+            label: dc_intl::t("YicFbD"),
             freeform: true,
         });
         return vec![Category {
@@ -337,116 +337,116 @@ fn categories(kind: Kind, rng: &mut impl rand::Rng) -> Vec<Category> {
     let mut tree = match kind {
         Kind::Voice => vec![
             Category {
-                label: "Connection or latency",
+                label: dc_intl::tr("Connection or latency"),
                 problems: vec![
-                    problem("COULD_NOT_CONNECT", "I couldn't connect"),
-                    problem("HIGH_TTC", "It took a long time for me to connect"),
-                    problem("HIGH_LATENCY", "I had high latency while in the call"),
-                    problem("ROBOT_VOICE", "Someone else's voice sounded robotic"),
-                    problem("DESYNC", "Audio and video were desynced"),
-                    problem("CUTTING", "Someone else's voice was cutting in and out"),
+                    problem("COULD_NOT_CONNECT", dc_intl::tr("I couldn't connect")),
+                    problem("HIGH_TTC", dc_intl::tr("It took a long time for me to connect")),
+                    problem("HIGH_LATENCY", dc_intl::tr("I had high latency while in the call")),
+                    problem("ROBOT_VOICE", dc_intl::tr("Someone else's voice sounded robotic")),
+                    problem("DESYNC", dc_intl::tr("Audio and video were desynced")),
+                    problem("CUTTING", dc_intl::tr("Someone else's voice was cutting in and out")),
                 ],
             },
             Category {
-                label: "Microphone or audio",
+                label: dc_intl::tr("Microphone or audio"),
                 problems: vec![
-                    problem("NO_AUDIO:SELF", "People couldn't hear me at all"),
-                    problem("NO_AUDIO:OTHERS", "I couldn't hear anyone at all"),
-                    problem("LOW_QUALITY_AUDIO", "Other people had low quality audio"),
-                    problem("ROBOT", "Someone else's voice sounded robotic"),
-                    problem("ECHO", "Other people were echoing"),
+                    problem("NO_AUDIO:SELF", dc_intl::tr("People couldn't hear me at all")),
+                    problem("NO_AUDIO:OTHERS", dc_intl::tr("I couldn't hear anyone at all")),
+                    problem("LOW_QUALITY_AUDIO", dc_intl::tr("Other people had low quality audio")),
+                    problem("ROBOT", dc_intl::tr("Someone else's voice sounded robotic")),
+                    problem("ECHO", dc_intl::tr("Other people were echoing")),
                     problem(
                         "TOO_QUIET_OR_LOUD",
-                        "Someone else's voice was too quiet or too loud",
+                        dc_intl::tr("Someone else's voice was too quiet or too loud"),
                     ),
-                    problem("CUTTING", "Someone else's voice was cutting in and out"),
-                    problem("DELAYED", "Audio was delayed"),
+                    problem("CUTTING", dc_intl::tr("Someone else's voice was cutting in and out")),
+                    problem("DELAYED", dc_intl::tr("Audio was delayed")),
                     problem(
                         "BACKGROUND_NOISE",
-                        "Someone else had a lot of background noise",
+                        dc_intl::tr("Someone else had a lot of background noise"),
                     ),
                     problem(
                         "UNABLE_TO_FIND_DEVICE",
-                        "I couldn't use the correct audio device",
+                        dc_intl::tr("I couldn't use the correct audio device"),
                     ),
-                    problem("COMPLAINTS", "Other people complained about my audio"),
+                    problem("COMPLAINTS", dc_intl::tr("Other people complained about my audio")),
                     // TROUBLE_WITH_SPEAKERPHONE is mobile only (`disabled: !isMobile`).
-                    problem("NO_GAME_AUDIO", "I couldn't hear my game's audio"),
+                    problem("NO_GAME_AUDIO", dc_intl::tr("I couldn't hear my game's audio")),
                 ],
             },
             Category {
-                label: "Camera",
+                label: dc_intl::t("0WFzPh"),
                 problems: vec![
-                    problem("NO_VIDEO:SELF", "My camera only showed a black screen"),
+                    problem("NO_VIDEO:SELF", dc_intl::tr("My camera only showed a black screen")),
                     problem(
                         "NO_VIDEO:SOMEONE",
-                        "Someone else's camera only showed a black screen",
+                        dc_intl::tr("Someone else's camera only showed a black screen"),
                     ),
                     problem(
                         "FREEZING_OR_HITCHING",
-                        "Someone else's camera feed was freezing or hitching",
+                        dc_intl::tr("Someone else's camera feed was freezing or hitching"),
                     ),
                     problem(
                         "BLURRY_OR_PIXELATED",
-                        "Someone else's camera feed was blurry or pixelated",
+                        dc_intl::tr("Someone else's camera feed was blurry or pixelated"),
                     ),
                     problem(
                         "UNABLE_TO_ENABLE_DEVICE",
-                        "I couldn't find or turn on my camera",
+                        dc_intl::tr("I couldn't find or turn on my camera"),
                     ),
-                    problem("DESYNC", "Audio and video were desynced"),
+                    problem("DESYNC", dc_intl::tr("Audio and video were desynced")),
                 ],
             },
             Category {
-                label: "People in the call",
+                label: dc_intl::tr("People in the call"),
                 problems: vec![problem(
                     "TOXIC_OR_INAPPROPRIATE",
-                    "People were being toxic or inappropriate",
+                    dc_intl::tr("People were being toxic or inappropriate"),
                 )],
             },
         ],
         Kind::Stream { streamer } => vec![Category {
             label: if streamer {
-                "Streaming"
+                dc_intl::t("0ZBLiZ")
             } else {
-                "Watching a stream"
+                dc_intl::tr("Watching a stream")
             },
             problems: if streamer {
                 vec![
-                    problem("COULD_NOT_LOAD", "People couldn't load my stream"),
-                    problem("BLACK_SCREEN", "People said my stream was a black screen"),
+                    problem("COULD_NOT_LOAD", dc_intl::tr("People couldn't load my stream")),
+                    problem("BLACK_SCREEN", dc_intl::tr("People said my stream was a black screen")),
                     problem(
                         "FREEZING_OR_HITCHING",
-                        "People said my stream was freezing or hitching",
+                        dc_intl::tr("People said my stream was freezing or hitching"),
                     ),
-                    problem("LAG", "People said my stream was lagging"),
+                    problem("LAG", dc_intl::tr("People said my stream was lagging")),
                     problem(
                         "BLURRY_OR_PIXELATED",
-                        "People said my stream was blurry or pixelated",
+                        dc_intl::tr("People said my stream was blurry or pixelated"),
                     ),
-                    problem("NO_AUDIO", "People said they couldn't hear my stream"),
-                    problem("BAD_AUDIO", "People said my stream had low audio quality"),
-                    problem("STOPPED_UNEXPECTEDLY", "My stream stopped unexpectedly"),
+                    problem("NO_AUDIO", dc_intl::tr("People said they couldn't hear my stream")),
+                    problem("BAD_AUDIO", dc_intl::tr("People said my stream had low audio quality")),
+                    problem("STOPPED_UNEXPECTEDLY", dc_intl::tr("My stream stopped unexpectedly")),
                     problem(
                         "DESYNC",
-                        "People said my stream's video and audio were desynced",
+                        dc_intl::tr("People said my stream's video and audio were desynced"),
                     ),
-                    problem("NO_GAME_AUDIO", "I couldn't hear my game's audio"),
+                    problem("NO_GAME_AUDIO", dc_intl::tr("I couldn't hear my game's audio")),
                 ]
             } else {
                 vec![
-                    problem("COULD_NOT_LOAD", "I couldn't load the stream"),
-                    problem("BLACK_SCREEN", "The stream was a black screen"),
+                    problem("COULD_NOT_LOAD", dc_intl::tr("I couldn't load the stream")),
+                    problem("BLACK_SCREEN", dc_intl::tr("The stream was a black screen")),
                     problem(
                         "FREEZING_OR_HITCHING",
-                        "The stream was freezing or hitching",
+                        dc_intl::tr("The stream was freezing or hitching"),
                     ),
-                    problem("LAG", "The stream was lagging"),
-                    problem("BLURRY_OR_PIXELATED", "The stream was blurry or pixelated"),
-                    problem("NO_AUDIO", "I couldn't hear the stream"),
-                    problem("BAD_AUDIO", "The stream had low audio quality"),
-                    problem("STOPPED_UNEXPECTEDLY", "The stream stopped unexpectedly"),
-                    problem("DESYNC", "The stream's audio and video were desynced"),
+                    problem("LAG", dc_intl::tr("The stream was lagging")),
+                    problem("BLURRY_OR_PIXELATED", dc_intl::tr("The stream was blurry or pixelated")),
+                    problem("NO_AUDIO", dc_intl::tr("I couldn't hear the stream")),
+                    problem("BAD_AUDIO", dc_intl::tr("The stream had low audio quality")),
+                    problem("STOPPED_UNEXPECTEDLY", dc_intl::tr("The stream stopped unexpectedly")),
+                    problem("DESYNC", dc_intl::tr("The stream's audio and video were desynced")),
                 ]
             },
         }],
@@ -455,12 +455,12 @@ fn categories(kind: Kind, rng: &mut impl rand::Rng) -> Vec<Category> {
             label: "",
             problems: vec![
                 problem(
-                    "I couldn't find what I was looking for",
-                    "I couldn't find what I was looking for",
+                    dc_intl::tr("I couldn't find what I was looking for"),
+                    dc_intl::tr("I couldn't find what I was looking for"),
                 ),
                 problem(
                     "I found the language confusing",
-                    "I found the language in the menu confusing",
+                    dc_intl::tr("I found the language in the menu confusing"),
                 ),
             ],
         }],
@@ -1458,6 +1458,7 @@ impl Root {
                     .child(panel),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }

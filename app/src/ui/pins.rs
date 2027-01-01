@@ -333,8 +333,7 @@ impl Root {
                 .line_height(px(22.))
                 .font_weight(FontWeight(500.))
                 .text_color(self.guild_author_color(message.author.id, "--text-strong"))
-                .hover(|style| style.underline())
-                .child(self.guild_display_name(&message.author)),
+                .child(self.author_name(format!("pin-name-{}", message.id), &message.author, false)),
             cx,
         );
         let prev_media_width = self.media_width_override.replace(Some(314.));
@@ -393,7 +392,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-muted"))
-                                    .child(header_time(message.local_time(), chrono::Local::now())),
+                                    .child(header_time(message.local_time(), dc_state::local_time::local_now())),
                             ),
                     )
                     .children(body)
@@ -689,7 +688,7 @@ impl Root {
     pub(super) fn unpin_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let message = self.confirm_unpin.clone()?;
         let tip_spans = dc_markdown::parse(
-            "You can hold down shift when clicking **unpin message** to bypass this confirmation entirely.",
+            dc_intl::tr("You can hold down shift when clicking **unpin message** to bypass this confirmation entirely."),
         );
         let tip_pieces = tip_spans
             .iter()

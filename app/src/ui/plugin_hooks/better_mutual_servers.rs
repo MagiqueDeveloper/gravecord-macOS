@@ -1,6 +1,7 @@
 //! BetterMutualServers (`src/equicordplugins/betterMutualServers/index.tsx`): renders join dates
 //! and up to two role chips (with a `+N` hidden roles tooltip) inside mutual server rows.
 
+use dc_state::local_time::ToLocal as _;
 use super::super::Root;
 use super::super::tooltip::{Side, Tip};
 use crate::net::Request;
@@ -32,19 +33,20 @@ pub(in crate::ui) fn active() -> bool {
 pub(in crate::ui) fn format_joined_date(raw: &str) -> Option<String> {
     let dt = chrono::DateTime::parse_from_rfc3339(raw)
         .ok()
-        .map(|parsed| parsed.with_timezone(&chrono::Local))?;
-    Some(format!("Joined {}", dt.format("%b %-d, %Y")))
+        .map(|parsed| parsed.to_local())?;
+    let date = crate::ui::timestamps::date_words(dt.date_naive(), "yMMMd");
+    Some(dc_intl::msg!("plugin.better-mutual-servers.joined", date = date))
 }
 
 pub(in crate::ui) fn human_friendly_join(items: &[String]) -> String {
     match items.len() {
         0 => String::new(),
         1 => items[0].clone(),
-        2 => format!("{} and {}", items[0], items[1]),
+        2 => dc_intl::msg!("t1DyC1", user1 = items[0], user2 = items[1]),
         _ => {
             let last = &items[items.len() - 1];
             let head = items[..items.len() - 1].join(", ");
-            format!("{head}, and {last}")
+            dc_intl::msg!("PIMweg", items = head, last = last)
         }
     }
 }
@@ -178,7 +180,7 @@ impl Root {
                             .line_height(px(14.))
                             .font_weight(FontWeight(500.))
                             .text_color(default)
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     ),
             );
         }

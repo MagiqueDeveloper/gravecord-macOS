@@ -665,12 +665,13 @@ impl Root {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-muted"))
-                                    .child("CHANNEL OPENING POSITION"),
+                                    .child(dc_intl::uppercase(dc_intl::tr("Channel Opening Position"))),
                             )
                             .children(rows),
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -702,13 +703,13 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Saved Channel Scroll History"),
+                            .child(dc_intl::tr("Saved Channel Scroll History")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(color("--text-muted"))
-                            .child(format!("Saved channels for this account: {saved_count}")),
+                            .child(dc_intl::msg!("plugin.better-backreading.saved-channels-for-this-account", saved_count = saved_count)),
                     ),
             )
             .child(
@@ -732,7 +733,7 @@ impl Root {
                                     persist_history(&rt);
                                 });
                                 this.put_app_toast(
-                                    "Cleared saved BetterBackreading history.".to_owned(),
+                                    dc_intl::tr("Cleared saved BetterBackreading history.").to_owned(),
                                     true,
                                     cx,
                                 );
@@ -744,7 +745,7 @@ impl Root {
                     .text_size(px(13.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--control-primary-text-default"))
-                    .child("Clear Saved History"),
+                    .child(dc_intl::tr("Clear Saved History")),
             )
             .into_any_element()
     }

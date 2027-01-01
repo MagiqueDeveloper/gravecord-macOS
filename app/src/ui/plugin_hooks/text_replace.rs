@@ -122,7 +122,7 @@ impl Root {
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_single_line(true);
-            editor.set_placeholder_message("Type a message to test rules on");
+            editor.set_placeholder(dc_intl::tr("Type a message to test rules on").to_owned());
             editor
         });
         let sub = cx.subscribe(&editor, |_, _, _: &EditorEvent, cx| cx.notify());
@@ -177,7 +177,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Rule Tester"),
+                            .child(dc_intl::tr("Rule Tester")),
                     )
                     .child(
                         div()
@@ -212,7 +212,7 @@ impl Root {
                                 color("--text-default")
                             })
                             .child(if preview.is_empty() {
-                                "Message with rules applied".to_owned()
+                                dc_intl::tr("Message with rules applied").to_owned()
                             } else {
                                 preview
                             }),
@@ -229,7 +229,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Import and Export"),
+                            .child(dc_intl::tr("Import and Export")),
                     )
                     .child(
                         div()
@@ -237,17 +237,17 @@ impl Root {
                             .line_height(px(18.))
                             .text_color(color("--text-subtle"))
                             .child(
-                                "Export your rules as a JSON file or import rules to add them to your existing rules.",
+                                dc_intl::tr("Export your rules as a JSON file or import rules to add them to your existing rules."),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(action_btn("text-replace-export", "Export JSON").on_click(
+                            .child(action_btn("text-replace-export", dc_intl::tr("Export JSON")).on_click(
                                 cx.listener(|this, _, _, cx| this.text_replace_export(cx)),
                             ))
-                            .child(action_btn("text-replace-import", "Import JSON").on_click(
+                            .child(action_btn("text-replace-import", dc_intl::tr("Import JSON")).on_click(
                                 cx.listener(|this, _, _, cx| this.text_replace_import(cx)),
                             )),
                     )
@@ -292,9 +292,9 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 CARD.with(|card| {
                     card.borrow_mut().status = Some(if ok {
-                        (true, "Rules exported successfully.".to_owned())
+                        (true, dc_intl::tr("Rules exported successfully.").to_owned())
                     } else {
-                        (false, "Could not export rules.".to_owned())
+                        (false, dc_intl::tr("Could not export rules.").to_owned())
                     });
                 });
                 let _ = this;
@@ -343,11 +343,11 @@ impl Root {
                         });
                         outcome
                     }
-                    Err(_) => Err("Could not read the selected file.".to_owned()),
+                    Err(_) => Err(dc_intl::tr("Could not read the selected file.").to_owned()),
                 };
                 CARD.with(|card| {
                     card.borrow_mut().status = Some(match outcome {
-                        Ok(()) => (true, "Rules imported successfully.".to_owned()),
+                        Ok(()) => (true, dc_intl::tr("Rules imported successfully.").to_owned()),
                         Err(err) => (false, err),
                     });
                 });

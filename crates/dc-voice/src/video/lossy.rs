@@ -455,6 +455,10 @@ pub(crate) struct Setup {
     pub feedback_loss: f64,
     /// From which second until which no RTCP message reaches the sender.
     pub feedback_outage: Option<(u64, u64)>,
+    /// One way, in milliseconds.
+    pub delay_ms: u64,
+    /// The bottleneck's buffer.
+    pub queue_bytes: f64,
     /// Mixed into the random source of loss, reordering, picture sizes and wakes; 0 is the runs' usual draw.
     pub seed: u32,
 }
@@ -502,6 +506,8 @@ const ORIGINAL: Setup = Setup {
     cwnd: false,
     feedback_loss: 0.0,
     feedback_outage: None,
+    delay_ms: DELAY_MS,
+    queue_bytes: QUEUE_BYTES,
     seed: 0,
 };
 /// As it is now: probing, the call's start rate, the screen share's pacing and the pacer clock.
@@ -525,6 +531,8 @@ const NOW: Setup = Setup {
     cwnd: true,
     feedback_loss: 0.0,
     feedback_outage: None,
+    delay_ms: DELAY_MS,
+    queue_bytes: QUEUE_BYTES,
     seed: 0,
 };
 
@@ -539,6 +547,8 @@ pub(crate) struct LinkRun {
     /// milliseconds.
     pub skipped_at: Vec<u64>,
     pub shown_at: Vec<u64>,
+    /// When each of those was due on the screen (`playout.rs`).
+    pub played_at: Vec<u64>,
     /// Each media packet's arrival less its picture's capture and the one-way delay: (arrival ms, delay ms).
     pub delays: Vec<(u64, u64)>,
     /// Bytes no feedback had described at the end (the congestion window's data in flight).
@@ -585,8 +595,14 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
     sender.set_framerate(FPS as u32);
     sender.set_gate(setup.gate);
     sender.set_congestion_window(setup.cwnd);
+    let delay_ms = setup.delay_ms;
+    if delay_ms != DELAY_MS {
+        sender.set_round_trip(Some(Duration::from_millis(2 * delay_ms)));
+    }
     let (mut skipped_at, mut shown_at, mut delays) = (Vec::new(), Vec::new(), Vec::new());
     let mut waiting: std::collections::VecDeque<(Vec<u8>, u32, bool)> = Default::default();
+    let mut playout = Playout::default();
+    let mut played_at = Vec::new();
     let mut held = false;
     let mut encoded = 0u64;
     // Pictures still paying a keyframe back, and the share of an average picture each gives up.
@@ -598,6 +614,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
     let mut receivers = Receivers::default();
     receivers.announce(1, SSRC, RTX).unwrap();
     receivers.drop_late_feedback = !setup.late_feedback;
+    receivers.set_path(Some(Duration::from_millis(2 * setup.delay_ms)));
     let end = phases.last().map_or(0, |phase| phase.0) * 1000;
     let capacity_at = |ms: u64| {
         phases
@@ -739,7 +756,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
             sender
                 .flush(now, &mut tx, |wire| {
                     let queued_bytes = (link_free - now_us).max(0.0) * capacity / 8e6;
-                    if queued_bytes + wire.len() as f64 > QUEUE_BYTES {
+                    if queued_bytes + wire.len() as f64 > setup.queue_bytes {
                         dropped += 1;
                         return Ok(());
                     }
@@ -754,7 +771,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
                         .reorder
                         .filter(|(percent, _)| random.chance(*percent))
                         .map_or(0, |(_, ms)| ms * 1000);
-                    let arrives = departs as u64 + DELAY_MS * 1000 + held_back;
+                    let arrives = departs as u64 + delay_ms * 1000 + held_back;
                     air.push(std::cmp::Reverse((arrives, order, wire.to_vec())));
                     Ok(())
                 })
@@ -772,7 +789,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
             if rtp.payload_type == rtp::H264_PAYLOAD_TYPE
                 && let Some(&handed_ms) = handed.get(&rtp.timestamp)
             {
-                let delay = now_ms.saturating_sub(handed_ms + DELAY_MS);
+                let delay = now_ms.saturating_sub(handed_ms + delay_ms);
                 sender_ms = sender_ms.max(delay);
                 delays.push((now_ms, delay));
             }
@@ -784,6 +801,8 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
             let keyframe = dc_media::h264::is_keyframe(&unit.data);
             if receivers.accept(unit.user, keyframe) {
                 shown_at.push(now_ms);
+                let due = playout.due(unit.timestamp, now);
+                played_at.push(due.duration_since(start).as_millis() as u64);
             }
         }
         for (mut header, mut body) in receivers.feedback(OWN, now) {
@@ -817,7 +836,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
             if header[1] == 201 {
                 last_report = Some(now_ms);
             }
-            back.push((now_ms + DELAY_MS, rx.seal_rtcp(&header, &body).unwrap()));
+            back.push((now_ms + delay_ms, rx.seal_rtcp(&header, &body).unwrap()));
         }
         // Feedback reaching the sender.
         let (due, later): (Vec<_>, Vec<_>) = back.drain(..).partition(|(t, _)| *t <= now_ms);
@@ -863,6 +882,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
         estimation,
         skipped_at,
         shown_at,
+        played_at,
         delays,
         in_flight: tx.sent.in_flight(),
     }
@@ -1606,6 +1626,57 @@ fn a_stable_link_with_random_loss_keeps_the_estimate_near_capacity() {
     let mean = late.iter().map(|t| u64::from(*t)).sum::<u64>() / late.len().max(1) as u64;
     assert!(low >= 4_000_000, "lowest target {low}");
     assert!(mean >= 6_000_000, "mean target {mean}");
+}
+
+/// A share at 4 Mb/s, 134 ms to the far end and back, on a line that loses 6 % of everything whatever is sent, and on
+/// one of 6 Mb/s with hardly a buffer that loses 4 %. A lost packet whose repair is lost too is asked for again and
+/// still comes in time. Before, the receiver never learned a round trip over its first guess and gave up after 192 ms,
+/// and the sender turned down every second request: the picture stood still for 220 to 510 ms of every second, at 30 to
+/// 47 pictures a second. Packets that also come out of order (2 % of them 30 ms late) took the round trip for a fraction
+/// of what it is, with the same result; and at 200 ms the third request came just too late.
+#[test]
+fn a_slow_lossy_line_keeps_the_picture_moving() {
+    let late = Some((2.0, 30));
+    for (top, capacity, queue_bytes, delay_ms, loss, reorder, most_frozen, least_shown) in [
+        (4_000_000, 20_000_000, QUEUE_BYTES, 67, 6.0, None, 40, 58),
+        (4_000_000, 6_000_000, 12_000., 67, 4.0, None, 40, 58),
+        (4_000_000, 20_000_000, QUEUE_BYTES, 67, 6.0, late, 40, 58),
+        (10_000_000, 40_000_000, QUEUE_BYTES, 67, 6.0, late, 40, 58),
+        (10_000_000, 40_000_000, QUEUE_BYTES, 100, 6.0, None, 110, 55),
+    ] {
+        for seed in 0..4 {
+            let run = run_capacity(
+                &[(60, capacity)],
+                Setup {
+                    pictures: Pictures::Cbr {
+                        key: 8.5,
+                        vbv: None,
+                    },
+                    gop: 0,
+                    top,
+                    loss,
+                    reorder,
+                    delay_ms,
+                    queue_bytes,
+                    seed,
+                    ..NOW
+                },
+            );
+            let gaps = run
+                .played_at
+                .windows(2)
+                .filter(|pair| pair[1] >= 20_000)
+                .map(|pair| pair[1].saturating_sub(pair[0]));
+            let frozen = gaps.map(|gap| gap.saturating_sub(50)).sum::<u64>() / 40;
+            let shown = run.played_at.iter().filter(|at| **at >= 20_000).count() / 40;
+            let line = format!(
+                "{top} of {capacity} b/s, {delay_ms} ms, {loss} % lost, late {reorder:?}, seed {seed}: \
+                 {frozen} ms frozen a second, {shown} pictures a second"
+            );
+            println!("{line}");
+            assert!(frozen < most_frozen && shown >= least_shown, "{line}");
+        }
+    }
 }
 
 /// A still screen share over a link with 1% loss, with keyframe sizes measured on the hardware encoder at 1080p 60

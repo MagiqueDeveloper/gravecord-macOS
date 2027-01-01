@@ -202,7 +202,7 @@ impl Root {
             &link,
             "",
             cx,
-            |this, cx| this.follow_link(LEARN_MORE, "Learn More", cx),
+            |this, cx| this.follow_link(LEARN_MORE, dc_intl::t("PuB1W7"), cx),
         );
         // `sm` Button: 30px inside a 1px border, 3px by 11px, the 16px icon 4px before the label.
         let undo = div()

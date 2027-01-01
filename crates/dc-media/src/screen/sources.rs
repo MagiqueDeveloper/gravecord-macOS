@@ -1,8 +1,8 @@
 //! Which displays and windows the picker lists: the pure rules, apart from the OS calls that find them.
 //!
 //! Bounds and name trimming follow Serein's `screen/capture.rs` and `capture_windows.rs` (MIT OR Apache-2.0). Serein
-//! lists every titled window `windows-capture` enumerates; this also drops this process's own windows, minimized and
-//! cloaked ones (nothing can be captured from them) and tool windows.
+//! lists every titled window `windows-capture` enumerates; this also drops cloaked ones (nothing can be captured from
+//! them) and tool windows. This process's own windows are listed as the official picker lists its own, after the others.
 
 use super::{Source, SourceId};
 use crate::Picture;
@@ -72,12 +72,12 @@ pub(crate) fn fallback_minimized_size(
     (0, 0)
 }
 
-/// Whether a window belongs in the picker: visible, titled, not cloaked or a tool window, not ours.
+/// Whether a window belongs in the picker: visible, titled, not cloaked or a tool window. Our own follow the same rules,
+/// which leave out the overlay (no title, a tool window).
 /// Minimized windows (including exclusive-fullscreen games auto-minimized on Alt-Tab) are kept so users can
 /// select them in the Applications tab just like official Discord.
-pub(crate) fn keep_window(window: &WindowInfo, own_pid: u32) -> bool {
+pub(crate) fn keep_window(window: &WindowInfo) -> bool {
     window.hwnd != 0
-        && window.pid != own_pid
         && window.visible
         && !window.cloaked
         && !window.tool_window
@@ -132,10 +132,11 @@ pub(crate) fn assemble(
         });
     }
     // Keep non-minimized windows ahead of minimized ones (e.g. Alt-Tabbed exclusive-fullscreen games)
-    // so live-previewed apps appear first while minimized apps remain pickable.
-    windows.sort_by_key(|window| window.minimized);
+    // so live-previewed apps appear first while minimized apps remain pickable. Ours come after the others: the picker
+    // is open over it, so it is in front of whatever the user means to share.
+    windows.sort_by_key(|window| (window.minimized, window.pid == own_pid));
     for window in windows {
-        if !keep_window(&window, own_pid) {
+        if !keep_window(&window) {
             continue;
         }
         if sources.len() == MAX_SOURCES {
@@ -175,16 +176,34 @@ mod tests {
 
     #[test]
     fn plain_titled_windows_are_kept() {
-        assert!(keep_window(&window(1, "Notes"), OWN));
+        assert!(keep_window(&window(1, "Notes")));
     }
 
     #[test]
-    fn our_own_windows_are_skipped() {
+    fn our_own_window_is_listed_after_the_others_and_the_overlay_is_not() {
         let own = WindowInfo {
             pid: OWN,
             ..window(2, "gravecord")
         };
-        assert!(!keep_window(&own, OWN));
+        let overlay = WindowInfo {
+            pid: OWN,
+            tool_window: true,
+            ..window(3, "")
+        };
+        let minimized = WindowInfo {
+            minimized: true,
+            ..window(4, "Notes")
+        };
+        let listed: Vec<_> = assemble(
+            Vec::new(),
+            vec![own, overlay, minimized, window(1, "Browser")],
+            OWN,
+            |_| None,
+        )
+        .into_iter()
+        .map(|source| source.id)
+        .collect();
+        assert_eq!(listed, [1, 2, 4].map(SourceId::Window));
     }
 
     #[test]
@@ -193,7 +212,7 @@ mod tests {
             minimized: true,
             ..window(2, "The Outlast Trials")
         };
-        assert!(keep_window(&minimized, OWN));
+        assert!(keep_window(&minimized));
         // An exclusive-fullscreen game whose normal placement is empty falls back to its monitor's size.
         let (width, height) = fallback_minimized_size(None, true, Some((1920, 1080)));
         let fullscreen_minimized = WindowInfo {
@@ -203,7 +222,7 @@ mod tests {
             ..window(3, "League of Legends (TM) Client")
         };
         assert_eq!((width, height), (1920, 1080));
-        assert!(keep_window(&fullscreen_minimized, OWN));
+        assert!(keep_window(&fullscreen_minimized));
         // Non-minimized zero-size windows still stay excluded.
         assert_eq!(fallback_minimized_size(None, false, Some((1920, 1080))), (0, 0));
     }
@@ -251,7 +270,7 @@ mod tests {
             },
             window(0, "no handle"),
         ] {
-            assert!(!keep_window(&bad, OWN), "{bad:?}");
+            assert!(!keep_window(&bad), "{bad:?}");
         }
     }
 
@@ -308,7 +327,8 @@ mod tests {
                 SourceId::Display(10),
                 SourceId::Display(12),
                 SourceId::Window(1),
-                SourceId::Window(3)
+                SourceId::Window(3),
+                SourceId::Window(2)
             ]
         );
         assert_eq!(sources[0].refresh_hz, 144);

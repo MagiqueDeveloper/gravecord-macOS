@@ -119,9 +119,8 @@ impl Root {
         if notice == Notice::Invite
             && let Some(channel) = self.channel.filter(|_| self.guild == Some(guild))
         {
-            let text = "Hello. Beep. Boop. If you wanna invite friends to this server, click the server name in the \
-                        top left and select \"Invite to Server\". Beep!";
-            self.clyde_says(channel, text, "channel_notice_invite");
+            let text = dc_intl::msg!("DEn7nu", invitePeople = dc_intl::t("Sd8Ixw"));
+            self.clyde_says(channel, &text, "channel_notice_invite");
         }
         cx.notify();
     }
@@ -236,7 +235,7 @@ impl Root {
                 button
                     .on_click(cx.listener(|this, _, _, cx| this.open_invite(cx)))
                     .child(dc_intl::tr("Invite to Server")),
-                vec!["An adventure begins.", "Let's add some friends!"],
+                vec![dc_intl::tr("An adventure begins."), dc_intl::tr("Let's add some friends!")],
             ),
             // `WU("CHANNEL_NOTICE")`: the button opens the quick switcher; the notice stays.
             Notice::QuickSwitcher => (
@@ -245,7 +244,7 @@ impl Root {
                         cx.listener(|this, _, window, cx| this.open_quick_switcher(window, cx)),
                     )
                     .child(Self::quick_switcher_keys()),
-                vec!["Use Quick Switcher to get around Discord quickly. Just press:"],
+                vec![dc_intl::tr("Use Quick Switcher to get around Discord quickly. Just press:")],
             ),
         };
         Some(

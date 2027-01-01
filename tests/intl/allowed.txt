@@ -1,0 +1,391 @@
+# Texts that stay as they are in every language: brands, products, codecs, units. A line is a text, or a file, a tab
+# and a text.
+App Store
+Apple Music
+Battle.net
+Bluesky
+Crunchyroll
+Discord
+Discord Nitro
+Epic Games
+Facebook
+GIF
+Instagram
+League of Legends
+Linux
+Meta Quest
+Nitro
+OpenCritic
+PayPal
+PlayStation
+PlayStation Network
+Reddit
+Roblox
+Spotify
+Steam
+TikTok
+Twitch
+Twitter
+Windows
+Xbox
+YouTube
+gg sans
+https://discord.gg/example
+FPS
+{:.1} MB
+{:.2} KB
+{:.2} MB
+{megabytes:.2} MB
+plugins/shiki_codeblocks.rs	Go
+crates/dc-state/autocomplete.rs	@game
+crates/dc-state/autocomplete.rs	@time
+plugins/shiki_codeblocks.rs	Ruby
+plugins/keyboard_navigation.rs	Shift
+plugins/keyboard_navigation.rs	Alt
+plugins/command_palette.rs	Shift
+plugins/command_palette.rs	Alt
+ui/full_profile.rs	Domain
+ui/settings/connections.rs	Domain
+plugins/registry.rs	Play on Desktop V2
+ui/game_profile.rs	IGDB
+ui/running_games.rs	IGDB
+# The plugin's own menu row; the message with these words is the two lines of a server's picture.
+ui/rail_folder_menu.rs	Change Icon
+# The sample server of the page, which the user's own servers stand for.
+ui/settings/pages.rs	1 member
+# Names the server gives the tiers of the Gifting Badge.
+ui/settings/gift_inventory_page.rs	Icon
+ui/settings/gift_inventory_page.rs	Hero
+# Drawn from their key: `Mb0cJJ` and `8zlqlD`.
+ui/nitro.rs	Longer messages up to 4000 characters
+ui/settings/server_boost_page.rs	You can Boost this server directly on this page! If you want to Boost a different server, you can find step-by-step instructions in our Help Center.
+# Texts of tables that `ui::message_text::filled` turns into their message where they are drawn.
+plugins/registry.rs	1 Day
+plugins/registry.rs	30 Minutes
+plugins/registry.rs	45 Minutes
+plugins/registry.rs	3 Hours
+plugins/registry.rs	6 Hours
+plugins/registry.rs	12 Hours
+plugins/registry.rs	1 day
+plugins/registry.rs	7 days
+plugins/registry.rs	No limit
+plugins/registry.rs	1 use
+plugins/registry.rs	5 uses
+plugins/registry.rs	10 uses
+plugins/registry.rs	25 uses
+plugins/registry.rs	50 uses
+plugins/registry.rs	100 uses
+ui/boost_page.rs	24 Soundboard Slots
+ui/server_automod.rs	60 secs
+ui/server_automod.rs	5 mins
+ui/server_automod.rs	10 mins
+ui/server_automod.rs	1 day
+ui/server_engagement.rs	1 minute
+ui/settings/pages.rs	1 minute
+ui/settings/render.rs	1 minute
+ui/slash.rs	60 secs
+ui/slash.rs	5 mins
+ui/slash.rs	10 mins
+ui/slash.rs	1 day
+plugins/registry.rs	Suppress @everyone and @here
+plugins/registry.rs	30 minutes
+plugins/registry.rs	72 hours
+ui/boost_page.rs	2 Boosts
+ui/boost_page.rs	100 Emoji Slots
+ui/boost_page.rs	7 Boosts
+ui/boost_page.rs	50MB File Uploads
+ui/boost_page.rs	14 Boosts
+ui/boost_page.rs	100MB File Uploads
+ui/composer_plus.rs	8 hours
+ui/permission_spec.rs	Allows members to be more easily heard in this voice channel. When activated, the volume of others without this permission will be automatically lowered. Priority Speaker is activated by using the ,[object Object], keybind.
+ui/permission_spec.rs	Allows members to be more easily heard in these voice channels. When activated, the volume of others without this permission will be automatically lowered. Priority Speaker is activated by using the ,[object Object], keybind.
+ui/permission_spec.rs	Allows members to send sounds from server soundboard. Learn more.
+ui/permission_spec.rs	Allows members to be more easily heard in voice channels. When activated, the volume of others without this permission will be automatically lowered. Priority Speaker is activated by using the Push to Talk (Priority) keybind.
+ui/permission_spec.rs	Members with this permission will have every permission and will also bypass all channel specific permissions or restrictions (for example, these members would get access to all private channels). This is a dangerous permission to grant.
+ui/server_boost.rs	Upload up to 30 custom stickers and 150 custom emoji
+ui/server_boost.rs	Screen share in 1440p/60fps
+ui/server_boost.rs	Upload up to 60 custom stickers and 250 custom emoji
+ui/server_engagement.rs	5 minutes
+ui/server_engagement.rs	15 minutes
+ui/server_engagement.rs	30 minutes
+ui/settings/nitro_mgmt.rs	500MB File Uploads
+ui/settings/pages.rs	Show 18 more sounds
+ui/settings/pages.rs	Adjust the size of the interface. You can also change this with ctrl +/-.
+ui/settings/render.rs	2 minutes
+ui/settings/render.rs	3 minutes
+ui/settings/render.rs	4 minutes
+ui/settings/render.rs	5 minutes
+ui/settings/render.rs	6 minutes
+ui/settings/render.rs	7 minutes
+ui/settings/render.rs	8 minutes
+ui/settings/render.rs	9 minutes
+ui/settings/render.rs	10 minutes
+ui/settings/render.rs	Hide 18 sounds
+ui/settings/server_boost_page.rs	2 Boosts
+ui/settings/server_boost_page.rs	7 Boosts
+ui/settings/server_boost_page.rs	14 Boosts
+ui/message_text.rs	Level {tier}
+Gravecord
+updater.rs	bytes {start}-{end}/{total}
+updater.rs	while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2"
+ui/plugin_hooks/discord_dev_banner.rs	Stable
+ui/settings/actions.rs	Analytics
+ui/settings/actions.rs	Zendesk
+ui/settings/search.rs	Updates
+# Names, made up values and what the wire says.
+Letterboxd
+Amazon Music
+Mastodon
+DPDFNet
+Discord API
+HDR
+720p & 60fps
+1440p & 60fps
+WUMP-AAAAA-BBBBB-CCCCC
+ui/settings/account_dialogs.rs	Downloads
+ui/settings/clips.rs	Discord Clips
+ui/settings/clips.rs	Videos
+ui/settings/clips/engine.rs	No storage location
+ui/settings/clips/engine.rs	No clips storage location is configured
+ui/settings/connection_dialogs.rs	TXT
+ui/settings/billing.rs	US
+ui/settings/keybinds.rs	SOUNDBOARD
+ui/settings/keybinds.rs	UNASSIGNED
+ui/settings/nitro_page.rs	RSXQYO
+ui/settings/search.rs	Gravecord, clip that
+ui/settings/pages.rs	Disabling
+ui/settings/pages.rs	Country/Region: United States
+ui/settings/pages.rs	English, USEnglish, US
+ui/settings/pages.rs	gravecord fixture
+ui/settings/appearance.rs	Make your Discord look *juuusst* right
+ui/settings/connections.rs	Iwbtgk
+ui/settings/gift_inventory_page.rs	Patron
+ui/settings/gift_inventory_page.rs	Champion
+ui/settings/gift_inventory_page.rs	Luminary
+ui/settings/gift_inventory_page.rs	Legend
+ui/settings/nitro_mgmt.rs	Dec 20, 2026
+ui/settings/nitro_mgmt.rs	Dec 31, 2026
+ui/settings/nitro_mgmt.rs	Next renewal: Dec 20, 2026 ($9.99/mo)
+ui/settings/nitro_mgmt.rs	Visa ending in 4242
+ui/settings/search.rs	Account Removal
+# Captured pieces of messages that are put together when they are drawn.
+ui/settings/pages.rs	Mobile notification delay, allow playback and usage of /tts command, and more
+ui/settings/pages.rs	Automatic Gain Control, Advanced Voice Activity, Bypass System Audio Input Processing, and more
+ui/settings/pages.rs	Stream Attenuation, Stream Attenuation Strength, and more
+ui/settings/pages.rs	Camera On, Camera Off, Voice Disconnected, and more
+ui/settings/pages.rs	and select
+ui/settings/pages.rs	Chat Message Display
+# Programs, services, sites and color schemes the plugins name.
+OGG (.ogg)
+MP3 (.mp3)
+WAV (.wav)
+Ctrl
+Discodo
+Questify
+Oneko
+Zipline
+E-Z Host
+Nest
+Litterbox
+WebDAV (Nextcloud/Owncloud)
+Nextcloud
+Equicord Toolbox
+Google
+Bing
+Yahoo
+Baidu
+Yandex
+Ecosia
+Ask
+AOL
+URL
+HD
+Tidal
+Project X
+Equicord
+Suncord
+Vencord
+Brave
+Wikipedia
+Startpage
+Kagi
+Dark Plus
+Light Plus
+Catppuccin Mocha
+Dracula
+GitHub Dark
+GitHub Light
+Gruvbox Dark
+Material Darker
+Monokai
+Nord
+One Dark Pro
+Rose Pine
+Solarized Dark
+Solarized Light
+Tokyo Night
+Vitesse Dark
+Ayu Dark
+Tenor
+Giphy
+Klipy
+Toki
+Sitelen
+Shavian
+net/file_upload.rs	read task failed: {e}
+net/file_upload.rs	invalid mime: {e}
+net/file_upload.rs	POST
+net/file_upload.rs	Basic {encoded}
+plugins.rs	Unindent
+plugins/better_forwards.rs	{line}*Forwarded from <#{source_channel}>*{line}{}
+plugins/better_image_editor.rs	decode thumbnail: {e}
+plugins/better_image_editor.rs	encode thumbnail: {e}
+plugins/better_image_editor.rs	write blob: {e}
+plugins/better_image_editor.rs	write thumb: {e}
+plugins/better_image_editor.rs	serialize export: {e}
+plugins/command_palette.rs	Cmd
+plugins/discord_dev_banner.rs	{equicordIcon} Equicord {equicordVersion} ({equicordHash})
+plugins/favorite_anything.rs	UNKNOWN
+plugins/font_loader.rs	Missing familyMetadataList
+plugins/font_loader.rs	Sans Serif
+plugins/font_loader.rs	Empty Google Fonts catalog
+plugins/gif_collections.rs	Store lock poisoned
+plugins/keyboard_navigation.rs	Cmd
+plugins/keyboard_navigation.rs	Win
+plugins/message_logger_enhanced.rs	DELETED
+plugins/message_logger_enhanced.rs	EDITED
+plugins/more_stickers.rs	LINE Pack {fallback_id}
+plugins/more_stickers.rs	LINE Creator
+plugins/more_stickers.rs	MoreStickers:Line:Sticker:{pack_id}:{sid}
+plugins/more_stickers.rs	Custom
+plugins/more_user_tags.rs	WEBHOOK
+plugins/more_user_tags.rs	OWNER
+plugins/more_user_tags.rs	ADMINISTRATOR
+plugins/more_user_tags.rs	MODERATOR
+plugins/music_rich_presence.rs	some music
+plugins/music_rich_presence.rs	View Last.fm Profile
+plugins/music_rich_presence.rs	View ListenBrainz Profile
+plugins/music_rich_presence.rs	View Music Profile
+plugins/petpet.rs	Failed to set GIF repeat: {e}
+plugins/remix_revived.rs	decode image: {e}
+plugins/remix_revived.rs	encode remix png: {e}
+plugins/sekai_stickers.rs	failed to create sticker pixmap
+plugins/sekai_stickers.rs	failed to create source pixmap
+plugins/sekai_stickers.rs	failed to encode PNG: {e}
+plugins/show_me_your_name.rs	{custom, friend, nick} [{display}] (@{user})
+plugins/song_link.rs	YouTube Music
+plugins/song_link.rs	Deezer
+plugins/song_link.rs	Amazon Store
+plugins/song_link.rs	Bandcamp
+plugins/song_link.rs	Pandora
+plugins/song_link.rs	Audiomack
+plugins/song_link.rs	Audius
+plugins/song_link.rs	Napster
+plugins/song_link.rs	Spinrilla
+plugins/song_link.rs	Anghami
+plugins/song_link.rs	Boomplay
+plugins/song_link.rs	Google Music
+plugins/song_link.rs	US
+plugins/song_spotlight.rs	Soundcloud
+plugins/song_spotlight.rs	song.link, Apple Music, Soundcloud, Spotify, Tidal
+plugins/translate_plus.rs	Toki Pona
+plugins/zip_preview.rs	invalid block type
+plugins/zip_preview.rs	unknown compression type {other}
+ui/plugin_hooks.rs	IQDB
+Webhook
+ui/plugin_hooks/command_palette.rs	ctrl k switch channel dm server
+ui/plugin_hooks/command_palette.rs	home direct messages dms
+ui/plugin_hooks/command_palette.rs	mods plugins configuration
+ui/plugin_hooks/command_palette.rs	profile security email
+ui/plugin_hooks/command_palette.rs	theme dark light compact
+ui/plugin_hooks/command_palette.rs	mic audio output camera
+ui/plugin_hooks/command_palette.rs	motion contrast font
+ui/plugin_hooks/command_palette.rs	export import json settings
+ui/plugin_hooks/command_palette.rs	presence green available
+ui/plugin_hooks/command_palette.rs	presence away yellow
+ui/plugin_hooks/command_palette.rs	presence dnd red mute notifications
+ui/plugin_hooks/command_palette.rs	presence offline hidden
+ui/plugin_hooks/command_palette.rs	mic voice toggle
+ui/plugin_hooks/command_palette.rs	headphones voice toggle
+ui/plugin_hooks/command_palette.rs	clipboard id me
+ui/plugin_hooks/command_palette.rs	clipboard channel id
+ui/plugin_hooks/command_palette.rs	drafts unsent search
+ui/plugin_hooks/command_palette.rs	schedule timer queued messages
+ui/plugin_hooks/command_palette.rs	channel message jump
+ui/plugin_hooks/dataset_cache.rs	an optional string
+ui/plugin_hooks/dataset_cache.rs	a user id string
+ui/plugin_hooks/dearrow.rs	DA
+ui/plugin_hooks/dearrow.rs	YT
+ui/plugin_hooks/decor.rs	Decor
+ui/plugin_hooks/decor.rs	Discord Server
+ui/plugin_hooks/decor.rs	the guidelines
+ui/plugin_hooks/discord_dev_banner.rs	{equicordIcon} Equicord {equicordVersion} ({equicordHash})
+ui/plugin_hooks/equicord_toolbox.rs	Ghosted
+ui/plugin_hooks/experiments.rs	{{"bucket": {bucket}}}
+ui/plugin_hooks/experiments.rs	{{"variantId": {variant}}}
+ui/plugin_hooks/experiments.rs	{{"bucket": {bucket}, "override": true}}
+ui/plugin_hooks/export_messages.rs	Downloads
+ui/plugin_hooks/file_upload.rs	KB
+ui/plugin_hooks/file_upload.rs	MB
+ui/plugin_hooks/file_upload.rs	GB
+ui/plugin_hooks/file_upload.rs	Bucket
+ui/plugin_hooks/gif_maker.rs	Downloads
+plugins/export_messages.rs	{display} (@{}, ID: {user_id})
+plugins/export_messages.rs	@{} (ID: {user_id})
+ui/plugin_hooks/hop_on.rs	hop on (?:fortnite|fn)
+ui/plugin_hooks/invisible_chat.rs	password, Password
+ui/plugin_hooks/keyboard_navigation.rs	gravecord {} ({})
+ui/plugin_hooks/keyword_notify.rs	ID
+ui/plugin_hooks/message_tags.rs	Hello {{user}}! I am feeling {{mood = great}}.
+ui/plugin_hooks/message_tags.rs	Clyde
+ui/plugin_hooks/more_commands.rs	mOcK PeOpLe
+ui/plugin_hooks/more_commands.rs	it's freaky.
+ui/plugin_hooks/more_commands.rs	NFC
+ui/plugin_hooks/more_commands.rs	NFD
+ui/plugin_hooks/more_commands.rs	NFKC
+ui/plugin_hooks/more_commands.rs	NFKD
+ui/plugin_hooks/more_commands.rs	yoooo freaky
+ui/plugin_hooks/more_commands.rs	rawr x3
+ui/plugin_hooks/more_commands.rs	XD
+ui/plugin_hooks/more_commands.rs	RangeError: Invalid count value: {}
+ui/plugin_hooks/more_commands.rs	RangeError: Invalid string length
+ui/plugin_hooks/more_commands.rs	MacOS
+ui/plugin_hooks/more_commands.rs	N/A
+ui/plugin_hooks/more_commands.rs	> **Platform**: {platform}
+ui/plugin_hooks/more_commands.rs	> **Device Type**: Desktop
+ui/plugin_hooks/more_commands.rs	> **Browser**: {}
+ui/plugin_hooks/more_commands.rs	> **CPU Cores**: {cores}
+ui/plugin_hooks/more_commands.rs	> **Memory**: {memory}
+ui/plugin_hooks/more_commands.rs	> **Screen**: {width}x{height} (24bit)
+ui/plugin_hooks/more_commands.rs	> **Languages**: {languages}
+ui/plugin_hooks/more_commands.rs	> **Network**: 4g (Online)
+ui/plugin_hooks/more_commands.rs	Clyde
+ui/plugin_hooks/more_commands.rs	Pong!
+ui/plugin_hooks/more_commands.rs	TypeError: Cannot read properties of undefined (reading '0')
+ui/plugin_hooks/more_commands.rs	TypeError: Cannot destructure property 'children' of '(intermediate value).data' as it is undefined.
+ui/plugin_hooks/more_user_tags.rs	BOT
+ui/plugin_hooks/music_rich_presence.rs	some music
+ui/plugin_hooks/petpet.rs	Clyde
+ui/plugin_hooks/platform_indicators.rs	VR
+ui/plugin_hooks/plugin_commands.rs	create friend invite
+ui/plugin_hooks/plugin_commands.rs	view friend invites
+ui/plugin_hooks/plugin_commands.rs	revoke friend invites
+ui/plugin_hooks/plugin_commands.rs	Clyde
+ui/plugin_hooks/questify.rs	Expiring ASC
+ui/plugin_hooks/questify.rs	Claimed DESC
+ui/plugin_hooks/questify.rs	Recent DESC
+ui/plugin_hooks/questify.rs	Expiring DESC
+ui/plugin_hooks/quoter.rs	Downloads
+ui/plugin_hooks/reply_timestamp.rs	LT
+ui/plugin_hooks/rich_presence.rs	Jellyfin
+ui/plugin_hooks/rich_presence.rs	Plex
+ui/plugin_hooks/rich_presence.rs	Navidrome
+ui/plugin_hooks/rich_presence.rs	Gensokyo
+ui/plugin_hooks/signature.rs	a chronic discord user
+ui/plugin_hooks/silent_typing.rs	Clyde
+ui/plugin_hooks/song_link.rs	US
+ui/plugin_hooks/streaks.rs	Streaks
+ui/plugin_hooks/timezones.rs	{} ({} UTC{}{:02}:{:02})
+ui/plugin_hooks/voice_messages.rs	AAAAAAAAAAAA
+ui/plugin_hooks/voice_messages.rs	audio/ogg; codecs=opus
+ui/rest_captcha.rs	no data folder

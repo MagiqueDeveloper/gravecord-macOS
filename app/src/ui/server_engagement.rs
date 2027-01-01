@@ -449,8 +449,8 @@ impl Root {
         let timeout = TIMEOUTS
             .iter()
             .find(|(seconds, _)| *seconds == now.afk_timeout)
-            .map_or("", |(_, label)| label)
-            .to_owned();
+            .map_or("", |(_, label)| *label);
+        let timeout = super::message_text::filled(timeout).to_string();
         // `pk`: All Messages says why big servers stay quiet on phones (`L+P4t2`, 2500 members or more).
         let member_count = self
             .stores
@@ -503,7 +503,7 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight(600.)).text_color(color("--text-strong")).child("Engagement"))
+            .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight(600.)).text_color(color("--text-strong")).child(dc_intl::tr("Engagement")))
             .child(
                 div()
                     .mt(px(8.))
@@ -511,19 +511,19 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child("Manage settings that help keep your server active."),
+                    .child(dc_intl::tr("Manage settings that help keep your server active.")),
             )
-            .child(div().mt(px(40.)).child(heading("System Messages")).child(note("Configure system event messages sent to your server.")))
+            .child(div().mt(px(40.)).child(heading(dc_intl::tr("System Messages"))).child(note(dc_intl::tr("Configure system event messages sent to your server."))))
             .child(
                 div()
                     .mt(px(16.))
                     .flex()
                     .flex_col()
                     .gap(px(24.))
-                    .child(Self::engagement_switch("Send a random welcome message when someone joins this server.", flag(SUPPRESS_JOIN), "engagement-join", cx, toggle_flag(SUPPRESS_JOIN)))
-                    .child(Self::engagement_switch("Prompt members to reply to welcome messages with a sticker.", flag(SUPPRESS_JOIN_REPLIES), "engagement-replies", cx, toggle_flag(SUPPRESS_JOIN_REPLIES)))
-                    .child(Self::engagement_switch("Send a message when someone boosts this server.", flag(SUPPRESS_BOOSTS), "engagement-boosts", cx, toggle_flag(SUPPRESS_BOOSTS)))
-                    .child(Self::engagement_switch("Send helpful tips for server setup.", flag(SUPPRESS_TIPS), "engagement-tips", cx, toggle_flag(SUPPRESS_TIPS)))
+                    .child(Self::engagement_switch(dc_intl::tr("Send a random welcome message when someone joins this server."), flag(SUPPRESS_JOIN), "engagement-join", cx, toggle_flag(SUPPRESS_JOIN)))
+                    .child(Self::engagement_switch(dc_intl::tr("Prompt members to reply to welcome messages with a sticker."), flag(SUPPRESS_JOIN_REPLIES), "engagement-replies", cx, toggle_flag(SUPPRESS_JOIN_REPLIES)))
+                    .child(Self::engagement_switch(dc_intl::tr("Send a message when someone boosts this server."), flag(SUPPRESS_BOOSTS), "engagement-boosts", cx, toggle_flag(SUPPRESS_BOOSTS)))
+                    .child(Self::engagement_switch(dc_intl::tr("Send helpful tips for server setup."), flag(SUPPRESS_TIPS), "engagement-tips", cx, toggle_flag(SUPPRESS_TIPS)))
                     .child(
                         div()
                             .flex()
@@ -534,15 +534,15 @@ impl Root {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(div().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child("System Messages Channel"))
-                                    .child(div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-subtle")).child("This is the channel we send system event messages to.")),
+                                    .child(div().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child(dc_intl::tr("System Messages Channel")))
+                                    .child(div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-subtle")).child(dc_intl::tr("This is the channel we send system event messages to."))),
                             )
                             .child(
                                 div().w(px(264.)).flex_none().child(self.engagement_select_box(
                                     "engagement-system",
                                     Select::System,
                                     (system.is_some().then_some("channel_type_text"),
-                                    system.as_ref().map_or("No System Messages".to_owned(), |(_, name, _)| name.clone()),
+                                    system.as_ref().map_or(dc_intl::tr("No System Messages").to_owned(), |(_, name, _)| name.clone()),
                                     system.as_ref().and_then(|(_, _, category)| category.clone())),
                                     false,
                                     cx,
@@ -551,15 +551,15 @@ impl Root {
                     ),
             )
             .child(divider())
-            .child(heading("Activity Feed Settings"))
-            .child(note("Shows a feed of activity from games and connected apps in this server."))
-            .child(div().mt(px(16.)).child(Self::engagement_switch("Display Activity Feed in this server", now.feed_on(), "engagement-feed", cx, |values| {
+            .child(heading(dc_intl::tr("Activity Feed Settings")))
+            .child(note(dc_intl::tr("Shows a feed of activity from games and connected apps in this server.")))
+            .child(div().mt(px(16.)).child(Self::engagement_switch(dc_intl::tr("Display Activity Feed in this server"), now.feed_on(), "engagement-feed", cx, |values| {
                 let on = values.feed_on();
                 values.features.retain(|feature| feature != FEED_ON && feature != FEED_OFF);
                 values.features.push(if on { FEED_OFF } else { FEED_ON }.to_owned());
             })))
             .child(divider())
-            .child(div().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child("Default Notification Settings"))
+            .child(div().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child(dc_intl::tr("Default Notification Settings")))
             .child(
                 div()
                     .mt(px(4.))
@@ -567,17 +567,17 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-subtle"))
-                    .child("This will determine whether members who have not explicitly set their notification settings receive a notification for every message sent in this server or not."),
+                    .child(dc_intl::tr("This will determine whether members who have not explicitly set their notification settings receive a notification for every message sent in this server or not.")),
             )
-            .child(radio_row("engagement-all", "All Messages", 0, cx))
-            .child(radio_row("engagement-mentions", "Only @mentions", 1, cx))
+            .child(radio_row("engagement-all", dc_intl::tr("All Messages"), 0, cx))
+            .child(radio_row("engagement-mentions", dc_intl::tr("Only @mentions"), 1, cx))
             .child(
                 div()
                     .mt(px(4.))
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(color("--text-subtle"))
-                    .child("We highly recommend setting this to only @mentions for a Community Server."),
+                    .child(dc_intl::tr("We highly recommend setting this to only @mentions for a Community Server.")),
             )
             .child(divider())
             .child(
@@ -585,18 +585,18 @@ impl Root {
                     .flex()
                     .gap(px(16.))
                     .child(
-                        div().flex_1().child(Self::field_label("Inactive Channel")).child(self.engagement_select_box(
+                        div().flex_1().child(Self::field_label(dc_intl::tr("Inactive Channel"))).child(self.engagement_select_box(
                             "engagement-afk",
                             Select::AfkChannel,
                             (afk.is_some().then_some("channel_type_voice"),
-                            afk.as_ref().map_or("No Inactive Channel".to_owned(), |(_, name, _)| name.clone()),
+                            afk.as_ref().map_or(dc_intl::tr("No Inactive Channel").to_owned(), |(_, name, _)| name.clone()),
                             afk.as_ref().and_then(|(_, _, category)| category.clone())),
                             false,
                             cx,
                         )),
                     )
                     .child(
-                        div().flex_1().child(Self::field_label("Inactive Timeout")).child(self.engagement_select_box(
+                        div().flex_1().child(Self::field_label(dc_intl::tr("Inactive Timeout"))).child(self.engagement_select_box(
                             "engagement-timeout",
                             Select::AfkTimeout,
                             (None,
@@ -614,17 +614,17 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-subtle"))
-                    .child("Automatically move members to this channel and mute them when they have been idle for longer than the inactive timeout. This does not affect browsers."),
+                    .child(super::message_text::plain_message("ffEOKP")),
             )
             .child(divider())
-            .child(heading("Server Widget"))
-            .child(note("Embed an HTML widget on your website to display your online members, voice channels, and invite link."))
-            .child(div().mt(px(16.)).child(Self::engagement_switch("Enable Server Widget", now.widget, "engagement-widget", cx, |values| values.widget = !values.widget)))
+            .child(heading(dc_intl::tr("Server Widget")))
+            .child(note(dc_intl::tr("Embed an HTML widget on your website to display your online members, voice channels, and invite link.")))
+            .child(div().mt(px(16.)).child(Self::engagement_switch(dc_intl::tr("Enable Server Widget"), now.widget, "engagement-widget", cx, |values| values.widget = !values.widget)))
             .when(now.widget, |this| {
                 this.child(
                     div()
                         .mt(px(24.))
-                        .child(Self::field_label("Invite Channel"))
+                        .child(Self::field_label(dc_intl::tr("Invite Channel")))
                         .child(self.engagement_select_box(
                             "engagement-widget-channel",
                             Select::WidgetChannel,
@@ -632,7 +632,7 @@ impl Root {
                                 widget_channel.is_some().then_some("channel_type_text"),
                                 widget_channel
                                     .as_ref()
-                                    .map_or("No Invite".to_owned(), |(_, name, _)| name.clone()),
+                                    .map_or(dc_intl::tr("No Invite").to_owned(), |(_, name, _)| name.clone()),
                                 widget_channel.as_ref().and_then(|(_, _, category)| category.clone()),
                             ),
                             false,
@@ -644,8 +644,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--text-subtle"))
-                                .child("If a channel is selected then an invite link will be generated with the widget,
-otherwise only online members and voice channels will be provided."),
+                                .child(dc_intl::tr("If a channel is selected then an invite link will be generated with the widget,\notherwise only online members and voice channels will be provided.")),
                         ),
                 )
             })
@@ -656,7 +655,7 @@ otherwise only online members and voice channels will be provided."),
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-subtle"))
-                        .child("By enabling the widget, your server profile will be visible to others outside of your server members. You can control Profile privacy in Server Settings > Profile."),
+                        .child(dc_intl::tr("By enabling the widget, your server profile will be visible to others outside of your server members. You can control Profile privacy in Server Settings > Profile.")),
                 )
             })
             // The Server Hub's switch (module 989433), only with the experiment that has the hub.
@@ -747,7 +746,7 @@ otherwise only online members and voice channels will be provided."),
             Select::System => {
                 rows.push(row(
                     "none".to_owned(),
-                    "No System Messages".to_owned(),
+                    dc_intl::tr("No System Messages").to_owned(),
                     None,
                     state.now.system_channel.is_none(),
                     cx,
@@ -769,7 +768,7 @@ otherwise only online members and voice channels will be provided."),
             Select::AfkChannel => {
                 rows.push(row(
                     "none".to_owned(),
-                    "No Inactive Channel".to_owned(),
+                    dc_intl::tr("No Inactive Channel").to_owned(),
                     None,
                     state.now.afk_channel.is_none(),
                     cx,
@@ -791,7 +790,7 @@ otherwise only online members and voice channels will be provided."),
             Select::WidgetChannel => {
                 rows.push(row(
                     "none".to_owned(),
-                    "No Invite".to_owned(),
+                    dc_intl::tr("No Invite").to_owned(),
                     None,
                     state.now.widget_channel.is_none(),
                     cx,
@@ -814,7 +813,7 @@ otherwise only online members and voice channels will be provided."),
                 for (seconds, label) in TIMEOUTS {
                     rows.push(row(
                         seconds.to_string(),
-                        label.to_owned(),
+                        super::message_text::filled(label).to_string(),
                         None,
                         state.now.afk_timeout == seconds,
                         cx,

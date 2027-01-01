@@ -856,6 +856,31 @@ pub(in crate::ui) fn outside<E: InteractiveElement>(
     }))
 }
 
+/// Where the submenu drawn outside a layer's card is, while there is one.
+pub(in crate::ui) type Beside = std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>;
+
+/// [`outside`] for a card with a submenu beside it: a press on the submenu is not one outside.
+pub(in crate::ui) fn outside_both<E: InteractiveElement>(
+    element: E,
+    beside: Beside,
+    layer: Layer,
+    cx: &mut Context<Root>,
+) -> E {
+    element.on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+        if beside
+            .get()
+            .is_some_and(|submenu| submenu.contains(&event.position))
+        {
+            return;
+        }
+        if this.press_outside_at(layer, event.position, cx) == Outside::Trapped
+            && event.button != gpui::MouseButton::Right
+        {
+            cx.stop_propagation();
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

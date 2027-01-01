@@ -284,22 +284,20 @@ fn length(track: &Track) -> String {
     }
     let minutes = seconds.div_ceil(60);
     match (minutes / 60, minutes % 60) {
-        (0, minutes) => format!("{minutes} min"),
-        (hours, 0) => format!("{hours} hr"),
-        (hours, minutes) => format!("{hours} hr {minutes} min"),
+        (0, minutes) => dc_intl::msg!("spotify.minutes", minutes = minutes),
+        (hours, 0) => dc_intl::msg!("spotify.hours", hours = hours),
+        (hours, minutes) => dc_intl::msg!("spotify.hours-minutes", hours = hours, minutes = minutes),
     }
 }
 
 /// The third line: what the link is, and how long or how many.
 fn facts(kind: Kind, page: Option<&Page>, songs: Option<usize>) -> String {
-    let mut parts = vec![kind.label().to_owned()];
+    let mut parts = vec![dc_intl::tr(kind.label()).to_owned()];
     if kind.is_list() {
         // Spotify's page stops at 50 or 100 songs of a playlist, so only the embed knows how many it has.
         let on_page = page.map(|page| page.tracks.len());
-        match songs.or(on_page.filter(|_| kind == Kind::Album)) {
-            Some(1) => parts.push("1 song".to_owned()),
-            Some(songs) => parts.push(format!("{songs} songs")),
-            None => {}
+        if let Some(songs) = songs.or(on_page.filter(|_| kind == Kind::Album)) {
+            parts.push(dc_intl::msg!("spotify.songs", songs = songs));
         }
     } else if let Some(page) = page {
         let date = page
@@ -307,7 +305,7 @@ fn facts(kind: Kind, page: Option<&Page>, songs: Option<usize>) -> String {
             .as_deref()
             .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
         if let Some(date) = date.filter(|_| kind != Kind::Track) {
-            parts.push(date.format("%b %-d, %Y").to_string());
+            parts.push(super::timestamps::date_words(date, "yMMMd"));
         }
         if let Some(track) = page.tracks.first().filter(|track| track.duration_ms > 0) {
             parts.push(length(track));

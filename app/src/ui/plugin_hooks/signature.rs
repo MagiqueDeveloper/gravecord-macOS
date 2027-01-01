@@ -87,7 +87,7 @@ pub(in crate::ui) fn with_composer_row(mut items: Vec<Entry>, target: Target) ->
     crate::plugins::note(ID);
     items.push(Entry::Separator);
     items.push(Entry::Row(
-        Row::new(Act::PluginToggleSignature, "Toggle Signature").check(enabled),
+        Row::new(Act::PluginToggleSignature, dc_intl::tr("Toggle Signature")).check(enabled),
     ));
     items
 }

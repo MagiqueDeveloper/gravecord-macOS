@@ -58,7 +58,7 @@ impl Root {
                 files: true,
                 directories: false,
                 multiple: true,
-                prompt: Some("Add Attachments".into()),
+                prompt: Some(dc_intl::tr("Add Attachments").into()),
             },
             super::super::native_dialog::ALL_FILTERS,
             cx,
@@ -123,7 +123,7 @@ impl Root {
             return;
         }
         self.put_icon_toast(
-            "Uploading, this can take a while...".to_owned(),
+            dc_intl::tr("Uploading, this can take a while...").to_owned(),
             ("icons/plugin_clock.svg", "--text-default"),
             cx,
         );
@@ -156,17 +156,19 @@ impl Root {
             }
             let one = rest.rsplit(':').next() == Some("1");
             self.show_success_toast(
-                format!(
-                    "{} added successfully!",
-                    if one { "Attachment" } else { "Attachments" }
-                ),
+                dc_intl::tr(if one {
+                    "Attachment added successfully!"
+                } else {
+                    "Attachments added successfully!"
+                })
+                .to_owned(),
                 cx,
             );
             cx.notify();
         } else {
             let msg = body["message"]
                 .as_str()
-                .unwrap_or("Failed to add attachments.")
+                .unwrap_or(dc_intl::tr("Failed to add attachments."))
                 .to_owned();
             self.put_critical_toast(msg, cx);
         }

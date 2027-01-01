@@ -34,26 +34,19 @@ fn sources(state: &State, attachment: &Attachment) -> Vec<String> {
     list
 }
 
-/// `pluralize(n, "attachment")`.
-fn plural(count: u64) -> String {
-    if count == 1 {
-        "1 attachment".to_owned()
-    } else {
-        format!("{count} attachments")
-    }
-}
-
 /// The toast after the downloads: its text and whether it is the success one.
 fn outcome(saved: u64, total: u64) -> (String, bool) {
     if saved == 0 {
-        ("Could not download any attachments.".to_owned(), false)
+        (dc_intl::tr("Could not download any attachments.").to_owned(), false)
     } else if saved == total {
-        (format!("Saved {}.", plural(saved)), true)
+        (dc_intl::msg!("plugin.download-all.saved", count = saved), true)
     } else {
         (
-            format!(
-                "Saved {saved} of {total} attachments. {} failed.",
-                total - saved
+            dc_intl::msg!(
+                "plugin.download-all.saved-some",
+                saved = saved,
+                total = total,
+                failed = total - saved
             ),
             false,
         )
@@ -84,7 +77,7 @@ impl Root {
             > MAX_ZIP_BYTES
         {
             self.critical_toast(
-                "These attachments are too large to zip. Save them one by one instead.".to_owned(),
+                dc_intl::tr("These attachments are too large to zip. Save them one by one instead.").to_owned(),
                 cx,
             );
             return;

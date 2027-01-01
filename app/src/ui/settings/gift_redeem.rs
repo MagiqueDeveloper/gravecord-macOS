@@ -448,12 +448,12 @@ pub(super) fn header_text(modal: &Modal, step: Step, me: &str) -> String {
         if !modal.opened {
             return dc_intl::format("xHzRub", &[("recipientDisplayName", me.into())]);
         }
-        // `0UR0u4`; `E7QYGI` (several months) lives in a bundle the string dump does not hold, so its en-US text is
-        // written here. A Shop gift's item type (`collectiblesItemType`) is not fetched, so it takes `U4Ko2y`.
+        // `0UR0u4`, or `E7QYGI` for several months. A Shop gift's item type (`collectiblesItemType`) is not fetched, so it takes `U4Ko2y`.
         return match gift.plan() {
-            Some(plan) if !plan.year && plan.count > 1 => format!(
-                "{} has gifted you Nitro for {} months!",
-                gift.sender, plan.count
+            Some(plan) if !plan.year && plan.count > 1 => dc_intl::msg!(
+                "E7QYGI",
+                sender = gift.sender,
+                intervalCount = plan.count
             ),
             Some(plan) => dc_intl::format(
                 "0UR0u4",
@@ -924,7 +924,7 @@ impl Root {
                             .items_center()
                             .gap(px(4.))
                             .child(icon("gift_sound_effect", 12., "--text-brand"))
-                            .child("Includes Sound Effect"),
+                            .child(dc_intl::tr("Includes Sound Effect")),
                     );
                 }
                 if info.emoji_id.is_some() || info.emoji_name.is_some() {
@@ -947,7 +947,7 @@ impl Root {
                             .items_center()
                             .gap(px(4.))
                             .child(icon("msg_react", 12., "--text-brand"))
-                            .child(format!("{emoji_txt} Confetti")),
+                            .child(dc_intl::msg!("gifts.confetti", emoji = emoji_txt)),
                     );
                 }
                 if any_pill {
@@ -1127,6 +1127,8 @@ impl Root {
             } else {
                 normalize(&raw_input).unwrap_or_else(|| raw_input.trim().to_owned())
             };
+            let (before, link, after) =
+                crate::ui::message_text::split_message("gPt3PE", &[], "$link");
             row = row.child(
                 div()
                     .absolute()
@@ -1138,13 +1140,13 @@ impl Root {
                     .line_height(px(16.))
                     .text_color(color("--text-muted"))
                     // `gPt3PE`
-                    .child("This looks like a promotion code.")
+                    .child(before.trim_end().to_owned())
                     .child(
                         div()
                             .id("gift-promo-link")
                             .cursor_pointer()
                             .text_color(color("--text-link"))
-                            .child("Click here")
+                            .child(link)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings_open_url(
                                     &format!(
@@ -1154,7 +1156,7 @@ impl Root {
                                 );
                             })),
                     )
-                    .child("to redeem."),
+                    .child(after.trim_start().to_owned()),
             );
         }
         if gift.error || gift.promo {

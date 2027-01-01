@@ -59,6 +59,10 @@ thread_local! {
     static STATE: RefCell<TzState> = RefCell::new(TzState::default());
 }
 
+pub(super) fn is_open() -> bool {
+    STATE.with_borrow(|state| state.dialog.is_some())
+}
+
 fn read_in(state: &State) -> Option<Cfg> {
     if !state.is_on(ID) {
         return None;
@@ -302,7 +306,7 @@ impl Root {
             let mut e = Editor::new(editor_style(), cx);
             e.set_keeps_text(true);
             e.set_single_line(true);
-            e.set_placeholder("Filter IANA timezone or type UTC+2...".to_owned());
+            e.set_placeholder(dc_intl::tr("Filter IANA timezone or type UTC+2...").to_owned());
             if let Some(ref cur) = current {
                 e.set_text(cur);
             }
@@ -368,12 +372,12 @@ impl Root {
                 && !choices.iter().any(|(id, _)| id.eq_ignore_ascii_case(c))
             {
                 let owned = c.clone();
-                choices.insert(0, ("__custom", format!("Use custom: {owned}")));
+                choices.insert(0, ("__custom", dc_intl::msg!("plugin.timezones.use-custom", owned = owned)));
             }
             let card = plugin_modal::shell("timezone-modal", 400.)
                 .child(plugin_modal::header(
-                    "Set Local Timezone",
-                    Some(format!("User: {user_label}")),
+                    dc_intl::tr("Set Local Timezone"),
+                    Some(dc_intl::msg!("plugin.timezones.user", user_label = user_label)),
                     cx.listener(|_, _, _, cx| {
                         close_modal();
                         cx.notify();
@@ -448,7 +452,7 @@ impl Root {
                 .child(plugin_modal::footer(vec![
                     plugin_modal::secondary_button(
                         "tz-clear",
-                        "Delete Timezone",
+                        dc_intl::tr("Delete Timezone"),
                         cx.listener(move |_, _, _, cx| {
                             STATE.with(|cell| {
                                 let mut s = cell.borrow_mut();
@@ -462,7 +466,7 @@ impl Root {
                     ),
                     plugin_modal::primary_button(
                         "tz-save",
-                        "Save",
+                        dc_intl::tr("Save"),
                         cx.listener(move |_, _, _, cx| {
                             STATE.with(|cell| {
                                 let mut s = cell.borrow_mut();
@@ -495,13 +499,13 @@ impl Root {
             .stores
             .current_user
             .as_ref()
-            .map_or_else(|| "Yourself".to_owned(), |u| u.display_name().to_owned());
+            .map_or_else(|| dc_intl::tr("Yourself").to_owned(), |u| u.display_name().to_owned());
         div()
             .flex()
             .flex_wrap()
             .gap(px(8.))
             .child(
-                action_chip("tz-set-own", "Set Own Local Timezone", true, me_id == 0).on_click(
+                action_chip("tz-set-own", dc_intl::tr("Set Own Local Timezone"), true, me_id == 0).on_click(
                     cx.listener(move |this, _, _, cx| {
                         if me_id != 0 {
                             this.open_timezone_modal(me_id, me_name.clone(), cx);
@@ -510,11 +514,11 @@ impl Root {
                 ),
             )
             .child(
-                action_chip("tz-refresh-db", "Refresh Database Timezones", false, false).on_click(
+                action_chip("tz-refresh-db", dc_intl::tr("Refresh Database Timezones"), false, false).on_click(
                     cx.listener(|this, _, _, cx| {
                         STATE.with(|c| c.borrow_mut().db_requested = false);
                         this.timezones_ensure_db();
-                        this.put_app_toast("Refreshing timezone database...".to_owned(), false, cx);
+                        this.put_app_toast(dc_intl::tr("Refreshing timezone database...").to_owned(), false, cx);
                         cx.notify();
                     }),
                 ),

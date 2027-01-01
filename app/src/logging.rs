@@ -8,11 +8,13 @@
 //! file, so no query string, fragment or user name and password of an address reaches one. gravecord's own log lines
 //! print no request or response header.
 
+use crate::log_writer::{self, LogWriter, Step, TesterSink};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tracing::Level;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -25,24 +27,12 @@ pub const KEEP_FILES: usize = 5;
 /// [`KEEP_FILES`] the folder stays under 160 MiB.
 pub const TESTER_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The always-on log of a tester build (`updater::tester_build`): its folder and the open file.
-struct TesterSink {
-    folder: PathBuf,
-    file: File,
-    written: u64,
-}
+/// How long a panic, a report and the end of the process wait for the lines before them.
+const DRAIN: Duration = Duration::from_secs(2);
 
-struct Sinks {
-    command_line: Option<File>,
-    debug: Option<File>,
-    tester: Option<TesterSink>,
-}
-
-static SINKS: Mutex<Sinks> = Mutex::new(Sinks {
-    command_line: None,
-    debug: None,
-    tester: None,
-});
+static WRITER: LogWriter = LogWriter::new();
+/// The folder of the tester log, while it is on.
+static TESTER_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 static COMMAND_LINE: AtomicBool = AtomicBool::new(false);
 static DEBUG: AtomicBool = AtomicBool::new(false);
 static TESTER: AtomicBool = AtomicBool::new(false);
@@ -51,7 +41,7 @@ struct Writer;
 
 /// One formatted event as it goes into a file: every address in it cut to scheme, host and path
 /// (`dc_http::redact::text`), whichever crate wrote the line. The fmt layer hands over a whole event per write.
-fn redacted(buffer: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+pub(crate) fn redacted(buffer: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     match std::str::from_utf8(buffer) {
         Ok(text) => match dc_http::redact::text(text) {
             std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(buffer),
@@ -65,63 +55,20 @@ fn redacted(buffer: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-thread_local! {
-    /// Whether this thread is inside [`Writer::write`], holding the sinks: a panic there must not log again.
-    static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-struct WritingGuard;
-
-impl WritingGuard {
-    fn enter() -> Self {
-        WRITING.with(|writing| writing.set(true));
-        Self
-    }
-}
-
-impl Drop for WritingGuard {
-    fn drop(&mut self) {
-        WRITING.with(|writing| writing.set(false));
-    }
-}
-
 /// Writes a panic into the log file before the process goes down, on whichever thread it happened: what panicked
-/// and where, and the thread's name. Skipped when the panic happened while this thread was writing a line.
+/// and where, and the thread's name. Skipped when the thread that writes the lines panicked.
 pub fn record_panic(thread: &str, message: &str) {
-    if WRITING.with(|writing| writing.get()) {
+    if log_writer::on_writer() {
         return;
     }
     tracing::error!(target: "gravecord::panic", thread, "panic: {}", without_ids(message));
+    drain();
 }
 
 impl Write for Writer {
     fn write(&mut self, written: &[u8]) -> std::io::Result<usize> {
-        let _writing = WritingGuard::enter();
-        let taken = written.len();
-        let safe = redacted(written);
-        let buffer: &[u8] = &safe;
-        if let Ok(mut sinks) = SINKS.lock() {
-            let Sinks {
-                command_line,
-                debug,
-                tester,
-            } = &mut *sinks;
-            for file in [command_line, debug].into_iter().flatten() {
-                let _ = file.write_all(buffer);
-            }
-            if let Some(sink) = tester {
-                if sink.written + buffer.len() as u64 > TESTER_FILE_BYTES
-                    && let Some((file, _)) = new_file(&sink.folder, "gravecord")
-                {
-                    sink.file = file;
-                    sink.written = 0;
-                }
-                if sink.file.write_all(buffer).is_ok() {
-                    sink.written += buffer.len() as u64;
-                }
-            }
-        }
-        Ok(taken)
+        WRITER.line(written);
+        Ok(written.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -193,26 +140,15 @@ fn platform_info_kept(target: &str) -> bool {
     target.starts_with("gpui_windows")
 }
 
-/// Flushes and syncs open log files to disk.
+/// Waits, for 2 seconds at most, until the lines logged so far are in their files.
+pub fn drain() {
+    WRITER.drain(DRAIN);
+}
+
+/// [`drain`], and the files are safe on the disk.
 pub fn flush() {
-    if WRITING.with(|writing| writing.get()) {
-        return;
-    }
-    if let Ok(mut sinks) = SINKS.lock() {
-        let Sinks {
-            command_line,
-            debug,
-            tester,
-        } = &mut *sinks;
-        for file in [command_line, debug].into_iter().flatten() {
-            let _ = file.flush();
-            let _ = file.sync_data();
-        }
-        if let Some(sink) = tester {
-            let _ = sink.file.flush();
-            let _ = sink.file.sync_data();
-        }
-    }
+    WRITER.step(Step::Sync);
+    drain();
 }
 
 impl log::Log for PlatformLog {
@@ -306,9 +242,10 @@ pub fn init(command_line: Option<File>) {
     if log::set_logger(&PLATFORM_LOG).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
-    if let Ok(mut sinks) = SINKS.lock() {
-        COMMAND_LINE.store(command_line.is_some(), Ordering::Release);
-        sinks.command_line = command_line;
+    if let Some(file) = command_line {
+        WRITER.start();
+        WRITER.step(Step::CommandLine(Box::new(file)));
+        COMMAND_LINE.store(true, Ordering::Release);
     }
     let filter = filter_fn(|meta| {
         *meta.level() <= Level::DEBUG
@@ -344,7 +281,7 @@ pub fn log_files(folder: &Path) -> Vec<PathBuf> {
 
 /// A new `<prefix>-<seconds>.log` in `folder`; the files beyond the newest [`KEEP_FILES`] are removed. The stamp gets
 /// a counter when a file of that second exists already (a tester file rotating fast).
-fn new_file(folder: &Path, prefix: &str) -> Option<(File, PathBuf)> {
+pub(crate) fn new_file(folder: &Path, prefix: &str) -> Option<(File, PathBuf)> {
     std::fs::create_dir_all(folder).ok()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -365,10 +302,9 @@ fn new_file(folder: &Path, prefix: &str) -> Option<(File, PathBuf)> {
 /// Switches the debug log file on: a new file in `folder`, the older ones beyond [`KEEP_FILES`] removed.
 pub fn start_file(folder: &Path) -> Option<PathBuf> {
     let (file, path) = new_file(folder, "gravecord-voice")?;
-    let mut sinks = SINKS.lock().ok()?;
-    sinks.debug = Some(file);
+    WRITER.start();
+    WRITER.step(Step::Debug(Some(Box::new(file))));
     DEBUG.store(true, Ordering::Release);
-    drop(sinks);
     tracing::callsite::rebuild_interest_cache();
     Some(path)
 }
@@ -379,14 +315,14 @@ pub fn start_file(folder: &Path) -> Option<PathBuf> {
 /// and the paths of requests (a channel or message id), so read a file before posting it publicly.
 pub fn start_tester_file(folder: &Path) -> Option<PathBuf> {
     let (file, path) = new_file(folder, "gravecord")?;
-    let mut sinks = SINKS.lock().ok()?;
-    sinks.tester = Some(TesterSink {
+    WRITER.start();
+    WRITER.step(Step::Tester(Some(TesterSink {
         folder: folder.to_owned(),
-        file,
+        file: Box::new(file),
         written: 0,
-    });
+    })));
+    *TESTER_FOLDER.lock().ok()? = Some(folder.to_owned());
     TESTER.store(true, Ordering::Release);
-    drop(sinks);
     tracing::callsite::rebuild_interest_cache();
     Some(path)
 }
@@ -394,8 +330,9 @@ pub fn start_tester_file(folder: &Path) -> Option<PathBuf> {
 /// Switches the tester log off (Report a Bug's "Keep a log file" in a build that is not a tester build).
 pub fn stop_tester_file() {
     TESTER.store(false, Ordering::Release);
-    if let Ok(mut sinks) = SINKS.lock() {
-        sinks.tester = None;
+    WRITER.step(Step::Tester(None));
+    if let Ok(mut folder) = TESTER_FOLDER.lock() {
+        *folder = None;
     }
     tracing::callsite::rebuild_interest_cache();
 }
@@ -409,20 +346,13 @@ pub fn keep_log() -> bool {
 
 /// The folder of the tester log, when it is on.
 pub fn tester_folder() -> Option<PathBuf> {
-    SINKS
-        .lock()
-        .ok()?
-        .tester
-        .as_ref()
-        .map(|sink| sink.folder.clone())
+    TESTER_FOLDER.lock().ok()?.clone()
 }
 
 /// Switches it off and closes the file.
 pub fn stop_file() {
     DEBUG.store(false, Ordering::Release);
-    if let Ok(mut sinks) = SINKS.lock() {
-        sinks.debug = None;
-    }
+    WRITER.step(Step::Debug(None));
     tracing::callsite::rebuild_interest_cache();
 }
 

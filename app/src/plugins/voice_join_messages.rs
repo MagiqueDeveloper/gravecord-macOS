@@ -37,8 +37,8 @@ pub(crate) fn human_friendly_join(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [a] => a.clone(),
-        [a, b] => format!("{a} and {b}"),
-        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        [a, b] => dc_intl::msg!("t1DyC1", user1 = a, user2 = b),
+        [rest @ .., last] => dc_intl::msg!("PIMweg", items = rest.join(", "), last = last),
     }
 }
 
@@ -48,26 +48,28 @@ pub(crate) fn build_join_message(
     show_members: bool,
     show_count: bool,
 ) -> String {
-    let mut suffix = String::new();
-    if show_members || show_count {
-        let count = other_members.len();
-        if count == 0 {
-            suffix.push_str(", nobody else is in the voice channel");
-        } else {
-            if show_count {
-                let plural = if count == 1 { "member" } else { "members" };
-                suffix.push_str(&format!(" with {count} other {plural}"));
-            }
-            if show_members {
-                let sep = if show_count { ", " } else { " with " };
-                let mentions: Vec<String> =
-                    other_members.iter().map(|id| format!("<@{id}>")).collect();
-                suffix.push_str(sep);
-                suffix.push_str(&human_friendly_join(&mentions));
-            }
-        }
+    let channel = format!("<#{channel_id}>");
+    let count = other_members.len();
+    if !show_members && !show_count {
+        return dc_intl::msg!("plugin.voice-join-messages.joined", channel = channel);
     }
-    format!("Joined voice channel <#{channel_id}>{suffix}")
+    if count == 0 {
+        return dc_intl::msg!("plugin.voice-join-messages.joined-alone", channel = channel);
+    }
+    let mentions: Vec<String> = other_members.iter().map(|id| format!("<@{id}>")).collect();
+    let members = human_friendly_join(&mentions);
+    match (show_count, show_members) {
+        (true, true) => dc_intl::msg!(
+            "plugin.voice-join-messages.joined-count-names",
+            channel = channel,
+            count = count,
+            members = members
+        ),
+        (true, false) => {
+            dc_intl::msg!("plugin.voice-join-messages.joined-count", channel = channel, count = count)
+        }
+        _ => dc_intl::msg!("plugin.voice-join-messages.joined-names", channel = channel, members = members),
+    }
 }
 
 pub(crate) fn message_flags(silent: bool) -> u64 {

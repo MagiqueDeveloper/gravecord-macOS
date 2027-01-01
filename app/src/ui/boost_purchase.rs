@@ -563,11 +563,11 @@ impl Root {
                 }
                 m.error = Some(match parsed {
                     super::shop::data::PurchaseError::EmailVerificationRequired => {
-                        "Please verify your email address before buying Boosts.".to_owned()
+                        dc_intl::tr("Please verify your email address before buying Boosts.").to_owned()
                     }
                     super::shop::data::PurchaseError::RequiresAuthentication { redirect_url } => {
                         auth_url = redirect_url;
-                        "Additional payment authentication is required. Complete verification in your browser.".to_owned()
+                        dc_intl::tr("Additional payment authentication is required. Complete verification in your browser.").to_owned()
                     }
                     super::shop::data::PurchaseError::Message(msg) => msg,
                 });
@@ -594,7 +594,7 @@ impl Root {
             .stores
             .guild(modal_state.guild)
             .map(|g| g.name.clone())
-            .unwrap_or_else(|| "this server".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("this server").to_owned());
         let valid_sources = self.valid_boost_sources();
         let selected_source = modal_state
             .selected_source_id
@@ -607,7 +607,7 @@ impl Root {
         let payment_label = selected_source
             .as_ref()
             .map(|src| super::settings::payment_sources::picker_option_label(src, hide_pii))
-            .unwrap_or_else(|| "No payment method on file (continue in browser)".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("No payment method on file (continue in browser)").to_owned());
         let next_source_id = selected_source.as_ref().and_then(|cur| {
             let idx = valid_sources.iter().position(|s| s.id == cur.id)?;
             valid_sources
@@ -638,9 +638,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
-                    .child(format!(
-                        "You have no unused Boosts. Purchase Boosts to apply to {guild_name}."
-                    )),
+                    .child(crate::emoji_font::name(dc_intl::msg!("boosts.none-unused", name = guild_name))),
             )
             .when_some(modal_state.error.clone(), |col, msg| {
                 col.child(
@@ -667,7 +665,7 @@ impl Root {
                         .text_size(px(13.))
                         .line_height(px(18.))
                         .text_color(color("--text-default"))
-                        .child("Payment status could not be confirmed. Check Billing History before retrying to avoid duplicate charges."),
+                        .child(dc_intl::tr("Payment status could not be confirmed. Check Billing History before retrying to avoid duplicate charges.")),
                 )
             })
             .child(
@@ -683,7 +681,7 @@ impl Root {
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Server Boosts"),
+                            .child(dc_intl::t("hjvcLO")),
                     )
                     .child(
                         div()
@@ -772,7 +770,7 @@ impl Root {
                             .justify_between()
                             .text_size(px(13.))
                             .text_color(color("--text-muted"))
-                            .child(format!("{qty} x Server Boost"))
+                            .child(dc_intl::msg!("boosts.quantity", count = qty))
                             .child(if modal_state.preview_loading {
                                 "...".to_owned()
                             } else {
@@ -787,7 +785,7 @@ impl Root {
                                 .justify_between()
                                 .text_size(px(13.))
                                 .text_color(color("--text-muted"))
-                                .child("Tax")
+                                .child(dc_intl::tr("Tax"))
                                 .child(premium::format_minor(tax, cur)),
                         )
                     })
@@ -800,7 +798,7 @@ impl Root {
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Total")
+                            .child(dc_intl::tr("Total"))
                             .child(if modal_state.preview_loading {
                                 "...".to_owned()
                             } else {
@@ -846,7 +844,7 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-link"))
                             .hover(|s| s.underline())
-                            .child("Add Payment Method")
+                            .child(dc_intl::t("QiGOak"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_billing_browser_handoff(
                                     "/billing/payment-sources/create",
@@ -865,21 +863,21 @@ impl Root {
             modal::Tone::Primary
         };
         let buy_label = if modal_state.uncertain {
-            "Check Billing History".to_owned()
+            dc_intl::tr("Check Billing History").to_owned()
         } else {
-            format!("Purchase {qty} Boost{}", if qty == 1 { "" } else { "s" })
+            dc_intl::msg!("boosts.purchase", count = qty)
         };
 
         Some(modal::render_over_layers(
             modal::Spec {
                 id: "boost-purchase-modal",
-                title: SharedString::from("Purchase Server Boosts"),
+                title: SharedString::from(dc_intl::tr("Purchase Server Boosts")),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![
                     modal::button(
                         "boost-purchase-cancel",
-                        "Cancel",
+                        dc_intl::tr("Cancel"),
                         modal::Tone::Secondary,
                         |this, _, cx| {
                             this.close_boost_purchase();

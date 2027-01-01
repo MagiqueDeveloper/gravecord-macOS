@@ -73,10 +73,10 @@ impl Root {
         let Some(kept) = held(current(), before, after) else {
             return after;
         };
-        if !self.plugin_notice_queued(BACK_ONLINE) {
+        if !self.plugin_notice_queued(dc_intl::tr(BACK_ONLINE)) {
             self.plugin_notice_with(
-                BACK_ONLINE.to_owned(),
-                "Exit idle".to_owned(),
+                dc_intl::tr(BACK_ONLINE).to_owned(),
+                dc_intl::tr("Exit idle").to_owned(),
                 NoticeAction::ExitIdle,
                 cx,
             );

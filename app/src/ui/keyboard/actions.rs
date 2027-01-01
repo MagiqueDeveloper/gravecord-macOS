@@ -888,7 +888,7 @@ impl Root {
         cx.write_to_clipboard(ClipboardItem::new_string(format!(
             "https://discord.com/channels/{place}/{channel}"
         )));
-        self.show_success_toast("Link Copied!".to_owned(), cx);
+        self.show_success_toast(dc_intl::tr("Link Copied!").to_owned(), cx);
     }
 
     /// `MARK_TOP_INBOX_CHANNEL_READ`: only with the inbox open on its unread list.

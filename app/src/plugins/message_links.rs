@@ -206,23 +206,19 @@ pub(crate) fn preview_snippet(
         return trimmed.to_owned();
     }
     if attachment_count > 0 {
-        return if attachment_count == 1 {
-            "1 attachment".to_owned()
-        } else {
-            format!("{attachment_count} attachments")
-        };
+        return dc_intl::format("ZJ1tPW", &[("count", dc_intl::Arg::Num(attachment_count as f64))]);
     }
     if embed_count > 0 {
         return if embed_count == 1 {
-            "1 embed".to_owned()
+            dc_intl::tr("1 embed").to_owned()
         } else {
             format!("{embed_count} embeds")
         };
     }
     if sticker_count > 0 {
-        return "Sticker".to_owned();
+        return dc_intl::tr("Sticker").to_owned();
     }
-    "Message".to_owned()
+    dc_intl::t("BAB0yK").to_owned()
 }
 
 #[cfg(test)]

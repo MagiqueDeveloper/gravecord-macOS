@@ -356,7 +356,7 @@ async fn render_applemusic(
     let label = attrs["name"].as_str()?.to_owned();
     let sublabel = attrs["artistName"]
         .as_str()
-        .unwrap_or("Top songs")
+        .unwrap_or_else(|| dc_intl::tr("Top songs"))
         .to_owned();
     let link = attrs["url"].as_str().map(|s| s.to_owned());
     let explicit = attrs["contentRating"].as_str() == Some("explicit");
@@ -406,7 +406,7 @@ async fn render_applemusic(
                 _ => None,
             };
             list.push(RenderEntry {
-                label: ta["name"].as_str().unwrap_or("Unknown").to_owned(),
+                label: ta["name"].as_str().unwrap_or_else(|| dc_intl::t("62f4nE")).to_owned(),
                 sublabel: ta["artistName"].as_str().unwrap_or("").to_owned(),
                 link: ta["url"].as_str().unwrap_or("").to_owned(),
                 explicit: ta["contentRating"].as_str() == Some("explicit"),
@@ -482,11 +482,11 @@ async fn render_soundcloud(
     let label = data["title"]
         .as_str()
         .or_else(|| data["username"].as_str())
-        .unwrap_or("Unknown")
+        .unwrap_or_else(|| dc_intl::t("62f4nE"))
         .to_owned();
     let sublabel = data["user"]["username"]
         .as_str()
-        .unwrap_or("Top tracks")
+        .unwrap_or_else(|| dc_intl::tr("Top tracks"))
         .to_owned();
     let link = data["permalink_url"].as_str().map(|s| s.to_owned());
     let explicit = data["publisher_metadata"]["explicit"].as_bool() == Some(true);
@@ -560,7 +560,7 @@ async fn render_soundcloud(
                 .unwrap_or(&[]);
             let audio = sc_parse_preview(client, trans).await;
             list.push(RenderEntry {
-                label: t["title"].as_str().unwrap_or("Unknown").to_owned(),
+                label: t["title"].as_str().unwrap_or_else(|| dc_intl::t("62f4nE")).to_owned(),
                 sublabel: t["user"]["username"]
                     .as_str()
                     .unwrap_or("unknown")
@@ -615,7 +615,7 @@ async fn render_spotify(client: &reqwest::Client, kind: &str, id: &str) -> Optio
     if data.is_null() {
         return None;
     }
-    let label = data["title"].as_str().unwrap_or("Unknown").to_owned();
+    let label = data["title"].as_str().unwrap_or_else(|| dc_intl::t("62f4nE")).to_owned();
     let sublabel = spotify_subtitle(data);
     let link = data["uri"].as_str().and_then(spotify_from_uri);
     let explicit = data["isExplicit"].as_bool() == Some(true);
@@ -673,7 +673,7 @@ async fn render_spotify(client: &reqwest::Client, kind: &str, id: &str) -> Optio
                 _ => None,
             };
             list.push(RenderEntry {
-                label: t["title"].as_str().unwrap_or("Unknown").to_owned(),
+                label: t["title"].as_str().unwrap_or_else(|| dc_intl::t("62f4nE")).to_owned(),
                 sublabel: spotify_subtitle(t),
                 link: t["uri"]
                     .as_str()
@@ -719,12 +719,12 @@ async fn render_tidal(client: &reqwest::Client, kind: &str, id: &str) -> Option<
     let default_sub = if data["type"].as_str() == Some("playlist") {
         "TIDAL"
     } else {
-        "Top tracks"
+        dc_intl::tr("Top tracks")
     };
     let label = data["title"]
         .as_str()
         .or_else(|| data["name"].as_str())
-        .unwrap_or("Unknown")
+        .unwrap_or_else(|| dc_intl::t("62f4nE"))
         .to_owned();
     let artists = data["artists"]
         .as_array()
@@ -826,7 +826,7 @@ async fn render_tidal(client: &reqwest::Client, kind: &str, id: &str) -> Option<
                 _ => None,
             };
             list.push(RenderEntry {
-                label: t["title"].as_str().unwrap_or("Unknown").to_owned(),
+                label: t["title"].as_str().unwrap_or_else(|| dc_intl::t("62f4nE")).to_owned(),
                 sublabel: t["artists"]
                     .as_array()
                     .map(|a| {

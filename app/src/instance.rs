@@ -16,10 +16,6 @@ pub enum Launch {
     Unresponsive,
 }
 
-/// Shown by a later launch when the first one is running but does not answer.
-pub const NOT_RESPONDING: &str =
-    "gravecord is already running but is not responding. Wait a moment and start it again.";
-
 #[cfg(not(any(windows, unix)))]
 pub struct Instance;
 #[cfg(not(any(windows, unix)))]

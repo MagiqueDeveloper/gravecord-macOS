@@ -835,6 +835,7 @@ impl Root {
             self.fetched.insert(item_key, single_body);
             self.app_widget_record_answered(&id);
         }
+        self.name_activities();
         self.live_fetch_rev = self.live_fetch_rev.wrapping_add(1);
         cx.notify();
     }

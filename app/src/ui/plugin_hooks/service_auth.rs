@@ -188,7 +188,7 @@ impl Root {
             Ok(answer) => answer["code"].as_str().map(str::to_owned),
             Err((_, message)) => {
                 if message != "User cancelled authorization" {
-                    self.put_app_toast(format!("Failed to authorize: {message}"), false, cx);
+                    self.put_app_toast(dc_intl::msg!("plugin.decor.failed-to-authorize", why = message), false, cx);
                 }
                 None
             }

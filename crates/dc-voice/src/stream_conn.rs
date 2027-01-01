@@ -1584,7 +1584,7 @@ pub(crate) async fn run(
     let mut udp_peer: Option<SocketAddr> = None;
     let mut udp_failures = UdpFailures::default();
     let mut next_udp_ping = Instant::now();
-    let mut udp_ping_sequence = 0u32;
+    let mut udp_ping = crate::udp_ping::UdpPing::default();
     let mut discovering = false;
     let mut discovery_started = Instant::now();
     let mut discovery_retry_at = Instant::now();
@@ -1970,8 +1970,7 @@ pub(crate) async fn run(
                     }
                 }
                 if !discovering && now >= next_udp_ping && let Some(socket) = &udp {
-                    udp_ping_sequence = udp_ping_sequence.wrapping_add(1);
-                    udp_failures.send_best_effort(socket, &rtp::keepalive(udp_ping_sequence));
+                    udp_failures.send_best_effort(socket, &udp_ping.keepalive(Instant::now()));
                     next_udp_ping = now + UDP_KEEPALIVE;
                 }
                 // Quality of Service follows the setting while the stream runs.
@@ -2978,6 +2977,10 @@ pub(crate) async fn run(
                 if rtp::is_keepalive(&packet[..length]) {
                     // The server echoes every keepalive: it still hears this socket.
                     keepalive_echoes += 1;
+                    if let Some(ms) = udp_ping.echo(&packet[..length], Instant::now()) {
+                        receivers.set_path(udp_ping.path());
+                        ping_ms = Some(ms.round() as u64);
+                    }
                     continue;
                 }
                 let Some(crypto) = &transport else { continue };
@@ -3210,7 +3213,9 @@ pub(crate) async fn run(
                             }
                             Some(VoiceOp::HeartbeatAck) => {
                                 if signal::acknowledges(awaiting_ack, 0, data["t"].as_u64()) {
-                                    ping_ms = Some(heartbeat_sent.elapsed().as_millis() as u64);
+                                    if !udp_ping.answers(Instant::now()) {
+                                        ping_ms = Some(heartbeat_sent.elapsed().as_millis() as u64);
+                                    }
                                     awaiting_ack = None;
                                     last_healthy_at = Instant::now();
                                     if !resuming {

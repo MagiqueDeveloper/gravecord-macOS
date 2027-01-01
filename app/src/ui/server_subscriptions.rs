@@ -130,7 +130,7 @@ impl Root {
             .stores
             .guild(guild_id)
             .map(|g| g.name.clone())
-            .unwrap_or_else(|| "Server".to_owned());
+            .unwrap_or_else(|| dc_intl::t("5qyruI").to_owned());
         self.server_subscriptions_page = Some(ServerSubscriptionsPage {
             guild_id,
             server_name,
@@ -166,10 +166,11 @@ impl Root {
                     .iter()
                     .filter_map(|item| {
                         let id = item["id"].as_str()?.to_owned();
-                        let name = item["name"].as_str().unwrap_or("Tier").to_owned();
+                        let name = item["name"].as_str().unwrap_or(dc_intl::tr("Tier")).to_owned();
                         let description = item["description"].as_str().unwrap_or("").to_owned();
                         let cents = item["price_tier"].as_u64().unwrap_or(499);
-                        let price_label = format!("${:.2}/mo", cents as f64 / 100.);
+                        let price = dc_state::premium::format_currency(cents as i64, 2, "usd");
+                        let price_label = dc_intl::msg!("subscription.price-month", price = price);
                         let guild_id = page.guild_id;
                         let perks = item["role_benefits"]["benefits"]
                             .as_array()
@@ -535,7 +536,7 @@ impl Root {
                             .child(if subscribed {
                                 dc_intl::t("RXsxqb").to_owned()
                             } else {
-                                format!("Subscribe to {tier_name}")
+                                dc_intl::msg!("subscriptions.subscribe", name = tier_name)
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if subscribed {
@@ -543,7 +544,7 @@ impl Root {
                                     this.open_settings_section("Subscriptions", cx);
                                 } else {
                                     this.put_app_toast(
-                                        format!("Selected {tier_name} subscription tier."),
+                                        dc_intl::msg!("subscriptions.selected", name = tier_name),
                                         true,
                                         cx,
                                     );
@@ -700,6 +701,7 @@ impl Root {
                     ),
             )
             .with_priority(95)
+            .stacked()
             .into_any_element(),
         )
     }

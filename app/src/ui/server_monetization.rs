@@ -465,7 +465,7 @@ impl Root {
                                         .line_height(px(22.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
-                                        .child("Server Subscriptions Eligibility"),
+                                        .child(dc_intl::tr("Server Subscriptions Eligibility")),
                                 )
                                 .child(
                                     div()
@@ -846,6 +846,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1134,7 +1135,7 @@ impl Root {
                                                         .text_size(px(12.))
                                                         .font_weight(FontWeight(700.))
                                                         .text_color(color("--text-muted"))
-                                                        .child(dc_intl::t("QXf93A").to_uppercase()),
+                                                        .child(dc_intl::uppercase(dc_intl::t("QXf93A"))),
                                                 )
                                                 .child(
                                                     div()
@@ -1366,6 +1367,7 @@ sel.child(gpui::deferred(div()
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1567,7 +1569,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .text_color(color("--text-default"))
                                 .child(
-                                    "I accept the Server Monetization Terms and Creator Policy.",
+                                    dc_intl::tr("I accept the Server Monetization Terms and Creator Policy."),
                                 ),
                         ),
                 )
@@ -1636,7 +1638,7 @@ impl Root {
         } else {
             // State C2: rejected in V1 with appeal CTA (`YKw/NQ` -> `POST /enable-requests`).
             let notice = modal.appeal_notice.clone().unwrap_or_else(|| {
-                "Your previous request was not approved. You can submit an appeal for review."
+                dc_intl::tr("Your previous request was not approved. You can submit an appeal for review.")
                     .to_owned()
             });
             div()
@@ -1812,6 +1814,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

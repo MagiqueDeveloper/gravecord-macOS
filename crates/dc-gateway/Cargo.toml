@@ -20,3 +20,5 @@ zstd.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+chrono.workspace = true
+dc-state.workspace = true

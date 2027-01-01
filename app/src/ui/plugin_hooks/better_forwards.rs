@@ -15,6 +15,7 @@
 //! GAP: the server name's fallback picture from the public widget banner (`widget.png`): the name is shown without it.
 //! The profile card opens beside the name, where the original's popout opens above it.
 
+use dc_state::local_time::ToLocal as _;
 use super::super::Root;
 use dc_state::{Id, Message};
 use gpui::prelude::FluentBuilder as _;
@@ -98,7 +99,7 @@ fn sub_embeds(message: &Message) -> Vec<(String, Vec<SubEmbed>)> {
                         .map(str::trim)
                         .filter(|text| !text.is_empty())
                 })
-                .map_or_else(|| format!("Embed {}", index + 1), str::to_owned);
+                .map_or_else(|| dc_intl::msg!("plugin.better-forwards.embed", index = index + 1), str::to_owned);
             let images: Vec<&dc_state::EmbedMedia> = if embed.images.is_empty() {
                 embed.image.iter().collect()
             } else {
@@ -114,21 +115,25 @@ fn sub_embeds(message: &Message) -> Vec<(String, Vec<SubEmbed>)> {
                     };
                     tags.push((
                         id,
-                        format!(
-                            "{}Image {count}({} x {})",
-                            if at == 0 { "Embed + " } else { "" },
-                            image.width,
-                            image.height
+                        dc_intl::msg!(
+                            if at == 0 {
+                                "plugin.better-forwards.embed-image"
+                            } else {
+                                "plugin.better-forwards.image"
+                            },
+                            count = count,
+                            width = image.width,
+                            height = image.height
                         ),
                         at == 0,
                     ));
                     id += 1;
                 }
             } else if embed.video.is_some() {
-                tags.push((id, "Embed + Video".to_owned(), true));
+                tags.push((id, dc_intl::tr("Embed + Video").to_owned(), true));
                 id += 1;
             } else {
-                tags.push((id, "Embed".to_owned(), true));
+                tags.push((id, dc_intl::t("word.embed").to_owned(), true));
                 id += 1;
             }
             (title, tags)
@@ -515,7 +520,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(super::super::color("--text-default"))
-                                .child("Forward everything"),
+                                .child(dc_intl::tr("Forward everything")),
                         )
                         .on_click(cx.listener(move |_, _, _, cx| {
                             CHOICE.with(|choice| {
@@ -541,7 +546,7 @@ impl Root {
                 .child(self.with_tip(
                     "bf-everything-tip",
                     Tip::text(
-                        "Message text will not be forwarded when this option is disabled",
+                        dc_intl::tr("Message text will not be forwarded when this option is disabled"),
                         Side::Top,
                     ),
                     info,
@@ -629,7 +634,7 @@ impl Root {
                         .line_height(px(16.))
                         .flex()
                         .justify_center()
-                        .child(super::server_info::acronym(name))
+                        .child(crate::emoji_font::name(super::server_info::acronym(name)))
                         .into_any_element(),
                 ),
                 _ => None,
@@ -643,7 +648,7 @@ impl Root {
                     .child(self.anchor_probe(probe.clone()))
                     .children(icon)
                     .child(text(
-                        name.unwrap_or_else(|| "View server".to_owned()),
+                        name.unwrap_or_else(|| dc_intl::tr("View server").to_owned()),
                         false,
                     ))
                     .child(arrow())
@@ -761,13 +766,13 @@ impl Root {
                 let millis = dc_state::message_window::extract_timestamp(id) as i64;
                 chrono::DateTime::from_timestamp_millis(millis)
                     .unwrap_or_default()
-                    .with_timezone(&chrono::Local)
+                    .to_local()
             })
             .unwrap_or_else(|| forwarded.local_time());
         parts.push(
             element(format!("bf-time-{}", message.id))
                 .child(text(
-                    super::super::timestamps::calendar_time(time, chrono::Local::now(), false),
+                    super::super::timestamps::calendar_time(time, dc_state::local_time::local_now(), false),
                     false,
                 ))
                 .into_any_element(),

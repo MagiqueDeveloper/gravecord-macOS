@@ -192,9 +192,9 @@ impl Root {
         }
         let active = effective_enabled(cfg, message_id, index);
         let tip = if active {
-            "This embed has been dearrowed, click to restore"
+            dc_intl::tr("This embed has been dearrowed, click to restore")
         } else {
-            "Click to dearrow"
+            dc_intl::tr("Click to dearrow")
         };
         let btn = div()
             .id(SharedString::from(format!(

@@ -633,9 +633,9 @@ impl Root {
             });
             self.show_success_toast(
                 if is_delete {
-                    "Payment method removed.".to_owned()
+                    dc_intl::tr("Payment method removed.").to_owned()
                 } else {
-                    "Payment method updated.".to_owned()
+                    dc_intl::tr("Payment method updated.").to_owned()
                 },
                 cx,
             );
@@ -680,7 +680,7 @@ impl Root {
             match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
                 Ok(bytes) => {
                     let Some(folder) = crate::storage::home_dir().map(|h| h.join("Downloads")) else {
-                        receipt.error = Some("Could not locate Downloads folder.".to_owned());
+                        receipt.error = Some(dc_intl::tr("Could not locate Downloads folder.").to_owned());
                         cx.notify();
                         return;
                     };
@@ -688,17 +688,17 @@ impl Root {
                     if let Err(err) = std::fs::create_dir_all(&folder)
                         .and_then(|()| std::fs::write(folder.join(&filename), bytes))
                     {
-                        receipt.error = Some(format!("Could not save PDF: {err}"));
+                        receipt.error = Some(dc_intl::msg!("pay.pdf-not-saved", error = err));
                         cx.notify();
                         return;
                     }
                     self.billing_address_modal = None;
-                    self.show_success_toast(format!("Saved {filename} to Downloads"), cx);
+                    self.show_success_toast(dc_intl::msg!("plugin.gif-maker.saved-to-downloads", name = filename), cx);
                     cx.notify();
                     return;
                 }
                 Err(err) => {
-                    receipt.error = Some(format!("Invalid invoice PDF data: {err}"));
+                    receipt.error = Some(dc_intl::msg!("pay.pdf-invalid", error = err));
                     cx.notify();
                     return;
                 }
@@ -779,7 +779,7 @@ impl Root {
                             BillingField::Country => BILLING_COUNTRIES
                                 .iter()
                                 .find(|(c, _)| *c == raw_val)
-                                .map_or(raw_val, |(_, n)| *n)
+                                .map_or(raw_val, |(_, n)| dc_intl::tr(n))
                                 .to_owned(),
                             BillingField::State if country == "US" => US_STATES
                                 .iter()
@@ -961,7 +961,10 @@ impl Root {
                                                         }
                                                         cx.notify();
                                                     }))
-                                                    .child(text(13., 18., 400., "--text-default").child(name))
+                                                    // A state is no country: Georgia would become the one in the Caucasus.
+                                                    .child(text(13., 18., 400., "--text-default").child(
+                                                        if field == BillingField::Country { dc_intl::tr(name) } else { name },
+                                                    ))
                                             })),
                                     )
                                     .with_priority(4),
@@ -1175,6 +1178,7 @@ impl Root {
                         .child(card),
                 )
                 .with_priority(3)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -1254,7 +1258,7 @@ impl Root {
                                 }))
                                 .child(
                                     text(14., 18., 500., "--text-default")
-                                        .child("Default Payment Method"),
+                                        .child(dc_intl::tr("Default Payment Method")),
                                 )
                                 .child(
                                     div()
@@ -1353,9 +1357,9 @@ impl Root {
                                     },
                                 )
                                 .child(if confirm_delete {
-                                    "Confirm Delete"
+                                    dc_intl::tr("Confirm Delete")
                                 } else {
-                                    "Delete Payment Method"
+                                    dc_intl::tr("Delete Payment Method")
                                 }),
                             )
                             .into_any_element(),
@@ -1445,9 +1449,9 @@ impl Root {
                                         text(14., 18., 600., "--control-primary-text-default")
                                             .child(if payment_source_id.is_some() {
                                                 if is_busy {
-                                                    "Saving..."
+                                                    dc_intl::tr("Saving...")
                                                 } else {
-                                                    "Save"
+                                                    dc_intl::tr("Save")
                                                 }
                                             } else {
                                                 dc_intl::t("PDTjLN")
@@ -1478,6 +1482,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

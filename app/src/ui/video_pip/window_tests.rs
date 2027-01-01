@@ -101,6 +101,11 @@ fn pip_resize_blocks_behind_and_title_press_does_not_start_drag() {
         let handle = cx
             .debug_bounds("video-pip-resize")
             .expect("no video-pip-resize bounds");
+        // The storage is the whole process's: a window docked elsewhere by another test must not move this one from
+        // under the pointer.
+        root.read_with(cx, |root, _| {
+            assert!(root.video_pip.place.get().is_some(), "the place is read again in each frame");
+        });
         let overhang = handle.origin + gpui::point(px(2.), px(2.));
         cx.simulate_mouse_down(overhang, MouseButton::Right, Modifiers::none());
         cx.simulate_mouse_up(overhang, MouseButton::Right, Modifiers::none());

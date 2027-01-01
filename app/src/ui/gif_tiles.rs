@@ -277,7 +277,7 @@ pub(super) fn plays(bytes: &[u8]) -> Option<u32> {
 
 /// Counts encoded frames without decoding pixels so we can decide upfront whether a looping tile fits in
 /// the bounded [`CachedLoop`] budget.
-fn frame_count(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn frame_count(bytes: &[u8]) -> Option<usize> {
     if bytes.starts_with(b"GIF8") {
         if bytes.len() < 13 {
             return None;
@@ -1600,7 +1600,9 @@ pub(super) struct StreamJob {
     sender: Sender<Decoded>,
 }
 
-type Frames = Box<dyn Iterator<Item = (Duration, RgbaImage)>>;
+pub(super) type Frames = Box<dyn Iterator<Item = image::ImageResult<image::Frame>>>;
+
+type DecodedFrames = Box<dyn Iterator<Item = (Duration, RgbaImage)>>;
 
 /// Zero-copy `AsRef<[u8]>` adapter over a shared `gpui::Image` so animated decoders read compressed bytes directly
 /// without cloning the entire buffer on poster decode or loop wraparound.
@@ -1632,7 +1634,7 @@ fn past_damaged(
     })
 }
 
-fn raw_frames(image: &Arc<gpui::Image>) -> Option<Box<dyn Iterator<Item = image::ImageResult<image::Frame>>>> {
+pub(super) fn frames_of(image: &Arc<gpui::Image>) -> Option<Frames> {
     let bytes = image.bytes();
     let cursor = Cursor::new(ImageBytes(Arc::clone(image)));
     if bytes.starts_with(b"GIF8") {
@@ -1649,11 +1651,11 @@ fn raw_frames(image: &Arc<gpui::Image>) -> Option<Box<dyn Iterator<Item = image:
     }
 }
 
-fn frames_of(
+fn decoded_frames_of(
     image: &Arc<gpui::Image>,
     size: (u32, u32),
     cover_fit: bool,
-) -> Option<(Frames, Option<u32>)> {
+) -> Option<(DecodedFrames, Option<u32>)> {
     let bytes = image.bytes();
     #[cfg(target_os = "macos")]
     if crate::avif::is_animated(bytes) {
@@ -1677,7 +1679,7 @@ fn frames_of(
     #[cfg(not(target_os = "macos"))]
     let _ = (size, cover_fit);
 
-    let frames = raw_frames(image)?;
+    let frames = frames_of(image)?;
     let frames = frames.map_while(|frame| {
         let frame = frame.ok()?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
@@ -1716,7 +1718,7 @@ fn poster(
     cover_fit: bool,
     post: Option<&Post>,
 ) -> Option<RgbaImage> {
-    let (mut frames, _) = frames_of(image, size, cover_fit)?;
+    let (mut frames, _) = decoded_frames_of(image, size, cover_fit)?;
     let frame = frames.next()?;
     if frame.1.is_empty() {
         return None;
@@ -1726,7 +1728,7 @@ fn poster(
 
 /// Why `poster` has no picture for `image`.
 fn decode_error(image: &Arc<gpui::Image>) -> String {
-    match raw_frames(image).map(|mut frames| frames.next()) {
+    match frames_of(image).map(|mut frames| frames.next()) {
         None => "its header is not readable".into(),
         Some(None) => "it has no frames".into(),
         Some(Some(Err(error))) => error.to_string(),
@@ -1783,7 +1785,7 @@ async fn decode(job: StreamJob) {
     }
     let mut round = 0u32;
     loop {
-        let Some((frames, decoded_rounds)) = frames_of(&job.image, job.size, job.cover) else {
+        let Some((frames, decoded_rounds)) = decoded_frames_of(&job.image, job.size, job.cover) else {
             let _ = job.sender.send(Decoded::End).await;
             return;
         };
@@ -1897,7 +1899,7 @@ pub(crate) fn hold_still(still: bool) {
     HELD_STILL.store(still, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn held_still() -> bool {
+pub(super) fn held_still() -> bool {
     HELD_STILL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2619,7 +2621,7 @@ mod tests {
         ));
         let size = (16, 8);
         let still = poster(&image, size, false, None).unwrap();
-        let (frames, _) = frames_of(&image, size, false).unwrap();
+        let (frames, _) = decoded_frames_of(&image, size, false).unwrap();
         let frames: Vec<_> = frames
             .map(|frame| prepared(frame, size, false, None))
             .collect();
@@ -2680,7 +2682,7 @@ mod tests {
         bytes[frame + 9] = 0;
         bytes.drain(frame + 10..frame + 10 + (3 << ((flags & 7) + 1)));
         let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Gif, bytes));
-        assert_eq!(raw_frames(&image).unwrap().take(9).filter(Result::is_ok).count(), 2);
+        assert_eq!(frames_of(&image).unwrap().take(9).filter(Result::is_ok).count(), 2);
         assert!(poster(&image, (2, 2), true, None).is_some());
     }
 
@@ -3809,7 +3811,7 @@ mod tests {
         let view = ImageBytes(Arc::clone(&image));
         assert_eq!(view.as_ref().as_ptr(), image.bytes().as_ptr());
         assert_eq!(view.as_ref().len(), image.bytes().len());
-        let (frames, _) = frames_of(&image, (1, 1), false).expect("animated GIF frames");
+        let (frames, _) = decoded_frames_of(&image, (1, 1), false).expect("animated GIF frames");
         let decoded: Vec<_> = frames.collect();
         assert_eq!(decoded.len(), 3);
     }

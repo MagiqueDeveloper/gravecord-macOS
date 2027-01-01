@@ -793,7 +793,7 @@ impl Root {
             );
             let mut editor = Editor::search(style, cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::t!("fBRUk1").to_owned());
+            editor.set_placeholder_key("fBRUk1");
             editor
         });
         let sub = cx.subscribe(&search, |_, _, event: &EditorEvent, cx| {
@@ -840,7 +840,7 @@ impl Root {
             );
             let mut editor = Editor::search(style, cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::t!("5h0QOP").to_owned());
+            editor.set_placeholder_key("5h0QOP");
             editor
         });
         let sub = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {

@@ -60,7 +60,7 @@ pub(super) fn pieces(
             out.push(Piece::User(index));
             out.push(Piece::Text(", ".to_owned()));
         }
-        out.push(Piece::Text(format!("and {shown} others are typing...")));
+        out.push(Piece::Text(dc_intl::msg!("plugin.typing-tweaks.and-others-are-typing", shown = shown)));
         return out;
     }
     let mut next = 0;
@@ -164,7 +164,7 @@ impl Root {
                         .children(picture.map(|picture| img(picture).size_full().rounded_full())),
                 )
             })
-            .child(name)
+            .child(crate::emoji_font::name(name))
             // `openUserProfile`: the full profile.
             .on_click(
                 cx.listener(move |this, _, window, cx| this.open_full_profile(id, window, cx)),

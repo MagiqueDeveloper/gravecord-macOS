@@ -76,7 +76,7 @@ pub(super) const WIDTH: f32 = 480.;
 /// The narrowest the resize handle takes the panel.
 const MIN_WIDTH: f32 = 400.;
 /// The chat column keeps at least this much before the panel floats over it instead (the same capture leaves 417).
-const CHAT_MIN: f32 = 400.;
+pub(super) const CHAT_MIN: f32 = 400.;
 /// `--chat-resize-handle-width`: the gap between the chat column and the panel.
 pub(super) const HANDLE: f32 = 8.;
 
@@ -1495,22 +1495,24 @@ impl Root {
                     .line_height(px(40.))
                     .font_weight(FontWeight(700.))
                     .text_color(color("--text-strong"))
-                    .child(thread.name.clone()),
+                    .child(crate::emoji_font::name(thread.name.clone())),
             )
             .children(owner.map(|(id, owner)| {
+                let (before, after) = super::message_text::around_message("imPXd5", "-", "usernameHook");
                 gpui::div()
                     .mb(px(2.))
                     .flex()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
-                    .child("Started by\u{a0}")
+                    .child(before)
                     .child(
                         gpui::div()
                             .font_weight(FontWeight(600.))
                             .text_color(self.guild_author_color(id, "--text-strong"))
                             .child(owner),
                     )
+                    .child(after)
             }))
             .into_any_element()
     }

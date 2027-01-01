@@ -1,0 +1,3934 @@
+en-US	count	0	0
+en-US	count	7	7
+en-US	count	999	999
+en-US	count	1000	1,000
+en-US	count	1234	1,234
+en-US	count	12345	12,345
+en-US	count	1234567	1,234,567
+en-US	count	-1234	-1,234
+en-US	count	-98765	-98,765
+en-US	fixed	0.5 1	0.5
+en-US	fixed	1234.56 2	1,234.56
+en-US	fixed	3 1	3.0
+en-US	fixed	12345.678 2	12,345.68
+en-US	fixed	-0.7 1	-0.7
+en-US	percent	0	0%
+en-US	percent	0.05	5%
+en-US	percent	0.3	30%
+en-US	percent	0.995	100%
+en-US	percent	1	100%
+en-US	percent	12.345	1,235%
+en-US	percent	-0.2	-20%
+en-US	price	6299 2 USD	$62.99
+en-US	price	1234567 2 USD	$12,345.67
+en-US	price	-500 2 USD	-$5.00
+en-US	price	6299 2 EUR	€62.99
+en-US	price	1234567 2 EUR	€12,345.67
+en-US	price	-500 2 EUR	-€5.00
+en-US	price	6299 2 GBP	£62.99
+en-US	price	1234567 2 GBP	£12,345.67
+en-US	price	-500 2 GBP	-£5.00
+en-US	price	6299 2 TRY	TRY 62.99
+en-US	price	1234567 2 TRY	TRY 12,345.67
+en-US	price	-500 2 TRY	-TRY 5.00
+en-US	price	6299 0 JPY	¥6,299
+en-US	price	1234567 0 JPY	¥1,234,567
+en-US	price	-500 0 JPY	-¥500
+en-US	price	6299 2 BRL	R$62.99
+en-US	price	1234567 2 BRL	R$12,345.67
+en-US	price	-500 2 BRL	-R$5.00
+en-US	price	6299 2 CAD	CA$62.99
+en-US	price	1234567 2 CAD	CA$12,345.67
+en-US	price	-500 2 CAD	-CA$5.00
+en-US	price	6299 2 AUD	A$62.99
+en-US	price	1234567 2 AUD	A$12,345.67
+en-US	price	-500 2 AUD	-A$5.00
+en-US	price	6299 2 PLN	PLN 62.99
+en-US	price	1234567 2 PLN	PLN 12,345.67
+en-US	price	-500 2 PLN	-PLN 5.00
+en-US	price	6299 2 RUB	RUB 62.99
+en-US	price	1234567 2 RUB	RUB 12,345.67
+en-US	price	-500 2 RUB	-RUB 5.00
+en-US	price	6299 2 UAH	UAH 62.99
+en-US	price	1234567 2 UAH	UAH 12,345.67
+en-US	price	-500 2 UAH	-UAH 5.00
+en-US	price	6299 0 XOF	F CFA 6,299
+en-US	price	1234567 0 XOF	F CFA 1,234,567
+en-US	price	-500 0 XOF	-F CFA 500
+en-US	price	6299 0 KRW	₩6,299
+en-US	price	1234567 0 KRW	₩1,234,567
+en-US	price	-500 0 KRW	-₩500
+en-US	price	6299 2 INR	₹62.99
+en-US	price	1234567 2 INR	₹12,345.67
+en-US	price	-500 2 INR	-₹5.00
+en-US	price	6299 2 CNY	CN¥62.99
+en-US	price	1234567 2 CNY	CN¥12,345.67
+en-US	price	-500 2 CNY	-CN¥5.00
+en-US	price	6299 2 TWD	NT$62.99
+en-US	price	1234567 2 TWD	NT$12,345.67
+en-US	price	-500 2 TWD	-NT$5.00
+en-US	price	6299 2 CZK	CZK 62.99
+en-US	price	1234567 2 CZK	CZK 12,345.67
+en-US	price	-500 2 CZK	-CZK 5.00
+en-US	price	6299 2 CHF	CHF 62.99
+en-US	price	1234567 2 CHF	CHF 12,345.67
+en-US	price	-500 2 CHF	-CHF 5.00
+en-US	price	6299 3 KWD	KWD 6.299
+en-US	price	1234567 3 KWD	KWD 1,234.567
+en-US	price	-500 3 KWD	-KWD 0.500
+en-US	price	6299 2 HUF	HUF 62.99
+en-US	price	1234567 2 HUF	HUF 12,345.67
+en-US	price	-500 2 HUF	-HUF 5.00
+en-US	price	6299 2 THB	THB 62.99
+en-US	price	1234567 2 THB	THB 12,345.67
+en-US	price	-500 2 THB	-THB 5.00
+en-US	price	6299 2 MXN	MX$62.99
+en-US	price	1234567 2 MXN	MX$12,345.67
+en-US	price	-500 2 MXN	-MX$5.00
+en-US	price	6299 2 BGN	BGN 62.99
+en-US	price	1234567 2 BGN	BGN 12,345.67
+en-US	price	-500 2 BGN	-BGN 5.00
+en-US	price	6299 2 SEK	SEK 62.99
+en-US	price	1234567 2 SEK	SEK 12,345.67
+en-US	price	-500 2 SEK	-SEK 5.00
+en-US	compact	0	0
+en-US	compact	0.25	0.25
+en-US	compact	7	7
+en-US	compact	88	88
+en-US	compact	950	950
+en-US	compact	999	999
+en-US	compact	1200	1.2K
+en-US	compact	1000	1K
+en-US	compact	1250	1.3K
+en-US	compact	9960	10K
+en-US	compact	12345	12K
+en-US	compact	99999	100K
+en-US	compact	999499	999K
+en-US	compact	1234567	1.2M
+en-US	compact	2500000	2.5M
+en-US	compact	45678901	46M
+en-US	compact	2500000000	2.5B
+en-US	compact	3100000000000	3.1T
+en-US	compact	1500000000000000	1500T
+en-GB	count	0	0
+en-GB	count	7	7
+en-GB	count	999	999
+en-GB	count	1000	1,000
+en-GB	count	1234	1,234
+en-GB	count	12345	12,345
+en-GB	count	1234567	1,234,567
+en-GB	count	-1234	-1,234
+en-GB	count	-98765	-98,765
+en-GB	fixed	0.5 1	0.5
+en-GB	fixed	1234.56 2	1,234.56
+en-GB	fixed	3 1	3.0
+en-GB	fixed	12345.678 2	12,345.68
+en-GB	fixed	-0.7 1	-0.7
+en-GB	percent	0	0%
+en-GB	percent	0.05	5%
+en-GB	percent	0.3	30%
+en-GB	percent	0.995	100%
+en-GB	percent	1	100%
+en-GB	percent	12.345	1,235%
+en-GB	percent	-0.2	-20%
+en-GB	price	6299 2 USD	US$62.99
+en-GB	price	1234567 2 USD	US$12,345.67
+en-GB	price	-500 2 USD	-US$5.00
+en-GB	price	6299 2 EUR	€62.99
+en-GB	price	1234567 2 EUR	€12,345.67
+en-GB	price	-500 2 EUR	-€5.00
+en-GB	price	6299 2 GBP	£62.99
+en-GB	price	1234567 2 GBP	£12,345.67
+en-GB	price	-500 2 GBP	-£5.00
+en-GB	price	6299 2 TRY	TRY 62.99
+en-GB	price	1234567 2 TRY	TRY 12,345.67
+en-GB	price	-500 2 TRY	-TRY 5.00
+en-GB	price	6299 0 JPY	JP¥6,299
+en-GB	price	1234567 0 JPY	JP¥1,234,567
+en-GB	price	-500 0 JPY	-JP¥500
+en-GB	price	6299 2 BRL	R$62.99
+en-GB	price	1234567 2 BRL	R$12,345.67
+en-GB	price	-500 2 BRL	-R$5.00
+en-GB	price	6299 2 CAD	CA$62.99
+en-GB	price	1234567 2 CAD	CA$12,345.67
+en-GB	price	-500 2 CAD	-CA$5.00
+en-GB	price	6299 2 AUD	A$62.99
+en-GB	price	1234567 2 AUD	A$12,345.67
+en-GB	price	-500 2 AUD	-A$5.00
+en-GB	price	6299 2 PLN	PLN 62.99
+en-GB	price	1234567 2 PLN	PLN 12,345.67
+en-GB	price	-500 2 PLN	-PLN 5.00
+en-GB	price	6299 2 RUB	RUB 62.99
+en-GB	price	1234567 2 RUB	RUB 12,345.67
+en-GB	price	-500 2 RUB	-RUB 5.00
+en-GB	price	6299 2 UAH	UAH 62.99
+en-GB	price	1234567 2 UAH	UAH 12,345.67
+en-GB	price	-500 2 UAH	-UAH 5.00
+en-GB	price	6299 0 XOF	F CFA 6,299
+en-GB	price	1234567 0 XOF	F CFA 1,234,567
+en-GB	price	-500 0 XOF	-F CFA 500
+en-GB	price	6299 0 KRW	₩6,299
+en-GB	price	1234567 0 KRW	₩1,234,567
+en-GB	price	-500 0 KRW	-₩500
+en-GB	price	6299 2 INR	₹62.99
+en-GB	price	1234567 2 INR	₹12,345.67
+en-GB	price	-500 2 INR	-₹5.00
+en-GB	price	6299 2 CNY	CN¥62.99
+en-GB	price	1234567 2 CNY	CN¥12,345.67
+en-GB	price	-500 2 CNY	-CN¥5.00
+en-GB	price	6299 2 TWD	NT$62.99
+en-GB	price	1234567 2 TWD	NT$12,345.67
+en-GB	price	-500 2 TWD	-NT$5.00
+en-GB	price	6299 2 CZK	CZK 62.99
+en-GB	price	1234567 2 CZK	CZK 12,345.67
+en-GB	price	-500 2 CZK	-CZK 5.00
+en-GB	price	6299 2 CHF	CHF 62.99
+en-GB	price	1234567 2 CHF	CHF 12,345.67
+en-GB	price	-500 2 CHF	-CHF 5.00
+en-GB	price	6299 3 KWD	KWD 6.299
+en-GB	price	1234567 3 KWD	KWD 1,234.567
+en-GB	price	-500 3 KWD	-KWD 0.500
+en-GB	price	6299 2 HUF	HUF 62.99
+en-GB	price	1234567 2 HUF	HUF 12,345.67
+en-GB	price	-500 2 HUF	-HUF 5.00
+en-GB	price	6299 2 THB	THB 62.99
+en-GB	price	1234567 2 THB	THB 12,345.67
+en-GB	price	-500 2 THB	-THB 5.00
+en-GB	price	6299 2 MXN	MX$62.99
+en-GB	price	1234567 2 MXN	MX$12,345.67
+en-GB	price	-500 2 MXN	-MX$5.00
+en-GB	price	6299 2 BGN	BGN 62.99
+en-GB	price	1234567 2 BGN	BGN 12,345.67
+en-GB	price	-500 2 BGN	-BGN 5.00
+en-GB	price	6299 2 SEK	SEK 62.99
+en-GB	price	1234567 2 SEK	SEK 12,345.67
+en-GB	price	-500 2 SEK	-SEK 5.00
+en-GB	compact	0	0
+en-GB	compact	0.25	0.25
+en-GB	compact	7	7
+en-GB	compact	88	88
+en-GB	compact	950	950
+en-GB	compact	999	999
+en-GB	compact	1200	1.2k
+en-GB	compact	1000	1k
+en-GB	compact	1250	1.3k
+en-GB	compact	9960	10k
+en-GB	compact	12345	12k
+en-GB	compact	99999	100k
+en-GB	compact	999499	999k
+en-GB	compact	1234567	1.2m
+en-GB	compact	2500000	2.5m
+en-GB	compact	45678901	46m
+en-GB	compact	2500000000	2.5bn
+en-GB	compact	3100000000000	3.1tn
+en-GB	compact	1500000000000000	1500tn
+bg	count	0	0
+bg	count	7	7
+bg	count	999	999
+bg	count	1000	1000
+bg	count	1234	1234
+bg	count	12345	12 345
+bg	count	1234567	1 234 567
+bg	count	-1234	-1234
+bg	count	-98765	-98 765
+bg	fixed	0.5 1	0,5
+bg	fixed	1234.56 2	1234,56
+bg	fixed	3 1	3,0
+bg	fixed	12345.678 2	12 345,68
+bg	fixed	-0.7 1	-0,7
+bg	percent	0	0%
+bg	percent	0.05	5%
+bg	percent	0.3	30%
+bg	percent	0.995	100%
+bg	percent	1	100%
+bg	percent	12.345	1235%
+bg	percent	-0.2	-20%
+bg	price	6299 2 USD	62,99 щ.д.
+bg	price	1234567 2 USD	12 345,67 щ.д.
+bg	price	-500 2 USD	-5,00 щ.д.
+bg	price	6299 2 EUR	62,99 €
+bg	price	1234567 2 EUR	12 345,67 €
+bg	price	-500 2 EUR	-5,00 €
+bg	price	6299 2 GBP	62,99 GBP
+bg	price	1234567 2 GBP	12 345,67 GBP
+bg	price	-500 2 GBP	-5,00 GBP
+bg	price	6299 2 TRY	62,99 TRY
+bg	price	1234567 2 TRY	12 345,67 TRY
+bg	price	-500 2 TRY	-5,00 TRY
+bg	price	6299 0 JPY	6299 JPY
+bg	price	1234567 0 JPY	1 234 567 JPY
+bg	price	-500 0 JPY	-500 JPY
+bg	price	6299 2 BRL	62,99 BRL
+bg	price	1234567 2 BRL	12 345,67 BRL
+bg	price	-500 2 BRL	-5,00 BRL
+bg	price	6299 2 CAD	62,99 CAD
+bg	price	1234567 2 CAD	12 345,67 CAD
+bg	price	-500 2 CAD	-5,00 CAD
+bg	price	6299 2 AUD	62,99 AUD
+bg	price	1234567 2 AUD	12 345,67 AUD
+bg	price	-500 2 AUD	-5,00 AUD
+bg	price	6299 2 PLN	62,99 PLN
+bg	price	1234567 2 PLN	12 345,67 PLN
+bg	price	-500 2 PLN	-5,00 PLN
+bg	price	6299 2 RUB	62,99 RUB
+bg	price	1234567 2 RUB	12 345,67 RUB
+bg	price	-500 2 RUB	-5,00 RUB
+bg	price	6299 2 UAH	62,99 UAH
+bg	price	1234567 2 UAH	12 345,67 UAH
+bg	price	-500 2 UAH	-5,00 UAH
+bg	price	6299 0 XOF	6299 F CFA
+bg	price	1234567 0 XOF	1 234 567 F CFA
+bg	price	-500 0 XOF	-500 F CFA
+bg	price	6299 0 KRW	6299 KRW
+bg	price	1234567 0 KRW	1 234 567 KRW
+bg	price	-500 0 KRW	-500 KRW
+bg	price	6299 2 INR	62,99 INR
+bg	price	1234567 2 INR	12 345,67 INR
+bg	price	-500 2 INR	-5,00 INR
+bg	price	6299 2 CNY	62,99 CNY
+bg	price	1234567 2 CNY	12 345,67 CNY
+bg	price	-500 2 CNY	-5,00 CNY
+bg	price	6299 2 TWD	62,99 TWD
+bg	price	1234567 2 TWD	12 345,67 TWD
+bg	price	-500 2 TWD	-5,00 TWD
+bg	price	6299 2 CZK	62,99 CZK
+bg	price	1234567 2 CZK	12 345,67 CZK
+bg	price	-500 2 CZK	-5,00 CZK
+bg	price	6299 2 CHF	62,99 CHF
+bg	price	1234567 2 CHF	12 345,67 CHF
+bg	price	-500 2 CHF	-5,00 CHF
+bg	price	6299 3 KWD	6,299 KWD
+bg	price	1234567 3 KWD	1234,567 KWD
+bg	price	-500 3 KWD	-0,500 KWD
+bg	price	6299 2 HUF	62,99 HUF
+bg	price	1234567 2 HUF	12 345,67 HUF
+bg	price	-500 2 HUF	-5,00 HUF
+bg	price	6299 2 THB	62,99 THB
+bg	price	1234567 2 THB	12 345,67 THB
+bg	price	-500 2 THB	-5,00 THB
+bg	price	6299 2 MXN	62,99 MXN
+bg	price	1234567 2 MXN	12 345,67 MXN
+bg	price	-500 2 MXN	-5,00 MXN
+bg	price	6299 2 BGN	62,99 лв.
+bg	price	1234567 2 BGN	12 345,67 лв.
+bg	price	-500 2 BGN	-5,00 лв.
+bg	price	6299 2 SEK	62,99 SEK
+bg	price	1234567 2 SEK	12 345,67 SEK
+bg	price	-500 2 SEK	-5,00 SEK
+bg	compact	0	0
+bg	compact	0.25	0,25
+bg	compact	7	7
+bg	compact	88	88
+bg	compact	950	950
+bg	compact	999	999
+bg	compact	1200	1,2 хил.
+bg	compact	1000	1 хил.
+bg	compact	1250	1,3 хил.
+bg	compact	9960	10 хил.
+bg	compact	12345	12 хил.
+bg	compact	99999	100 хил.
+bg	compact	999499	999 хил.
+bg	compact	1234567	1,2 млн.
+bg	compact	2500000	2,5 млн.
+bg	compact	45678901	46 млн.
+bg	compact	2500000000	2,5 млрд.
+bg	compact	3100000000000	3,1 трлн.
+bg	compact	1500000000000000	1500 трлн.
+cs	count	0	0
+cs	count	7	7
+cs	count	999	999
+cs	count	1000	1 000
+cs	count	1234	1 234
+cs	count	12345	12 345
+cs	count	1234567	1 234 567
+cs	count	-1234	-1 234
+cs	count	-98765	-98 765
+cs	fixed	0.5 1	0,5
+cs	fixed	1234.56 2	1 234,56
+cs	fixed	3 1	3,0
+cs	fixed	12345.678 2	12 345,68
+cs	fixed	-0.7 1	-0,7
+cs	percent	0	0 %
+cs	percent	0.05	5 %
+cs	percent	0.3	30 %
+cs	percent	0.995	100 %
+cs	percent	1	100 %
+cs	percent	12.345	1 235 %
+cs	percent	-0.2	-20 %
+cs	price	6299 2 USD	62,99 US$
+cs	price	1234567 2 USD	12 345,67 US$
+cs	price	-500 2 USD	-5,00 US$
+cs	price	6299 2 EUR	62,99 €
+cs	price	1234567 2 EUR	12 345,67 €
+cs	price	-500 2 EUR	-5,00 €
+cs	price	6299 2 GBP	62,99 £
+cs	price	1234567 2 GBP	12 345,67 £
+cs	price	-500 2 GBP	-5,00 £
+cs	price	6299 2 TRY	62,99 TRY
+cs	price	1234567 2 TRY	12 345,67 TRY
+cs	price	-500 2 TRY	-5,00 TRY
+cs	price	6299 0 JPY	6 299 JP¥
+cs	price	1234567 0 JPY	1 234 567 JP¥
+cs	price	-500 0 JPY	-500 JP¥
+cs	price	6299 2 BRL	62,99 R$
+cs	price	1234567 2 BRL	12 345,67 R$
+cs	price	-500 2 BRL	-5,00 R$
+cs	price	6299 2 CAD	62,99 CA$
+cs	price	1234567 2 CAD	12 345,67 CA$
+cs	price	-500 2 CAD	-5,00 CA$
+cs	price	6299 2 AUD	62,99 AU$
+cs	price	1234567 2 AUD	12 345,67 AU$
+cs	price	-500 2 AUD	-5,00 AU$
+cs	price	6299 2 PLN	62,99 PLN
+cs	price	1234567 2 PLN	12 345,67 PLN
+cs	price	-500 2 PLN	-5,00 PLN
+cs	price	6299 2 RUB	62,99 RUB
+cs	price	1234567 2 RUB	12 345,67 RUB
+cs	price	-500 2 RUB	-5,00 RUB
+cs	price	6299 2 UAH	62,99 UAH
+cs	price	1234567 2 UAH	12 345,67 UAH
+cs	price	-500 2 UAH	-5,00 UAH
+cs	price	6299 0 XOF	6 299 F CFA
+cs	price	1234567 0 XOF	1 234 567 F CFA
+cs	price	-500 0 XOF	-500 F CFA
+cs	price	6299 0 KRW	6 299 ₩
+cs	price	1234567 0 KRW	1 234 567 ₩
+cs	price	-500 0 KRW	-500 ₩
+cs	price	6299 2 INR	62,99 INR
+cs	price	1234567 2 INR	12 345,67 INR
+cs	price	-500 2 INR	-5,00 INR
+cs	price	6299 2 CNY	62,99 CN¥
+cs	price	1234567 2 CNY	12 345,67 CN¥
+cs	price	-500 2 CNY	-5,00 CN¥
+cs	price	6299 2 TWD	62,99 NT$
+cs	price	1234567 2 TWD	12 345,67 NT$
+cs	price	-500 2 TWD	-5,00 NT$
+cs	price	6299 2 CZK	62,99 Kč
+cs	price	1234567 2 CZK	12 345,67 Kč
+cs	price	-500 2 CZK	-5,00 Kč
+cs	price	6299 2 CHF	62,99 CHF
+cs	price	1234567 2 CHF	12 345,67 CHF
+cs	price	-500 2 CHF	-5,00 CHF
+cs	price	6299 3 KWD	6,299 KWD
+cs	price	1234567 3 KWD	1 234,567 KWD
+cs	price	-500 3 KWD	-0,500 KWD
+cs	price	6299 2 HUF	62,99 HUF
+cs	price	1234567 2 HUF	12 345,67 HUF
+cs	price	-500 2 HUF	-5,00 HUF
+cs	price	6299 2 THB	62,99 THB
+cs	price	1234567 2 THB	12 345,67 THB
+cs	price	-500 2 THB	-5,00 THB
+cs	price	6299 2 MXN	62,99 MX$
+cs	price	1234567 2 MXN	12 345,67 MX$
+cs	price	-500 2 MXN	-5,00 MX$
+cs	price	6299 2 BGN	62,99 BGN
+cs	price	1234567 2 BGN	12 345,67 BGN
+cs	price	-500 2 BGN	-5,00 BGN
+cs	price	6299 2 SEK	62,99 SEK
+cs	price	1234567 2 SEK	12 345,67 SEK
+cs	price	-500 2 SEK	-5,00 SEK
+cs	compact	0	0
+cs	compact	0.25	0,25
+cs	compact	7	7
+cs	compact	88	88
+cs	compact	950	950
+cs	compact	999	999
+cs	compact	1200	1,2 tis.
+cs	compact	1000	1 tis.
+cs	compact	1250	1,3 tis.
+cs	compact	9960	10 tis.
+cs	compact	12345	12 tis.
+cs	compact	99999	100 tis.
+cs	compact	999499	999 tis.
+cs	compact	1234567	1,2 mil.
+cs	compact	2500000	2,5 mil.
+cs	compact	45678901	46 mil.
+cs	compact	2500000000	2,5 mld.
+cs	compact	3100000000000	3,1 bil.
+cs	compact	1500000000000000	1500 bil.
+da	count	0	0
+da	count	7	7
+da	count	999	999
+da	count	1000	1.000
+da	count	1234	1.234
+da	count	12345	12.345
+da	count	1234567	1.234.567
+da	count	-1234	-1.234
+da	count	-98765	-98.765
+da	fixed	0.5 1	0,5
+da	fixed	1234.56 2	1.234,56
+da	fixed	3 1	3,0
+da	fixed	12345.678 2	12.345,68
+da	fixed	-0.7 1	-0,7
+da	percent	0	0 %
+da	percent	0.05	5 %
+da	percent	0.3	30 %
+da	percent	0.995	100 %
+da	percent	1	100 %
+da	percent	12.345	1.235 %
+da	percent	-0.2	-20 %
+da	price	6299 2 USD	62,99 US$
+da	price	1234567 2 USD	12.345,67 US$
+da	price	-500 2 USD	-5,00 US$
+da	price	6299 2 EUR	62,99 €
+da	price	1234567 2 EUR	12.345,67 €
+da	price	-500 2 EUR	-5,00 €
+da	price	6299 2 GBP	62,99 £
+da	price	1234567 2 GBP	12.345,67 £
+da	price	-500 2 GBP	-5,00 £
+da	price	6299 2 TRY	62,99 TRY
+da	price	1234567 2 TRY	12.345,67 TRY
+da	price	-500 2 TRY	-5,00 TRY
+da	price	6299 0 JPY	6.299 JP¥
+da	price	1234567 0 JPY	1.234.567 JP¥
+da	price	-500 0 JPY	-500 JP¥
+da	price	6299 2 BRL	62,99 R$
+da	price	1234567 2 BRL	12.345,67 R$
+da	price	-500 2 BRL	-5,00 R$
+da	price	6299 2 CAD	62,99 CA$
+da	price	1234567 2 CAD	12.345,67 CA$
+da	price	-500 2 CAD	-5,00 CA$
+da	price	6299 2 AUD	62,99 AU$
+da	price	1234567 2 AUD	12.345,67 AU$
+da	price	-500 2 AUD	-5,00 AU$
+da	price	6299 2 PLN	62,99 PLN
+da	price	1234567 2 PLN	12.345,67 PLN
+da	price	-500 2 PLN	-5,00 PLN
+da	price	6299 2 RUB	62,99 RUB
+da	price	1234567 2 RUB	12.345,67 RUB
+da	price	-500 2 RUB	-5,00 RUB
+da	price	6299 2 UAH	62,99 UAH
+da	price	1234567 2 UAH	12.345,67 UAH
+da	price	-500 2 UAH	-5,00 UAH
+da	price	6299 0 XOF	6.299 F CFA
+da	price	1234567 0 XOF	1.234.567 F CFA
+da	price	-500 0 XOF	-500 F CFA
+da	price	6299 0 KRW	6.299 ₩
+da	price	1234567 0 KRW	1.234.567 ₩
+da	price	-500 0 KRW	-500 ₩
+da	price	6299 2 INR	62,99 ₹
+da	price	1234567 2 INR	12.345,67 ₹
+da	price	-500 2 INR	-5,00 ₹
+da	price	6299 2 CNY	62,99 CN¥
+da	price	1234567 2 CNY	12.345,67 CN¥
+da	price	-500 2 CNY	-5,00 CN¥
+da	price	6299 2 TWD	62,99 NT$
+da	price	1234567 2 TWD	12.345,67 NT$
+da	price	-500 2 TWD	-5,00 NT$
+da	price	6299 2 CZK	62,99 CZK
+da	price	1234567 2 CZK	12.345,67 CZK
+da	price	-500 2 CZK	-5,00 CZK
+da	price	6299 2 CHF	62,99 CHF
+da	price	1234567 2 CHF	12.345,67 CHF
+da	price	-500 2 CHF	-5,00 CHF
+da	price	6299 3 KWD	6,299 KWD
+da	price	1234567 3 KWD	1.234,567 KWD
+da	price	-500 3 KWD	-0,500 KWD
+da	price	6299 2 HUF	62,99 HUF
+da	price	1234567 2 HUF	12.345,67 HUF
+da	price	-500 2 HUF	-5,00 HUF
+da	price	6299 2 THB	62,99 ฿
+da	price	1234567 2 THB	12.345,67 ฿
+da	price	-500 2 THB	-5,00 ฿
+da	price	6299 2 MXN	62,99 MX$
+da	price	1234567 2 MXN	12.345,67 MX$
+da	price	-500 2 MXN	-5,00 MX$
+da	price	6299 2 BGN	62,99 BGN
+da	price	1234567 2 BGN	12.345,67 BGN
+da	price	-500 2 BGN	-5,00 BGN
+da	price	6299 2 SEK	62,99 SEK
+da	price	1234567 2 SEK	12.345,67 SEK
+da	price	-500 2 SEK	-5,00 SEK
+da	compact	0	0
+da	compact	0.25	0,25
+da	compact	7	7
+da	compact	88	88
+da	compact	950	950
+da	compact	999	999
+da	compact	1200	1,2 t
+da	compact	1000	1 t
+da	compact	1250	1,3 t
+da	compact	9960	10 t
+da	compact	12345	12 t
+da	compact	99999	100 t
+da	compact	999499	999 t
+da	compact	1234567	1,2 mio.
+da	compact	2500000	2,5 mio.
+da	compact	45678901	46 mio.
+da	compact	2500000000	2,5 mia.
+da	compact	3100000000000	3,1 bio.
+da	compact	1500000000000000	1500 bio.
+de	count	0	0
+de	count	7	7
+de	count	999	999
+de	count	1000	1.000
+de	count	1234	1.234
+de	count	12345	12.345
+de	count	1234567	1.234.567
+de	count	-1234	-1.234
+de	count	-98765	-98.765
+de	fixed	0.5 1	0,5
+de	fixed	1234.56 2	1.234,56
+de	fixed	3 1	3,0
+de	fixed	12345.678 2	12.345,68
+de	fixed	-0.7 1	-0,7
+de	percent	0	0 %
+de	percent	0.05	5 %
+de	percent	0.3	30 %
+de	percent	0.995	100 %
+de	percent	1	100 %
+de	percent	12.345	1.235 %
+de	percent	-0.2	-20 %
+de	price	6299 2 USD	62,99 $
+de	price	1234567 2 USD	12.345,67 $
+de	price	-500 2 USD	-5,00 $
+de	price	6299 2 EUR	62,99 €
+de	price	1234567 2 EUR	12.345,67 €
+de	price	-500 2 EUR	-5,00 €
+de	price	6299 2 GBP	62,99 £
+de	price	1234567 2 GBP	12.345,67 £
+de	price	-500 2 GBP	-5,00 £
+de	price	6299 2 TRY	62,99 TRY
+de	price	1234567 2 TRY	12.345,67 TRY
+de	price	-500 2 TRY	-5,00 TRY
+de	price	6299 0 JPY	6.299 ¥
+de	price	1234567 0 JPY	1.234.567 ¥
+de	price	-500 0 JPY	-500 ¥
+de	price	6299 2 BRL	62,99 R$
+de	price	1234567 2 BRL	12.345,67 R$
+de	price	-500 2 BRL	-5,00 R$
+de	price	6299 2 CAD	62,99 CA$
+de	price	1234567 2 CAD	12.345,67 CA$
+de	price	-500 2 CAD	-5,00 CA$
+de	price	6299 2 AUD	62,99 AU$
+de	price	1234567 2 AUD	12.345,67 AU$
+de	price	-500 2 AUD	-5,00 AU$
+de	price	6299 2 PLN	62,99 PLN
+de	price	1234567 2 PLN	12.345,67 PLN
+de	price	-500 2 PLN	-5,00 PLN
+de	price	6299 2 RUB	62,99 RUB
+de	price	1234567 2 RUB	12.345,67 RUB
+de	price	-500 2 RUB	-5,00 RUB
+de	price	6299 2 UAH	62,99 UAH
+de	price	1234567 2 UAH	12.345,67 UAH
+de	price	-500 2 UAH	-5,00 UAH
+de	price	6299 0 XOF	6.299 F CFA
+de	price	1234567 0 XOF	1.234.567 F CFA
+de	price	-500 0 XOF	-500 F CFA
+de	price	6299 0 KRW	6.299 ₩
+de	price	1234567 0 KRW	1.234.567 ₩
+de	price	-500 0 KRW	-500 ₩
+de	price	6299 2 INR	62,99 ₹
+de	price	1234567 2 INR	12.345,67 ₹
+de	price	-500 2 INR	-5,00 ₹
+de	price	6299 2 CNY	62,99 CN¥
+de	price	1234567 2 CNY	12.345,67 CN¥
+de	price	-500 2 CNY	-5,00 CN¥
+de	price	6299 2 TWD	62,99 NT$
+de	price	1234567 2 TWD	12.345,67 NT$
+de	price	-500 2 TWD	-5,00 NT$
+de	price	6299 2 CZK	62,99 CZK
+de	price	1234567 2 CZK	12.345,67 CZK
+de	price	-500 2 CZK	-5,00 CZK
+de	price	6299 2 CHF	62,99 CHF
+de	price	1234567 2 CHF	12.345,67 CHF
+de	price	-500 2 CHF	-5,00 CHF
+de	price	6299 3 KWD	6,299 KWD
+de	price	1234567 3 KWD	1.234,567 KWD
+de	price	-500 3 KWD	-0,500 KWD
+de	price	6299 2 HUF	62,99 HUF
+de	price	1234567 2 HUF	12.345,67 HUF
+de	price	-500 2 HUF	-5,00 HUF
+de	price	6299 2 THB	62,99 ฿
+de	price	1234567 2 THB	12.345,67 ฿
+de	price	-500 2 THB	-5,00 ฿
+de	price	6299 2 MXN	62,99 MX$
+de	price	1234567 2 MXN	12.345,67 MX$
+de	price	-500 2 MXN	-5,00 MX$
+de	price	6299 2 BGN	62,99 BGN
+de	price	1234567 2 BGN	12.345,67 BGN
+de	price	-500 2 BGN	-5,00 BGN
+de	price	6299 2 SEK	62,99 SEK
+de	price	1234567 2 SEK	12.345,67 SEK
+de	price	-500 2 SEK	-5,00 SEK
+de	compact	0	0
+de	compact	0.25	0,25
+de	compact	7	7
+de	compact	88	88
+de	compact	950	950
+de	compact	999	999
+de	compact	1200	1200
+de	compact	1000	1000
+de	compact	1250	1250
+de	compact	9960	9960
+de	compact	12345	12.345
+de	compact	99999	99.999
+de	compact	999499	999.499
+de	compact	1234567	1,2 Mio.
+de	compact	2500000	2,5 Mio.
+de	compact	45678901	46 Mio.
+de	compact	2500000000	2,5 Mrd.
+de	compact	3100000000000	3,1 Bio.
+de	compact	1500000000000000	1500 Bio.
+el	count	0	0
+el	count	7	7
+el	count	999	999
+el	count	1000	1.000
+el	count	1234	1.234
+el	count	12345	12.345
+el	count	1234567	1.234.567
+el	count	-1234	-1.234
+el	count	-98765	-98.765
+el	fixed	0.5 1	0,5
+el	fixed	1234.56 2	1.234,56
+el	fixed	3 1	3,0
+el	fixed	12345.678 2	12.345,68
+el	fixed	-0.7 1	-0,7
+el	percent	0	0%
+el	percent	0.05	5%
+el	percent	0.3	30%
+el	percent	0.995	100%
+el	percent	1	100%
+el	percent	12.345	1.235%
+el	percent	-0.2	-20%
+el	price	6299 2 USD	62,99 $
+el	price	1234567 2 USD	12.345,67 $
+el	price	-500 2 USD	-5,00 $
+el	price	6299 2 EUR	62,99 €
+el	price	1234567 2 EUR	12.345,67 €
+el	price	-500 2 EUR	-5,00 €
+el	price	6299 2 GBP	62,99 £
+el	price	1234567 2 GBP	12.345,67 £
+el	price	-500 2 GBP	-5,00 £
+el	price	6299 2 TRY	62,99 TRY
+el	price	1234567 2 TRY	12.345,67 TRY
+el	price	-500 2 TRY	-5,00 TRY
+el	price	6299 0 JPY	6.299 JP¥
+el	price	1234567 0 JPY	1.234.567 JP¥
+el	price	-500 0 JPY	-500 JP¥
+el	price	6299 2 BRL	62,99 R$
+el	price	1234567 2 BRL	12.345,67 R$
+el	price	-500 2 BRL	-5,00 R$
+el	price	6299 2 CAD	62,99 CA$
+el	price	1234567 2 CAD	12.345,67 CA$
+el	price	-500 2 CAD	-5,00 CA$
+el	price	6299 2 AUD	62,99 A$
+el	price	1234567 2 AUD	12.345,67 A$
+el	price	-500 2 AUD	-5,00 A$
+el	price	6299 2 PLN	62,99 PLN
+el	price	1234567 2 PLN	12.345,67 PLN
+el	price	-500 2 PLN	-5,00 PLN
+el	price	6299 2 RUB	62,99 RUB
+el	price	1234567 2 RUB	12.345,67 RUB
+el	price	-500 2 RUB	-5,00 RUB
+el	price	6299 2 UAH	62,99 UAH
+el	price	1234567 2 UAH	12.345,67 UAH
+el	price	-500 2 UAH	-5,00 UAH
+el	price	6299 0 XOF	6.299 F CFA
+el	price	1234567 0 XOF	1.234.567 F CFA
+el	price	-500 0 XOF	-500 F CFA
+el	price	6299 0 KRW	6.299 ₩
+el	price	1234567 0 KRW	1.234.567 ₩
+el	price	-500 0 KRW	-500 ₩
+el	price	6299 2 INR	62,99 ₹
+el	price	1234567 2 INR	12.345,67 ₹
+el	price	-500 2 INR	-5,00 ₹
+el	price	6299 2 CNY	62,99 CN¥
+el	price	1234567 2 CNY	12.345,67 CN¥
+el	price	-500 2 CNY	-5,00 CN¥
+el	price	6299 2 TWD	62,99 NT$
+el	price	1234567 2 TWD	12.345,67 NT$
+el	price	-500 2 TWD	-5,00 NT$
+el	price	6299 2 CZK	62,99 CZK
+el	price	1234567 2 CZK	12.345,67 CZK
+el	price	-500 2 CZK	-5,00 CZK
+el	price	6299 2 CHF	62,99 CHF
+el	price	1234567 2 CHF	12.345,67 CHF
+el	price	-500 2 CHF	-5,00 CHF
+el	price	6299 3 KWD	6,299 KWD
+el	price	1234567 3 KWD	1.234,567 KWD
+el	price	-500 3 KWD	-0,500 KWD
+el	price	6299 2 HUF	62,99 HUF
+el	price	1234567 2 HUF	12.345,67 HUF
+el	price	-500 2 HUF	-5,00 HUF
+el	price	6299 2 THB	62,99 ฿
+el	price	1234567 2 THB	12.345,67 ฿
+el	price	-500 2 THB	-5,00 ฿
+el	price	6299 2 MXN	62,99 MX$
+el	price	1234567 2 MXN	12.345,67 MX$
+el	price	-500 2 MXN	-5,00 MX$
+el	price	6299 2 BGN	62,99 BGN
+el	price	1234567 2 BGN	12.345,67 BGN
+el	price	-500 2 BGN	-5,00 BGN
+el	price	6299 2 SEK	62,99 SEK
+el	price	1234567 2 SEK	12.345,67 SEK
+el	price	-500 2 SEK	-5,00 SEK
+el	compact	0	0
+el	compact	0.25	0,25
+el	compact	7	7
+el	compact	88	88
+el	compact	950	950
+el	compact	999	999
+el	compact	1200	1,2 χιλ.
+el	compact	1000	1 χιλ.
+el	compact	1250	1,3 χιλ.
+el	compact	9960	10 χιλ.
+el	compact	12345	12 χιλ.
+el	compact	99999	100 χιλ.
+el	compact	999499	999 χιλ.
+el	compact	1234567	1,2 εκ.
+el	compact	2500000	2,5 εκ.
+el	compact	45678901	46 εκ.
+el	compact	2500000000	2,5 δισ.
+el	compact	3100000000000	3,1 τρισ.
+el	compact	1500000000000000	1500 τρισ.
+es-419	count	0	0
+es-419	count	7	7
+es-419	count	999	999
+es-419	count	1000	1,000
+es-419	count	1234	1,234
+es-419	count	12345	12,345
+es-419	count	1234567	1,234,567
+es-419	count	-1234	-1,234
+es-419	count	-98765	-98,765
+es-419	fixed	0.5 1	0.5
+es-419	fixed	1234.56 2	1,234.56
+es-419	fixed	3 1	3.0
+es-419	fixed	12345.678 2	12,345.68
+es-419	fixed	-0.7 1	-0.7
+es-419	percent	0	0%
+es-419	percent	0.05	5%
+es-419	percent	0.3	30%
+es-419	percent	0.995	100%
+es-419	percent	1	100%
+es-419	percent	12.345	1,235%
+es-419	percent	-0.2	-20%
+es-419	price	6299 2 USD	USD 62.99
+es-419	price	1234567 2 USD	USD 12,345.67
+es-419	price	-500 2 USD	-USD 5.00
+es-419	price	6299 2 EUR	EUR 62.99
+es-419	price	1234567 2 EUR	EUR 12,345.67
+es-419	price	-500 2 EUR	-EUR 5.00
+es-419	price	6299 2 GBP	GBP 62.99
+es-419	price	1234567 2 GBP	GBP 12,345.67
+es-419	price	-500 2 GBP	-GBP 5.00
+es-419	price	6299 2 TRY	TRY 62.99
+es-419	price	1234567 2 TRY	TRY 12,345.67
+es-419	price	-500 2 TRY	-TRY 5.00
+es-419	price	6299 0 JPY	JPY 6,299
+es-419	price	1234567 0 JPY	JPY 1,234,567
+es-419	price	-500 0 JPY	-JPY 500
+es-419	price	6299 2 BRL	BRL 62.99
+es-419	price	1234567 2 BRL	BRL 12,345.67
+es-419	price	-500 2 BRL	-BRL 5.00
+es-419	price	6299 2 CAD	CAD 62.99
+es-419	price	1234567 2 CAD	CAD 12,345.67
+es-419	price	-500 2 CAD	-CAD 5.00
+es-419	price	6299 2 AUD	AUD 62.99
+es-419	price	1234567 2 AUD	AUD 12,345.67
+es-419	price	-500 2 AUD	-AUD 5.00
+es-419	price	6299 2 PLN	PLN 62.99
+es-419	price	1234567 2 PLN	PLN 12,345.67
+es-419	price	-500 2 PLN	-PLN 5.00
+es-419	price	6299 2 RUB	RUB 62.99
+es-419	price	1234567 2 RUB	RUB 12,345.67
+es-419	price	-500 2 RUB	-RUB 5.00
+es-419	price	6299 2 UAH	UAH 62.99
+es-419	price	1234567 2 UAH	UAH 12,345.67
+es-419	price	-500 2 UAH	-UAH 5.00
+es-419	price	6299 0 XOF	XOF 6,299
+es-419	price	1234567 0 XOF	XOF 1,234,567
+es-419	price	-500 0 XOF	-XOF 500
+es-419	price	6299 0 KRW	KRW 6,299
+es-419	price	1234567 0 KRW	KRW 1,234,567
+es-419	price	-500 0 KRW	-KRW 500
+es-419	price	6299 2 INR	INR 62.99
+es-419	price	1234567 2 INR	INR 12,345.67
+es-419	price	-500 2 INR	-INR 5.00
+es-419	price	6299 2 CNY	CNY 62.99
+es-419	price	1234567 2 CNY	CNY 12,345.67
+es-419	price	-500 2 CNY	-CNY 5.00
+es-419	price	6299 2 TWD	TWD 62.99
+es-419	price	1234567 2 TWD	TWD 12,345.67
+es-419	price	-500 2 TWD	-TWD 5.00
+es-419	price	6299 2 CZK	CZK 62.99
+es-419	price	1234567 2 CZK	CZK 12,345.67
+es-419	price	-500 2 CZK	-CZK 5.00
+es-419	price	6299 2 CHF	CHF 62.99
+es-419	price	1234567 2 CHF	CHF 12,345.67
+es-419	price	-500 2 CHF	-CHF 5.00
+es-419	price	6299 3 KWD	KWD 6.299
+es-419	price	1234567 3 KWD	KWD 1,234.567
+es-419	price	-500 3 KWD	-KWD 0.500
+es-419	price	6299 2 HUF	HUF 62.99
+es-419	price	1234567 2 HUF	HUF 12,345.67
+es-419	price	-500 2 HUF	-HUF 5.00
+es-419	price	6299 2 THB	THB 62.99
+es-419	price	1234567 2 THB	THB 12,345.67
+es-419	price	-500 2 THB	-THB 5.00
+es-419	price	6299 2 MXN	MXN 62.99
+es-419	price	1234567 2 MXN	MXN 12,345.67
+es-419	price	-500 2 MXN	-MXN 5.00
+es-419	price	6299 2 BGN	BGN 62.99
+es-419	price	1234567 2 BGN	BGN 12,345.67
+es-419	price	-500 2 BGN	-BGN 5.00
+es-419	price	6299 2 SEK	SEK 62.99
+es-419	price	1234567 2 SEK	SEK 12,345.67
+es-419	price	-500 2 SEK	-SEK 5.00
+es-419	compact	0	0
+es-419	compact	0.25	0.25
+es-419	compact	7	7
+es-419	compact	88	88
+es-419	compact	950	950
+es-419	compact	999	999
+es-419	compact	1200	1.2 K
+es-419	compact	1000	1 K
+es-419	compact	1250	1.3 K
+es-419	compact	9960	10 k
+es-419	compact	12345	12 k
+es-419	compact	99999	100 k
+es-419	compact	999499	999 k
+es-419	compact	1234567	1.2 M
+es-419	compact	2500000	2.5 M
+es-419	compact	45678901	46 M
+es-419	compact	2500000000	2500 M
+es-419	compact	3100000000000	3.1 B
+es-419	compact	1500000000000000	1500 B
+es-ES	count	0	0
+es-ES	count	7	7
+es-ES	count	999	999
+es-ES	count	1000	1000
+es-ES	count	1234	1234
+es-ES	count	12345	12.345
+es-ES	count	1234567	1.234.567
+es-ES	count	-1234	-1234
+es-ES	count	-98765	-98.765
+es-ES	fixed	0.5 1	0,5
+es-ES	fixed	1234.56 2	1234,56
+es-ES	fixed	3 1	3,0
+es-ES	fixed	12345.678 2	12.345,68
+es-ES	fixed	-0.7 1	-0,7
+es-ES	percent	0	0 %
+es-ES	percent	0.05	5 %
+es-ES	percent	0.3	30 %
+es-ES	percent	0.995	100 %
+es-ES	percent	1	100 %
+es-ES	percent	12.345	1235 %
+es-ES	percent	-0.2	-20 %
+es-ES	price	6299 2 USD	62,99 US$
+es-ES	price	1234567 2 USD	12.345,67 US$
+es-ES	price	-500 2 USD	-5,00 US$
+es-ES	price	6299 2 EUR	62,99 €
+es-ES	price	1234567 2 EUR	12.345,67 €
+es-ES	price	-500 2 EUR	-5,00 €
+es-ES	price	6299 2 GBP	62,99 GBP
+es-ES	price	1234567 2 GBP	12.345,67 GBP
+es-ES	price	-500 2 GBP	-5,00 GBP
+es-ES	price	6299 2 TRY	62,99 TRY
+es-ES	price	1234567 2 TRY	12.345,67 TRY
+es-ES	price	-500 2 TRY	-5,00 TRY
+es-ES	price	6299 0 JPY	6299 JPY
+es-ES	price	1234567 0 JPY	1.234.567 JPY
+es-ES	price	-500 0 JPY	-500 JPY
+es-ES	price	6299 2 BRL	62,99 BRL
+es-ES	price	1234567 2 BRL	12.345,67 BRL
+es-ES	price	-500 2 BRL	-5,00 BRL
+es-ES	price	6299 2 CAD	62,99 CAD
+es-ES	price	1234567 2 CAD	12.345,67 CAD
+es-ES	price	-500 2 CAD	-5,00 CAD
+es-ES	price	6299 2 AUD	62,99 AUD
+es-ES	price	1234567 2 AUD	12.345,67 AUD
+es-ES	price	-500 2 AUD	-5,00 AUD
+es-ES	price	6299 2 PLN	62,99 PLN
+es-ES	price	1234567 2 PLN	12.345,67 PLN
+es-ES	price	-500 2 PLN	-5,00 PLN
+es-ES	price	6299 2 RUB	62,99 RUB
+es-ES	price	1234567 2 RUB	12.345,67 RUB
+es-ES	price	-500 2 RUB	-5,00 RUB
+es-ES	price	6299 2 UAH	62,99 UAH
+es-ES	price	1234567 2 UAH	12.345,67 UAH
+es-ES	price	-500 2 UAH	-5,00 UAH
+es-ES	price	6299 0 XOF	6299 XOF
+es-ES	price	1234567 0 XOF	1.234.567 XOF
+es-ES	price	-500 0 XOF	-500 XOF
+es-ES	price	6299 0 KRW	6299 KRW
+es-ES	price	1234567 0 KRW	1.234.567 KRW
+es-ES	price	-500 0 KRW	-500 KRW
+es-ES	price	6299 2 INR	62,99 INR
+es-ES	price	1234567 2 INR	12.345,67 INR
+es-ES	price	-500 2 INR	-5,00 INR
+es-ES	price	6299 2 CNY	62,99 CNY
+es-ES	price	1234567 2 CNY	12.345,67 CNY
+es-ES	price	-500 2 CNY	-5,00 CNY
+es-ES	price	6299 2 TWD	62,99 TWD
+es-ES	price	1234567 2 TWD	12.345,67 TWD
+es-ES	price	-500 2 TWD	-5,00 TWD
+es-ES	price	6299 2 CZK	62,99 CZK
+es-ES	price	1234567 2 CZK	12.345,67 CZK
+es-ES	price	-500 2 CZK	-5,00 CZK
+es-ES	price	6299 2 CHF	62,99 CHF
+es-ES	price	1234567 2 CHF	12.345,67 CHF
+es-ES	price	-500 2 CHF	-5,00 CHF
+es-ES	price	6299 3 KWD	6,299 KWD
+es-ES	price	1234567 3 KWD	1234,567 KWD
+es-ES	price	-500 3 KWD	-0,500 KWD
+es-ES	price	6299 2 HUF	62,99 HUF
+es-ES	price	1234567 2 HUF	12.345,67 HUF
+es-ES	price	-500 2 HUF	-5,00 HUF
+es-ES	price	6299 2 THB	62,99 ฿
+es-ES	price	1234567 2 THB	12.345,67 ฿
+es-ES	price	-500 2 THB	-5,00 ฿
+es-ES	price	6299 2 MXN	62,99 MXN
+es-ES	price	1234567 2 MXN	12.345,67 MXN
+es-ES	price	-500 2 MXN	-5,00 MXN
+es-ES	price	6299 2 BGN	62,99 BGN
+es-ES	price	1234567 2 BGN	12.345,67 BGN
+es-ES	price	-500 2 BGN	-5,00 BGN
+es-ES	price	6299 2 SEK	62,99 SEK
+es-ES	price	1234567 2 SEK	12.345,67 SEK
+es-ES	price	-500 2 SEK	-5,00 SEK
+es-ES	compact	0	0
+es-ES	compact	0.25	0,25
+es-ES	compact	7	7
+es-ES	compact	88	88
+es-ES	compact	950	950
+es-ES	compact	999	999
+es-ES	compact	1200	1,2 mil
+es-ES	compact	1000	1 mil
+es-ES	compact	1250	1,3 mil
+es-ES	compact	9960	10 mil
+es-ES	compact	12345	12 mil
+es-ES	compact	99999	100 mil
+es-ES	compact	999499	999 mil
+es-ES	compact	1234567	1,2 M
+es-ES	compact	2500000	2,5 M
+es-ES	compact	45678901	46 M
+es-ES	compact	2500000000	2500 M
+es-ES	compact	3100000000000	3,1 B
+es-ES	compact	1500000000000000	1500 B
+fi	count	0	0
+fi	count	7	7
+fi	count	999	999
+fi	count	1000	1 000
+fi	count	1234	1 234
+fi	count	12345	12 345
+fi	count	1234567	1 234 567
+fi	count	-1234	−1 234
+fi	count	-98765	−98 765
+fi	fixed	0.5 1	0,5
+fi	fixed	1234.56 2	1 234,56
+fi	fixed	3 1	3,0
+fi	fixed	12345.678 2	12 345,68
+fi	fixed	-0.7 1	−0,7
+fi	percent	0	0 %
+fi	percent	0.05	5 %
+fi	percent	0.3	30 %
+fi	percent	0.995	100 %
+fi	percent	1	100 %
+fi	percent	12.345	1 235 %
+fi	percent	-0.2	−20 %
+fi	price	6299 2 USD	62,99 $
+fi	price	1234567 2 USD	12 345,67 $
+fi	price	-500 2 USD	−5,00 $
+fi	price	6299 2 EUR	62,99 €
+fi	price	1234567 2 EUR	12 345,67 €
+fi	price	-500 2 EUR	−5,00 €
+fi	price	6299 2 GBP	62,99 £
+fi	price	1234567 2 GBP	12 345,67 £
+fi	price	-500 2 GBP	−5,00 £
+fi	price	6299 2 TRY	62,99 TRY
+fi	price	1234567 2 TRY	12 345,67 TRY
+fi	price	-500 2 TRY	−5,00 TRY
+fi	price	6299 0 JPY	6 299 ¥
+fi	price	1234567 0 JPY	1 234 567 ¥
+fi	price	-500 0 JPY	−500 ¥
+fi	price	6299 2 BRL	62,99 BRL
+fi	price	1234567 2 BRL	12 345,67 BRL
+fi	price	-500 2 BRL	−5,00 BRL
+fi	price	6299 2 CAD	62,99 CAD
+fi	price	1234567 2 CAD	12 345,67 CAD
+fi	price	-500 2 CAD	−5,00 CAD
+fi	price	6299 2 AUD	62,99 AUD
+fi	price	1234567 2 AUD	12 345,67 AUD
+fi	price	-500 2 AUD	−5,00 AUD
+fi	price	6299 2 PLN	62,99 PLN
+fi	price	1234567 2 PLN	12 345,67 PLN
+fi	price	-500 2 PLN	−5,00 PLN
+fi	price	6299 2 RUB	62,99 RUB
+fi	price	1234567 2 RUB	12 345,67 RUB
+fi	price	-500 2 RUB	−5,00 RUB
+fi	price	6299 2 UAH	62,99 UAH
+fi	price	1234567 2 UAH	12 345,67 UAH
+fi	price	-500 2 UAH	−5,00 UAH
+fi	price	6299 0 XOF	6 299 F CFA
+fi	price	1234567 0 XOF	1 234 567 F CFA
+fi	price	-500 0 XOF	−500 F CFA
+fi	price	6299 0 KRW	6 299 KRW
+fi	price	1234567 0 KRW	1 234 567 KRW
+fi	price	-500 0 KRW	−500 KRW
+fi	price	6299 2 INR	62,99 INR
+fi	price	1234567 2 INR	12 345,67 INR
+fi	price	-500 2 INR	−5,00 INR
+fi	price	6299 2 CNY	62,99 CNY
+fi	price	1234567 2 CNY	12 345,67 CNY
+fi	price	-500 2 CNY	−5,00 CNY
+fi	price	6299 2 TWD	62,99 TWD
+fi	price	1234567 2 TWD	12 345,67 TWD
+fi	price	-500 2 TWD	−5,00 TWD
+fi	price	6299 2 CZK	62,99 CZK
+fi	price	1234567 2 CZK	12 345,67 CZK
+fi	price	-500 2 CZK	−5,00 CZK
+fi	price	6299 2 CHF	62,99 CHF
+fi	price	1234567 2 CHF	12 345,67 CHF
+fi	price	-500 2 CHF	−5,00 CHF
+fi	price	6299 3 KWD	6,299 KWD
+fi	price	1234567 3 KWD	1 234,567 KWD
+fi	price	-500 3 KWD	−0,500 KWD
+fi	price	6299 2 HUF	62,99 HUF
+fi	price	1234567 2 HUF	12 345,67 HUF
+fi	price	-500 2 HUF	−5,00 HUF
+fi	price	6299 2 THB	62,99 THB
+fi	price	1234567 2 THB	12 345,67 THB
+fi	price	-500 2 THB	−5,00 THB
+fi	price	6299 2 MXN	62,99 MXN
+fi	price	1234567 2 MXN	12 345,67 MXN
+fi	price	-500 2 MXN	−5,00 MXN
+fi	price	6299 2 BGN	62,99 BGN
+fi	price	1234567 2 BGN	12 345,67 BGN
+fi	price	-500 2 BGN	−5,00 BGN
+fi	price	6299 2 SEK	62,99 SEK
+fi	price	1234567 2 SEK	12 345,67 SEK
+fi	price	-500 2 SEK	−5,00 SEK
+fi	compact	0	0
+fi	compact	0.25	0,25
+fi	compact	7	7
+fi	compact	88	88
+fi	compact	950	950
+fi	compact	999	999
+fi	compact	1200	1,2 t.
+fi	compact	1000	1 t.
+fi	compact	1250	1,3 t.
+fi	compact	9960	10 t.
+fi	compact	12345	12 t.
+fi	compact	99999	100 t.
+fi	compact	999499	999 t.
+fi	compact	1234567	1,2 milj.
+fi	compact	2500000	2,5 milj.
+fi	compact	45678901	46 milj.
+fi	compact	2500000000	2,5 mrd.
+fi	compact	3100000000000	3,1 bilj.
+fi	compact	1500000000000000	1500 bilj.
+fr	count	0	0
+fr	count	7	7
+fr	count	999	999
+fr	count	1000	1 000
+fr	count	1234	1 234
+fr	count	12345	12 345
+fr	count	1234567	1 234 567
+fr	count	-1234	-1 234
+fr	count	-98765	-98 765
+fr	fixed	0.5 1	0,5
+fr	fixed	1234.56 2	1 234,56
+fr	fixed	3 1	3,0
+fr	fixed	12345.678 2	12 345,68
+fr	fixed	-0.7 1	-0,7
+fr	percent	0	0 %
+fr	percent	0.05	5 %
+fr	percent	0.3	30 %
+fr	percent	0.995	100 %
+fr	percent	1	100 %
+fr	percent	12.345	1 235 %
+fr	percent	-0.2	-20 %
+fr	price	6299 2 USD	62,99 $US
+fr	price	1234567 2 USD	12 345,67 $US
+fr	price	-500 2 USD	-5,00 $US
+fr	price	6299 2 EUR	62,99 €
+fr	price	1234567 2 EUR	12 345,67 €
+fr	price	-500 2 EUR	-5,00 €
+fr	price	6299 2 GBP	62,99 £GB
+fr	price	1234567 2 GBP	12 345,67 £GB
+fr	price	-500 2 GBP	-5,00 £GB
+fr	price	6299 2 TRY	62,99 TRY
+fr	price	1234567 2 TRY	12 345,67 TRY
+fr	price	-500 2 TRY	-5,00 TRY
+fr	price	6299 0 JPY	6 299 JPY
+fr	price	1234567 0 JPY	1 234 567 JPY
+fr	price	-500 0 JPY	-500 JPY
+fr	price	6299 2 BRL	62,99 R$
+fr	price	1234567 2 BRL	12 345,67 R$
+fr	price	-500 2 BRL	-5,00 R$
+fr	price	6299 2 CAD	62,99 $CA
+fr	price	1234567 2 CAD	12 345,67 $CA
+fr	price	-500 2 CAD	-5,00 $CA
+fr	price	6299 2 AUD	62,99 $AU
+fr	price	1234567 2 AUD	12 345,67 $AU
+fr	price	-500 2 AUD	-5,00 $AU
+fr	price	6299 2 PLN	62,99 PLN
+fr	price	1234567 2 PLN	12 345,67 PLN
+fr	price	-500 2 PLN	-5,00 PLN
+fr	price	6299 2 RUB	62,99 RUB
+fr	price	1234567 2 RUB	12 345,67 RUB
+fr	price	-500 2 RUB	-5,00 RUB
+fr	price	6299 2 UAH	62,99 UAH
+fr	price	1234567 2 UAH	12 345,67 UAH
+fr	price	-500 2 UAH	-5,00 UAH
+fr	price	6299 0 XOF	6 299 F CFA
+fr	price	1234567 0 XOF	1 234 567 F CFA
+fr	price	-500 0 XOF	-500 F CFA
+fr	price	6299 0 KRW	6 299 ₩
+fr	price	1234567 0 KRW	1 234 567 ₩
+fr	price	-500 0 KRW	-500 ₩
+fr	price	6299 2 INR	62,99 ₹
+fr	price	1234567 2 INR	12 345,67 ₹
+fr	price	-500 2 INR	-5,00 ₹
+fr	price	6299 2 CNY	62,99 CNY
+fr	price	1234567 2 CNY	12 345,67 CNY
+fr	price	-500 2 CNY	-5,00 CNY
+fr	price	6299 2 TWD	62,99 TWD
+fr	price	1234567 2 TWD	12 345,67 TWD
+fr	price	-500 2 TWD	-5,00 TWD
+fr	price	6299 2 CZK	62,99 CZK
+fr	price	1234567 2 CZK	12 345,67 CZK
+fr	price	-500 2 CZK	-5,00 CZK
+fr	price	6299 2 CHF	62,99 CHF
+fr	price	1234567 2 CHF	12 345,67 CHF
+fr	price	-500 2 CHF	-5,00 CHF
+fr	price	6299 3 KWD	6,299 KWD
+fr	price	1234567 3 KWD	1 234,567 KWD
+fr	price	-500 3 KWD	-0,500 KWD
+fr	price	6299 2 HUF	62,99 HUF
+fr	price	1234567 2 HUF	12 345,67 HUF
+fr	price	-500 2 HUF	-5,00 HUF
+fr	price	6299 2 THB	62,99 THB
+fr	price	1234567 2 THB	12 345,67 THB
+fr	price	-500 2 THB	-5,00 THB
+fr	price	6299 2 MXN	62,99 $MX
+fr	price	1234567 2 MXN	12 345,67 $MX
+fr	price	-500 2 MXN	-5,00 $MX
+fr	price	6299 2 BGN	62,99 BGN
+fr	price	1234567 2 BGN	12 345,67 BGN
+fr	price	-500 2 BGN	-5,00 BGN
+fr	price	6299 2 SEK	62,99 SEK
+fr	price	1234567 2 SEK	12 345,67 SEK
+fr	price	-500 2 SEK	-5,00 SEK
+fr	compact	0	0
+fr	compact	0.25	0,25
+fr	compact	7	7
+fr	compact	88	88
+fr	compact	950	950
+fr	compact	999	999
+fr	compact	1200	1,2 k
+fr	compact	1000	1 k
+fr	compact	1250	1,3 k
+fr	compact	9960	10 k
+fr	compact	12345	12 k
+fr	compact	99999	100 k
+fr	compact	999499	999 k
+fr	compact	1234567	1,2 M
+fr	compact	2500000	2,5 M
+fr	compact	45678901	46 M
+fr	compact	2500000000	2,5 Md
+fr	compact	3100000000000	3,1 Bn
+fr	compact	1500000000000000	1500 Bn
+hi	count	0	0
+hi	count	7	7
+hi	count	999	999
+hi	count	1000	1,000
+hi	count	1234	1,234
+hi	count	12345	12,345
+hi	count	1234567	12,34,567
+hi	count	-1234	-1,234
+hi	count	-98765	-98,765
+hi	fixed	0.5 1	0.5
+hi	fixed	1234.56 2	1,234.56
+hi	fixed	3 1	3.0
+hi	fixed	12345.678 2	12,345.68
+hi	fixed	-0.7 1	-0.7
+hi	percent	0	0%
+hi	percent	0.05	5%
+hi	percent	0.3	30%
+hi	percent	0.995	100%
+hi	percent	1	100%
+hi	percent	12.345	1,235%
+hi	percent	-0.2	-20%
+hi	price	6299 2 USD	$62.99
+hi	price	1234567 2 USD	$12,345.67
+hi	price	-500 2 USD	-$5.00
+hi	price	6299 2 EUR	€62.99
+hi	price	1234567 2 EUR	€12,345.67
+hi	price	-500 2 EUR	-€5.00
+hi	price	6299 2 GBP	£62.99
+hi	price	1234567 2 GBP	£12,345.67
+hi	price	-500 2 GBP	-£5.00
+hi	price	6299 2 TRY	TRY 62.99
+hi	price	1234567 2 TRY	TRY 12,345.67
+hi	price	-500 2 TRY	-TRY 5.00
+hi	price	6299 0 JPY	JP¥6,299
+hi	price	1234567 0 JPY	JP¥12,34,567
+hi	price	-500 0 JPY	-JP¥500
+hi	price	6299 2 BRL	R$62.99
+hi	price	1234567 2 BRL	R$12,345.67
+hi	price	-500 2 BRL	-R$5.00
+hi	price	6299 2 CAD	CA$62.99
+hi	price	1234567 2 CAD	CA$12,345.67
+hi	price	-500 2 CAD	-CA$5.00
+hi	price	6299 2 AUD	A$62.99
+hi	price	1234567 2 AUD	A$12,345.67
+hi	price	-500 2 AUD	-A$5.00
+hi	price	6299 2 PLN	PLN 62.99
+hi	price	1234567 2 PLN	PLN 12,345.67
+hi	price	-500 2 PLN	-PLN 5.00
+hi	price	6299 2 RUB	RUB 62.99
+hi	price	1234567 2 RUB	RUB 12,345.67
+hi	price	-500 2 RUB	-RUB 5.00
+hi	price	6299 2 UAH	UAH 62.99
+hi	price	1234567 2 UAH	UAH 12,345.67
+hi	price	-500 2 UAH	-UAH 5.00
+hi	price	6299 0 XOF	F CFA 6,299
+hi	price	1234567 0 XOF	F CFA 12,34,567
+hi	price	-500 0 XOF	-F CFA 500
+hi	price	6299 0 KRW	₩6,299
+hi	price	1234567 0 KRW	₩12,34,567
+hi	price	-500 0 KRW	-₩500
+hi	price	6299 2 INR	₹62.99
+hi	price	1234567 2 INR	₹12,345.67
+hi	price	-500 2 INR	-₹5.00
+hi	price	6299 2 CNY	CN¥62.99
+hi	price	1234567 2 CNY	CN¥12,345.67
+hi	price	-500 2 CNY	-CN¥5.00
+hi	price	6299 2 TWD	NT$62.99
+hi	price	1234567 2 TWD	NT$12,345.67
+hi	price	-500 2 TWD	-NT$5.00
+hi	price	6299 2 CZK	CZK 62.99
+hi	price	1234567 2 CZK	CZK 12,345.67
+hi	price	-500 2 CZK	-CZK 5.00
+hi	price	6299 2 CHF	CHF 62.99
+hi	price	1234567 2 CHF	CHF 12,345.67
+hi	price	-500 2 CHF	-CHF 5.00
+hi	price	6299 3 KWD	KWD 6.299
+hi	price	1234567 3 KWD	KWD 1,234.567
+hi	price	-500 3 KWD	-KWD 0.500
+hi	price	6299 2 HUF	HUF 62.99
+hi	price	1234567 2 HUF	HUF 12,345.67
+hi	price	-500 2 HUF	-HUF 5.00
+hi	price	6299 2 THB	฿62.99
+hi	price	1234567 2 THB	฿12,345.67
+hi	price	-500 2 THB	-฿5.00
+hi	price	6299 2 MXN	MX$62.99
+hi	price	1234567 2 MXN	MX$12,345.67
+hi	price	-500 2 MXN	-MX$5.00
+hi	price	6299 2 BGN	BGN 62.99
+hi	price	1234567 2 BGN	BGN 12,345.67
+hi	price	-500 2 BGN	-BGN 5.00
+hi	price	6299 2 SEK	SEK 62.99
+hi	price	1234567 2 SEK	SEK 12,345.67
+hi	price	-500 2 SEK	-SEK 5.00
+hi	compact	0	0
+hi	compact	0.25	0.25
+hi	compact	7	7
+hi	compact	88	88
+hi	compact	950	950
+hi	compact	999	999
+hi	compact	1200	1.2 हज़ार
+hi	compact	1000	1 हज़ार
+hi	compact	1250	1.3 हज़ार
+hi	compact	9960	10 हज़ार
+hi	compact	12345	12 हज़ार
+hi	compact	99999	1 लाख
+hi	compact	999499	10 लाख
+hi	compact	1234567	12 लाख
+hi	compact	2500000	25 लाख
+hi	compact	45678901	4.6 क॰
+hi	compact	2500000000	2.5 अ॰
+hi	compact	3100000000000	31 ख॰
+hi	compact	1500000000000000	150 नील
+hr	count	0	0
+hr	count	7	7
+hr	count	999	999
+hr	count	1000	1.000
+hr	count	1234	1.234
+hr	count	12345	12.345
+hr	count	1234567	1.234.567
+hr	count	-1234	−1.234
+hr	count	-98765	−98.765
+hr	fixed	0.5 1	0,5
+hr	fixed	1234.56 2	1.234,56
+hr	fixed	3 1	3,0
+hr	fixed	12345.678 2	12.345,68
+hr	fixed	-0.7 1	−0,7
+hr	percent	0	0 %
+hr	percent	0.05	5 %
+hr	percent	0.3	30 %
+hr	percent	0.995	100 %
+hr	percent	1	100 %
+hr	percent	12.345	1.235 %
+hr	percent	-0.2	−20 %
+hr	price	6299 2 USD	62,99 USD
+hr	price	1234567 2 USD	12.345,67 USD
+hr	price	-500 2 USD	−5,00 USD
+hr	price	6299 2 EUR	62,99 €
+hr	price	1234567 2 EUR	12.345,67 €
+hr	price	-500 2 EUR	−5,00 €
+hr	price	6299 2 GBP	62,99 GBP
+hr	price	1234567 2 GBP	12.345,67 GBP
+hr	price	-500 2 GBP	−5,00 GBP
+hr	price	6299 2 TRY	62,99 TRY
+hr	price	1234567 2 TRY	12.345,67 TRY
+hr	price	-500 2 TRY	−5,00 TRY
+hr	price	6299 0 JPY	6.299 JPY
+hr	price	1234567 0 JPY	1.234.567 JPY
+hr	price	-500 0 JPY	−500 JPY
+hr	price	6299 2 BRL	62,99 BRL
+hr	price	1234567 2 BRL	12.345,67 BRL
+hr	price	-500 2 BRL	−5,00 BRL
+hr	price	6299 2 CAD	62,99 CAD
+hr	price	1234567 2 CAD	12.345,67 CAD
+hr	price	-500 2 CAD	−5,00 CAD
+hr	price	6299 2 AUD	62,99 AUD
+hr	price	1234567 2 AUD	12.345,67 AUD
+hr	price	-500 2 AUD	−5,00 AUD
+hr	price	6299 2 PLN	62,99 PLN
+hr	price	1234567 2 PLN	12.345,67 PLN
+hr	price	-500 2 PLN	−5,00 PLN
+hr	price	6299 2 RUB	62,99 RUB
+hr	price	1234567 2 RUB	12.345,67 RUB
+hr	price	-500 2 RUB	−5,00 RUB
+hr	price	6299 2 UAH	62,99 UAH
+hr	price	1234567 2 UAH	12.345,67 UAH
+hr	price	-500 2 UAH	−5,00 UAH
+hr	price	6299 0 XOF	6.299 F CFA
+hr	price	1234567 0 XOF	1.234.567 F CFA
+hr	price	-500 0 XOF	−500 F CFA
+hr	price	6299 0 KRW	6.299 KRW
+hr	price	1234567 0 KRW	1.234.567 KRW
+hr	price	-500 0 KRW	−500 KRW
+hr	price	6299 2 INR	62,99 INR
+hr	price	1234567 2 INR	12.345,67 INR
+hr	price	-500 2 INR	−5,00 INR
+hr	price	6299 2 CNY	62,99 CNY
+hr	price	1234567 2 CNY	12.345,67 CNY
+hr	price	-500 2 CNY	−5,00 CNY
+hr	price	6299 2 TWD	62,99 TWD
+hr	price	1234567 2 TWD	12.345,67 TWD
+hr	price	-500 2 TWD	−5,00 TWD
+hr	price	6299 2 CZK	62,99 CZK
+hr	price	1234567 2 CZK	12.345,67 CZK
+hr	price	-500 2 CZK	−5,00 CZK
+hr	price	6299 2 CHF	62,99 CHF
+hr	price	1234567 2 CHF	12.345,67 CHF
+hr	price	-500 2 CHF	−5,00 CHF
+hr	price	6299 3 KWD	6,299 KWD
+hr	price	1234567 3 KWD	1.234,567 KWD
+hr	price	-500 3 KWD	−0,500 KWD
+hr	price	6299 2 HUF	62,99 HUF
+hr	price	1234567 2 HUF	12.345,67 HUF
+hr	price	-500 2 HUF	−5,00 HUF
+hr	price	6299 2 THB	62,99 THB
+hr	price	1234567 2 THB	12.345,67 THB
+hr	price	-500 2 THB	−5,00 THB
+hr	price	6299 2 MXN	62,99 MXN
+hr	price	1234567 2 MXN	12.345,67 MXN
+hr	price	-500 2 MXN	−5,00 MXN
+hr	price	6299 2 BGN	62,99 BGN
+hr	price	1234567 2 BGN	12.345,67 BGN
+hr	price	-500 2 BGN	−5,00 BGN
+hr	price	6299 2 SEK	62,99 SEK
+hr	price	1234567 2 SEK	12.345,67 SEK
+hr	price	-500 2 SEK	−5,00 SEK
+hr	compact	0	0
+hr	compact	0.25	0,25
+hr	compact	7	7
+hr	compact	88	88
+hr	compact	950	950
+hr	compact	999	999
+hr	compact	1200	1,2 tis.
+hr	compact	1000	1 tis.
+hr	compact	1250	1,3 tis.
+hr	compact	9960	10 tis.
+hr	compact	12345	12 tis.
+hr	compact	99999	100 tis.
+hr	compact	999499	999 tis.
+hr	compact	1234567	1,2 mil.
+hr	compact	2500000	2,5 mil.
+hr	compact	45678901	46 mil.
+hr	compact	2500000000	2,5 mlr.
+hr	compact	3100000000000	3,1 bil.
+hr	compact	1500000000000000	1500 bil.
+hu	count	0	0
+hu	count	7	7
+hu	count	999	999
+hu	count	1000	1000
+hu	count	1234	1234
+hu	count	12345	12 345
+hu	count	1234567	1 234 567
+hu	count	-1234	-1234
+hu	count	-98765	-98 765
+hu	fixed	0.5 1	0,5
+hu	fixed	1234.56 2	1234,56
+hu	fixed	3 1	3,0
+hu	fixed	12345.678 2	12 345,68
+hu	fixed	-0.7 1	-0,7
+hu	percent	0	0%
+hu	percent	0.05	5%
+hu	percent	0.3	30%
+hu	percent	0.995	100%
+hu	percent	1	100%
+hu	percent	12.345	1235%
+hu	percent	-0.2	-20%
+hu	price	6299 2 USD	62,99 USD
+hu	price	1234567 2 USD	12 345,67 USD
+hu	price	-500 2 USD	-5,00 USD
+hu	price	6299 2 EUR	62,99 EUR
+hu	price	1234567 2 EUR	12 345,67 EUR
+hu	price	-500 2 EUR	-5,00 EUR
+hu	price	6299 2 GBP	62,99 GBP
+hu	price	1234567 2 GBP	12 345,67 GBP
+hu	price	-500 2 GBP	-5,00 GBP
+hu	price	6299 2 TRY	62,99 TRY
+hu	price	1234567 2 TRY	12 345,67 TRY
+hu	price	-500 2 TRY	-5,00 TRY
+hu	price	6299 0 JPY	6299 ¥
+hu	price	1234567 0 JPY	1 234 567 ¥
+hu	price	-500 0 JPY	-500 ¥
+hu	price	6299 2 BRL	62,99 BRL
+hu	price	1234567 2 BRL	12 345,67 BRL
+hu	price	-500 2 BRL	-5,00 BRL
+hu	price	6299 2 CAD	62,99 CAD
+hu	price	1234567 2 CAD	12 345,67 CAD
+hu	price	-500 2 CAD	-5,00 CAD
+hu	price	6299 2 AUD	62,99 AUD
+hu	price	1234567 2 AUD	12 345,67 AUD
+hu	price	-500 2 AUD	-5,00 AUD
+hu	price	6299 2 PLN	62,99 PLN
+hu	price	1234567 2 PLN	12 345,67 PLN
+hu	price	-500 2 PLN	-5,00 PLN
+hu	price	6299 2 RUB	62,99 RUB
+hu	price	1234567 2 RUB	12 345,67 RUB
+hu	price	-500 2 RUB	-5,00 RUB
+hu	price	6299 2 UAH	62,99 UAH
+hu	price	1234567 2 UAH	12 345,67 UAH
+hu	price	-500 2 UAH	-5,00 UAH
+hu	price	6299 0 XOF	6299 F CFA
+hu	price	1234567 0 XOF	1 234 567 F CFA
+hu	price	-500 0 XOF	-500 F CFA
+hu	price	6299 0 KRW	6299 KRW
+hu	price	1234567 0 KRW	1 234 567 KRW
+hu	price	-500 0 KRW	-500 KRW
+hu	price	6299 2 INR	62,99 INR
+hu	price	1234567 2 INR	12 345,67 INR
+hu	price	-500 2 INR	-5,00 INR
+hu	price	6299 2 CNY	62,99 CNY
+hu	price	1234567 2 CNY	12 345,67 CNY
+hu	price	-500 2 CNY	-5,00 CNY
+hu	price	6299 2 TWD	62,99 TWD
+hu	price	1234567 2 TWD	12 345,67 TWD
+hu	price	-500 2 TWD	-5,00 TWD
+hu	price	6299 2 CZK	62,99 CZK
+hu	price	1234567 2 CZK	12 345,67 CZK
+hu	price	-500 2 CZK	-5,00 CZK
+hu	price	6299 2 CHF	62,99 CHF
+hu	price	1234567 2 CHF	12 345,67 CHF
+hu	price	-500 2 CHF	-5,00 CHF
+hu	price	6299 3 KWD	6,299 KWD
+hu	price	1234567 3 KWD	1234,567 KWD
+hu	price	-500 3 KWD	-0,500 KWD
+hu	price	6299 2 HUF	62,99 Ft
+hu	price	1234567 2 HUF	12 345,67 Ft
+hu	price	-500 2 HUF	-5,00 Ft
+hu	price	6299 2 THB	62,99 THB
+hu	price	1234567 2 THB	12 345,67 THB
+hu	price	-500 2 THB	-5,00 THB
+hu	price	6299 2 MXN	62,99 MXN
+hu	price	1234567 2 MXN	12 345,67 MXN
+hu	price	-500 2 MXN	-5,00 MXN
+hu	price	6299 2 BGN	62,99 BGN
+hu	price	1234567 2 BGN	12 345,67 BGN
+hu	price	-500 2 BGN	-5,00 BGN
+hu	price	6299 2 SEK	62,99 SEK
+hu	price	1234567 2 SEK	12 345,67 SEK
+hu	price	-500 2 SEK	-5,00 SEK
+hu	compact	0	0
+hu	compact	0.25	0,25
+hu	compact	7	7
+hu	compact	88	88
+hu	compact	950	950
+hu	compact	999	999
+hu	compact	1200	1,2 E
+hu	compact	1000	1 E
+hu	compact	1250	1,3 E
+hu	compact	9960	10 E
+hu	compact	12345	12 E
+hu	compact	99999	100 E
+hu	compact	999499	999 E
+hu	compact	1234567	1,2 M
+hu	compact	2500000	2,5 M
+hu	compact	45678901	46 M
+hu	compact	2500000000	2,5 Mrd
+hu	compact	3100000000000	3,1 B
+hu	compact	1500000000000000	1500 B
+id	count	0	0
+id	count	7	7
+id	count	999	999
+id	count	1000	1.000
+id	count	1234	1.234
+id	count	12345	12.345
+id	count	1234567	1.234.567
+id	count	-1234	-1.234
+id	count	-98765	-98.765
+id	fixed	0.5 1	0,5
+id	fixed	1234.56 2	1.234,56
+id	fixed	3 1	3,0
+id	fixed	12345.678 2	12.345,68
+id	fixed	-0.7 1	-0,7
+id	percent	0	0%
+id	percent	0.05	5%
+id	percent	0.3	30%
+id	percent	0.995	100%
+id	percent	1	100%
+id	percent	12.345	1.235%
+id	percent	-0.2	-20%
+id	price	6299 2 USD	US$62,99
+id	price	1234567 2 USD	US$12.345,67
+id	price	-500 2 USD	-US$5,00
+id	price	6299 2 EUR	€62,99
+id	price	1234567 2 EUR	€12.345,67
+id	price	-500 2 EUR	-€5,00
+id	price	6299 2 GBP	£62,99
+id	price	1234567 2 GBP	£12.345,67
+id	price	-500 2 GBP	-£5,00
+id	price	6299 2 TRY	TRY 62,99
+id	price	1234567 2 TRY	TRY 12.345,67
+id	price	-500 2 TRY	-TRY 5,00
+id	price	6299 0 JPY	JP¥6.299
+id	price	1234567 0 JPY	JP¥1.234.567
+id	price	-500 0 JPY	-JP¥500
+id	price	6299 2 BRL	R$62,99
+id	price	1234567 2 BRL	R$12.345,67
+id	price	-500 2 BRL	-R$5,00
+id	price	6299 2 CAD	CA$62,99
+id	price	1234567 2 CAD	CA$12.345,67
+id	price	-500 2 CAD	-CA$5,00
+id	price	6299 2 AUD	AU$62,99
+id	price	1234567 2 AUD	AU$12.345,67
+id	price	-500 2 AUD	-AU$5,00
+id	price	6299 2 PLN	PLN 62,99
+id	price	1234567 2 PLN	PLN 12.345,67
+id	price	-500 2 PLN	-PLN 5,00
+id	price	6299 2 RUB	RUB 62,99
+id	price	1234567 2 RUB	RUB 12.345,67
+id	price	-500 2 RUB	-RUB 5,00
+id	price	6299 2 UAH	UAH 62,99
+id	price	1234567 2 UAH	UAH 12.345,67
+id	price	-500 2 UAH	-UAH 5,00
+id	price	6299 0 XOF	F CFA 6.299
+id	price	1234567 0 XOF	F CFA 1.234.567
+id	price	-500 0 XOF	-F CFA 500
+id	price	6299 0 KRW	₩6.299
+id	price	1234567 0 KRW	₩1.234.567
+id	price	-500 0 KRW	-₩500
+id	price	6299 2 INR	Rs 62,99
+id	price	1234567 2 INR	Rs 12.345,67
+id	price	-500 2 INR	-Rs 5,00
+id	price	6299 2 CNY	CN¥62,99
+id	price	1234567 2 CNY	CN¥12.345,67
+id	price	-500 2 CNY	-CN¥5,00
+id	price	6299 2 TWD	NT$62,99
+id	price	1234567 2 TWD	NT$12.345,67
+id	price	-500 2 TWD	-NT$5,00
+id	price	6299 2 CZK	CZK 62,99
+id	price	1234567 2 CZK	CZK 12.345,67
+id	price	-500 2 CZK	-CZK 5,00
+id	price	6299 2 CHF	CHF 62,99
+id	price	1234567 2 CHF	CHF 12.345,67
+id	price	-500 2 CHF	-CHF 5,00
+id	price	6299 3 KWD	KWD 6,299
+id	price	1234567 3 KWD	KWD 1.234,567
+id	price	-500 3 KWD	-KWD 0,500
+id	price	6299 2 HUF	HUF 62,99
+id	price	1234567 2 HUF	HUF 12.345,67
+id	price	-500 2 HUF	-HUF 5,00
+id	price	6299 2 THB	฿62,99
+id	price	1234567 2 THB	฿12.345,67
+id	price	-500 2 THB	-฿5,00
+id	price	6299 2 MXN	MX$62,99
+id	price	1234567 2 MXN	MX$12.345,67
+id	price	-500 2 MXN	-MX$5,00
+id	price	6299 2 BGN	BGN 62,99
+id	price	1234567 2 BGN	BGN 12.345,67
+id	price	-500 2 BGN	-BGN 5,00
+id	price	6299 2 SEK	SEK 62,99
+id	price	1234567 2 SEK	SEK 12.345,67
+id	price	-500 2 SEK	-SEK 5,00
+id	compact	0	0
+id	compact	0.25	0,25
+id	compact	7	7
+id	compact	88	88
+id	compact	950	950
+id	compact	999	999
+id	compact	1200	1,2 rb
+id	compact	1000	1 rb
+id	compact	1250	1,3 rb
+id	compact	9960	10 rb
+id	compact	12345	12 rb
+id	compact	99999	100 rb
+id	compact	999499	999 rb
+id	compact	1234567	1,2 jt
+id	compact	2500000	2,5 jt
+id	compact	45678901	46 jt
+id	compact	2500000000	2,5 M
+id	compact	3100000000000	3,1 T
+id	compact	1500000000000000	1500 T
+it	count	0	0
+it	count	7	7
+it	count	999	999
+it	count	1000	1000
+it	count	1234	1234
+it	count	12345	12.345
+it	count	1234567	1.234.567
+it	count	-1234	-1234
+it	count	-98765	-98.765
+it	fixed	0.5 1	0,5
+it	fixed	1234.56 2	1234,56
+it	fixed	3 1	3,0
+it	fixed	12345.678 2	12.345,68
+it	fixed	-0.7 1	-0,7
+it	percent	0	0%
+it	percent	0.05	5%
+it	percent	0.3	30%
+it	percent	0.995	100%
+it	percent	1	100%
+it	percent	12.345	1235%
+it	percent	-0.2	-20%
+it	price	6299 2 USD	62,99 USD
+it	price	1234567 2 USD	12.345,67 USD
+it	price	-500 2 USD	-5,00 USD
+it	price	6299 2 EUR	62,99 €
+it	price	1234567 2 EUR	12.345,67 €
+it	price	-500 2 EUR	-5,00 €
+it	price	6299 2 GBP	62,99 £
+it	price	1234567 2 GBP	12.345,67 £
+it	price	-500 2 GBP	-5,00 £
+it	price	6299 2 TRY	62,99 TRY
+it	price	1234567 2 TRY	12.345,67 TRY
+it	price	-500 2 TRY	-5,00 TRY
+it	price	6299 0 JPY	6299 JPY
+it	price	1234567 0 JPY	1.234.567 JPY
+it	price	-500 0 JPY	-500 JPY
+it	price	6299 2 BRL	62,99 BRL
+it	price	1234567 2 BRL	12.345,67 BRL
+it	price	-500 2 BRL	-5,00 BRL
+it	price	6299 2 CAD	62,99 CA$
+it	price	1234567 2 CAD	12.345,67 CA$
+it	price	-500 2 CAD	-5,00 CA$
+it	price	6299 2 AUD	62,99 A$
+it	price	1234567 2 AUD	12.345,67 A$
+it	price	-500 2 AUD	-5,00 A$
+it	price	6299 2 PLN	62,99 PLN
+it	price	1234567 2 PLN	12.345,67 PLN
+it	price	-500 2 PLN	-5,00 PLN
+it	price	6299 2 RUB	62,99 RUB
+it	price	1234567 2 RUB	12.345,67 RUB
+it	price	-500 2 RUB	-5,00 RUB
+it	price	6299 2 UAH	62,99 UAH
+it	price	1234567 2 UAH	12.345,67 UAH
+it	price	-500 2 UAH	-5,00 UAH
+it	price	6299 0 XOF	6299 F CFA
+it	price	1234567 0 XOF	1.234.567 F CFA
+it	price	-500 0 XOF	-500 F CFA
+it	price	6299 0 KRW	6299 KRW
+it	price	1234567 0 KRW	1.234.567 KRW
+it	price	-500 0 KRW	-500 KRW
+it	price	6299 2 INR	62,99 INR
+it	price	1234567 2 INR	12.345,67 INR
+it	price	-500 2 INR	-5,00 INR
+it	price	6299 2 CNY	62,99 CN¥
+it	price	1234567 2 CNY	12.345,67 CN¥
+it	price	-500 2 CNY	-5,00 CN¥
+it	price	6299 2 TWD	62,99 TWD
+it	price	1234567 2 TWD	12.345,67 TWD
+it	price	-500 2 TWD	-5,00 TWD
+it	price	6299 2 CZK	62,99 CZK
+it	price	1234567 2 CZK	12.345,67 CZK
+it	price	-500 2 CZK	-5,00 CZK
+it	price	6299 2 CHF	62,99 CHF
+it	price	1234567 2 CHF	12.345,67 CHF
+it	price	-500 2 CHF	-5,00 CHF
+it	price	6299 3 KWD	6,299 KWD
+it	price	1234567 3 KWD	1234,567 KWD
+it	price	-500 3 KWD	-0,500 KWD
+it	price	6299 2 HUF	62,99 HUF
+it	price	1234567 2 HUF	12.345,67 HUF
+it	price	-500 2 HUF	-5,00 HUF
+it	price	6299 2 THB	62,99 ฿
+it	price	1234567 2 THB	12.345,67 ฿
+it	price	-500 2 THB	-5,00 ฿
+it	price	6299 2 MXN	62,99 MXN
+it	price	1234567 2 MXN	12.345,67 MXN
+it	price	-500 2 MXN	-5,00 MXN
+it	price	6299 2 BGN	62,99 BGN
+it	price	1234567 2 BGN	12.345,67 BGN
+it	price	-500 2 BGN	-5,00 BGN
+it	price	6299 2 SEK	62,99 SEK
+it	price	1234567 2 SEK	12.345,67 SEK
+it	price	-500 2 SEK	-5,00 SEK
+it	compact	0	0
+it	compact	0.25	0,25
+it	compact	7	7
+it	compact	88	88
+it	compact	950	950
+it	compact	999	999
+it	compact	1200	1,2K
+it	compact	1000	1K
+it	compact	1250	1,3K
+it	compact	9960	10K
+it	compact	12345	12K
+it	compact	99999	100K
+it	compact	999499	999K
+it	compact	1234567	1,2 Mln
+it	compact	2500000	2,5 Mln
+it	compact	45678901	46 Mln
+it	compact	2500000000	2,5 Mld
+it	compact	3100000000000	3,1 Bln
+it	compact	1500000000000000	1500 Bln
+ja	count	0	0
+ja	count	7	7
+ja	count	999	999
+ja	count	1000	1,000
+ja	count	1234	1,234
+ja	count	12345	12,345
+ja	count	1234567	1,234,567
+ja	count	-1234	-1,234
+ja	count	-98765	-98,765
+ja	fixed	0.5 1	0.5
+ja	fixed	1234.56 2	1,234.56
+ja	fixed	3 1	3.0
+ja	fixed	12345.678 2	12,345.68
+ja	fixed	-0.7 1	-0.7
+ja	percent	0	0%
+ja	percent	0.05	5%
+ja	percent	0.3	30%
+ja	percent	0.995	100%
+ja	percent	1	100%
+ja	percent	12.345	1,235%
+ja	percent	-0.2	-20%
+ja	price	6299 2 USD	$62.99
+ja	price	1234567 2 USD	$12,345.67
+ja	price	-500 2 USD	-$5.00
+ja	price	6299 2 EUR	€62.99
+ja	price	1234567 2 EUR	€12,345.67
+ja	price	-500 2 EUR	-€5.00
+ja	price	6299 2 GBP	£62.99
+ja	price	1234567 2 GBP	£12,345.67
+ja	price	-500 2 GBP	-£5.00
+ja	price	6299 2 TRY	TRY 62.99
+ja	price	1234567 2 TRY	TRY 12,345.67
+ja	price	-500 2 TRY	-TRY 5.00
+ja	price	6299 0 JPY	￥6,299
+ja	price	1234567 0 JPY	￥1,234,567
+ja	price	-500 0 JPY	-￥500
+ja	price	6299 2 BRL	R$62.99
+ja	price	1234567 2 BRL	R$12,345.67
+ja	price	-500 2 BRL	-R$5.00
+ja	price	6299 2 CAD	CA$62.99
+ja	price	1234567 2 CAD	CA$12,345.67
+ja	price	-500 2 CAD	-CA$5.00
+ja	price	6299 2 AUD	A$62.99
+ja	price	1234567 2 AUD	A$12,345.67
+ja	price	-500 2 AUD	-A$5.00
+ja	price	6299 2 PLN	PLN 62.99
+ja	price	1234567 2 PLN	PLN 12,345.67
+ja	price	-500 2 PLN	-PLN 5.00
+ja	price	6299 2 RUB	RUB 62.99
+ja	price	1234567 2 RUB	RUB 12,345.67
+ja	price	-500 2 RUB	-RUB 5.00
+ja	price	6299 2 UAH	UAH 62.99
+ja	price	1234567 2 UAH	UAH 12,345.67
+ja	price	-500 2 UAH	-UAH 5.00
+ja	price	6299 0 XOF	F CFA 6,299
+ja	price	1234567 0 XOF	F CFA 1,234,567
+ja	price	-500 0 XOF	-F CFA 500
+ja	price	6299 0 KRW	₩6,299
+ja	price	1234567 0 KRW	₩1,234,567
+ja	price	-500 0 KRW	-₩500
+ja	price	6299 2 INR	₹62.99
+ja	price	1234567 2 INR	₹12,345.67
+ja	price	-500 2 INR	-₹5.00
+ja	price	6299 2 CNY	元 62.99
+ja	price	1234567 2 CNY	元 12,345.67
+ja	price	-500 2 CNY	-元 5.00
+ja	price	6299 2 TWD	NT$62.99
+ja	price	1234567 2 TWD	NT$12,345.67
+ja	price	-500 2 TWD	-NT$5.00
+ja	price	6299 2 CZK	CZK 62.99
+ja	price	1234567 2 CZK	CZK 12,345.67
+ja	price	-500 2 CZK	-CZK 5.00
+ja	price	6299 2 CHF	CHF 62.99
+ja	price	1234567 2 CHF	CHF 12,345.67
+ja	price	-500 2 CHF	-CHF 5.00
+ja	price	6299 3 KWD	KWD 6.299
+ja	price	1234567 3 KWD	KWD 1,234.567
+ja	price	-500 3 KWD	-KWD 0.500
+ja	price	6299 2 HUF	HUF 62.99
+ja	price	1234567 2 HUF	HUF 12,345.67
+ja	price	-500 2 HUF	-HUF 5.00
+ja	price	6299 2 THB	THB 62.99
+ja	price	1234567 2 THB	THB 12,345.67
+ja	price	-500 2 THB	-THB 5.00
+ja	price	6299 2 MXN	MX$62.99
+ja	price	1234567 2 MXN	MX$12,345.67
+ja	price	-500 2 MXN	-MX$5.00
+ja	price	6299 2 BGN	BGN 62.99
+ja	price	1234567 2 BGN	BGN 12,345.67
+ja	price	-500 2 BGN	-BGN 5.00
+ja	price	6299 2 SEK	SEK 62.99
+ja	price	1234567 2 SEK	SEK 12,345.67
+ja	price	-500 2 SEK	-SEK 5.00
+ja	compact	0	0
+ja	compact	0.25	0.25
+ja	compact	7	7
+ja	compact	88	88
+ja	compact	950	950
+ja	compact	999	999
+ja	compact	1200	1200
+ja	compact	1000	1000
+ja	compact	1250	1250
+ja	compact	9960	9960
+ja	compact	12345	1.2万
+ja	compact	99999	10万
+ja	compact	999499	100万
+ja	compact	1234567	123万
+ja	compact	2500000	250万
+ja	compact	45678901	4568万
+ja	compact	2500000000	25億
+ja	compact	3100000000000	3.1兆
+ja	compact	1500000000000000	1500兆
+ko	count	0	0
+ko	count	7	7
+ko	count	999	999
+ko	count	1000	1,000
+ko	count	1234	1,234
+ko	count	12345	12,345
+ko	count	1234567	1,234,567
+ko	count	-1234	-1,234
+ko	count	-98765	-98,765
+ko	fixed	0.5 1	0.5
+ko	fixed	1234.56 2	1,234.56
+ko	fixed	3 1	3.0
+ko	fixed	12345.678 2	12,345.68
+ko	fixed	-0.7 1	-0.7
+ko	percent	0	0%
+ko	percent	0.05	5%
+ko	percent	0.3	30%
+ko	percent	0.995	100%
+ko	percent	1	100%
+ko	percent	12.345	1,235%
+ko	percent	-0.2	-20%
+ko	price	6299 2 USD	US$62.99
+ko	price	1234567 2 USD	US$12,345.67
+ko	price	-500 2 USD	-US$5.00
+ko	price	6299 2 EUR	€62.99
+ko	price	1234567 2 EUR	€12,345.67
+ko	price	-500 2 EUR	-€5.00
+ko	price	6299 2 GBP	£62.99
+ko	price	1234567 2 GBP	£12,345.67
+ko	price	-500 2 GBP	-£5.00
+ko	price	6299 2 TRY	TRY 62.99
+ko	price	1234567 2 TRY	TRY 12,345.67
+ko	price	-500 2 TRY	-TRY 5.00
+ko	price	6299 0 JPY	JP¥6,299
+ko	price	1234567 0 JPY	JP¥1,234,567
+ko	price	-500 0 JPY	-JP¥500
+ko	price	6299 2 BRL	R$62.99
+ko	price	1234567 2 BRL	R$12,345.67
+ko	price	-500 2 BRL	-R$5.00
+ko	price	6299 2 CAD	CA$62.99
+ko	price	1234567 2 CAD	CA$12,345.67
+ko	price	-500 2 CAD	-CA$5.00
+ko	price	6299 2 AUD	AU$62.99
+ko	price	1234567 2 AUD	AU$12,345.67
+ko	price	-500 2 AUD	-AU$5.00
+ko	price	6299 2 PLN	PLN 62.99
+ko	price	1234567 2 PLN	PLN 12,345.67
+ko	price	-500 2 PLN	-PLN 5.00
+ko	price	6299 2 RUB	RUB 62.99
+ko	price	1234567 2 RUB	RUB 12,345.67
+ko	price	-500 2 RUB	-RUB 5.00
+ko	price	6299 2 UAH	UAH 62.99
+ko	price	1234567 2 UAH	UAH 12,345.67
+ko	price	-500 2 UAH	-UAH 5.00
+ko	price	6299 0 XOF	F CFA 6,299
+ko	price	1234567 0 XOF	F CFA 1,234,567
+ko	price	-500 0 XOF	-F CFA 500
+ko	price	6299 0 KRW	₩6,299
+ko	price	1234567 0 KRW	₩1,234,567
+ko	price	-500 0 KRW	-₩500
+ko	price	6299 2 INR	₹62.99
+ko	price	1234567 2 INR	₹12,345.67
+ko	price	-500 2 INR	-₹5.00
+ko	price	6299 2 CNY	CN¥62.99
+ko	price	1234567 2 CNY	CN¥12,345.67
+ko	price	-500 2 CNY	-CN¥5.00
+ko	price	6299 2 TWD	NT$62.99
+ko	price	1234567 2 TWD	NT$12,345.67
+ko	price	-500 2 TWD	-NT$5.00
+ko	price	6299 2 CZK	CZK 62.99
+ko	price	1234567 2 CZK	CZK 12,345.67
+ko	price	-500 2 CZK	-CZK 5.00
+ko	price	6299 2 CHF	CHF 62.99
+ko	price	1234567 2 CHF	CHF 12,345.67
+ko	price	-500 2 CHF	-CHF 5.00
+ko	price	6299 3 KWD	KWD 6.299
+ko	price	1234567 3 KWD	KWD 1,234.567
+ko	price	-500 3 KWD	-KWD 0.500
+ko	price	6299 2 HUF	HUF 62.99
+ko	price	1234567 2 HUF	HUF 12,345.67
+ko	price	-500 2 HUF	-HUF 5.00
+ko	price	6299 2 THB	THB 62.99
+ko	price	1234567 2 THB	THB 12,345.67
+ko	price	-500 2 THB	-THB 5.00
+ko	price	6299 2 MXN	MX$62.99
+ko	price	1234567 2 MXN	MX$12,345.67
+ko	price	-500 2 MXN	-MX$5.00
+ko	price	6299 2 BGN	BGN 62.99
+ko	price	1234567 2 BGN	BGN 12,345.67
+ko	price	-500 2 BGN	-BGN 5.00
+ko	price	6299 2 SEK	SEK 62.99
+ko	price	1234567 2 SEK	SEK 12,345.67
+ko	price	-500 2 SEK	-SEK 5.00
+ko	compact	0	0
+ko	compact	0.25	0.25
+ko	compact	7	7
+ko	compact	88	88
+ko	compact	950	950
+ko	compact	999	999
+ko	compact	1200	1.2천
+ko	compact	1000	1천
+ko	compact	1250	1.3천
+ko	compact	9960	1만
+ko	compact	12345	1.2만
+ko	compact	99999	10만
+ko	compact	999499	100만
+ko	compact	1234567	123만
+ko	compact	2500000	250만
+ko	compact	45678901	4568만
+ko	compact	2500000000	25억
+ko	compact	3100000000000	3.1조
+ko	compact	1500000000000000	1500조
+lt	count	0	0
+lt	count	7	7
+lt	count	999	999
+lt	count	1000	1 000
+lt	count	1234	1 234
+lt	count	12345	12 345
+lt	count	1234567	1 234 567
+lt	count	-1234	−1 234
+lt	count	-98765	−98 765
+lt	fixed	0.5 1	0,5
+lt	fixed	1234.56 2	1 234,56
+lt	fixed	3 1	3,0
+lt	fixed	12345.678 2	12 345,68
+lt	fixed	-0.7 1	−0,7
+lt	percent	0	0 %
+lt	percent	0.05	5 %
+lt	percent	0.3	30 %
+lt	percent	0.995	100 %
+lt	percent	1	100 %
+lt	percent	12.345	1 235 %
+lt	percent	-0.2	−20 %
+lt	price	6299 2 USD	62,99 USD
+lt	price	1234567 2 USD	12 345,67 USD
+lt	price	-500 2 USD	−5,00 USD
+lt	price	6299 2 EUR	62,99 €
+lt	price	1234567 2 EUR	12 345,67 €
+lt	price	-500 2 EUR	−5,00 €
+lt	price	6299 2 GBP	62,99 GBP
+lt	price	1234567 2 GBP	12 345,67 GBP
+lt	price	-500 2 GBP	−5,00 GBP
+lt	price	6299 2 TRY	62,99 TRY
+lt	price	1234567 2 TRY	12 345,67 TRY
+lt	price	-500 2 TRY	−5,00 TRY
+lt	price	6299 0 JPY	6 299 JPY
+lt	price	1234567 0 JPY	1 234 567 JPY
+lt	price	-500 0 JPY	−500 JPY
+lt	price	6299 2 BRL	62,99 BRL
+lt	price	1234567 2 BRL	12 345,67 BRL
+lt	price	-500 2 BRL	−5,00 BRL
+lt	price	6299 2 CAD	62,99 CAD
+lt	price	1234567 2 CAD	12 345,67 CAD
+lt	price	-500 2 CAD	−5,00 CAD
+lt	price	6299 2 AUD	62,99 AUD
+lt	price	1234567 2 AUD	12 345,67 AUD
+lt	price	-500 2 AUD	−5,00 AUD
+lt	price	6299 2 PLN	62,99 PLN
+lt	price	1234567 2 PLN	12 345,67 PLN
+lt	price	-500 2 PLN	−5,00 PLN
+lt	price	6299 2 RUB	62,99 RUB
+lt	price	1234567 2 RUB	12 345,67 RUB
+lt	price	-500 2 RUB	−5,00 RUB
+lt	price	6299 2 UAH	62,99 UAH
+lt	price	1234567 2 UAH	12 345,67 UAH
+lt	price	-500 2 UAH	−5,00 UAH
+lt	price	6299 0 XOF	6 299 XOF
+lt	price	1234567 0 XOF	1 234 567 XOF
+lt	price	-500 0 XOF	−500 XOF
+lt	price	6299 0 KRW	6 299 KRW
+lt	price	1234567 0 KRW	1 234 567 KRW
+lt	price	-500 0 KRW	−500 KRW
+lt	price	6299 2 INR	62,99 INR
+lt	price	1234567 2 INR	12 345,67 INR
+lt	price	-500 2 INR	−5,00 INR
+lt	price	6299 2 CNY	62,99 CNY
+lt	price	1234567 2 CNY	12 345,67 CNY
+lt	price	-500 2 CNY	−5,00 CNY
+lt	price	6299 2 TWD	62,99 TWD
+lt	price	1234567 2 TWD	12 345,67 TWD
+lt	price	-500 2 TWD	−5,00 TWD
+lt	price	6299 2 CZK	62,99 CZK
+lt	price	1234567 2 CZK	12 345,67 CZK
+lt	price	-500 2 CZK	−5,00 CZK
+lt	price	6299 2 CHF	62,99 CHF
+lt	price	1234567 2 CHF	12 345,67 CHF
+lt	price	-500 2 CHF	−5,00 CHF
+lt	price	6299 3 KWD	6,299 KWD
+lt	price	1234567 3 KWD	1 234,567 KWD
+lt	price	-500 3 KWD	−0,500 KWD
+lt	price	6299 2 HUF	62,99 HUF
+lt	price	1234567 2 HUF	12 345,67 HUF
+lt	price	-500 2 HUF	−5,00 HUF
+lt	price	6299 2 THB	62,99 THB
+lt	price	1234567 2 THB	12 345,67 THB
+lt	price	-500 2 THB	−5,00 THB
+lt	price	6299 2 MXN	62,99 MXN
+lt	price	1234567 2 MXN	12 345,67 MXN
+lt	price	-500 2 MXN	−5,00 MXN
+lt	price	6299 2 BGN	62,99 BGN
+lt	price	1234567 2 BGN	12 345,67 BGN
+lt	price	-500 2 BGN	−5,00 BGN
+lt	price	6299 2 SEK	62,99 SEK
+lt	price	1234567 2 SEK	12 345,67 SEK
+lt	price	-500 2 SEK	−5,00 SEK
+lt	compact	0	0
+lt	compact	0.25	0,25
+lt	compact	7	7
+lt	compact	88	88
+lt	compact	950	950
+lt	compact	999	999
+lt	compact	1200	1,2 tūkst.
+lt	compact	1000	1 tūkst.
+lt	compact	1250	1,3 tūkst.
+lt	compact	9960	10 tūkst.
+lt	compact	12345	12 tūkst.
+lt	compact	99999	100 tūkst.
+lt	compact	999499	999 tūkst.
+lt	compact	1234567	1,2 mln.
+lt	compact	2500000	2,5 mln.
+lt	compact	45678901	46 mln.
+lt	compact	2500000000	2,5 mlrd.
+lt	compact	3100000000000	3,1 trln.
+lt	compact	1500000000000000	1500 trln.
+nl	count	0	0
+nl	count	7	7
+nl	count	999	999
+nl	count	1000	1.000
+nl	count	1234	1.234
+nl	count	12345	12.345
+nl	count	1234567	1.234.567
+nl	count	-1234	-1.234
+nl	count	-98765	-98.765
+nl	fixed	0.5 1	0,5
+nl	fixed	1234.56 2	1.234,56
+nl	fixed	3 1	3,0
+nl	fixed	12345.678 2	12.345,68
+nl	fixed	-0.7 1	-0,7
+nl	percent	0	0%
+nl	percent	0.05	5%
+nl	percent	0.3	30%
+nl	percent	0.995	100%
+nl	percent	1	100%
+nl	percent	12.345	1.235%
+nl	percent	-0.2	-20%
+nl	price	6299 2 USD	US$ 62,99
+nl	price	1234567 2 USD	US$ 12.345,67
+nl	price	-500 2 USD	US$ -5,00
+nl	price	6299 2 EUR	€ 62,99
+nl	price	1234567 2 EUR	€ 12.345,67
+nl	price	-500 2 EUR	€ -5,00
+nl	price	6299 2 GBP	£ 62,99
+nl	price	1234567 2 GBP	£ 12.345,67
+nl	price	-500 2 GBP	£ -5,00
+nl	price	6299 2 TRY	TRY 62,99
+nl	price	1234567 2 TRY	TRY 12.345,67
+nl	price	-500 2 TRY	TRY -5,00
+nl	price	6299 0 JPY	JP¥ 6.299
+nl	price	1234567 0 JPY	JP¥ 1.234.567
+nl	price	-500 0 JPY	JP¥ -500
+nl	price	6299 2 BRL	R$ 62,99
+nl	price	1234567 2 BRL	R$ 12.345,67
+nl	price	-500 2 BRL	R$ -5,00
+nl	price	6299 2 CAD	C$ 62,99
+nl	price	1234567 2 CAD	C$ 12.345,67
+nl	price	-500 2 CAD	C$ -5,00
+nl	price	6299 2 AUD	AU$ 62,99
+nl	price	1234567 2 AUD	AU$ 12.345,67
+nl	price	-500 2 AUD	AU$ -5,00
+nl	price	6299 2 PLN	PLN 62,99
+nl	price	1234567 2 PLN	PLN 12.345,67
+nl	price	-500 2 PLN	PLN -5,00
+nl	price	6299 2 RUB	RUB 62,99
+nl	price	1234567 2 RUB	RUB 12.345,67
+nl	price	-500 2 RUB	RUB -5,00
+nl	price	6299 2 UAH	UAH 62,99
+nl	price	1234567 2 UAH	UAH 12.345,67
+nl	price	-500 2 UAH	UAH -5,00
+nl	price	6299 0 XOF	F CFA 6.299
+nl	price	1234567 0 XOF	F CFA 1.234.567
+nl	price	-500 0 XOF	F CFA -500
+nl	price	6299 0 KRW	₩ 6.299
+nl	price	1234567 0 KRW	₩ 1.234.567
+nl	price	-500 0 KRW	₩ -500
+nl	price	6299 2 INR	₹ 62,99
+nl	price	1234567 2 INR	₹ 12.345,67
+nl	price	-500 2 INR	₹ -5,00
+nl	price	6299 2 CNY	CN¥ 62,99
+nl	price	1234567 2 CNY	CN¥ 12.345,67
+nl	price	-500 2 CNY	CN¥ -5,00
+nl	price	6299 2 TWD	NT$ 62,99
+nl	price	1234567 2 TWD	NT$ 12.345,67
+nl	price	-500 2 TWD	NT$ -5,00
+nl	price	6299 2 CZK	CZK 62,99
+nl	price	1234567 2 CZK	CZK 12.345,67
+nl	price	-500 2 CZK	CZK -5,00
+nl	price	6299 2 CHF	CHF 62,99
+nl	price	1234567 2 CHF	CHF 12.345,67
+nl	price	-500 2 CHF	CHF -5,00
+nl	price	6299 3 KWD	KWD 6,299
+nl	price	1234567 3 KWD	KWD 1.234,567
+nl	price	-500 3 KWD	KWD -0,500
+nl	price	6299 2 HUF	HUF 62,99
+nl	price	1234567 2 HUF	HUF 12.345,67
+nl	price	-500 2 HUF	HUF -5,00
+nl	price	6299 2 THB	฿ 62,99
+nl	price	1234567 2 THB	฿ 12.345,67
+nl	price	-500 2 THB	฿ -5,00
+nl	price	6299 2 MXN	MX$ 62,99
+nl	price	1234567 2 MXN	MX$ 12.345,67
+nl	price	-500 2 MXN	MX$ -5,00
+nl	price	6299 2 BGN	BGN 62,99
+nl	price	1234567 2 BGN	BGN 12.345,67
+nl	price	-500 2 BGN	BGN -5,00
+nl	price	6299 2 SEK	SEK 62,99
+nl	price	1234567 2 SEK	SEK 12.345,67
+nl	price	-500 2 SEK	SEK -5,00
+nl	compact	0	0
+nl	compact	0.25	0,25
+nl	compact	7	7
+nl	compact	88	88
+nl	compact	950	950
+nl	compact	999	999
+nl	compact	1200	1,2K
+nl	compact	1000	1K
+nl	compact	1250	1,3K
+nl	compact	9960	10K
+nl	compact	12345	12K
+nl	compact	99999	100K
+nl	compact	999499	999K
+nl	compact	1234567	1,2 mln.
+nl	compact	2500000	2,5 mln.
+nl	compact	45678901	46 mln.
+nl	compact	2500000000	2,5 mld.
+nl	compact	3100000000000	3,1 bln.
+nl	compact	1500000000000000	1500 bln.
+no	count	0	0
+no	count	7	7
+no	count	999	999
+no	count	1000	1 000
+no	count	1234	1 234
+no	count	12345	12 345
+no	count	1234567	1 234 567
+no	count	-1234	−1 234
+no	count	-98765	−98 765
+no	fixed	0.5 1	0,5
+no	fixed	1234.56 2	1 234,56
+no	fixed	3 1	3,0
+no	fixed	12345.678 2	12 345,68
+no	fixed	-0.7 1	−0,7
+no	percent	0	0 %
+no	percent	0.05	5 %
+no	percent	0.3	30 %
+no	percent	0.995	100 %
+no	percent	1	100 %
+no	percent	12.345	1 235 %
+no	percent	-0.2	−20 %
+no	price	6299 2 USD	62,99 USD
+no	price	1234567 2 USD	12 345,67 USD
+no	price	-500 2 USD	−5,00 USD
+no	price	6299 2 EUR	62,99 €
+no	price	1234567 2 EUR	12 345,67 €
+no	price	-500 2 EUR	−5,00 €
+no	price	6299 2 GBP	62,99 £
+no	price	1234567 2 GBP	12 345,67 £
+no	price	-500 2 GBP	−5,00 £
+no	price	6299 2 TRY	62,99 TRY
+no	price	1234567 2 TRY	12 345,67 TRY
+no	price	-500 2 TRY	−5,00 TRY
+no	price	6299 0 JPY	6 299 JPY
+no	price	1234567 0 JPY	1 234 567 JPY
+no	price	-500 0 JPY	−500 JPY
+no	price	6299 2 BRL	62,99 BRL
+no	price	1234567 2 BRL	12 345,67 BRL
+no	price	-500 2 BRL	−5,00 BRL
+no	price	6299 2 CAD	62,99 CAD
+no	price	1234567 2 CAD	12 345,67 CAD
+no	price	-500 2 CAD	−5,00 CAD
+no	price	6299 2 AUD	62,99 AUD
+no	price	1234567 2 AUD	12 345,67 AUD
+no	price	-500 2 AUD	−5,00 AUD
+no	price	6299 2 PLN	62,99 PLN
+no	price	1234567 2 PLN	12 345,67 PLN
+no	price	-500 2 PLN	−5,00 PLN
+no	price	6299 2 RUB	62,99 RUB
+no	price	1234567 2 RUB	12 345,67 RUB
+no	price	-500 2 RUB	−5,00 RUB
+no	price	6299 2 UAH	62,99 UAH
+no	price	1234567 2 UAH	12 345,67 UAH
+no	price	-500 2 UAH	−5,00 UAH
+no	price	6299 0 XOF	6 299 F CFA
+no	price	1234567 0 XOF	1 234 567 F CFA
+no	price	-500 0 XOF	−500 F CFA
+no	price	6299 0 KRW	6 299 KRW
+no	price	1234567 0 KRW	1 234 567 KRW
+no	price	-500 0 KRW	−500 KRW
+no	price	6299 2 INR	62,99 INR
+no	price	1234567 2 INR	12 345,67 INR
+no	price	-500 2 INR	−5,00 INR
+no	price	6299 2 CNY	62,99 CNY
+no	price	1234567 2 CNY	12 345,67 CNY
+no	price	-500 2 CNY	−5,00 CNY
+no	price	6299 2 TWD	62,99 TWD
+no	price	1234567 2 TWD	12 345,67 TWD
+no	price	-500 2 TWD	−5,00 TWD
+no	price	6299 2 CZK	62,99 CZK
+no	price	1234567 2 CZK	12 345,67 CZK
+no	price	-500 2 CZK	−5,00 CZK
+no	price	6299 2 CHF	62,99 CHF
+no	price	1234567 2 CHF	12 345,67 CHF
+no	price	-500 2 CHF	−5,00 CHF
+no	price	6299 3 KWD	6,299 KWD
+no	price	1234567 3 KWD	1 234,567 KWD
+no	price	-500 3 KWD	−0,500 KWD
+no	price	6299 2 HUF	62,99 HUF
+no	price	1234567 2 HUF	12 345,67 HUF
+no	price	-500 2 HUF	−5,00 HUF
+no	price	6299 2 THB	62,99 THB
+no	price	1234567 2 THB	12 345,67 THB
+no	price	-500 2 THB	−5,00 THB
+no	price	6299 2 MXN	62,99 MXN
+no	price	1234567 2 MXN	12 345,67 MXN
+no	price	-500 2 MXN	−5,00 MXN
+no	price	6299 2 BGN	62,99 BGN
+no	price	1234567 2 BGN	12 345,67 BGN
+no	price	-500 2 BGN	−5,00 BGN
+no	price	6299 2 SEK	62,99 SEK
+no	price	1234567 2 SEK	12 345,67 SEK
+no	price	-500 2 SEK	−5,00 SEK
+no	compact	0	0
+no	compact	0.25	0,25
+no	compact	7	7
+no	compact	88	88
+no	compact	950	950
+no	compact	999	999
+no	compact	1200	1,2k
+no	compact	1000	1k
+no	compact	1250	1,3k
+no	compact	9960	10k
+no	compact	12345	12k
+no	compact	99999	100k
+no	compact	999499	999k
+no	compact	1234567	1,2 mill.
+no	compact	2500000	2,5 mill.
+no	compact	45678901	46 mill.
+no	compact	2500000000	2,5 mrd.
+no	compact	3100000000000	3,1 bill.
+no	compact	1500000000000000	1500 bill.
+pl	count	0	0
+pl	count	7	7
+pl	count	999	999
+pl	count	1000	1000
+pl	count	1234	1234
+pl	count	12345	12 345
+pl	count	1234567	1 234 567
+pl	count	-1234	-1234
+pl	count	-98765	-98 765
+pl	fixed	0.5 1	0,5
+pl	fixed	1234.56 2	1234,56
+pl	fixed	3 1	3,0
+pl	fixed	12345.678 2	12 345,68
+pl	fixed	-0.7 1	-0,7
+pl	percent	0	0%
+pl	percent	0.05	5%
+pl	percent	0.3	30%
+pl	percent	0.995	100%
+pl	percent	1	100%
+pl	percent	12.345	1235%
+pl	percent	-0.2	-20%
+pl	price	6299 2 USD	62,99 USD
+pl	price	1234567 2 USD	12 345,67 USD
+pl	price	-500 2 USD	-5,00 USD
+pl	price	6299 2 EUR	62,99 €
+pl	price	1234567 2 EUR	12 345,67 €
+pl	price	-500 2 EUR	-5,00 €
+pl	price	6299 2 GBP	62,99 GBP
+pl	price	1234567 2 GBP	12 345,67 GBP
+pl	price	-500 2 GBP	-5,00 GBP
+pl	price	6299 2 TRY	62,99 TRY
+pl	price	1234567 2 TRY	12 345,67 TRY
+pl	price	-500 2 TRY	-5,00 TRY
+pl	price	6299 0 JPY	6299 JPY
+pl	price	1234567 0 JPY	1 234 567 JPY
+pl	price	-500 0 JPY	-500 JPY
+pl	price	6299 2 BRL	62,99 R$
+pl	price	1234567 2 BRL	12 345,67 R$
+pl	price	-500 2 BRL	-5,00 R$
+pl	price	6299 2 CAD	62,99 CAD
+pl	price	1234567 2 CAD	12 345,67 CAD
+pl	price	-500 2 CAD	-5,00 CAD
+pl	price	6299 2 AUD	62,99 AUD
+pl	price	1234567 2 AUD	12 345,67 AUD
+pl	price	-500 2 AUD	-5,00 AUD
+pl	price	6299 2 PLN	62,99 zł
+pl	price	1234567 2 PLN	12 345,67 zł
+pl	price	-500 2 PLN	-5,00 zł
+pl	price	6299 2 RUB	62,99 RUB
+pl	price	1234567 2 RUB	12 345,67 RUB
+pl	price	-500 2 RUB	-5,00 RUB
+pl	price	6299 2 UAH	62,99 UAH
+pl	price	1234567 2 UAH	12 345,67 UAH
+pl	price	-500 2 UAH	-5,00 UAH
+pl	price	6299 0 XOF	6299 F CFA
+pl	price	1234567 0 XOF	1 234 567 F CFA
+pl	price	-500 0 XOF	-500 F CFA
+pl	price	6299 0 KRW	6299 KRW
+pl	price	1234567 0 KRW	1 234 567 KRW
+pl	price	-500 0 KRW	-500 KRW
+pl	price	6299 2 INR	62,99 INR
+pl	price	1234567 2 INR	12 345,67 INR
+pl	price	-500 2 INR	-5,00 INR
+pl	price	6299 2 CNY	62,99 CNY
+pl	price	1234567 2 CNY	12 345,67 CNY
+pl	price	-500 2 CNY	-5,00 CNY
+pl	price	6299 2 TWD	62,99 TWD
+pl	price	1234567 2 TWD	12 345,67 TWD
+pl	price	-500 2 TWD	-5,00 TWD
+pl	price	6299 2 CZK	62,99 CZK
+pl	price	1234567 2 CZK	12 345,67 CZK
+pl	price	-500 2 CZK	-5,00 CZK
+pl	price	6299 2 CHF	62,99 CHF
+pl	price	1234567 2 CHF	12 345,67 CHF
+pl	price	-500 2 CHF	-5,00 CHF
+pl	price	6299 3 KWD	6,299 KWD
+pl	price	1234567 3 KWD	1234,567 KWD
+pl	price	-500 3 KWD	-0,500 KWD
+pl	price	6299 2 HUF	62,99 HUF
+pl	price	1234567 2 HUF	12 345,67 HUF
+pl	price	-500 2 HUF	-5,00 HUF
+pl	price	6299 2 THB	62,99 THB
+pl	price	1234567 2 THB	12 345,67 THB
+pl	price	-500 2 THB	-5,00 THB
+pl	price	6299 2 MXN	62,99 MXN
+pl	price	1234567 2 MXN	12 345,67 MXN
+pl	price	-500 2 MXN	-5,00 MXN
+pl	price	6299 2 BGN	62,99 BGN
+pl	price	1234567 2 BGN	12 345,67 BGN
+pl	price	-500 2 BGN	-5,00 BGN
+pl	price	6299 2 SEK	62,99 SEK
+pl	price	1234567 2 SEK	12 345,67 SEK
+pl	price	-500 2 SEK	-5,00 SEK
+pl	compact	0	0
+pl	compact	0.25	0,25
+pl	compact	7	7
+pl	compact	88	88
+pl	compact	950	950
+pl	compact	999	999
+pl	compact	1200	1,2 tys.
+pl	compact	1000	1 tys.
+pl	compact	1250	1,3 tys.
+pl	compact	9960	10 tys.
+pl	compact	12345	12 tys.
+pl	compact	99999	100 tys.
+pl	compact	999499	999 tys.
+pl	compact	1234567	1,2 mln
+pl	compact	2500000	2,5 mln
+pl	compact	45678901	46 mln
+pl	compact	2500000000	2,5 mld
+pl	compact	3100000000000	3,1 bln
+pl	compact	1500000000000000	1500 bln
+pt-BR	count	0	0
+pt-BR	count	7	7
+pt-BR	count	999	999
+pt-BR	count	1000	1.000
+pt-BR	count	1234	1.234
+pt-BR	count	12345	12.345
+pt-BR	count	1234567	1.234.567
+pt-BR	count	-1234	-1.234
+pt-BR	count	-98765	-98.765
+pt-BR	fixed	0.5 1	0,5
+pt-BR	fixed	1234.56 2	1.234,56
+pt-BR	fixed	3 1	3,0
+pt-BR	fixed	12345.678 2	12.345,68
+pt-BR	fixed	-0.7 1	-0,7
+pt-BR	percent	0	0%
+pt-BR	percent	0.05	5%
+pt-BR	percent	0.3	30%
+pt-BR	percent	0.995	100%
+pt-BR	percent	1	100%
+pt-BR	percent	12.345	1.235%
+pt-BR	percent	-0.2	-20%
+pt-BR	price	6299 2 USD	US$ 62,99
+pt-BR	price	1234567 2 USD	US$ 12.345,67
+pt-BR	price	-500 2 USD	-US$ 5,00
+pt-BR	price	6299 2 EUR	€ 62,99
+pt-BR	price	1234567 2 EUR	€ 12.345,67
+pt-BR	price	-500 2 EUR	-€ 5,00
+pt-BR	price	6299 2 GBP	£ 62,99
+pt-BR	price	1234567 2 GBP	£ 12.345,67
+pt-BR	price	-500 2 GBP	-£ 5,00
+pt-BR	price	6299 2 TRY	TRY 62,99
+pt-BR	price	1234567 2 TRY	TRY 12.345,67
+pt-BR	price	-500 2 TRY	-TRY 5,00
+pt-BR	price	6299 0 JPY	JP¥ 6.299
+pt-BR	price	1234567 0 JPY	JP¥ 1.234.567
+pt-BR	price	-500 0 JPY	-JP¥ 500
+pt-BR	price	6299 2 BRL	R$ 62,99
+pt-BR	price	1234567 2 BRL	R$ 12.345,67
+pt-BR	price	-500 2 BRL	-R$ 5,00
+pt-BR	price	6299 2 CAD	CA$ 62,99
+pt-BR	price	1234567 2 CAD	CA$ 12.345,67
+pt-BR	price	-500 2 CAD	-CA$ 5,00
+pt-BR	price	6299 2 AUD	AU$ 62,99
+pt-BR	price	1234567 2 AUD	AU$ 12.345,67
+pt-BR	price	-500 2 AUD	-AU$ 5,00
+pt-BR	price	6299 2 PLN	PLN 62,99
+pt-BR	price	1234567 2 PLN	PLN 12.345,67
+pt-BR	price	-500 2 PLN	-PLN 5,00
+pt-BR	price	6299 2 RUB	RUB 62,99
+pt-BR	price	1234567 2 RUB	RUB 12.345,67
+pt-BR	price	-500 2 RUB	-RUB 5,00
+pt-BR	price	6299 2 UAH	UAH 62,99
+pt-BR	price	1234567 2 UAH	UAH 12.345,67
+pt-BR	price	-500 2 UAH	-UAH 5,00
+pt-BR	price	6299 0 XOF	F CFA 6.299
+pt-BR	price	1234567 0 XOF	F CFA 1.234.567
+pt-BR	price	-500 0 XOF	-F CFA 500
+pt-BR	price	6299 0 KRW	₩ 6.299
+pt-BR	price	1234567 0 KRW	₩ 1.234.567
+pt-BR	price	-500 0 KRW	-₩ 500
+pt-BR	price	6299 2 INR	₹ 62,99
+pt-BR	price	1234567 2 INR	₹ 12.345,67
+pt-BR	price	-500 2 INR	-₹ 5,00
+pt-BR	price	6299 2 CNY	CN¥ 62,99
+pt-BR	price	1234567 2 CNY	CN¥ 12.345,67
+pt-BR	price	-500 2 CNY	-CN¥ 5,00
+pt-BR	price	6299 2 TWD	NT$ 62,99
+pt-BR	price	1234567 2 TWD	NT$ 12.345,67
+pt-BR	price	-500 2 TWD	-NT$ 5,00
+pt-BR	price	6299 2 CZK	CZK 62,99
+pt-BR	price	1234567 2 CZK	CZK 12.345,67
+pt-BR	price	-500 2 CZK	-CZK 5,00
+pt-BR	price	6299 2 CHF	CHF 62,99
+pt-BR	price	1234567 2 CHF	CHF 12.345,67
+pt-BR	price	-500 2 CHF	-CHF 5,00
+pt-BR	price	6299 3 KWD	KWD 6,299
+pt-BR	price	1234567 3 KWD	KWD 1.234,567
+pt-BR	price	-500 3 KWD	-KWD 0,500
+pt-BR	price	6299 2 HUF	HUF 62,99
+pt-BR	price	1234567 2 HUF	HUF 12.345,67
+pt-BR	price	-500 2 HUF	-HUF 5,00
+pt-BR	price	6299 2 THB	฿ 62,99
+pt-BR	price	1234567 2 THB	฿ 12.345,67
+pt-BR	price	-500 2 THB	-฿ 5,00
+pt-BR	price	6299 2 MXN	MX$ 62,99
+pt-BR	price	1234567 2 MXN	MX$ 12.345,67
+pt-BR	price	-500 2 MXN	-MX$ 5,00
+pt-BR	price	6299 2 BGN	BGN 62,99
+pt-BR	price	1234567 2 BGN	BGN 12.345,67
+pt-BR	price	-500 2 BGN	-BGN 5,00
+pt-BR	price	6299 2 SEK	SEK 62,99
+pt-BR	price	1234567 2 SEK	SEK 12.345,67
+pt-BR	price	-500 2 SEK	-SEK 5,00
+pt-BR	compact	0	0
+pt-BR	compact	0.25	0,25
+pt-BR	compact	7	7
+pt-BR	compact	88	88
+pt-BR	compact	950	950
+pt-BR	compact	999	999
+pt-BR	compact	1200	1,2 mil
+pt-BR	compact	1000	1 mil
+pt-BR	compact	1250	1,3 mil
+pt-BR	compact	9960	10 mil
+pt-BR	compact	12345	12 mil
+pt-BR	compact	99999	100 mil
+pt-BR	compact	999499	999 mil
+pt-BR	compact	1234567	1,2 mi
+pt-BR	compact	2500000	2,5 mi
+pt-BR	compact	45678901	46 mi
+pt-BR	compact	2500000000	2,5 bi
+pt-BR	compact	3100000000000	3,1 tri
+pt-BR	compact	1500000000000000	1500 tri
+ro	count	0	0
+ro	count	7	7
+ro	count	999	999
+ro	count	1000	1.000
+ro	count	1234	1.234
+ro	count	12345	12.345
+ro	count	1234567	1.234.567
+ro	count	-1234	-1.234
+ro	count	-98765	-98.765
+ro	fixed	0.5 1	0,5
+ro	fixed	1234.56 2	1.234,56
+ro	fixed	3 1	3,0
+ro	fixed	12345.678 2	12.345,68
+ro	fixed	-0.7 1	-0,7
+ro	percent	0	0 %
+ro	percent	0.05	5 %
+ro	percent	0.3	30 %
+ro	percent	0.995	100 %
+ro	percent	1	100 %
+ro	percent	12.345	1.235 %
+ro	percent	-0.2	-20 %
+ro	price	6299 2 USD	62,99 USD
+ro	price	1234567 2 USD	12.345,67 USD
+ro	price	-500 2 USD	-5,00 USD
+ro	price	6299 2 EUR	62,99 EUR
+ro	price	1234567 2 EUR	12.345,67 EUR
+ro	price	-500 2 EUR	-5,00 EUR
+ro	price	6299 2 GBP	62,99 GBP
+ro	price	1234567 2 GBP	12.345,67 GBP
+ro	price	-500 2 GBP	-5,00 GBP
+ro	price	6299 2 TRY	62,99 TRY
+ro	price	1234567 2 TRY	12.345,67 TRY
+ro	price	-500 2 TRY	-5,00 TRY
+ro	price	6299 0 JPY	6.299 JPY
+ro	price	1234567 0 JPY	1.234.567 JPY
+ro	price	-500 0 JPY	-500 JPY
+ro	price	6299 2 BRL	62,99 BRL
+ro	price	1234567 2 BRL	12.345,67 BRL
+ro	price	-500 2 BRL	-5,00 BRL
+ro	price	6299 2 CAD	62,99 CAD
+ro	price	1234567 2 CAD	12.345,67 CAD
+ro	price	-500 2 CAD	-5,00 CAD
+ro	price	6299 2 AUD	62,99 AUD
+ro	price	1234567 2 AUD	12.345,67 AUD
+ro	price	-500 2 AUD	-5,00 AUD
+ro	price	6299 2 PLN	62,99 PLN
+ro	price	1234567 2 PLN	12.345,67 PLN
+ro	price	-500 2 PLN	-5,00 PLN
+ro	price	6299 2 RUB	62,99 RUB
+ro	price	1234567 2 RUB	12.345,67 RUB
+ro	price	-500 2 RUB	-5,00 RUB
+ro	price	6299 2 UAH	62,99 UAH
+ro	price	1234567 2 UAH	12.345,67 UAH
+ro	price	-500 2 UAH	-5,00 UAH
+ro	price	6299 0 XOF	6.299 F CFA
+ro	price	1234567 0 XOF	1.234.567 F CFA
+ro	price	-500 0 XOF	-500 F CFA
+ro	price	6299 0 KRW	6.299 KRW
+ro	price	1234567 0 KRW	1.234.567 KRW
+ro	price	-500 0 KRW	-500 KRW
+ro	price	6299 2 INR	62,99 INR
+ro	price	1234567 2 INR	12.345,67 INR
+ro	price	-500 2 INR	-5,00 INR
+ro	price	6299 2 CNY	62,99 CNY
+ro	price	1234567 2 CNY	12.345,67 CNY
+ro	price	-500 2 CNY	-5,00 CNY
+ro	price	6299 2 TWD	62,99 TWD
+ro	price	1234567 2 TWD	12.345,67 TWD
+ro	price	-500 2 TWD	-5,00 TWD
+ro	price	6299 2 CZK	62,99 CZK
+ro	price	1234567 2 CZK	12.345,67 CZK
+ro	price	-500 2 CZK	-5,00 CZK
+ro	price	6299 2 CHF	62,99 CHF
+ro	price	1234567 2 CHF	12.345,67 CHF
+ro	price	-500 2 CHF	-5,00 CHF
+ro	price	6299 3 KWD	6,299 KWD
+ro	price	1234567 3 KWD	1.234,567 KWD
+ro	price	-500 3 KWD	-0,500 KWD
+ro	price	6299 2 HUF	62,99 HUF
+ro	price	1234567 2 HUF	12.345,67 HUF
+ro	price	-500 2 HUF	-5,00 HUF
+ro	price	6299 2 THB	62,99 THB
+ro	price	1234567 2 THB	12.345,67 THB
+ro	price	-500 2 THB	-5,00 THB
+ro	price	6299 2 MXN	62,99 MXN
+ro	price	1234567 2 MXN	12.345,67 MXN
+ro	price	-500 2 MXN	-5,00 MXN
+ro	price	6299 2 BGN	62,99 BGN
+ro	price	1234567 2 BGN	12.345,67 BGN
+ro	price	-500 2 BGN	-5,00 BGN
+ro	price	6299 2 SEK	62,99 SEK
+ro	price	1234567 2 SEK	12.345,67 SEK
+ro	price	-500 2 SEK	-5,00 SEK
+ro	compact	0	0
+ro	compact	0.25	0,25
+ro	compact	7	7
+ro	compact	88	88
+ro	compact	950	950
+ro	compact	999	999
+ro	compact	1200	1,2 K
+ro	compact	1000	1 K
+ro	compact	1250	1,3 K
+ro	compact	9960	10 K
+ro	compact	12345	12 K
+ro	compact	99999	100 K
+ro	compact	999499	999 K
+ro	compact	1234567	1,2 mil.
+ro	compact	2500000	2,5 mil.
+ro	compact	45678901	46 mil.
+ro	compact	2500000000	2,5 mld.
+ro	compact	3100000000000	3,1 tril.
+ro	compact	1500000000000000	1500 tril.
+ru	count	0	0
+ru	count	7	7
+ru	count	999	999
+ru	count	1000	1 000
+ru	count	1234	1 234
+ru	count	12345	12 345
+ru	count	1234567	1 234 567
+ru	count	-1234	-1 234
+ru	count	-98765	-98 765
+ru	fixed	0.5 1	0,5
+ru	fixed	1234.56 2	1 234,56
+ru	fixed	3 1	3,0
+ru	fixed	12345.678 2	12 345,68
+ru	fixed	-0.7 1	-0,7
+ru	percent	0	0 %
+ru	percent	0.05	5 %
+ru	percent	0.3	30 %
+ru	percent	0.995	100 %
+ru	percent	1	100 %
+ru	percent	12.345	1 235 %
+ru	percent	-0.2	-20 %
+ru	price	6299 2 USD	62,99 $
+ru	price	1234567 2 USD	12 345,67 $
+ru	price	-500 2 USD	-5,00 $
+ru	price	6299 2 EUR	62,99 €
+ru	price	1234567 2 EUR	12 345,67 €
+ru	price	-500 2 EUR	-5,00 €
+ru	price	6299 2 GBP	62,99 £
+ru	price	1234567 2 GBP	12 345,67 £
+ru	price	-500 2 GBP	-5,00 £
+ru	price	6299 2 TRY	62,99 TRY
+ru	price	1234567 2 TRY	12 345,67 TRY
+ru	price	-500 2 TRY	-5,00 TRY
+ru	price	6299 0 JPY	6 299 ¥
+ru	price	1234567 0 JPY	1 234 567 ¥
+ru	price	-500 0 JPY	-500 ¥
+ru	price	6299 2 BRL	62,99 R$
+ru	price	1234567 2 BRL	12 345,67 R$
+ru	price	-500 2 BRL	-5,00 R$
+ru	price	6299 2 CAD	62,99 CA$
+ru	price	1234567 2 CAD	12 345,67 CA$
+ru	price	-500 2 CAD	-5,00 CA$
+ru	price	6299 2 AUD	62,99 A$
+ru	price	1234567 2 AUD	12 345,67 A$
+ru	price	-500 2 AUD	-5,00 A$
+ru	price	6299 2 PLN	62,99 PLN
+ru	price	1234567 2 PLN	12 345,67 PLN
+ru	price	-500 2 PLN	-5,00 PLN
+ru	price	6299 2 RUB	62,99 ₽
+ru	price	1234567 2 RUB	12 345,67 ₽
+ru	price	-500 2 RUB	-5,00 ₽
+ru	price	6299 2 UAH	62,99 ₴
+ru	price	1234567 2 UAH	12 345,67 ₴
+ru	price	-500 2 UAH	-5,00 ₴
+ru	price	6299 0 XOF	6 299 F CFA
+ru	price	1234567 0 XOF	1 234 567 F CFA
+ru	price	-500 0 XOF	-500 F CFA
+ru	price	6299 0 KRW	6 299 ₩
+ru	price	1234567 0 KRW	1 234 567 ₩
+ru	price	-500 0 KRW	-500 ₩
+ru	price	6299 2 INR	62,99 ₹
+ru	price	1234567 2 INR	12 345,67 ₹
+ru	price	-500 2 INR	-5,00 ₹
+ru	price	6299 2 CNY	62,99 CN¥
+ru	price	1234567 2 CNY	12 345,67 CN¥
+ru	price	-500 2 CNY	-5,00 CN¥
+ru	price	6299 2 TWD	62,99 NT$
+ru	price	1234567 2 TWD	12 345,67 NT$
+ru	price	-500 2 TWD	-5,00 NT$
+ru	price	6299 2 CZK	62,99 CZK
+ru	price	1234567 2 CZK	12 345,67 CZK
+ru	price	-500 2 CZK	-5,00 CZK
+ru	price	6299 2 CHF	62,99 CHF
+ru	price	1234567 2 CHF	12 345,67 CHF
+ru	price	-500 2 CHF	-5,00 CHF
+ru	price	6299 3 KWD	6,299 KWD
+ru	price	1234567 3 KWD	1 234,567 KWD
+ru	price	-500 3 KWD	-0,500 KWD
+ru	price	6299 2 HUF	62,99 HUF
+ru	price	1234567 2 HUF	12 345,67 HUF
+ru	price	-500 2 HUF	-5,00 HUF
+ru	price	6299 2 THB	62,99 ฿
+ru	price	1234567 2 THB	12 345,67 ฿
+ru	price	-500 2 THB	-5,00 ฿
+ru	price	6299 2 MXN	62,99 MX$
+ru	price	1234567 2 MXN	12 345,67 MX$
+ru	price	-500 2 MXN	-5,00 MX$
+ru	price	6299 2 BGN	62,99 BGN
+ru	price	1234567 2 BGN	12 345,67 BGN
+ru	price	-500 2 BGN	-5,00 BGN
+ru	price	6299 2 SEK	62,99 SEK
+ru	price	1234567 2 SEK	12 345,67 SEK
+ru	price	-500 2 SEK	-5,00 SEK
+ru	compact	0	0
+ru	compact	0.25	0,25
+ru	compact	7	7
+ru	compact	88	88
+ru	compact	950	950
+ru	compact	999	999
+ru	compact	1200	1,2 тыс.
+ru	compact	1000	1 тыс.
+ru	compact	1250	1,3 тыс.
+ru	compact	9960	10 тыс.
+ru	compact	12345	12 тыс.
+ru	compact	99999	100 тыс.
+ru	compact	999499	999 тыс.
+ru	compact	1234567	1,2 млн
+ru	compact	2500000	2,5 млн
+ru	compact	45678901	46 млн
+ru	compact	2500000000	2,5 млрд
+ru	compact	3100000000000	3,1 трлн
+ru	compact	1500000000000000	1500 трлн
+sv-SE	count	0	0
+sv-SE	count	7	7
+sv-SE	count	999	999
+sv-SE	count	1000	1 000
+sv-SE	count	1234	1 234
+sv-SE	count	12345	12 345
+sv-SE	count	1234567	1 234 567
+sv-SE	count	-1234	−1 234
+sv-SE	count	-98765	−98 765
+sv-SE	fixed	0.5 1	0,5
+sv-SE	fixed	1234.56 2	1 234,56
+sv-SE	fixed	3 1	3,0
+sv-SE	fixed	12345.678 2	12 345,68
+sv-SE	fixed	-0.7 1	−0,7
+sv-SE	percent	0	0 %
+sv-SE	percent	0.05	5 %
+sv-SE	percent	0.3	30 %
+sv-SE	percent	0.995	100 %
+sv-SE	percent	1	100 %
+sv-SE	percent	12.345	1 235 %
+sv-SE	percent	-0.2	−20 %
+sv-SE	price	6299 2 USD	62,99 US$
+sv-SE	price	1234567 2 USD	12 345,67 US$
+sv-SE	price	-500 2 USD	−5,00 US$
+sv-SE	price	6299 2 EUR	62,99 €
+sv-SE	price	1234567 2 EUR	12 345,67 €
+sv-SE	price	-500 2 EUR	−5,00 €
+sv-SE	price	6299 2 GBP	62,99 GBP
+sv-SE	price	1234567 2 GBP	12 345,67 GBP
+sv-SE	price	-500 2 GBP	−5,00 GBP
+sv-SE	price	6299 2 TRY	62,99 TRY
+sv-SE	price	1234567 2 TRY	12 345,67 TRY
+sv-SE	price	-500 2 TRY	−5,00 TRY
+sv-SE	price	6299 0 JPY	6 299 JPY
+sv-SE	price	1234567 0 JPY	1 234 567 JPY
+sv-SE	price	-500 0 JPY	−500 JPY
+sv-SE	price	6299 2 BRL	62,99 BR$
+sv-SE	price	1234567 2 BRL	12 345,67 BR$
+sv-SE	price	-500 2 BRL	−5,00 BR$
+sv-SE	price	6299 2 CAD	62,99 CA$
+sv-SE	price	1234567 2 CAD	12 345,67 CA$
+sv-SE	price	-500 2 CAD	−5,00 CA$
+sv-SE	price	6299 2 AUD	62,99 AUD
+sv-SE	price	1234567 2 AUD	12 345,67 AUD
+sv-SE	price	-500 2 AUD	−5,00 AUD
+sv-SE	price	6299 2 PLN	62,99 PLN
+sv-SE	price	1234567 2 PLN	12 345,67 PLN
+sv-SE	price	-500 2 PLN	−5,00 PLN
+sv-SE	price	6299 2 RUB	62,99 RUB
+sv-SE	price	1234567 2 RUB	12 345,67 RUB
+sv-SE	price	-500 2 RUB	−5,00 RUB
+sv-SE	price	6299 2 UAH	62,99 UAH
+sv-SE	price	1234567 2 UAH	12 345,67 UAH
+sv-SE	price	-500 2 UAH	−5,00 UAH
+sv-SE	price	6299 0 XOF	6 299 F CFA
+sv-SE	price	1234567 0 XOF	1 234 567 F CFA
+sv-SE	price	-500 0 XOF	−500 F CFA
+sv-SE	price	6299 0 KRW	6 299 KRW
+sv-SE	price	1234567 0 KRW	1 234 567 KRW
+sv-SE	price	-500 0 KRW	−500 KRW
+sv-SE	price	6299 2 INR	62,99 INR
+sv-SE	price	1234567 2 INR	12 345,67 INR
+sv-SE	price	-500 2 INR	−5,00 INR
+sv-SE	price	6299 2 CNY	62,99 CNY
+sv-SE	price	1234567 2 CNY	12 345,67 CNY
+sv-SE	price	-500 2 CNY	−5,00 CNY
+sv-SE	price	6299 2 TWD	62,99 TWD
+sv-SE	price	1234567 2 TWD	12 345,67 TWD
+sv-SE	price	-500 2 TWD	−5,00 TWD
+sv-SE	price	6299 2 CZK	62,99 CZK
+sv-SE	price	1234567 2 CZK	12 345,67 CZK
+sv-SE	price	-500 2 CZK	−5,00 CZK
+sv-SE	price	6299 2 CHF	62,99 CHF
+sv-SE	price	1234567 2 CHF	12 345,67 CHF
+sv-SE	price	-500 2 CHF	−5,00 CHF
+sv-SE	price	6299 3 KWD	6,299 KWD
+sv-SE	price	1234567 3 KWD	1 234,567 KWD
+sv-SE	price	-500 3 KWD	−0,500 KWD
+sv-SE	price	6299 2 HUF	62,99 HUF
+sv-SE	price	1234567 2 HUF	12 345,67 HUF
+sv-SE	price	-500 2 HUF	−5,00 HUF
+sv-SE	price	6299 2 THB	62,99 THB
+sv-SE	price	1234567 2 THB	12 345,67 THB
+sv-SE	price	-500 2 THB	−5,00 THB
+sv-SE	price	6299 2 MXN	62,99 MX$
+sv-SE	price	1234567 2 MXN	12 345,67 MX$
+sv-SE	price	-500 2 MXN	−5,00 MX$
+sv-SE	price	6299 2 BGN	62,99 BGN
+sv-SE	price	1234567 2 BGN	12 345,67 BGN
+sv-SE	price	-500 2 BGN	−5,00 BGN
+sv-SE	price	6299 2 SEK	62,99 kr
+sv-SE	price	1234567 2 SEK	12 345,67 kr
+sv-SE	price	-500 2 SEK	−5,00 kr
+sv-SE	compact	0	0
+sv-SE	compact	0.25	0,25
+sv-SE	compact	7	7
+sv-SE	compact	88	88
+sv-SE	compact	950	950
+sv-SE	compact	999	999
+sv-SE	compact	1200	1,2 tn
+sv-SE	compact	1000	1 tn
+sv-SE	compact	1250	1,3 tn
+sv-SE	compact	9960	10 tn
+sv-SE	compact	12345	12 tn
+sv-SE	compact	99999	100 tn
+sv-SE	compact	999499	999 tn
+sv-SE	compact	1234567	1,2 mn
+sv-SE	compact	2500000	2,5 mn
+sv-SE	compact	45678901	46 mn
+sv-SE	compact	2500000000	2,5 md
+sv-SE	compact	3100000000000	3,1 bn
+sv-SE	compact	1500000000000000	1500 bn
+th	count	0	0
+th	count	7	7
+th	count	999	999
+th	count	1000	1,000
+th	count	1234	1,234
+th	count	12345	12,345
+th	count	1234567	1,234,567
+th	count	-1234	-1,234
+th	count	-98765	-98,765
+th	fixed	0.5 1	0.5
+th	fixed	1234.56 2	1,234.56
+th	fixed	3 1	3.0
+th	fixed	12345.678 2	12,345.68
+th	fixed	-0.7 1	-0.7
+th	percent	0	0%
+th	percent	0.05	5%
+th	percent	0.3	30%
+th	percent	0.995	100%
+th	percent	1	100%
+th	percent	12.345	1,235%
+th	percent	-0.2	-20%
+th	price	6299 2 USD	US$62.99
+th	price	1234567 2 USD	US$12,345.67
+th	price	-500 2 USD	-US$5.00
+th	price	6299 2 EUR	€62.99
+th	price	1234567 2 EUR	€12,345.67
+th	price	-500 2 EUR	-€5.00
+th	price	6299 2 GBP	£62.99
+th	price	1234567 2 GBP	£12,345.67
+th	price	-500 2 GBP	-£5.00
+th	price	6299 2 TRY	TRY 62.99
+th	price	1234567 2 TRY	TRY 12,345.67
+th	price	-500 2 TRY	-TRY 5.00
+th	price	6299 0 JPY	¥6,299
+th	price	1234567 0 JPY	¥1,234,567
+th	price	-500 0 JPY	-¥500
+th	price	6299 2 BRL	R$62.99
+th	price	1234567 2 BRL	R$12,345.67
+th	price	-500 2 BRL	-R$5.00
+th	price	6299 2 CAD	CA$62.99
+th	price	1234567 2 CAD	CA$12,345.67
+th	price	-500 2 CAD	-CA$5.00
+th	price	6299 2 AUD	AU$62.99
+th	price	1234567 2 AUD	AU$12,345.67
+th	price	-500 2 AUD	-AU$5.00
+th	price	6299 2 PLN	PLN 62.99
+th	price	1234567 2 PLN	PLN 12,345.67
+th	price	-500 2 PLN	-PLN 5.00
+th	price	6299 2 RUB	RUB 62.99
+th	price	1234567 2 RUB	RUB 12,345.67
+th	price	-500 2 RUB	-RUB 5.00
+th	price	6299 2 UAH	UAH 62.99
+th	price	1234567 2 UAH	UAH 12,345.67
+th	price	-500 2 UAH	-UAH 5.00
+th	price	6299 0 XOF	F CFA 6,299
+th	price	1234567 0 XOF	F CFA 1,234,567
+th	price	-500 0 XOF	-F CFA 500
+th	price	6299 0 KRW	₩6,299
+th	price	1234567 0 KRW	₩1,234,567
+th	price	-500 0 KRW	-₩500
+th	price	6299 2 INR	₹62.99
+th	price	1234567 2 INR	₹12,345.67
+th	price	-500 2 INR	-₹5.00
+th	price	6299 2 CNY	CN¥62.99
+th	price	1234567 2 CNY	CN¥12,345.67
+th	price	-500 2 CNY	-CN¥5.00
+th	price	6299 2 TWD	NT$62.99
+th	price	1234567 2 TWD	NT$12,345.67
+th	price	-500 2 TWD	-NT$5.00
+th	price	6299 2 CZK	CZK 62.99
+th	price	1234567 2 CZK	CZK 12,345.67
+th	price	-500 2 CZK	-CZK 5.00
+th	price	6299 2 CHF	CHF 62.99
+th	price	1234567 2 CHF	CHF 12,345.67
+th	price	-500 2 CHF	-CHF 5.00
+th	price	6299 3 KWD	KWD 6.299
+th	price	1234567 3 KWD	KWD 1,234.567
+th	price	-500 3 KWD	-KWD 0.500
+th	price	6299 2 HUF	HUF 62.99
+th	price	1234567 2 HUF	HUF 12,345.67
+th	price	-500 2 HUF	-HUF 5.00
+th	price	6299 2 THB	฿62.99
+th	price	1234567 2 THB	฿12,345.67
+th	price	-500 2 THB	-฿5.00
+th	price	6299 2 MXN	MX$62.99
+th	price	1234567 2 MXN	MX$12,345.67
+th	price	-500 2 MXN	-MX$5.00
+th	price	6299 2 BGN	BGN 62.99
+th	price	1234567 2 BGN	BGN 12,345.67
+th	price	-500 2 BGN	-BGN 5.00
+th	price	6299 2 SEK	SEK 62.99
+th	price	1234567 2 SEK	SEK 12,345.67
+th	price	-500 2 SEK	-SEK 5.00
+th	compact	0	0
+th	compact	0.25	0.25
+th	compact	7	7
+th	compact	88	88
+th	compact	950	950
+th	compact	999	999
+th	compact	1200	1.2K
+th	compact	1000	1K
+th	compact	1250	1.3K
+th	compact	9960	10K
+th	compact	12345	12K
+th	compact	99999	100K
+th	compact	999499	999K
+th	compact	1234567	1.2M
+th	compact	2500000	2.5M
+th	compact	45678901	46M
+th	compact	2500000000	2.5B
+th	compact	3100000000000	3.1T
+th	compact	1500000000000000	1500T
+tr	count	0	0
+tr	count	7	7
+tr	count	999	999
+tr	count	1000	1.000
+tr	count	1234	1.234
+tr	count	12345	12.345
+tr	count	1234567	1.234.567
+tr	count	-1234	-1.234
+tr	count	-98765	-98.765
+tr	fixed	0.5 1	0,5
+tr	fixed	1234.56 2	1.234,56
+tr	fixed	3 1	3,0
+tr	fixed	12345.678 2	12.345,68
+tr	fixed	-0.7 1	-0,7
+tr	percent	0	%0
+tr	percent	0.05	%5
+tr	percent	0.3	%30
+tr	percent	0.995	%100
+tr	percent	1	%100
+tr	percent	12.345	%1.235
+tr	percent	-0.2	-%20
+tr	price	6299 2 USD	$62,99
+tr	price	1234567 2 USD	$12.345,67
+tr	price	-500 2 USD	-$5,00
+tr	price	6299 2 EUR	€62,99
+tr	price	1234567 2 EUR	€12.345,67
+tr	price	-500 2 EUR	-€5,00
+tr	price	6299 2 GBP	£62,99
+tr	price	1234567 2 GBP	£12.345,67
+tr	price	-500 2 GBP	-£5,00
+tr	price	6299 2 TRY	₺62,99
+tr	price	1234567 2 TRY	₺12.345,67
+tr	price	-500 2 TRY	-₺5,00
+tr	price	6299 0 JPY	¥6.299
+tr	price	1234567 0 JPY	¥1.234.567
+tr	price	-500 0 JPY	-¥500
+tr	price	6299 2 BRL	R$62,99
+tr	price	1234567 2 BRL	R$12.345,67
+tr	price	-500 2 BRL	-R$5,00
+tr	price	6299 2 CAD	CA$62,99
+tr	price	1234567 2 CAD	CA$12.345,67
+tr	price	-500 2 CAD	-CA$5,00
+tr	price	6299 2 AUD	AU$62,99
+tr	price	1234567 2 AUD	AU$12.345,67
+tr	price	-500 2 AUD	-AU$5,00
+tr	price	6299 2 PLN	PLN 62,99
+tr	price	1234567 2 PLN	PLN 12.345,67
+tr	price	-500 2 PLN	-PLN 5,00
+tr	price	6299 2 RUB	RUB 62,99
+tr	price	1234567 2 RUB	RUB 12.345,67
+tr	price	-500 2 RUB	-RUB 5,00
+tr	price	6299 2 UAH	UAH 62,99
+tr	price	1234567 2 UAH	UAH 12.345,67
+tr	price	-500 2 UAH	-UAH 5,00
+tr	price	6299 0 XOF	F CFA 6.299
+tr	price	1234567 0 XOF	F CFA 1.234.567
+tr	price	-500 0 XOF	-F CFA 500
+tr	price	6299 0 KRW	₩6.299
+tr	price	1234567 0 KRW	₩1.234.567
+tr	price	-500 0 KRW	-₩500
+tr	price	6299 2 INR	₹62,99
+tr	price	1234567 2 INR	₹12.345,67
+tr	price	-500 2 INR	-₹5,00
+tr	price	6299 2 CNY	CN¥62,99
+tr	price	1234567 2 CNY	CN¥12.345,67
+tr	price	-500 2 CNY	-CN¥5,00
+tr	price	6299 2 TWD	NT$62,99
+tr	price	1234567 2 TWD	NT$12.345,67
+tr	price	-500 2 TWD	-NT$5,00
+tr	price	6299 2 CZK	CZK 62,99
+tr	price	1234567 2 CZK	CZK 12.345,67
+tr	price	-500 2 CZK	-CZK 5,00
+tr	price	6299 2 CHF	CHF 62,99
+tr	price	1234567 2 CHF	CHF 12.345,67
+tr	price	-500 2 CHF	-CHF 5,00
+tr	price	6299 3 KWD	KWD 6,299
+tr	price	1234567 3 KWD	KWD 1.234,567
+tr	price	-500 3 KWD	-KWD 0,500
+tr	price	6299 2 HUF	HUF 62,99
+tr	price	1234567 2 HUF	HUF 12.345,67
+tr	price	-500 2 HUF	-HUF 5,00
+tr	price	6299 2 THB	฿62,99
+tr	price	1234567 2 THB	฿12.345,67
+tr	price	-500 2 THB	-฿5,00
+tr	price	6299 2 MXN	MX$62,99
+tr	price	1234567 2 MXN	MX$12.345,67
+tr	price	-500 2 MXN	-MX$5,00
+tr	price	6299 2 BGN	BGN 62,99
+tr	price	1234567 2 BGN	BGN 12.345,67
+tr	price	-500 2 BGN	-BGN 5,00
+tr	price	6299 2 SEK	SEK 62,99
+tr	price	1234567 2 SEK	SEK 12.345,67
+tr	price	-500 2 SEK	-SEK 5,00
+tr	compact	0	0
+tr	compact	0.25	0,25
+tr	compact	7	7
+tr	compact	88	88
+tr	compact	950	950
+tr	compact	999	999
+tr	compact	1200	1,2 B
+tr	compact	1000	1 B
+tr	compact	1250	1,3 B
+tr	compact	9960	10 B
+tr	compact	12345	12 B
+tr	compact	99999	100 B
+tr	compact	999499	999 B
+tr	compact	1234567	1,2 Mn
+tr	compact	2500000	2,5 Mn
+tr	compact	45678901	46 Mn
+tr	compact	2500000000	2,5 Mr
+tr	compact	3100000000000	3,1 Tn
+tr	compact	1500000000000000	1500 Tn
+uk	count	0	0
+uk	count	7	7
+uk	count	999	999
+uk	count	1000	1 000
+uk	count	1234	1 234
+uk	count	12345	12 345
+uk	count	1234567	1 234 567
+uk	count	-1234	-1 234
+uk	count	-98765	-98 765
+uk	fixed	0.5 1	0,5
+uk	fixed	1234.56 2	1 234,56
+uk	fixed	3 1	3,0
+uk	fixed	12345.678 2	12 345,68
+uk	fixed	-0.7 1	-0,7
+uk	percent	0	0%
+uk	percent	0.05	5%
+uk	percent	0.3	30%
+uk	percent	0.995	100%
+uk	percent	1	100%
+uk	percent	12.345	1 235%
+uk	percent	-0.2	-20%
+uk	price	6299 2 USD	62,99 USD
+uk	price	1234567 2 USD	12 345,67 USD
+uk	price	-500 2 USD	-5,00 USD
+uk	price	6299 2 EUR	62,99 EUR
+uk	price	1234567 2 EUR	12 345,67 EUR
+uk	price	-500 2 EUR	-5,00 EUR
+uk	price	6299 2 GBP	62,99 GBP
+uk	price	1234567 2 GBP	12 345,67 GBP
+uk	price	-500 2 GBP	-5,00 GBP
+uk	price	6299 2 TRY	62,99 TRY
+uk	price	1234567 2 TRY	12 345,67 TRY
+uk	price	-500 2 TRY	-5,00 TRY
+uk	price	6299 0 JPY	6 299 ¥
+uk	price	1234567 0 JPY	1 234 567 ¥
+uk	price	-500 0 JPY	-500 ¥
+uk	price	6299 2 BRL	62,99 BRL
+uk	price	1234567 2 BRL	12 345,67 BRL
+uk	price	-500 2 BRL	-5,00 BRL
+uk	price	6299 2 CAD	62,99 CAD
+uk	price	1234567 2 CAD	12 345,67 CAD
+uk	price	-500 2 CAD	-5,00 CAD
+uk	price	6299 2 AUD	62,99 AUD
+uk	price	1234567 2 AUD	12 345,67 AUD
+uk	price	-500 2 AUD	-5,00 AUD
+uk	price	6299 2 PLN	62,99 PLN
+uk	price	1234567 2 PLN	12 345,67 PLN
+uk	price	-500 2 PLN	-5,00 PLN
+uk	price	6299 2 RUB	62,99 RUB
+uk	price	1234567 2 RUB	12 345,67 RUB
+uk	price	-500 2 RUB	-5,00 RUB
+uk	price	6299 2 UAH	62,99 ₴
+uk	price	1234567 2 UAH	12 345,67 ₴
+uk	price	-500 2 UAH	-5,00 ₴
+uk	price	6299 0 XOF	6 299 F CFA
+uk	price	1234567 0 XOF	1 234 567 F CFA
+uk	price	-500 0 XOF	-500 F CFA
+uk	price	6299 0 KRW	6 299 KRW
+uk	price	1234567 0 KRW	1 234 567 KRW
+uk	price	-500 0 KRW	-500 KRW
+uk	price	6299 2 INR	62,99 INR
+uk	price	1234567 2 INR	12 345,67 INR
+uk	price	-500 2 INR	-5,00 INR
+uk	price	6299 2 CNY	62,99 CNY
+uk	price	1234567 2 CNY	12 345,67 CNY
+uk	price	-500 2 CNY	-5,00 CNY
+uk	price	6299 2 TWD	62,99 TWD
+uk	price	1234567 2 TWD	12 345,67 TWD
+uk	price	-500 2 TWD	-5,00 TWD
+uk	price	6299 2 CZK	62,99 CZK
+uk	price	1234567 2 CZK	12 345,67 CZK
+uk	price	-500 2 CZK	-5,00 CZK
+uk	price	6299 2 CHF	62,99 CHF
+uk	price	1234567 2 CHF	12 345,67 CHF
+uk	price	-500 2 CHF	-5,00 CHF
+uk	price	6299 3 KWD	6,299 KWD
+uk	price	1234567 3 KWD	1 234,567 KWD
+uk	price	-500 3 KWD	-0,500 KWD
+uk	price	6299 2 HUF	62,99 HUF
+uk	price	1234567 2 HUF	12 345,67 HUF
+uk	price	-500 2 HUF	-5,00 HUF
+uk	price	6299 2 THB	62,99 THB
+uk	price	1234567 2 THB	12 345,67 THB
+uk	price	-500 2 THB	-5,00 THB
+uk	price	6299 2 MXN	62,99 MXN
+uk	price	1234567 2 MXN	12 345,67 MXN
+uk	price	-500 2 MXN	-5,00 MXN
+uk	price	6299 2 BGN	62,99 BGN
+uk	price	1234567 2 BGN	12 345,67 BGN
+uk	price	-500 2 BGN	-5,00 BGN
+uk	price	6299 2 SEK	62,99 SEK
+uk	price	1234567 2 SEK	12 345,67 SEK
+uk	price	-500 2 SEK	-5,00 SEK
+uk	compact	0	0
+uk	compact	0.25	0,25
+uk	compact	7	7
+uk	compact	88	88
+uk	compact	950	950
+uk	compact	999	999
+uk	compact	1200	1,2 тис.
+uk	compact	1000	1 тис.
+uk	compact	1250	1,3 тис.
+uk	compact	9960	10 тис.
+uk	compact	12345	12 тис.
+uk	compact	99999	100 тис.
+uk	compact	999499	999 тис.
+uk	compact	1234567	1,2 млн
+uk	compact	2500000	2,5 млн
+uk	compact	45678901	46 млн
+uk	compact	2500000000	2,5 млрд
+uk	compact	3100000000000	3,1 трлн
+uk	compact	1500000000000000	1500 трлн
+vi	count	0	0
+vi	count	7	7
+vi	count	999	999
+vi	count	1000	1.000
+vi	count	1234	1.234
+vi	count	12345	12.345
+vi	count	1234567	1.234.567
+vi	count	-1234	-1.234
+vi	count	-98765	-98.765
+vi	fixed	0.5 1	0,5
+vi	fixed	1234.56 2	1.234,56
+vi	fixed	3 1	3,0
+vi	fixed	12345.678 2	12.345,68
+vi	fixed	-0.7 1	-0,7
+vi	percent	0	0%
+vi	percent	0.05	5%
+vi	percent	0.3	30%
+vi	percent	0.995	100%
+vi	percent	1	100%
+vi	percent	12.345	1.235%
+vi	percent	-0.2	-20%
+vi	price	6299 2 USD	62,99 US$
+vi	price	1234567 2 USD	12.345,67 US$
+vi	price	-500 2 USD	-5,00 US$
+vi	price	6299 2 EUR	62,99 €
+vi	price	1234567 2 EUR	12.345,67 €
+vi	price	-500 2 EUR	-5,00 €
+vi	price	6299 2 GBP	62,99 £
+vi	price	1234567 2 GBP	12.345,67 £
+vi	price	-500 2 GBP	-5,00 £
+vi	price	6299 2 TRY	62,99 TRY
+vi	price	1234567 2 TRY	12.345,67 TRY
+vi	price	-500 2 TRY	-5,00 TRY
+vi	price	6299 0 JPY	6.299 ¥
+vi	price	1234567 0 JPY	1.234.567 ¥
+vi	price	-500 0 JPY	-500 ¥
+vi	price	6299 2 BRL	62,99 R$
+vi	price	1234567 2 BRL	12.345,67 R$
+vi	price	-500 2 BRL	-5,00 R$
+vi	price	6299 2 CAD	62,99 CA$
+vi	price	1234567 2 CAD	12.345,67 CA$
+vi	price	-500 2 CAD	-5,00 CA$
+vi	price	6299 2 AUD	62,99 AU$
+vi	price	1234567 2 AUD	12.345,67 AU$
+vi	price	-500 2 AUD	-5,00 AU$
+vi	price	6299 2 PLN	62,99 PLN
+vi	price	1234567 2 PLN	12.345,67 PLN
+vi	price	-500 2 PLN	-5,00 PLN
+vi	price	6299 2 RUB	62,99 RUB
+vi	price	1234567 2 RUB	12.345,67 RUB
+vi	price	-500 2 RUB	-5,00 RUB
+vi	price	6299 2 UAH	62,99 UAH
+vi	price	1234567 2 UAH	12.345,67 UAH
+vi	price	-500 2 UAH	-5,00 UAH
+vi	price	6299 0 XOF	6.299 F CFA
+vi	price	1234567 0 XOF	1.234.567 F CFA
+vi	price	-500 0 XOF	-500 F CFA
+vi	price	6299 0 KRW	6.299 ₩
+vi	price	1234567 0 KRW	1.234.567 ₩
+vi	price	-500 0 KRW	-500 ₩
+vi	price	6299 2 INR	62,99 ₹
+vi	price	1234567 2 INR	12.345,67 ₹
+vi	price	-500 2 INR	-5,00 ₹
+vi	price	6299 2 CNY	62,99 CN¥
+vi	price	1234567 2 CNY	12.345,67 CN¥
+vi	price	-500 2 CNY	-5,00 CN¥
+vi	price	6299 2 TWD	62,99 NT$
+vi	price	1234567 2 TWD	12.345,67 NT$
+vi	price	-500 2 TWD	-5,00 NT$
+vi	price	6299 2 CZK	62,99 CZK
+vi	price	1234567 2 CZK	12.345,67 CZK
+vi	price	-500 2 CZK	-5,00 CZK
+vi	price	6299 2 CHF	62,99 CHF
+vi	price	1234567 2 CHF	12.345,67 CHF
+vi	price	-500 2 CHF	-5,00 CHF
+vi	price	6299 3 KWD	6,299 KWD
+vi	price	1234567 3 KWD	1.234,567 KWD
+vi	price	-500 3 KWD	-0,500 KWD
+vi	price	6299 2 HUF	62,99 HUF
+vi	price	1234567 2 HUF	12.345,67 HUF
+vi	price	-500 2 HUF	-5,00 HUF
+vi	price	6299 2 THB	62,99 ฿
+vi	price	1234567 2 THB	12.345,67 ฿
+vi	price	-500 2 THB	-5,00 ฿
+vi	price	6299 2 MXN	62,99 MX$
+vi	price	1234567 2 MXN	12.345,67 MX$
+vi	price	-500 2 MXN	-5,00 MX$
+vi	price	6299 2 BGN	62,99 BGN
+vi	price	1234567 2 BGN	12.345,67 BGN
+vi	price	-500 2 BGN	-5,00 BGN
+vi	price	6299 2 SEK	62,99 SEK
+vi	price	1234567 2 SEK	12.345,67 SEK
+vi	price	-500 2 SEK	-5,00 SEK
+vi	compact	0	0
+vi	compact	0.25	0,25
+vi	compact	7	7
+vi	compact	88	88
+vi	compact	950	950
+vi	compact	999	999
+vi	compact	1200	1,2 N
+vi	compact	1000	1 N
+vi	compact	1250	1,3 N
+vi	compact	9960	10 N
+vi	compact	12345	12 N
+vi	compact	99999	100 N
+vi	compact	999499	999 N
+vi	compact	1234567	1,2 Tr
+vi	compact	2500000	2,5 Tr
+vi	compact	45678901	46 Tr
+vi	compact	2500000000	2,5 T
+vi	compact	3100000000000	3,1 NT
+vi	compact	1500000000000000	1500 NT
+zh-CN	count	0	0
+zh-CN	count	7	7
+zh-CN	count	999	999
+zh-CN	count	1000	1,000
+zh-CN	count	1234	1,234
+zh-CN	count	12345	12,345
+zh-CN	count	1234567	1,234,567
+zh-CN	count	-1234	-1,234
+zh-CN	count	-98765	-98,765
+zh-CN	fixed	0.5 1	0.5
+zh-CN	fixed	1234.56 2	1,234.56
+zh-CN	fixed	3 1	3.0
+zh-CN	fixed	12345.678 2	12,345.68
+zh-CN	fixed	-0.7 1	-0.7
+zh-CN	percent	0	0%
+zh-CN	percent	0.05	5%
+zh-CN	percent	0.3	30%
+zh-CN	percent	0.995	100%
+zh-CN	percent	1	100%
+zh-CN	percent	12.345	1,235%
+zh-CN	percent	-0.2	-20%
+zh-CN	price	6299 2 USD	US$62.99
+zh-CN	price	1234567 2 USD	US$12,345.67
+zh-CN	price	-500 2 USD	-US$5.00
+zh-CN	price	6299 2 EUR	€62.99
+zh-CN	price	1234567 2 EUR	€12,345.67
+zh-CN	price	-500 2 EUR	-€5.00
+zh-CN	price	6299 2 GBP	£62.99
+zh-CN	price	1234567 2 GBP	£12,345.67
+zh-CN	price	-500 2 GBP	-£5.00
+zh-CN	price	6299 2 TRY	TRY 62.99
+zh-CN	price	1234567 2 TRY	TRY 12,345.67
+zh-CN	price	-500 2 TRY	-TRY 5.00
+zh-CN	price	6299 0 JPY	JP¥6,299
+zh-CN	price	1234567 0 JPY	JP¥1,234,567
+zh-CN	price	-500 0 JPY	-JP¥500
+zh-CN	price	6299 2 BRL	R$62.99
+zh-CN	price	1234567 2 BRL	R$12,345.67
+zh-CN	price	-500 2 BRL	-R$5.00
+zh-CN	price	6299 2 CAD	CA$62.99
+zh-CN	price	1234567 2 CAD	CA$12,345.67
+zh-CN	price	-500 2 CAD	-CA$5.00
+zh-CN	price	6299 2 AUD	AU$62.99
+zh-CN	price	1234567 2 AUD	AU$12,345.67
+zh-CN	price	-500 2 AUD	-AU$5.00
+zh-CN	price	6299 2 PLN	PLN 62.99
+zh-CN	price	1234567 2 PLN	PLN 12,345.67
+zh-CN	price	-500 2 PLN	-PLN 5.00
+zh-CN	price	6299 2 RUB	RUB 62.99
+zh-CN	price	1234567 2 RUB	RUB 12,345.67
+zh-CN	price	-500 2 RUB	-RUB 5.00
+zh-CN	price	6299 2 UAH	UAH 62.99
+zh-CN	price	1234567 2 UAH	UAH 12,345.67
+zh-CN	price	-500 2 UAH	-UAH 5.00
+zh-CN	price	6299 0 XOF	F CFA 6,299
+zh-CN	price	1234567 0 XOF	F CFA 1,234,567
+zh-CN	price	-500 0 XOF	-F CFA 500
+zh-CN	price	6299 0 KRW	₩6,299
+zh-CN	price	1234567 0 KRW	₩1,234,567
+zh-CN	price	-500 0 KRW	-₩500
+zh-CN	price	6299 2 INR	₹62.99
+zh-CN	price	1234567 2 INR	₹12,345.67
+zh-CN	price	-500 2 INR	-₹5.00
+zh-CN	price	6299 2 CNY	¥62.99
+zh-CN	price	1234567 2 CNY	¥12,345.67
+zh-CN	price	-500 2 CNY	-¥5.00
+zh-CN	price	6299 2 TWD	NT$62.99
+zh-CN	price	1234567 2 TWD	NT$12,345.67
+zh-CN	price	-500 2 TWD	-NT$5.00
+zh-CN	price	6299 2 CZK	CZK 62.99
+zh-CN	price	1234567 2 CZK	CZK 12,345.67
+zh-CN	price	-500 2 CZK	-CZK 5.00
+zh-CN	price	6299 2 CHF	CHF 62.99
+zh-CN	price	1234567 2 CHF	CHF 12,345.67
+zh-CN	price	-500 2 CHF	-CHF 5.00
+zh-CN	price	6299 3 KWD	KWD 6.299
+zh-CN	price	1234567 3 KWD	KWD 1,234.567
+zh-CN	price	-500 3 KWD	-KWD 0.500
+zh-CN	price	6299 2 HUF	HUF 62.99
+zh-CN	price	1234567 2 HUF	HUF 12,345.67
+zh-CN	price	-500 2 HUF	-HUF 5.00
+zh-CN	price	6299 2 THB	THB 62.99
+zh-CN	price	1234567 2 THB	THB 12,345.67
+zh-CN	price	-500 2 THB	-THB 5.00
+zh-CN	price	6299 2 MXN	MX$62.99
+zh-CN	price	1234567 2 MXN	MX$12,345.67
+zh-CN	price	-500 2 MXN	-MX$5.00
+zh-CN	price	6299 2 BGN	BGN 62.99
+zh-CN	price	1234567 2 BGN	BGN 12,345.67
+zh-CN	price	-500 2 BGN	-BGN 5.00
+zh-CN	price	6299 2 SEK	SEK 62.99
+zh-CN	price	1234567 2 SEK	SEK 12,345.67
+zh-CN	price	-500 2 SEK	-SEK 5.00
+zh-CN	compact	0	0
+zh-CN	compact	0.25	0.25
+zh-CN	compact	7	7
+zh-CN	compact	88	88
+zh-CN	compact	950	950
+zh-CN	compact	999	999
+zh-CN	compact	1200	1200
+zh-CN	compact	1000	1000
+zh-CN	compact	1250	1250
+zh-CN	compact	9960	9960
+zh-CN	compact	12345	1.2万
+zh-CN	compact	99999	10万
+zh-CN	compact	999499	100万
+zh-CN	compact	1234567	123万
+zh-CN	compact	2500000	250万
+zh-CN	compact	45678901	4568万
+zh-CN	compact	2500000000	25亿
+zh-CN	compact	3100000000000	3.1万亿
+zh-CN	compact	1500000000000000	1500万亿
+zh-TW	count	0	0
+zh-TW	count	7	7
+zh-TW	count	999	999
+zh-TW	count	1000	1,000
+zh-TW	count	1234	1,234
+zh-TW	count	12345	12,345
+zh-TW	count	1234567	1,234,567
+zh-TW	count	-1234	-1,234
+zh-TW	count	-98765	-98,765
+zh-TW	fixed	0.5 1	0.5
+zh-TW	fixed	1234.56 2	1,234.56
+zh-TW	fixed	3 1	3.0
+zh-TW	fixed	12345.678 2	12,345.68
+zh-TW	fixed	-0.7 1	-0.7
+zh-TW	percent	0	0%
+zh-TW	percent	0.05	5%
+zh-TW	percent	0.3	30%
+zh-TW	percent	0.995	100%
+zh-TW	percent	1	100%
+zh-TW	percent	12.345	1,235%
+zh-TW	percent	-0.2	-20%
+zh-TW	price	6299 2 USD	US$62.99
+zh-TW	price	1234567 2 USD	US$12,345.67
+zh-TW	price	-500 2 USD	-US$5.00
+zh-TW	price	6299 2 EUR	€62.99
+zh-TW	price	1234567 2 EUR	€12,345.67
+zh-TW	price	-500 2 EUR	-€5.00
+zh-TW	price	6299 2 GBP	£62.99
+zh-TW	price	1234567 2 GBP	£12,345.67
+zh-TW	price	-500 2 GBP	-£5.00
+zh-TW	price	6299 2 TRY	TRY 62.99
+zh-TW	price	1234567 2 TRY	TRY 12,345.67
+zh-TW	price	-500 2 TRY	-TRY 5.00
+zh-TW	price	6299 0 JPY	¥6,299
+zh-TW	price	1234567 0 JPY	¥1,234,567
+zh-TW	price	-500 0 JPY	-¥500
+zh-TW	price	6299 2 BRL	R$62.99
+zh-TW	price	1234567 2 BRL	R$12,345.67
+zh-TW	price	-500 2 BRL	-R$5.00
+zh-TW	price	6299 2 CAD	CA$62.99
+zh-TW	price	1234567 2 CAD	CA$12,345.67
+zh-TW	price	-500 2 CAD	-CA$5.00
+zh-TW	price	6299 2 AUD	AU$62.99
+zh-TW	price	1234567 2 AUD	AU$12,345.67
+zh-TW	price	-500 2 AUD	-AU$5.00
+zh-TW	price	6299 2 PLN	PLN 62.99
+zh-TW	price	1234567 2 PLN	PLN 12,345.67
+zh-TW	price	-500 2 PLN	-PLN 5.00
+zh-TW	price	6299 2 RUB	RUB 62.99
+zh-TW	price	1234567 2 RUB	RUB 12,345.67
+zh-TW	price	-500 2 RUB	-RUB 5.00
+zh-TW	price	6299 2 UAH	UAH 62.99
+zh-TW	price	1234567 2 UAH	UAH 12,345.67
+zh-TW	price	-500 2 UAH	-UAH 5.00
+zh-TW	price	6299 0 XOF	F CFA 6,299
+zh-TW	price	1234567 0 XOF	F CFA 1,234,567
+zh-TW	price	-500 0 XOF	-F CFA 500
+zh-TW	price	6299 0 KRW	￦6,299
+zh-TW	price	1234567 0 KRW	￦1,234,567
+zh-TW	price	-500 0 KRW	-￦500
+zh-TW	price	6299 2 INR	₹62.99
+zh-TW	price	1234567 2 INR	₹12,345.67
+zh-TW	price	-500 2 INR	-₹5.00
+zh-TW	price	6299 2 CNY	CN¥62.99
+zh-TW	price	1234567 2 CNY	CN¥12,345.67
+zh-TW	price	-500 2 CNY	-CN¥5.00
+zh-TW	price	6299 2 TWD	$62.99
+zh-TW	price	1234567 2 TWD	$12,345.67
+zh-TW	price	-500 2 TWD	-$5.00
+zh-TW	price	6299 2 CZK	CZK 62.99
+zh-TW	price	1234567 2 CZK	CZK 12,345.67
+zh-TW	price	-500 2 CZK	-CZK 5.00
+zh-TW	price	6299 2 CHF	CHF 62.99
+zh-TW	price	1234567 2 CHF	CHF 12,345.67
+zh-TW	price	-500 2 CHF	-CHF 5.00
+zh-TW	price	6299 3 KWD	KWD 6.299
+zh-TW	price	1234567 3 KWD	KWD 1,234.567
+zh-TW	price	-500 3 KWD	-KWD 0.500
+zh-TW	price	6299 2 HUF	HUF 62.99
+zh-TW	price	1234567 2 HUF	HUF 12,345.67
+zh-TW	price	-500 2 HUF	-HUF 5.00
+zh-TW	price	6299 2 THB	THB 62.99
+zh-TW	price	1234567 2 THB	THB 12,345.67
+zh-TW	price	-500 2 THB	-THB 5.00
+zh-TW	price	6299 2 MXN	MX$62.99
+zh-TW	price	1234567 2 MXN	MX$12,345.67
+zh-TW	price	-500 2 MXN	-MX$5.00
+zh-TW	price	6299 2 BGN	BGN 62.99
+zh-TW	price	1234567 2 BGN	BGN 12,345.67
+zh-TW	price	-500 2 BGN	-BGN 5.00
+zh-TW	price	6299 2 SEK	SEK 62.99
+zh-TW	price	1234567 2 SEK	SEK 12,345.67
+zh-TW	price	-500 2 SEK	-SEK 5.00
+zh-TW	compact	0	0
+zh-TW	compact	0.25	0.25
+zh-TW	compact	7	7
+zh-TW	compact	88	88
+zh-TW	compact	950	950
+zh-TW	compact	999	999
+zh-TW	compact	1200	1200
+zh-TW	compact	1000	1000
+zh-TW	compact	1250	1250
+zh-TW	compact	9960	9960
+zh-TW	compact	12345	1.2萬
+zh-TW	compact	99999	10萬
+zh-TW	compact	999499	100萬
+zh-TW	compact	1234567	123萬
+zh-TW	compact	2500000	250萬
+zh-TW	compact	45678901	4568萬
+zh-TW	compact	2500000000	25億
+zh-TW	compact	3100000000000	3.1兆
+zh-TW	compact	1500000000000000	1500兆
+en-US	price	100000 2 HKD	HK$1,000.00
+en-US	price	100000 2 ILS	₪1,000.00
+en-US	price	100000 2 NZD	NZ$1,000.00
+en-US	price	100000 2 PHP	₱1,000.00
+en-US	price	100000 0 VND	₫100,000
+en-US	price	100000 0 XAF	FCFA 100,000
+en-US	price	100000 2 XCD	EC$1,000.00
+en-US	price	100000 0 XPF	CFPF 100,000
+en-GB	price	100000 2 HKD	HK$1,000.00
+en-GB	price	100000 2 ILS	₪1,000.00
+en-GB	price	100000 2 NZD	NZ$1,000.00
+en-GB	price	100000 2 PHP	₱1,000.00
+en-GB	price	100000 0 VND	₫100,000
+en-GB	price	100000 0 XAF	FCFA 100,000
+en-GB	price	100000 2 XCD	EC$1,000.00
+en-GB	price	100000 0 XPF	CFPF 100,000
+bg	price	100000 0 XAF	100 000 FCFA
+bg	price	100000 0 XPF	100 000 CFPF
+cs	price	100000 2 HKD	1 000,00 HK$
+cs	price	100000 2 NZD	1 000,00 NZ$
+cs	price	100000 0 XAF	100 000 FCFA
+cs	price	100000 2 XCD	1 000,00 EC$
+cs	price	100000 0 XPF	100 000 CFPF
+da	price	100000 2 DKK	1.000,00 kr.
+da	price	100000 2 HKD	1.000,00 HK$
+da	price	100000 2 ILS	1.000,00 ₪
+da	price	100000 2 NZD	1.000,00 NZ$
+da	price	100000 0 VND	100.000 ₫
+da	price	100000 0 XAF	100.000 FCFA
+da	price	100000 2 XCD	1.000,00 EC$
+da	price	100000 0 XPF	100.000 CFPF
+de	price	100000 2 HKD	1.000,00 HK$
+de	price	100000 2 ILS	1.000,00 ₪
+de	price	100000 2 NZD	1.000,00 NZ$
+de	price	100000 0 VND	100.000 ₫
+de	price	100000 0 XAF	100.000 FCFA
+de	price	100000 2 XCD	1.000,00 EC$
+de	price	100000 0 XPF	100.000 CFPF
+el	price	100000 2 HKD	1.000,00 HK$
+el	price	100000 2 ILS	1.000,00 ₪
+el	price	100000 2 NZD	1.000,00 NZ$
+el	price	100000 0 VND	100.000 ₫
+el	price	100000 0 XAF	100.000 FCFA
+el	price	100000 2 XCD	1.000,00 EC$
+el	price	100000 0 XPF	100.000 CFPF
+es-419	price	100000 0 XPF	CFPF 100,000
+es-ES	price	100000 0 VND	100.000 ₫
+es-ES	price	100000 0 XPF	100.000 CFPF
+fi	price	100000 0 XAF	100 000 FCFA
+fr	price	100000 2 ARS	1 000,00 $AR
+fr	price	100000 2 BMD	1 000,00 $BM
+fr	price	100000 2 BND	1 000,00 $BN
+fr	price	100000 2 BZD	1 000,00 $BZ
+fr	price	100000 0 CLP	100 000 $CL
+fr	price	100000 2 COP	1 000,00 $CO
+fr	price	100000 2 FJD	1 000,00 $FJ
+fr	price	100000 2 FKP	1 000,00 £FK
+fr	price	100000 2 GIP	1 000,00 £GI
+fr	price	100000 2 ILS	1 000,00 ₪
+fr	price	100000 2 LBP	1 000,00 £LB
+fr	price	100000 2 NAD	1 000,00 $NA
+fr	price	100000 2 NZD	1 000,00 $NZ
+fr	price	100000 2 SBD	1 000,00 $SB
+fr	price	100000 2 SGD	1 000,00 $SG
+fr	price	100000 2 SRD	1 000,00 $SR
+fr	price	100000 2 TTD	1 000,00 $TT
+fr	price	100000 2 UYU	1 000,00 $UY
+fr	price	100000 0 VND	100 000 ₫
+fr	price	100000 2 WST	1 000,00 $WS
+fr	price	100000 0 XAF	100 000 FCFA
+fr	price	100000 0 XPF	100 000 FCFP
+hi	price	100000 2 HKD	HK$1,000.00
+hi	price	100000 2 ILS	₪1,000.00
+hi	price	100000 2 NZD	NZ$1,000.00
+hi	price	100000 0 VND	₫1,00,000
+hi	price	100000 0 XAF	FCFA 1,00,000
+hi	price	100000 2 XCD	EC$1,000.00
+hi	price	100000 0 XPF	CFPF 1,00,000
+hr	price	100000 2 HRK	1.000,00 kn
+hr	price	100000 0 XAF	100.000 FCFA
+hu	price	100000 0 XAF	100 000 FCFA
+hu	price	100000 0 XPF	100 000 CFPF
+id	price	100000 2 HKD	HK$1.000,00
+id	price	100000 2 IDR	Rp 1.000,00
+id	price	100000 2 ILS	₪1.000,00
+id	price	100000 2 NZD	NZ$1.000,00
+id	price	100000 0 VND	₫100.000
+id	price	100000 0 XAF	FCFA 100.000
+id	price	100000 2 XCD	EC$1.000,00
+id	price	100000 0 XPF	CFPF 100.000
+it	price	100000 2 ILS	1000,00 ₪
+it	price	100000 2 NZD	1000,00 NZ$
+it	price	100000 2 PHP	1000,00 ₱
+it	price	100000 0 XAF	100.000 FCFA
+it	price	100000 2 XCD	1000,00 EC$
+it	price	100000 0 XPF	100.000 CFPF
+ja	price	100000 2 HKD	HK$1,000.00
+ja	price	100000 2 ILS	₪1,000.00
+ja	price	100000 2 NZD	NZ$1,000.00
+ja	price	100000 0 VND	₫100,000
+ja	price	100000 0 XAF	FCFA 100,000
+ja	price	100000 2 XCD	EC$1,000.00
+ja	price	100000 0 XPF	CFPF 100,000
+ko	price	100000 2 HKD	HK$1,000.00
+ko	price	100000 2 ILS	₪1,000.00
+ko	price	100000 2 NZD	NZ$1,000.00
+ko	price	100000 0 VND	₫100,000
+ko	price	100000 0 XAF	FCFA 100,000
+ko	price	100000 2 XCD	EC$1,000.00
+ko	price	100000 0 XPF	CFPF 100,000
+nl	price	100000 2 FJD	FJ$ 1.000,00
+nl	price	100000 2 HKD	HK$ 1.000,00
+nl	price	100000 2 ILS	₪ 1.000,00
+nl	price	100000 2 NZD	NZ$ 1.000,00
+nl	price	100000 2 SBD	SI$ 1.000,00
+nl	price	100000 0 VND	₫ 100.000
+nl	price	100000 0 XAF	FCFA 100.000
+nl	price	100000 2 XCD	EC$ 1.000,00
+no	price	100000 2 NOK	1 000,00 kr
+pl	price	100000 0 XAF	100 000 FCFA
+pl	price	100000 2 XCD	1000,00 EC$
+pl	price	100000 0 XPF	100 000 CFPF
+pt-BR	price	100000 2 HKD	HK$ 1.000,00
+pt-BR	price	100000 2 ILS	₪ 1.000,00
+pt-BR	price	100000 2 NZD	NZ$ 1.000,00
+pt-BR	price	100000 0 VND	₫ 100.000
+pt-BR	price	100000 0 XAF	FCFA 100.000
+pt-BR	price	100000 2 XCD	EC$ 1.000,00
+pt-BR	price	100000 0 XPF	CFPF 100.000
+ro	price	100000 0 XAF	100.000 FCFA
+ro	price	100000 0 XPF	100.000 CFPF
+ru	price	100000 2 HKD	1 000,00 HK$
+ru	price	100000 2 ILS	1 000,00 ₪
+ru	price	100000 2 NZD	1 000,00 NZ$
+ru	price	100000 2 TMT	1 000,00 ТМТ
+ru	price	100000 0 VND	100 000 ₫
+ru	price	100000 0 XAF	100 000 FCFA
+ru	price	100000 2 XCD	1 000,00 EC$
+ru	price	100000 0 XPF	100 000 CFPF
+sv-SE	price	100000 2 BBD	1 000,00 Bds$
+sv-SE	price	100000 2 BMD	1 000,00 BM$
+sv-SE	price	100000 2 BSD	1 000,00 BS$
+sv-SE	price	100000 2 BZD	1 000,00 BZ$
+sv-SE	price	100000 2 DKK	1 000,00 Dkr
+sv-SE	price	100000 2 DOP	1 000,00 RD$
+sv-SE	price	100000 2 EGP	1 000,00 EG£
+sv-SE	price	100000 2 ILS	1 000,00 ₪
+sv-SE	price	100000 0 ISK	100 000 Ikr
+sv-SE	price	100000 2 JMD	1 000,00 JM$
+sv-SE	price	100000 2 NOK	1 000,00 Nkr
+sv-SE	price	100000 0 XAF	100 000 FCFA
+sv-SE	price	100000 2 XCD	1 000,00 EC$
+sv-SE	price	100000 0 XPF	100 000 CFPF
+th	price	100000 2 HKD	HK$1,000.00
+th	price	100000 2 ILS	₪1,000.00
+th	price	100000 2 NZD	NZ$1,000.00
+th	price	100000 0 VND	₫100,000
+th	price	100000 0 XAF	FCFA 100,000
+th	price	100000 2 XCD	EC$1,000.00
+th	price	100000 0 XPF	CFPF 100,000
+tr	price	100000 2 HKD	HK$1.000,00
+tr	price	100000 2 ILS	₪1.000,00
+tr	price	100000 2 NZD	NZ$1.000,00
+tr	price	100000 0 VND	₫100.000
+tr	price	100000 0 XAF	FCFA 100.000
+tr	price	100000 2 XCD	EC$1.000,00
+tr	price	100000 0 XPF	CFPF 100.000
+uk	price	100000 0 XAF	100 000 FCFA
+uk	price	100000 0 XPF	100 000 CFPF
+vi	price	100000 2 HKD	1.000,00 HK$
+vi	price	100000 2 ILS	1.000,00 ₪
+vi	price	100000 2 NZD	1.000,00 NZ$
+vi	price	100000 0 VND	100.000 ₫
+vi	price	100000 0 XAF	100.000 FCFA
+vi	price	100000 2 XCD	1.000,00 EC$
+vi	price	100000 0 XPF	100.000 CFPF
+zh-CN	price	100000 2 HKD	HK$1,000.00
+zh-CN	price	100000 2 ILS	₪1,000.00
+zh-CN	price	100000 2 NZD	NZ$1,000.00
+zh-CN	price	100000 0 VND	₫100,000
+zh-CN	price	100000 0 XAF	FCFA 100,000
+zh-CN	price	100000 2 XCD	EC$1,000.00
+zh-CN	price	100000 0 XPF	CFPF 100,000
+zh-TW	price	100000 2 HKD	HK$1,000.00
+zh-TW	price	100000 2 ILS	₪1,000.00
+zh-TW	price	100000 2 NZD	NZ$1,000.00
+zh-TW	price	100000 0 VND	₫100,000
+zh-TW	price	100000 0 XAF	FCFA 100,000
+zh-TW	price	100000 2 XCD	EC$1,000.00
+zh-TW	price	100000 0 XPF	CFPF 100,000
+en-US	duration	5400000	1h 30m
+en-US	duration	4442405000	1,234h 5s
+en-US	duration	40	40ms
+en-US	duration	7272000	2h 1m 12s
+en-US	duration	4932005	1h 22m 12s 5ms
+en-GB	duration	5400000	1h 30m
+en-GB	duration	4442405000	1,234h 5s
+en-GB	duration	40	40ms
+en-GB	duration	7272000	2h 1m 12s
+en-GB	duration	4932005	1h 22m 12s 5ms
+bg	duration	5400000	1 ч и 30 мин
+bg	duration	4442405000	1234 ч и 5 с
+bg	duration	40	40 мсек
+bg	duration	7272000	2 ч, 1 мин, 12 с
+bg	duration	4932005	1 ч, 22 мин, 12 с, 5 мсек
+cs	duration	5400000	1 h 30 m
+cs	duration	4442405000	1 234 h 5 s
+cs	duration	40	40 ms
+cs	duration	7272000	2 h 1 m 12 s
+cs	duration	4932005	1 h 22 m 12 s 5 ms
+da	duration	5400000	1 t og 30 m
+da	duration	4442405000	1.234 t og 5 s
+da	duration	40	40 ms
+da	duration	7272000	2 t, 1 m og 12 s
+da	duration	4932005	1 t, 22 m, 12 s og 5 ms
+de	duration	5400000	1h, 30 Min.
+de	duration	4442405000	1.234h, 5 Sek.
+de	duration	40	40 ms
+de	duration	7272000	2h, 1 Min. und 12 Sek.
+de	duration	4932005	1h, 22 Min., 12 Sek. und 5 ms
+el	duration	5400000	1 ώ 30 λ
+el	duration	4442405000	1.234 ώ 5 δ
+el	duration	40	40 ms
+el	duration	7272000	2 ώ 1 λ 12 δ
+el	duration	4932005	1 ώ 22 λ 12 δ 5 ms
+es-419	duration	5400000	1h 30min
+es-419	duration	4442405000	1,234h 5s
+es-419	duration	40	40ms
+es-419	duration	7272000	2h 1min 12s
+es-419	duration	4932005	1h 22min 12s 5ms
+es-ES	duration	5400000	1h 30min
+es-ES	duration	4442405000	1234h 5s
+es-ES	duration	40	40ms
+es-ES	duration	7272000	2h 1min 12s
+es-ES	duration	4932005	1h 22min 12s 5ms
+fi	duration	5400000	1t 30min
+fi	duration	4442405000	1 234t 5s
+fi	duration	40	40ms
+fi	duration	7272000	2t 1min 12s
+fi	duration	4932005	1t 22min 12s 5ms
+fr	duration	5400000	1h 30min
+fr	duration	4442405000	1 234h 5s
+fr	duration	40	40ms
+fr	duration	7272000	2h 1min 12s
+fr	duration	4932005	1h 22min 12s 5ms
+hi	duration	5400000	1 घं 30 मि
+hi	duration	4442405000	1,234 घं 5 से
+hi	duration	40	40 मि॰से॰
+hi	duration	7272000	2 घं, 1 मि 12 से
+hi	duration	4932005	1 घं, 22 मि, 12 से 5 मि॰से॰
+hr	duration	5400000	1 h 30 m
+hr	duration	4442405000	1.234 h 5 s
+hr	duration	40	40 ms
+hr	duration	7272000	2 h 1 m 12 s
+hr	duration	4932005	1 h 22 m 12 s 5 ms
+hu	duration	5400000	1 ó és 30 p
+hu	duration	4442405000	1234 ó és 5 mp
+hu	duration	40	40 ms
+hu	duration	7272000	2 ó, 1 p és 12 mp
+hu	duration	4932005	1 ó, 22 p, 12 mp és 5 ms
+id	duration	5400000	1 j, 30 mnt
+id	duration	4442405000	1.234 j, 5 dtk
+id	duration	40	40 md
+id	duration	7272000	2 j, 1 mnt, 12 dtk
+id	duration	4932005	1 j, 22 mnt, 12 dtk, 5 md
+it	duration	5400000	1h 30min
+it	duration	4442405000	1234h 5s
+it	duration	40	40ms
+it	duration	7272000	2h 1min 12s
+it	duration	4932005	1h 22min 12s 5ms
+ja	duration	5400000	1h30m
+ja	duration	4442405000	1,234h5s
+ja	duration	40	40ms
+ja	duration	7272000	2h1m12s
+ja	duration	4932005	1h22m12s5ms
+ko	duration	5400000	1시간 30분
+ko	duration	4442405000	1,234시간 5초
+ko	duration	40	40ms
+ko	duration	7272000	2시간 1분 12초
+ko	duration	4932005	1시간 22분 12초 5ms
+lt	duration	5400000	1 h 30 min.
+lt	duration	4442405000	1 234 h 5 s
+lt	duration	40	40 ms
+lt	duration	7272000	2 h 1 min. 12 s
+lt	duration	4932005	1 h 22 min. 12 s 5 ms
+nl	duration	5400000	1 u, 30 m
+nl	duration	4442405000	1.234 u, 5 s
+nl	duration	40	40 ms
+nl	duration	7272000	2 u, 1 m, 12 s
+nl	duration	4932005	1 u, 22 m, 12 s, 5 ms
+no	duration	5400000	1t, 30m
+no	duration	4442405000	1 234t, 5s
+no	duration	40	40ms
+no	duration	7272000	2t, 1m, 12s
+no	duration	4932005	1t, 22m, 12s, 5ms
+pl	duration	5400000	1 h i 30 min
+pl	duration	4442405000	1234 h i 5 s
+pl	duration	40	40 ms
+pl	duration	7272000	2 h, 1 min i 12 s
+pl	duration	4932005	1 h, 22 min, 12 s i 5 ms
+pt-BR	duration	5400000	1 h 30 min
+pt-BR	duration	4442405000	1.234 h 5 s
+pt-BR	duration	40	40 ms
+pt-BR	duration	7272000	2 h 1 min 12 s
+pt-BR	duration	4932005	1 h 22 min 12 s 5 ms
+ro	duration	5400000	1 h, 30 m
+ro	duration	4442405000	1.234 h, 5 s
+ro	duration	40	40 ms
+ro	duration	7272000	2 h, 1 m, 12 s
+ro	duration	4932005	1 h, 22 m, 12 s, 5 ms
+ru	duration	5400000	1 ч 30 мин
+ru	duration	4442405000	1 234 ч 5 с
+ru	duration	40	40 мс
+ru	duration	7272000	2 ч 1 мин 12 с
+ru	duration	4932005	1 ч 22 мин 12 с 5 мс
+sv-SE	duration	5400000	1h 30m
+sv-SE	duration	4442405000	1 234h 5s
+sv-SE	duration	40	40ms
+sv-SE	duration	7272000	2h 1m 12s
+sv-SE	duration	4932005	1h 22m 12s 5ms
+th	duration	5400000	1ชม. 30นาที
+th	duration	4442405000	1,234ชม. 5วิ
+th	duration	40	40 มิลลิวิ
+th	duration	7272000	2ชม. 1นาที 12วิ
+th	duration	4932005	1ชม. 22นาที 12วิ 5 มิลลิวิ
+tr	duration	5400000	1 sa 30d
+tr	duration	4442405000	1.234s 5sn
+tr	duration	40	40msn
+tr	duration	7272000	2s 1d 12sn
+tr	duration	4932005	1 sa 22d 12sn 5msn
+uk	duration	5400000	1г і 30х
+uk	duration	4442405000	1 234г і 5с
+uk	duration	40	40мс
+uk	duration	7272000	2г, 1х і 12с
+uk	duration	4932005	1г, 22х, 12с і 5мс
+vi	duration	5400000	1 giờ 30 phút
+vi	duration	4442405000	1.234 giờ 5 giây
+vi	duration	40	40 mili giây
+vi	duration	7272000	2 giờ 1 phút 12 giây
+vi	duration	4932005	1 giờ 22 phút 12 giây 5 mili giây
+zh-CN	duration	5400000	1小时30分钟
+zh-CN	duration	4442405000	1,234小时5秒
+zh-CN	duration	40	40ms
+zh-CN	duration	7272000	2小时1分钟12秒
+zh-CN	duration	4932005	1小时22分钟12秒5ms
+zh-TW	duration	5400000	1 小時30 分鐘
+zh-TW	duration	4442405000	1,234 小時5 秒
+zh-TW	duration	40	40 毫秒
+zh-TW	duration	7272000	2 小時1 分鐘12 秒
+zh-TW	duration	4932005	1 小時22 分鐘12 秒5 毫秒

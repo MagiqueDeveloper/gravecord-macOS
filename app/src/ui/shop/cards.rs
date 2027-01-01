@@ -641,7 +641,7 @@ impl Root {
                     text(16., 20., 500., "--text-strong")
                         .min_w(px(0.))
                         .truncate()
-                        .child(user.display_name().to_owned()),
+                        .child(crate::emoji_font::name(user.display_name().to_owned())),
                 )
         });
         // The placeholder user: the gray default avatar with an online dot (`#706F74` on the dark themes) and the
@@ -2566,6 +2566,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

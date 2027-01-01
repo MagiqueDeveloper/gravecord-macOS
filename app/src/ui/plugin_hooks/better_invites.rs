@@ -28,33 +28,18 @@ pub(in crate::ui) fn expiry_label(expires_at: &str, now_secs: i64) -> Option<Str
     let parsed = chrono::DateTime::parse_from_rfc3339(expires_at.trim()).ok()?;
     let delta = parsed.timestamp() - now_secs;
     if delta <= 0 {
-        return Some("This invite has expired".to_owned());
+        return Some(dc_intl::tr("This invite has expired").to_owned());
     }
-    let rel = if delta < 60 {
-        "in less than a minute".to_owned()
+    let (key, count) = if delta < 60 {
+        return Some(dc_intl::tr("This invite will expire in less than a minute").to_owned());
     } else if delta < 3600 {
-        let mins = delta / 60;
-        if mins == 1 {
-            "in 1 minute".to_owned()
-        } else {
-            format!("in {mins} minutes")
-        }
+        ("plugin.better-invites.expires-minutes", delta / 60)
     } else if delta < 86400 {
-        let hrs = delta / 3600;
-        if hrs == 1 {
-            "in 1 hour".to_owned()
-        } else {
-            format!("in {hrs} hours")
-        }
+        ("plugin.better-invites.expires-hours", delta / 3600)
     } else {
-        let days = delta / 86400;
-        if days == 1 {
-            "in 1 day".to_owned()
-        } else {
-            format!("in {days} days")
-        }
+        ("plugin.better-invites.expires-days", delta / 86400)
     };
-    Some(format!("This invite will expire {rel}"))
+    Some(dc_intl::msg!(key, count = count))
 }
 
 /// Key and address of the inviter's picture; the client's blue one for an account without a picture.
@@ -78,9 +63,9 @@ pub(in crate::ui) fn inviter_headline(
     guild_name: &str,
 ) -> String {
     if is_self {
-        format!("You sent an invite to join {guild_name}")
+        dc_intl::msg!("plugin.better-invites.you-sent-an-invite-to-join", guild = guild_name)
     } else {
-        format!("{inviter_name} invited you to {guild_name}")
+        dc_intl::msg!("plugin.better-invites.invited-you-to", inviter = inviter_name, guild = guild_name)
     }
 }
 
@@ -145,7 +130,7 @@ impl Root {
         let username = inviter
             .get("username")
             .and_then(Value::as_str)
-            .unwrap_or("Unknown");
+            .unwrap_or(dc_intl::t("yWkgeO"));
         let display = global_name.unwrap_or(username);
         let is_self = self
             .stores
@@ -188,7 +173,7 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-subtle"))
-                        .child(headline),
+                        .child(crate::emoji_font::name(headline)),
                 )
                 .into_any_element(),
         )

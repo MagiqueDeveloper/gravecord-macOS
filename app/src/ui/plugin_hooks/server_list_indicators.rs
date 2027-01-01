@@ -22,9 +22,9 @@ fn mode_in(state: &State) -> Option<i64> {
 /// The tooltip of the item.
 pub(super) fn text(mode: i64, friends: usize, servers: usize) -> String {
     match mode {
-        SERVER => format!("{servers} Servers"),
-        FRIEND => format!("{friends} Friends"),
-        _ => format!("{friends} Friends, {servers} Servers"),
+        SERVER => dc_intl::format("0fkj8J", &[("count", dc_intl::Arg::Num(servers as f64))]),
+        FRIEND => dc_intl::msg!("plugin.server-list-indicators.friends", friends = friends),
+        _ => dc_intl::msg!("plugin.server-list-indicators.friends-servers", friends = friends, servers = servers),
     }
 }
 

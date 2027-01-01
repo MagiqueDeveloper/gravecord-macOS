@@ -158,7 +158,7 @@ impl Root {
                         .text_size(px(12.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child(format!("GitHub Repositories ({count})")),
+                        .child(dc_intl::msg!("plugin.github-repos.github-repositories", count = count)),
                 )
                 .children(top.into_iter().enumerate().map(|(i, repo)| {
                     let url = repo.html_url.clone();
@@ -247,7 +247,7 @@ impl Root {
                 .pt(px(20.))
                 .text_size(px(14.))
                 .text_color(default)
-                .child("Loading repositories...")
+                .child(dc_intl::tr("Loading repositories..."))
                 .into_any_element();
         };
         if repos.is_empty() {
@@ -255,7 +255,7 @@ impl Root {
                 .pt(px(20.))
                 .text_size(px(14.))
                 .text_color(default)
-                .child("No public repositories found.")
+                .child(dc_intl::tr("No public repositories found."))
                 .into_any_element();
         }
         div()

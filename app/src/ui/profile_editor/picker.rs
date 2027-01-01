@@ -712,6 +712,7 @@ impl Root {
                     .children(item_upsell),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

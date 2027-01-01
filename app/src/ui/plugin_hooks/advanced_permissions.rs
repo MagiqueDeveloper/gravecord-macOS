@@ -82,7 +82,7 @@ impl Root {
                         .line_height(px(24.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Simplified permissions"),
+                        .child(dc_intl::tr("Simplified permissions")),
                 )
                 .child(
                     gpui::svg()

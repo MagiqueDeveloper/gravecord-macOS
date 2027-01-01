@@ -134,6 +134,13 @@ impl Member {
         })
     }
 
+    /// The nickname to show, `None` also where a name of this client alone stands in for it ([`crate::aliases`]).
+    pub fn shown_nick(&self) -> Option<&str> {
+        self.nick
+            .as_deref()
+            .filter(|_| !crate::aliases::hides_nick(self.user.id))
+    }
+
     /// `GUILD_MEMBER_AVATAR`, module 486020. No override means use the user's global avatar.
     pub fn avatar_url(&self, guild: Id) -> Option<String> {
         let hash = self.avatar.as_ref()?;
@@ -199,6 +206,11 @@ impl GuildMembers {
     /// The guild's members in arrival order. Every member of the guild counts as asked for from here on.
     pub fn of(&self, guild: Id) -> &[Member] {
         self.asked.guilds().insert(guild);
+        self.guilds.get(&guild).map_or(&[], Vec::as_slice)
+    }
+
+    /// `of` for a reader that shows none of them: the members do not count as asked for.
+    pub fn known(&self, guild: Id) -> &[Member] {
         self.guilds.get(&guild).map_or(&[], Vec::as_slice)
     }
 

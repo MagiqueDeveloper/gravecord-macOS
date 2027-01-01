@@ -992,7 +992,7 @@ impl Root {
                                                 .line_height(px(15.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(rgb(0xe4e4e6))
-                                                .child(dc_intl::t("F+x38C").to_uppercase()),
+                                                .child(dc_intl::uppercase(dc_intl::t("F+x38C"))),
                                         ),
                                 )
                             }),
@@ -1159,7 +1159,7 @@ impl Root {
                                         self.with_tip(
                                             format!("upload-remix-tip-{index}"),
                                             super::tooltip::Tip::body(
-                                                super::tooltip::Body::Text("Remix Image".into()),
+                                                super::tooltip::Body::Text(dc_intl::tr("Remix Image").into()),
                                                 super::tooltip::Side::Top,
                                             ),
                                             action(
@@ -1391,7 +1391,7 @@ impl Root {
                     .group_drag_over::<ExternalPaths>(group, |style| {
                         style.text_color(color("--text-link"))
                     })
-                    .child(opt.display_name().to_owned()),
+                    .child(crate::emoji_font::name(opt.display_name().to_owned())),
             )
             .into_any_element()
     }
@@ -1483,7 +1483,7 @@ pub(super) fn file_types_text(types: &[String]) -> Option<String> {
         [] => None,
         [one] => Some((*one).to_owned()),
         [one, two] => Some(format!("{one} or {two}")),
-        [first @ .., last] => Some(format!("{}, or {last}", first.join(", "))),
+        [first @ .., last] => Some(dc_intl::msg!("Z5Vt52", maxAge = first.join(", "), maxUses = last)),
     }
 }
 

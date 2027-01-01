@@ -74,11 +74,11 @@ impl Default for Apps {
 /// The hero text of a category page (`eE`): the description by category id.
 fn category_description(id: i64) -> &'static str {
     match id {
-        4 => "Watch videos, listen to music, and share moments together.",
-        6 => "Jump into solo puzzles, party games, competitive showdowns, and more.",
-        8 => "Build, manage, and grow a thriving community.",
-        9 => "Gather, spark conversations, and build connections.",
-        10 => "Add convenience, organization, and productivity to your hangouts.",
+        4 => dc_intl::tr("Watch videos, listen to music, and share moments together."),
+        6 => dc_intl::tr("Jump into solo puzzles, party games, competitive showdowns, and more."),
+        8 => dc_intl::tr("Build, manage, and grow a thriving community."),
+        9 => dc_intl::tr("Gather, spark conversations, and build connections."),
+        10 => dc_intl::t("lfBt2T"),
         _ => "",
     }
 }
@@ -324,12 +324,12 @@ impl Root {
             .as_ref()
             .map(|search| search.query.clone())
             .unwrap_or_default();
-        format!("Search results for \"{query}\"")
+        dc_intl::msg!("zHdzqW", query = query)
     }
 
     pub(super) fn apps_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.discover.apps.tab;
-        let mut tabs: Vec<(i64, String)> = vec![(0, "Featured".to_owned())];
+        let mut tabs: Vec<(i64, String)> = vec![(0, dc_intl::t("ijDDwz").to_owned())];
         tabs.extend(
             self.discover
                 .apps
@@ -493,7 +493,7 @@ impl Root {
                                     })
                                     .when(app.promoted, |row| {
                                         row.child(
-                                            text(12., 16., 500., "--text-muted").child("Promoted"),
+                                            text(12., 16., 500., "--text-muted").child(dc_intl::t("/eVltv")),
                                         )
                                     }),
                             )
@@ -569,14 +569,14 @@ impl Root {
                         div()
                             .flex()
                             .flex_col()
-                            .child(text(20., 24., 600., "--text-strong").child("Have Questions?"))
+                            .child(text(20., 24., 600., "--text-strong").child(dc_intl::tr("Have Questions?")))
                             .child(
                                 text(12., 16., 400., "--text-default").child(
-                                    "Visit our help center to learn more about using and discovering apps on Discord.",
+                                    dc_intl::tr("Visit our help center to learn more about using and discovering apps on Discord."),
                                 ),
                             ),
                     )
-                    .child(self.app_button("discover-learn-more", "Learn More", Some(40.), true, cx).on_click(
+                    .child(self.app_button("discover-learn-more", dc_intl::t("PuB1W7"), Some(40.), true, cx).on_click(
                         cx.listener(|_, _, _, cx| cx.open_url(LEARN_MORE)),
                     )),
             )
@@ -667,8 +667,8 @@ impl Root {
         let mut page = div().w_full().flex().flex_col();
         if tab == 0 {
             page = page.child(self.discover_hero_split(
-                ["Find things to", "do together"],
-                "Bring the fun to your hangouts with apps for games, music, creative tools, and more.",
+                "kEcZ97",
+                dc_intl::tr("Bring the fun to your hangouts with apps for games, music, creative tools, and more."),
                 width + 8.,
             ));
             match self.discover.apps.collections.clone() {
@@ -682,8 +682,8 @@ impl Root {
                 }
                 Load::Failed => {
                     page = page.child(self.discover_message(
-                        "Uh oh, something went wrong",
-                        "Try again later",
+                        dc_intl::tr("Uh oh, something went wrong"),
+                        dc_intl::tr("Try again later"),
                         Some("discover-apps-retry"),
                         cx,
                     ));
@@ -716,8 +716,8 @@ impl Root {
                 }
                 Load::Failed => {
                     page = page.child(self.discover_message(
-                        "Uh oh, something went wrong",
-                        "Try again later",
+                        dc_intl::tr("Uh oh, something went wrong"),
+                        dc_intl::tr("Try again later"),
                         Some("discover-apps-retry"),
                         cx,
                     ));
@@ -729,8 +729,15 @@ impl Root {
     }
 
     /// The Apps hero: two title lines, each its own heading.
-    fn discover_hero_split(&self, lines: [&str; 2], description: &str, width: f32) -> AnyElement {
-        self.discover_hero(&lines.join("\n"), description, width)
+    /// `title`'s paragraphs are a line each.
+    fn discover_hero_split(
+        &self,
+        title: &'static str,
+        description: &str,
+        width: f32,
+    ) -> AnyElement {
+        let title = crate::ui::message_text::paragraphs(title, &[]).join("\n");
+        self.discover_hero(&title, description, width)
     }
 
     /// Page buttons under a paginated grid: previous, up to seven numbers around the current page, next.
@@ -777,7 +784,7 @@ impl Root {
         if current > 1 {
             row = row.child(button(
                 "discover-page-prev".into(),
-                "Previous".into(),
+                dc_intl::tr("Previous").into(),
                 current - 1,
                 false,
             ));
@@ -793,7 +800,7 @@ impl Root {
         if current < pages {
             row = row.child(button(
                 "discover-page-next".into(),
-                "Next".into(),
+                dc_intl::t("XiOHRX").into(),
                 current + 1,
                 false,
             ));
@@ -818,7 +825,7 @@ impl Root {
             return div().into_any_element();
         };
         let mut rows: Vec<(Option<i64>, String, u64)> =
-            vec![(None, "All".to_owned(), search.all_total)];
+            vec![(None, dc_intl::t("E407b7").to_owned(), search.all_total)];
         for (id, count) in &search.counts {
             let name = self
                 .discover
@@ -892,10 +899,10 @@ impl Root {
                         .iter()
                         .find(|category| category.id == id)
                 }) {
-                    Some(category) => format!("No results found in {}", category.name),
-                    None => "No results found".to_owned(),
+                    Some(category) => dc_intl::msg!("FjCaNB", categoryName = category.name),
+                    None => dc_intl::tr("No results found").to_owned(),
                 };
-                self.discover_message(&heading, "Try searching for something else.", None, cx)
+                self.discover_message(&heading, dc_intl::tr("Try searching for something else."), None, cx)
             }
             Load::Ready(result) => div()
                 .w_full()
@@ -903,7 +910,7 @@ impl Root {
                 .child(self.app_pages(result.pages, search.page, cx))
                 .into_any_element(),
             Load::Failed => {
-                self.discover_message("Uh oh, something went wrong", "Try again later", None, cx)
+                self.discover_message(dc_intl::tr("Uh oh, something went wrong"), dc_intl::tr("Try again later"), None, cx)
             }
             _ => div().into_any_element(),
         };
@@ -974,14 +981,14 @@ impl Root {
                             .and_then(app_data::parse_app)
                             .filter(|app| app.embedded)
                             .map(|_| {
-                                self.app_button("discover-head-launch", "Launch", None, true, cx)
+                                self.app_button("discover-head-launch", dc_intl::tr("Launch"), None, true, cx)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.launch_activity(&id.to_string(), cx)
                                     }))
                             }),
                     )
                     .child(
-                        self.app_button("discover-head-add", "Add App", None, false, cx)
+                        self.app_button("discover-head-add", dc_intl::tr("Add App"), None, false, cx)
                             .on_click(cx.listener(move |this, _, _, cx| this.app_add(id, cx))),
                     )
                     .child(
@@ -1057,8 +1064,8 @@ impl Root {
             Load::Ready(body) => body,
             Load::Failed => {
                 return self.discover_message(
-                    "Uh oh, something went wrong",
-                    "Try again later",
+                    dc_intl::tr("Uh oh, something went wrong"),
+                    dc_intl::tr("Try again later"),
                     Some("discover-app-retry"),
                     cx,
                 );
@@ -1133,12 +1140,12 @@ impl Root {
             .filter_map(|code| code.as_str())
             .map(|code| {
                 if code == "en-US" {
-                    "English, US".to_owned()
+                    dc_intl::tr("English, US").to_owned()
                 } else {
                     data::LANGUAGES
                         .iter()
                         .find(|(known, _)| *known == code)
-                        .map_or_else(|| code.to_owned(), |(_, name)| (*name).to_owned())
+                        .map_or_else(|| code.to_owned(), |(_, name)| dc_intl::tr(name).to_owned())
                 }
             })
             .collect();
@@ -1156,16 +1163,13 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .child(section("Server Count"))
+                            .child(section(dc_intl::tr("Server Count")))
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(8.))
                                     .child(icon("discover_servers_count", 16., "--text-muted"))
-                                    .child(text(14., 18., 400., "--text-default").child(format!(
-                                        "in {} servers",
-                                        app_data::short_count(count)
-                                    ))),
+                                    .child(text(14., 18., 400., "--text-default").child(dc_intl::msg!("GQjq6c", guildCount = app_data::short_count(count)))),
                             ),
                     )
                 })
@@ -1179,7 +1183,7 @@ impl Root {
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.))
-                                .child(section("Categories"))
+                                .child(section(dc_intl::tr("Categories")))
                                 .child(div().flex().gap(px(8.)).children(
                                     body["categories"].as_array().into_iter().flatten().map(
                                         |row| {
@@ -1209,7 +1213,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .child(section("Supported Languages"))
+                            .child(section(dc_intl::tr("Supported Languages")))
                             .child(
                                 text(14., 18., 600., "--text-default").child(languages.join(", ")),
                             ),
@@ -1217,8 +1221,8 @@ impl Root {
                 })
                 .child({
                     let links: Vec<(&'static str, String)> = [
-                        ("Terms of Service", body["terms_of_service_url"].as_str()),
-                        ("Privacy Policy", body["privacy_policy_url"].as_str()),
+                        (dc_intl::tr("Terms of Service"), body["terms_of_service_url"].as_str()),
+                        (dc_intl::t("kH3JR5"), body["privacy_policy_url"].as_str()),
                     ]
                     .into_iter()
                     .filter_map(|(label, url)| {
@@ -1229,7 +1233,7 @@ impl Root {
                         this.flex()
                             .flex_col()
                             .gap(px(12.))
-                            .child(section("Links"))
+                            .child(section(dc_intl::tr("Links")))
                             .children(links.into_iter().map(|(label, url)| {
                                 div()
                                     .id(label)
@@ -1390,7 +1394,7 @@ impl Root {
                                                 this.child(
                                                     self.app_button(
                                                         "discover-launch",
-                                                        "Launch",
+                                                        dc_intl::tr("Launch"),
                                                         Some(40.),
                                                         true,
                                                         cx,
@@ -1408,7 +1412,7 @@ impl Root {
                                             .child(
                                                 self.app_button(
                                                     "discover-add",
-                                                    "Add App",
+                                                    dc_intl::tr("Add App"),
                                                     Some(40.),
                                                     false,
                                                     cx,
@@ -1464,7 +1468,7 @@ impl Root {
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.))
-                                    .child(text(20., 24., 600., "--text-strong").child("Overview"))
+                                    .child(text(20., 24., 600., "--text-strong").child(dc_intl::t("txraKS")))
                                     .child(
                                         div()
                                             .id("discover-overview")
@@ -1498,7 +1502,7 @@ impl Root {
                                                     cx.notify();
                                                 }))
                                                 .child(text(16., 20., 600., "--text-muted").child(
-                                                    if open { "Show less" } else { "Show more" },
+                                                    if open { dc_intl::tr("Show less") } else { dc_intl::t("ZDRyuq") },
                                                 ))
                                                 .child(icon(
                                                     "discover_show_more",
@@ -1516,7 +1520,7 @@ impl Root {
                             )
                             .when(!commands.is_empty(), |this| {
                                 this.child(app_section(
-                                    "Popular Slash Commands",
+                                    dc_intl::tr("Popular Slash Commands"),
                                     div().flex().flex_col().gap(px(16.)).children(
                                         commands.iter().map(|(name, description)| {
                                             div()
@@ -1546,14 +1550,14 @@ impl Root {
                             })
                             .when(!permissions.is_empty(), |this| {
                                 this.child(app_section(
-                                    "Permissions",
+                                    dc_intl::tr("Permissions"),
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap(px(12.))
                                         .child(
                                             text(12., 16., 600., "--text-strong")
-                                                .child("Required Permissions"),
+                                                .child(dc_intl::tr("Required Permissions")),
                                         )
                                         .child(div().grid().grid_cols(3).gap(px(10.)).children(
                                             permissions.iter().map(|label| {
@@ -1581,7 +1585,7 @@ impl Root {
                                         .gap(px(16.))
                                         .child(
                                             text(14., 18., 600., "--text-strong")
-                                                .child("You Might Also Like"),
+                                                .child(dc_intl::t("E8wCnk")),
                                         )
                                         .child(
                                             div().grid().grid_cols(2).gap(px(16.)).children(
@@ -1691,46 +1695,41 @@ impl Root {
                     .border_color(color("--border-subtle"))
                     .child(
                         text(14., 18., 600., "--text-default")
-                            .child("This app can access the following data in the server:"),
+                            .child(dc_intl::tr("This app can access the following data in the server:")),
                     )
                     .when(intents.message_content, |this| {
                         this.child(row(
                             "discover_intent_chat",
-                            "Read Messages",
-                            "Can access messages in the server and read their contents.",
+                            dc_intl::tr("Read Messages"),
+                            dc_intl::tr("Can access messages in the server and read their contents."),
                         ))
                     })
                     .when(intents.presences, |this| {
                         this.child(row(
                             "discover_intent_presence",
-                            "Presence",
-                            "Can see online status of server members and what they are playing, watching, or listening to.",
+                            dc_intl::tr("Presence"),
+                            dc_intl::tr("Can see online status of server members and what they are playing, watching, or listening to."),
                         ))
                     })
                     .when(intents.members, |this| {
                         this.child(row(
                             "discover_intent_members",
-                            "Members",
-                            "Can see who's in the server and their roles, nicknames, and permission changes.",
+                            dc_intl::t("QZql7O"),
+                            dc_intl::tr("Can see who's in the server and their roles, nicknames, and permission changes."),
                         ))
                     }),
             );
         }
-        content = content.child(self.app_markdown(
-            &format!(
-                "All apps can access a set of baseline data. Please visit the [Help Center]({DATA_ACCESS_HELP}) to learn more."
-            ),
-            cx,
-        ));
+        let linked = |key: &str, url: &str| {
+            let (before, link, after) = crate::ui::message_text::split_message(key, &[], "$link");
+            format!("{before}[{link}]({url}){after}")
+        };
+        content = content.child(self.app_markdown(&linked("iWxyRW", DATA_ACCESS_HELP), cx));
         if let Some(url) = privacy {
-            content = content.child(div().mt(px(8.)).child(self.app_markdown(
-                &format!(
-                    "For more information about this app's privacy practices, see the developer's [privacy policy]({url})."
-                ),
-                cx,
-            )));
+            let text = linked("agYVY5", &url);
+            content = content.child(div().mt(px(8.)).child(self.app_markdown(&text, cx)));
         }
-        app_section("Data Access", content)
+        app_section(dc_intl::tr("Data Access"), content)
     }
 
     /// `appContainer_T6XJeD`: a related application, 48px icon, name, category and description.

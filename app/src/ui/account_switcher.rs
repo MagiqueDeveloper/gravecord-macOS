@@ -179,6 +179,12 @@ pub(super) struct State {
     /// The "..." menu of an account card: the account and where it opened.
     pub more: Option<(u64, gpui::Point<gpui::Pixels>)>,
     pub add: Option<AddAccount>,
+    /// The other accounts that are listened for (`other_accounts`), as the shell was last told.
+    pub watched: Vec<u64>,
+    /// The mentions that wait in them.
+    pub waiting: std::collections::HashMap<u64, u64>,
+    /// The channel this session was opened for, by a click on another account's notification.
+    pub opens: Option<u64>,
 }
 
 /// The Add Account dialog (module 365225): the login form with `isMultiAccount`. The form itself is a login screen
@@ -241,14 +247,30 @@ impl Root {
         }
     }
 
-    /// Once a frame: the account list is read, and the signed in user is entered into it.
-    pub(super) fn accounts_frame(&mut self, cx: &mut Context<Self>) {
+    /// Reads the account list, once.
+    pub(super) fn load_accounts(&mut self) {
         if !self.account_switcher.loaded {
             self.account_switcher.loaded = true;
             if let Some(value) = crate::storage::get(STORAGE_KEY) {
                 self.account_switcher.accounts = Accounts::from_json(&value);
             }
         }
+    }
+
+    /// Discord refused the stored login of an account that is not open: the list asks to log in again.
+    pub(super) fn account_refused(&mut self, id: u64, cx: &mut Context<Self>) {
+        let accounts = &mut self.account_switcher.accounts;
+        if let Some(account) = accounts.users.iter_mut().find(|account| account.id == id) {
+            account.status = 0;
+            crate::storage::set(STORAGE_KEY, accounts.to_json());
+        }
+        self.watch_accounts(false, cx);
+        cx.notify();
+    }
+
+    /// Once a frame: the account list is read, and the signed in user is entered into it.
+    pub(super) fn accounts_frame(&mut self, cx: &mut Context<Self>) {
+        self.load_accounts();
         if self
             .account_switcher
             .accounts
@@ -278,6 +300,7 @@ impl Root {
             cx.emit(super::logout::RootEvent::AccountSeen(user.id));
         }
         for id in dropped {
+            self.forget_account_notifications(id, cx);
             cx.emit(super::logout::RootEvent::AccountRemoved(id));
         }
         if std::mem::take(&mut self.account_switcher.switched) {
@@ -291,13 +314,9 @@ impl Root {
 
     /// Every account this device keeps goes, with its stored login (PasscodeLock's way past a forgotten PIN).
     pub(super) fn forget_accounts(&mut self, cx: &mut Context<Self>) {
-        if !self.account_switcher.loaded {
-            self.account_switcher.loaded = true;
-            if let Some(value) = crate::storage::get(STORAGE_KEY) {
-                self.account_switcher.accounts = Accounts::from_json(&value);
-            }
-        }
+        self.load_accounts();
         for account in std::mem::take(&mut self.account_switcher.accounts.users) {
+            self.forget_account_notifications(account.id, cx);
             cx.emit(super::logout::RootEvent::AccountRemoved(account.id));
         }
         crate::storage::remove(STORAGE_KEY);
@@ -337,7 +356,7 @@ impl Root {
 
     /// The avatar of an account in a row: the picture when it is loaded, else the default avatar if the custom one
     /// failed, or the plain blurple disc while loading.
-    fn account_avatar(&self, account: &Account, size: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn account_avatar(&self, account: &Account, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let user = self.account_user(account);
         let (key, url) = avatar_source(&user);
         let mut picture = self.images.get(&key).cloned();
@@ -421,6 +440,7 @@ impl Root {
                                 .child(icon("checkmark_large", 12., "--white")),
                         )
                     })
+                    .children(self.account_count(id))
                     .on_click(cx.listener(move |this, _, _, cx| this.switch_account(id, cx)))
                     .into_any_element(),
             );
@@ -669,6 +689,11 @@ impl Root {
             .rounded(px(8.))
             .bg(color("--interactive-background-hover"))
             .children(cards);
+        let body = div()
+            .flex()
+            .flex_col()
+            .child(list)
+            .child(self.account_notifications_section(cx));
         let full =
             self.account_switcher.accounts.users.len() >= super::plugin_hooks::max_accounts();
         let spec = modal::Spec {
@@ -679,7 +704,7 @@ impl Root {
                     .child(dc_intl::tr("Switch accounts, sign in, sign out, go wild."))
                     .into_any_element(),
             ),
-            body: Some(list.into_any_element()),
+            body: Some(body.into_any_element()),
             buttons: vec![modal::button(
                 "manage-accounts-add",
                 dc_intl::tr("Add an account"),
@@ -744,6 +769,7 @@ impl Root {
                         .child(login.clone()),
                 )
                 .with_priority(1)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -863,6 +889,7 @@ impl Root {
                                 STORAGE_KEY,
                                 this.account_switcher.accounts.to_json(),
                             );
+                            this.forget_account_notifications(id, cx);
                             cx.emit(super::logout::RootEvent::AccountRemoved(id));
                         }
                         cx.notify();
@@ -968,6 +995,19 @@ impl Root {
                 }
                 None => "accounts: no add dialog".into(),
             },
+            // `accounts waiting <id> <count>`: the mentions another account's session would have counted.
+            ["waiting", id, count] => match (id.parse::<u64>(), count.parse::<u64>()) {
+                (Ok(id), Ok(count)) => {
+                    self.account_switcher.waiting.insert(id, count);
+                    cx.notify();
+                    format!("accounts: {count} waiting")
+                }
+                _ => "usage: accounts waiting <id> <count>".into(),
+            },
+            ["notifications", on] => {
+                self.set_account_notifications(*on == "on", cx);
+                format!("accounts: notifications {on}")
+            }
             ["manage"] => {
                 self.account_switcher.manage = true;
                 cx.notify();
@@ -986,7 +1026,7 @@ impl Root {
                 }
                 Err(_) => "usage: accounts switch <id>".into(),
             },
-            _ => "usage: accounts fake|manage|add|add-state|toast|switch".into(),
+            _ => "usage: accounts fake|manage|add|add-state|toast|switch|waiting|notifications".into(),
         }
     }
 }

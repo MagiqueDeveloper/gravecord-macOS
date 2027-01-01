@@ -60,12 +60,12 @@ pub(crate) fn format_delta(delta_ms: i64, show_millis: bool) -> String {
     let millis = delta % 1000;
 
     let parts: [(&str, u64, bool); 5] = [
-        ("days", days, false),
-        ("hours", hours, false),
-        ("minutes", minutes, false),
-        ("seconds", seconds, !show_millis),
+        ("plugin.message-latency.days", days, false),
+        ("plugin.message-latency.hours", hours, false),
+        ("plugin.message-latency.minutes", minutes, false),
+        ("plugin.message-latency.seconds", seconds, !show_millis),
         (
-            "milliseconds",
+            "plugin.message-latency.milliseconds",
             if show_millis { millis } else { 0 },
             show_millis,
         ),
@@ -76,19 +76,18 @@ pub(crate) fn format_delta(delta_ms: i64, show_millis: bool) -> String {
         if value == 0 {
             continue;
         }
-        let label = if value == 1 {
-            &unit[..unit.len() - 1]
+        let part = dc_intl::msg!(unit, count = value);
+        out = if out.is_empty() {
+            part
+        } else if join_and {
+            dc_intl::msg!("plugin.message-latency.and", first = out, last = part)
         } else {
-            unit
+            format!("{out} {part}")
         };
-        if !out.is_empty() {
-            out.push_str(if join_and { " and " } else { " " });
-        }
-        out.push_str(&format!("{value} {label}"));
     }
 
     if out.is_empty() {
-        "0 seconds".to_owned()
+        dc_intl::tr("0 seconds").to_owned()
     } else {
         out
     }
@@ -144,12 +143,13 @@ pub(crate) fn compute(
     };
 
     let mut tooltip = match &delta_text {
-        None => "User is suspected to be on an old Discord Android client".to_owned(),
-        Some(text) if ahead => format!("This user's clock is {text} ahead."),
-        Some(text) => format!("This message was sent with a delay of {text}."),
+        None => dc_intl::tr("User is suspected to be on an old Discord Android client").to_owned(),
+        Some(text) if ahead => dc_intl::msg!("plugin.message-latency.this-users-clock-is-ahead", text = text),
+        Some(text) => dc_intl::msg!("plugin.message-latency.this-message-was-sent-with-a", text = text),
     };
     if delta_text.is_some() && is_discord_kotlin {
-        tooltip.push_str(" User is suspected to be on an old Discord Android client.");
+        tooltip.push(' ');
+        tooltip.push_str(dc_intl::tr("User is suspected to be on an old Discord Android client."));
     }
 
     Some(LatencyInfo {

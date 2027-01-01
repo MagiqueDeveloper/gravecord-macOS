@@ -175,7 +175,7 @@ pub(super) fn form_values(
 fn choice_error(field: &Field) -> Option<String> {
     match &field.input {
         Input::Radio { chosen, .. } => {
-            (field.required && chosen.is_none()).then(|| REQUIRED.to_owned())
+            (field.required && chosen.is_none()).then(|| dc_intl::tr(REQUIRED).to_owned())
         }
         Input::Checkboxes { group, ticked } => picks_error(
             ticked.as_ref().map_or(0, Vec::len) as u64,
@@ -392,18 +392,18 @@ fn field_editor(
 pub(super) fn text_error(text: &str, required: bool, min: u64, max: u64) -> Option<String> {
     let length = text.encode_utf16().count() as u64;
     if length == 0 && required {
-        return Some(REQUIRED.to_owned());
+        return Some(dc_intl::tr(REQUIRED).to_owned());
     }
     if length == 0 {
         return None;
     }
-    (length < min || length > max).then(|| format!("Must be between {min} and {max} in length."))
+    (length < min || length > max).then(|| dc_intl::msg!("ONSqYd", min = min, max = max))
 }
 
 /// How many picks a select needs (`Jmwzdx`, `LDvfRP`, `eJEUvD`).
 pub(super) fn picks_error(count: u64, required: bool, min: u64, max: u64) -> Option<String> {
     if count == 0 && required {
-        return Some(REQUIRED.to_owned());
+        return Some(dc_intl::tr(REQUIRED).to_owned());
     }
     if count < min && (count > 0 || required) {
         return Some(dc_intl::t!("Jmwzdx", count = min));
@@ -816,6 +816,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1327,7 +1328,7 @@ impl Root {
                 let placeholder = select
                     .placeholder
                     .clone()
-                    .unwrap_or_else(|| "Make a selection".to_owned());
+                    .unwrap_or_else(|| dc_intl::tr("Make a selection").to_owned());
                 let options: Vec<(String, String)> = if select.kind == model::STRING_SELECT {
                     select
                         .options
@@ -1545,12 +1546,10 @@ impl Root {
         let application = modal.application.display_name().to_owned();
         let mut body = div().flex().flex_col();
         if state == Some(ModalState::Errored) {
-            body = body.child(self.modal_callout(SOMETHING_WENT_WRONG.to_owned(), true));
+            body = body.child(self.modal_callout(dc_intl::tr(SOMETHING_WENT_WRONG).to_owned(), true));
         }
         body = body.child(self.modal_callout(
-            format!(
-                "This form will be submitted to {application}. Do not share passwords or other sensitive information."
-            ),
+            dc_intl::msg!("dSTy/w", applicationName = application),
             false,
         ));
         let fields: Vec<AnyElement> = form
@@ -1585,7 +1584,7 @@ impl Root {
                 buttons: vec![
                     modal::button(
                         "interaction-modal-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         Tone::Secondary,
                         |this, _, _| {
                             this.close_interaction_modal();
@@ -1593,7 +1592,7 @@ impl Root {
                     ),
                     modal::button(
                         "interaction-modal-submit",
-                        "Submit",
+                        dc_intl::tr("Submit"),
                         submit_tone,
                         |this, _, cx| {
                             this.submit_interaction_modal(cx);

@@ -188,11 +188,11 @@ fn relative(iso: &str) -> String {
 
 /// The line of a created invite.
 fn created_line(invite: &Value) -> String {
-    format!(
-        "discord.gg/{} · Expires: {} · Max uses: `{}`",
-        invite["code"].as_str().unwrap_or_default(),
-        relative(invite["expires_at"].as_str().unwrap_or_default()),
-        invite["max_uses"]
+    dc_intl::msg!(
+        "plugin.friend-invites.created",
+        code = invite["code"].as_str().unwrap_or_default(),
+        time = relative(invite["expires_at"].as_str().unwrap_or_default()),
+        max = invite["max_uses"].to_string()
     )
 }
 
@@ -203,17 +203,17 @@ fn list_lines(invites: &Value) -> String {
         .into_iter()
         .flatten()
         .map(|invite| {
-            format!(
-                "_discord.gg/{}_ · Expires: {} · Times used: `{}/{}`",
-                invite["code"].as_str().unwrap_or_default(),
-                relative(invite["expires_at"].as_str().unwrap_or_default()),
-                invite["uses"],
-                invite["max_uses"]
+            dc_intl::msg!(
+                "plugin.friend-invites.listed",
+                code = invite["code"].as_str().unwrap_or_default(),
+                time = relative(invite["expires_at"].as_str().unwrap_or_default()),
+                uses = invite["uses"].to_string(),
+                max = invite["max_uses"].to_string()
             )
         })
         .collect();
     if lines.is_empty() {
-        "You have no active friend invites!".to_owned()
+        dc_intl::tr("You have no active friend invites!").to_owned()
     } else {
         lines.join("\n")
     }
@@ -226,39 +226,39 @@ fn silent_typing_options() -> Vec<super::super::slash::Opt> {
     let mut toggle = Opt::new(
         "toggle",
         STRING,
-        "Toggle functionality globally, for the channel, or for the guild.",
+        dc_intl::tr("Toggle functionality globally, for the channel, or for the guild."),
         false,
     );
     toggle.choices = vec![
-        ("Global".to_owned(), json!("global")),
-        ("Channel".to_owned(), json!("channel")),
-        ("Guild".to_owned(), json!("guild")),
+        (dc_intl::tr("Global").to_owned(), json!("global")),
+        (dc_intl::tr("Channel").to_owned(), json!("channel")),
+        (dc_intl::t("plugin.guild").to_owned(), json!("guild")),
     ];
     let mut options = vec![toggle];
     for (name, description) in [
         (
             "chat-bar-indicators",
-            "Hide other users' typing indicators from above the chat bar.",
+            dc_intl::tr("Hide other users' typing indicators from above the chat bar."),
         ),
         (
             "members-list-indicators",
-            "Hide other users' typing indicators from the members list.",
+            dc_intl::tr("Hide other users' typing indicators from the members list."),
         ),
         (
             "dm-list-indicators",
-            "Hide typing indicators on conversations in the Direct Messages list.",
+            dc_intl::tr("Hide typing indicators on conversations in the Direct Messages list."),
         ),
         (
             "chat-icon",
-            "Show an icon in the chat bar for toggling the plugin on the go.",
+            dc_intl::tr("Show an icon in the chat bar for toggling the plugin on the go."),
         ),
         (
             "chat-context-menu",
-            "Show a dropdown in the chat context menu to toggle plugin settings on the go.",
+            dc_intl::tr("Show a dropdown in the chat context menu to toggle plugin settings on the go."),
         ),
         (
             "default-hidden",
-            "Whether to hide typing in DMs/channels/guilds by default or not.",
+            dc_intl::tr("Whether to hide typing in DMs/channels/guilds by default or not."),
         ),
     ] {
         options.push(Opt::new(name, BOOLEAN, description, false));
@@ -291,37 +291,37 @@ impl Root {
             .map(|(index, command)| {
                 let options = match command.does {
                     Does::Track | Does::Album | Does::Artist => {
-                        vec![message_option("Your message", false)]
+                        vec![message_option(dc_intl::tr("Your message"), false)]
                     }
                     Does::Refresh => vec![super::super::slash::Opt::new(
                         "user",
                         super::super::slash::USER,
-                        "specific user to try and refresh",
+                        dc_intl::tr("specific user to try and refresh"),
                         false,
                     )],
                     Does::SilentTyping => silent_typing_options(),
                     Does::GoogleThat => vec![super::super::slash::Opt::new(
                         "input",
                         super::super::slash::STRING,
-                        "The search query",
+                        dc_intl::tr("The search query"),
                         true,
                     )],
                     Does::Signature => vec![super::super::slash::Opt::new(
                         "value",
                         super::super::slash::BOOLEAN,
-                        "Enable or disable signature (omit to toggle)",
+                        dc_intl::tr("Enable or disable signature (omit to toggle)"),
                         false,
                     )],
                     Does::Spoiler => vec![super::super::slash::Opt::new(
                         "value",
                         super::super::slash::BOOLEAN,
-                        "Toggle your Spoiler (default is toggle)",
+                        dc_intl::tr("Toggle your Spoiler (default is toggle)"),
                         false,
                     )],
                     Does::InRole => vec![super::super::slash::Opt::new(
                         "role",
                         super::super::slash::ROLE,
-                        "The role",
+                        dc_intl::tr("The role"),
                         true,
                     )],
                     Does::PetPet => super::petpet::command_options(),
@@ -331,7 +331,7 @@ impl Root {
                     -1000 - index as i32,
                     command.name,
                     Builtin::Plugin(index as u16),
-                    command.description,
+                    dc_intl::tr(command.description),
                     options,
                 )
             })
@@ -379,7 +379,7 @@ impl Root {
         match command.does {
             Does::Track | Does::Album | Does::Artist => {
                 let Some(player) = self.stores.spotify.player().cloned() else {
-                    self.clyde_says(channel, "You're not listening to any music.", "Clyde");
+                    self.clyde_says(channel, dc_intl::tr("You're not listening to any music."), "Clyde");
                     return;
                 };
                 let link = match command.does {
@@ -398,7 +398,7 @@ impl Root {
                         .map(|(id, _)| format!("https://open.spotify.com/artist/{id}")),
                 };
                 let Some(link) = link else {
-                    self.clyde_says(channel, "Failed to find the track on spotify.", "Clyde");
+                    self.clyde_says(channel, dc_intl::tr("Failed to find the track on spotify."), "Clyde");
                     return;
                 };
                 self.last_typing_sent = None;
@@ -461,8 +461,12 @@ impl Root {
                     }
                     None => super::signature::toggle_signature(),
                 };
-                let status = if next { "enabled" } else { "disabled" };
-                self.clyde_says(channel, &format!("Signature {status}."), "Clyde");
+                let text = if next {
+                    dc_intl::tr("Signature enabled.")
+                } else {
+                    dc_intl::tr("Signature disabled.")
+                };
+                self.clyde_says(channel, text, "Clyde");
             }
             Does::Spoiler => {
                 const ID: &str = "AnonymiseFileNames";
@@ -478,12 +482,12 @@ impl Root {
                 crate::plugins::update(|state| {
                     state.set_value(ID, "spoilerMessages", &Value::Bool(on));
                 });
-                let text = if on { "Spoiler enabled!" } else { "Spoiler disabled!" };
+                let text = if on { dc_intl::tr("Spoiler enabled!") } else { dc_intl::tr("Spoiler disabled!") };
                 self.clyde_says(channel, text, "Clyde");
             }
             Does::InRole => {
                 let Some(guild_id) = self.guild_of_channel(channel) else {
-                    self.clyde_says(channel, "Make sure that you are in a server.", "Clyde");
+                    self.clyde_says(channel, dc_intl::tr("Make sure that you are in a server."), "Clyde");
                     return;
                 };
                 if let Ok(role_id) = string_value(filled, "role").parse::<Id>() {
@@ -496,19 +500,19 @@ impl Root {
             Does::SaveWorkingGifs => self.save_working_favorite_gifs_export(cx),
             Does::Refresh => {
                 // `APPLICATION_COMMAND_INDEX_FETCH_REQUEST` for the channel's (or server's) index, fetched again.
-                self.clyde_says(channel, "Refreshing application commands...", "Clyde");
+                self.clyde_says(channel, dc_intl::tr("Refreshing application commands..."), "Clyde");
                 if let Some(key) = self.command_index_key() {
                     self.requested.remove(&key);
                 }
                 self.request_command_index();
-                self.clyde_says(channel, "Commands refreshed successfully!", "Clyde");
+                self.clyde_says(channel, dc_intl::tr("Commands refreshed successfully!"), "Clyde");
             }
             Does::RefreshCommands => {
                 if let Some(key) = self.command_index_key() {
                     self.requested.remove(&key);
                 }
                 self.request_command_index();
-                self.clyde_says(channel, "Slash Commands refreshed successfully.", "Clyde");
+                self.clyde_says(channel, dc_intl::tr("Slash Commands refreshed successfully."), "Clyde");
             }
             Does::CreateInvite | Does::ViewInvites | Does::RevokeInvites => {
                 let (method, body, tag) = match command.does {
@@ -545,7 +549,7 @@ impl Root {
         let text = match tag {
             "create" => created_line(answer),
             "view" => list_lines(answer),
-            _ => "All friend invites have been revoked.".to_owned(),
+            _ => dc_intl::tr("All friend invites have been revoked.").to_owned(),
         };
         self.clyde_says(channel, &text, "Clyde");
         true

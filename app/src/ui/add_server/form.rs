@@ -427,7 +427,7 @@ impl Root {
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--text-strong"))
-                                        .child("Staff Only"),
+                                        .child(dc_intl::t("+gHUHA")),
                                 )
                                 .child(
                                     div()

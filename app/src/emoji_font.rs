@@ -5,7 +5,8 @@
 //! looks at the selector, so `⬆️` came out as the plain arrow of a symbol font. The runs made here give those
 //! sequences the colour emoji family.
 
-use gpui::{HighlightStyle, SharedString, StyledText, TextRun};
+use crate::ui::emoji_names::{drawn, has_pictures};
+use gpui::{AnyElement, HighlightStyle, IntoElement, SharedString, StyledText, TextRun};
 use std::ops::Range;
 
 /// The system's colour emoji family.
@@ -96,22 +97,78 @@ pub(crate) fn split_runs(text: &str, runs: Vec<TextRun>) -> Vec<TextRun> {
     split
 }
 
-/// `text` as a text element in the inherited style, its emoji in the colour emoji family.
-pub(crate) fn text(text: impl Into<SharedString>) -> StyledText {
+/// `text` as a text element in the inherited style, its emoji in the colour emoji family, or as the pictures of a set
+/// that names show (`emoji_names`).
+pub(crate) fn text(text: impl Into<SharedString>) -> AnyElement {
     let text = text.into();
-    let Some(family) = FAMILY else {
-        return StyledText::new(text);
-    };
-    let emoji = ranges(&text);
-    if emoji.is_empty() {
-        return StyledText::new(text);
+    drawn(&text.clone(), styled(text, Vec::new()))
+}
+
+/// Plain text that may hold a name: the inherited font alone, unless names show pictures.
+pub(crate) fn name(name: impl Into<SharedString>) -> AnyElement {
+    let name = name.into();
+    if has_pictures(&name) {
+        text(name)
+    } else {
+        name.into_any_element()
     }
+}
+
+/// [`name`] with parts in a style of their own, in order.
+pub(crate) fn name_with(
+    name: impl Into<SharedString>,
+    parts: Vec<(Range<usize>, HighlightStyle)>,
+) -> AnyElement {
+    let name = name.into();
+    if has_pictures(&name) {
+        drawn(&name.clone(), styled(name, parts))
+    } else {
+        StyledText::new(name).with_highlights(parts).into_any_element()
+    }
+}
+
+/// `parts` with each emoji a part of its own, which keeps the style of the part it is in.
+fn cut_parts(
+    emoji: &[Range<usize>],
+    parts: Vec<(Range<usize>, HighlightStyle)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut cut: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut emoji = emoji.iter().peekable();
+    for (part, style) in parts {
+        while let Some(one) = emoji.next_if(|one| one.end <= part.start) {
+            cut.push((one.clone(), HighlightStyle::default()));
+        }
+        let mut at = part.start;
+        while let Some(one) = emoji.next_if(|one| one.end <= part.end) {
+            if at < one.start {
+                cut.push((at..one.start, style));
+            }
+            cut.push((one.start.max(at)..one.end, style));
+            at = one.end;
+        }
+        if at < part.end {
+            cut.push((at..part.end, style));
+        }
+    }
+    cut.extend(emoji.map(|one| (one.clone(), HighlightStyle::default())));
+    cut
+}
+
+fn styled(text: SharedString, parts: Vec<(Range<usize>, HighlightStyle)>) -> StyledText {
+    let emoji = if FAMILY.is_some() {
+        ranges(&text)
+    } else {
+        Vec::new()
+    };
+    let Some(family) = FAMILY.filter(|_| !emoji.is_empty()) else {
+        return if parts.is_empty() {
+            StyledText::new(text)
+        } else {
+            StyledText::new(text).with_highlights(parts)
+        };
+    };
     StyledText::new(text)
-        .with_highlights(
-            emoji
-                .iter()
-                .map(|range| (range.clone(), HighlightStyle::default())),
-        )
+        .with_highlights(cut_parts(&emoji, parts))
         .with_font_family_overrides(
             emoji
                 .into_iter()
@@ -121,8 +178,31 @@ pub(crate) fn text(text: impl Into<SharedString>) -> StyledText {
 
 #[cfg(test)]
 mod tests {
-    use super::{FAMILY, ranges, split_run, split_runs};
-    use gpui::{TextRun, font, hsla};
+    use super::{FAMILY, cut_parts, ranges, split_run, split_runs};
+    use gpui::{FontWeight, HighlightStyle, TextRun, font, hsla};
+
+    /// Two bold names in a sentence, one with an emoji in it: the emoji stays bold, one outside stays plain.
+    #[test]
+    fn the_parts_of_a_text_are_cut_around_its_emoji() {
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight(600.)),
+            ..HighlightStyle::default()
+        };
+        let text = "\u{1f4dd} a\u{1f4dd}b and c \u{1f4dd}";
+        let parts = vec![(5..11, bold), (16..17, bold)];
+        let plain = HighlightStyle::default();
+        assert_eq!(
+            cut_parts(&ranges(text), parts),
+            [
+                (0..4, plain),
+                (5..6, bold),
+                (6..10, bold),
+                (10..11, bold),
+                (16..17, bold),
+                (18..22, plain)
+            ]
+        );
+    }
 
     #[test]
     fn a_base_character_takes_the_emoji_font_only_with_its_selector() {

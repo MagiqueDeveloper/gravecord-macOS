@@ -67,26 +67,26 @@ impl Note {
     pub(super) fn text(self) -> &'static str {
         match self {
             Self::ThisServerEverywhere => {
-                "This sticker is from this server. You can use it everywhere."
+                dc_intl::tr("This sticker is from this server. You can use it everywhere.")
             }
             Self::YourServerTypeName => {
-                "This sticker is from one of your servers. Type its name in the chat bar to use it."
+                dc_intl::tr("This sticker is from one of your servers. Type its name in the chat bar to use it.")
             }
-            Self::JoinToUseEverywhere => "Want to use this sticker everywhere? Join the server.",
+            Self::JoinToUseEverywhere => dc_intl::tr("Want to use this sticker everywhere? Join the server."),
             Self::InviteOnly => {
-                "This sticker is from a server that is either invite-only or unavailable."
+                dc_intl::tr("This sticker is from a server that is either invite-only or unavailable.")
             }
             Self::ThisServerNitro => {
-                "This sticker is from this server. Get Nitro to use it everywhere."
+                dc_intl::tr("This sticker is from this server. Get Nitro to use it everywhere.")
             }
             Self::YourServerNitro => {
-                "This sticker is from one of your servers. Get Nitro to use it everywhere."
+                dc_intl::tr("This sticker is from one of your servers. Get Nitro to use it everywhere.")
             }
             Self::NitroAndJoin => {
-                "Want to use this sticker everywhere? Get Nitro and join the server."
+                dc_intl::tr("Want to use this sticker everywhere? Get Nitro and join the server.")
             }
             Self::InviteOnlyLearn => {
-                "This sticker is from a server that is either invite-only or unavailable. "
+                dc_intl::tr("This sticker is from a server that is either invite-only or unavailable.")
             }
         }
     }
@@ -610,6 +610,7 @@ impl Root {
                     )),
             )
             .with_priority(1)
+            .stacked_as("sticker-popout")
             .into_any_element(),
         )
     }
@@ -660,28 +661,15 @@ impl Root {
             return loader();
         };
         let first = text(14., 18., 400., "--text-default");
-        let line = if premium {
-            vec![
-                ("This is a ", false),
-                (pack.name.as_str(), true),
-                (" sticker.", false),
-            ]
-        } else {
-            vec![
-                ("This is a ", false),
-                (pack.name.as_str(), true),
-                (" sticker. They are no longer available.", false),
-            ]
-        };
-        let description =
-            first
-                .flex()
-                .flex_wrap()
-                .children(line.into_iter().map(|(part, bold)| {
-                    div()
-                        .font_weight(FontWeight(if bold { 700. } else { 400. }))
-                        .child(SharedString::from(part.to_owned()))
-                }));
+        let description = first.child(super::message_text::styled_message(
+            if premium { "auckXz" } else { "OzB6e3" },
+            &[("stickerPackName", pack.name.as_str().into())],
+            "$b",
+            gpui::HighlightStyle {
+                font_weight: Some(FontWeight(700.)),
+                ..Default::default()
+            },
+        ));
         let others = pack_others(&pack.stickers, one.id);
         let pack_id = pack.id;
         shell()
@@ -705,7 +693,7 @@ impl Root {
                     .when(premium, |this| {
                         this.child(
                             div().flex().flex_col().gap(px(8.)).child(
-                                small_button("sticker-popout-more", "View More Stickers", false)
+                                small_button("sticker-popout-more", dc_intl::tr("View More Stickers"), false)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.close_sticker_popout(cx);
                                         this.view_sticker_pack(pack_id, window, cx);
@@ -744,10 +732,11 @@ impl Root {
     /// `hGWuxU`: the line and its "Learn more" link, which opens the Nitro settings page (`rM`). The link starts a
     /// row of its own, where the official line flows on from the sentence before it.
     fn learn_more_line(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (_, link, after) = super::message_text::split_message("hGWuxU", &[], "$link");
         div()
             .child(
                 text(14., 18., 400., "--text-default")
-                    .child(Note::InviteOnlyLearn.text().trim_end()),
+                    .child(Note::InviteOnlyLearn.text()),
             )
             .child(
                 text(14., 18., 400., "--text-default")
@@ -759,13 +748,13 @@ impl Root {
                             .cursor_pointer()
                             .text_color(color("--text-link"))
                             .hover(|style| style.underline())
-                            .child("Learn more")
+                            .child(link)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_sticker_popout(cx);
                                 this.open_settings_page("nitro", cx);
                             })),
                     )
-                    .child(div().ml(px(4.)).child("about using custom stickers.")),
+                    .child(div().ml(px(4.)).child(after.trim_start().to_owned())),
             )
             .into_any_element()
     }
@@ -812,7 +801,7 @@ impl Root {
             .child(self.sticker_header(one, description, cx));
         if branch.upsell {
             top = top.child(div().mt(px(PADDING)).child(
-                small_button("sticker-popout-nitro", "Get Nitro", true).on_click(cx.listener(
+                small_button("sticker-popout-nitro", dc_intl::t("gl/XHJ"), true).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.close_sticker_popout(cx);
                         this.open_settings_page("nitro", cx);
@@ -825,7 +814,7 @@ impl Root {
         {
             let guild = public.id;
             top = top.child(div().mt(px(PADDING)).child(
-                small_button("sticker-popout-join", "Join Server", true).on_click(cx.listener(
+                small_button("sticker-popout-join", dc_intl::t("2BP08E"), true).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.close_sticker_popout(cx);
                         this.join_sticker_guild(guild);
@@ -882,7 +871,7 @@ impl Root {
                 let mut row = div()
                     .flex()
                     .items_center()
-                    .child(text(12., 16., 400., "--text-default").child(format!("{count} Online")))
+                    .child(text(12., 16., 400., "--text-default").child(dc_intl::msg!("LC+S+m", membersOnline = count)))
                     .child(
                         div()
                             .flex_none()
@@ -897,19 +886,19 @@ impl Root {
                             .id("sticker-popout-guild-join")
                             .cursor_pointer()
                             .hover(|style| style.underline())
-                            .child(text(12., 16., 400., "--text-link").child("Join Server"))
+                            .child(text(12., 16., 400., "--text-link").child(dc_intl::t("2BP08E")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_sticker_popout(cx);
                                 this.join_sticker_guild(id);
                             })),
                     )
                 } else {
-                    row.child(text(12., 16., 400., "--text-default").child("Discoverable Server"))
+                    row.child(text(12., 16., 400., "--text-default").child(dc_intl::t("inyJqO")))
                 };
                 row.into_any_element()
             }
             None => text(12., 16., 400., "--text-default")
-                .child("Invite-only server")
+                .child(dc_intl::tr("Invite-only server"))
                 .into_any_element(),
         };
         let card = div()
@@ -929,7 +918,7 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-default"))
-                            .child(acronym.clone())
+                            .child(crate::emoji_font::name(acronym.clone()))
                     })
                     .children(
                         icon_image
@@ -960,9 +949,9 @@ impl Root {
                 text(14., 18., 400., "--text-default")
                     .mb(px(8.))
                     .child(if joined {
-                        "This sticker is from"
+                        dc_intl::tr("This sticker is from")
                     } else {
-                        "Get this sticker from"
+                        dc_intl::tr("Get this sticker from")
                     }),
             )
             .child(card);
@@ -980,7 +969,7 @@ impl Root {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .font_weight(FontWeight(600.))
-                    .child("Show More Stickers")
+                    .child(dc_intl::tr("Show More Stickers"))
                     .child(
                         div()
                             .relative()

@@ -60,8 +60,8 @@ const REGEX_ARTICLE: &str = "https://support.discord.com/hc/en-us/articles/10069
 const DEFAULT_RULE: &str = "1030554520465440818";
 /// Module 890634 `xv`, as one line in the input.
 const REGEX_PLACEHOLDER: &str = "^b(a|@)d$w(o|0)rd(s|$)";
-/// Module 181658's `aTVNes`, for a failure with no message of its own.
-const GENERIC_ERROR: &str = "Oops! You've caught an ultra rare error. This is probably our fault, so please try again or check our status page.";
+/// Module 181658's message for a failure with no message of its own.
+const GENERIC_ERROR: &str = "aTVNes";
 const REGEX_ERRORS: &str = "Please change any regexes that have errors and try again.";
 const KEYWORD_ERRORS: &str = "Please change any keywords that have errors and try again.";
 const ALLOW_HINT: &str = "Add words or phrases members are allowed to use, separated by a comma (cat, happy puppy, *cookie*)";
@@ -126,42 +126,42 @@ struct Trigger {
 fn trigger(kind: u64) -> Trigger {
     match kind {
         KEYWORD => Trigger {
-            name: "Block Custom Words",
+            name: dc_intl::tr("Block Custom Words"),
             event: MESSAGE_SEND,
             per_guild: 6,
             actions: &[BLOCK_MESSAGE, FLAG_TO_CHANNEL, TIMEOUT],
             defaults: &[BLOCK_MESSAGE],
         },
         ML_SPAM => Trigger {
-            name: "Block Suspected Spam Content",
+            name: dc_intl::tr("Block Suspected Spam Content"),
             event: MESSAGE_SEND,
             per_guild: 1,
             actions: &[BLOCK_MESSAGE, FLAG_TO_CHANNEL],
             defaults: &[BLOCK_MESSAGE],
         },
         DEFAULT_KEYWORD_LIST => Trigger {
-            name: "Block Commonly Flagged Words",
+            name: dc_intl::tr("Block Commonly Flagged Words"),
             event: MESSAGE_SEND,
             per_guild: 1,
             actions: &[BLOCK_MESSAGE, FLAG_TO_CHANNEL],
             defaults: &[BLOCK_MESSAGE],
         },
         MENTION_SPAM => Trigger {
-            name: "Block Mention Spam",
+            name: dc_intl::tr("Block Mention Spam"),
             event: MESSAGE_SEND,
             per_guild: 1,
             actions: &[BLOCK_MESSAGE, FLAG_TO_CHANNEL, TIMEOUT],
             defaults: &[BLOCK_MESSAGE],
         },
         USER_PROFILE => Trigger {
-            name: "Block Words in Member Profile Names",
+            name: dc_intl::tr("Block Words in Member Profile Names"),
             event: MEMBER_JOIN_OR_UPDATE,
             per_guild: 1,
             actions: &[QUARANTINE_USER, FLAG_TO_CHANNEL],
             defaults: &[QUARANTINE_USER],
         },
         _ => Trigger {
-            name: "Unknown",
+            name: dc_intl::t("SP9BBx"),
             event: 0,
             per_guild: 0,
             actions: &[],
@@ -174,10 +174,10 @@ fn trigger(kind: u64) -> Trigger {
 fn sections(community: bool) -> Vec<(&'static str, Vec<u64>)> {
     let mut list = Vec::new();
     if community {
-        list.push(("Members", vec![USER_PROFILE]));
+        list.push((dc_intl::t("9Oq93m"), vec![USER_PROFILE]));
     }
     list.push((
-        "Content",
+        dc_intl::tr("Content"),
         vec![MENTION_SPAM, ML_SPAM, DEFAULT_KEYWORD_LIST, KEYWORD],
     ));
     list
@@ -467,7 +467,7 @@ fn utf16_length(text: &str) -> usize {
 /// `h` (`wk`): what is wrong with a word list.
 fn keywords_problem(words: &[String], limit: usize) -> Option<String> {
     if words.len() > limit {
-        return Some(format!("Please enter no more than {limit} keywords."));
+        return Some(dc_intl::msg!("mee4qd", limit = limit));
     }
     words
         .iter()
@@ -476,9 +476,7 @@ fn keywords_problem(words: &[String], limit: usize) -> Option<String> {
             !(1..=KEYWORD_MAX_LENGTH).contains(&length)
         })
         .map(|word| {
-            format!(
-                "{word} has an invalid length. Keywords must be between 1 and {KEYWORD_MAX_LENGTH} characters."
-            )
+            dc_intl::msg!("rbRvGe", keyword = word, min = 1, max = KEYWORD_MAX_LENGTH)
         })
 }
 
@@ -490,10 +488,7 @@ fn check_rule(rule: &AutoRule, others: &[AutoRule]) -> Result<(), String> {
         .filter(|other| other.id != rule.id && other.trigger_type == rule.trigger_type)
         .count();
     if same_kind > spec.per_guild {
-        return Err(format!(
-            "You have exceeded the maximum number of rules of type {}",
-            rule.trigger_type
-        ));
+        return Err(dc_intl::msg!("automod.too-many-rules", kind = rule.trigger_type));
     }
     if rule
         .actions
@@ -501,50 +496,44 @@ fn check_rule(rule: &AutoRule, others: &[AutoRule]) -> Result<(), String> {
         .any(|action| !spec.actions.contains(&action_kind(action)))
     {
         return Err(
-            "You have provided an action that is not available for this trigger type".into(),
+            dc_intl::tr("You have provided an action that is not available for this trigger type").into(),
         );
     }
     if rule.event_type != spec.event {
         return Err(
-            "You have provided an event type that is not available for this trigger type".into(),
+            dc_intl::tr("You have provided an event type that is not available for this trigger type").into(),
         );
     }
     if rule.trigger_type == MENTION_SPAM {
         let limit = rule.trigger_metadata["mention_total_limit"].as_i64();
         if !limit.is_some_and(|limit| (MENTION_MIN..=MENTION_MAX).contains(&limit)) {
-            return Err(format!(
-                "Enter a number between {MENTION_MIN} and {MENTION_MAX}."
-            ));
+            return Err(dc_intl::msg!("8Y5zsp", minimum = MENTION_MIN, maximum = MENTION_MAX));
         }
     }
     if rule.trigger_type == KEYWORD {
         let keywords = rule.list("keyword_filter");
         let patterns = rule.list("regex_patterns");
         if keywords.is_empty() && patterns.is_empty() {
-            return Err("Please enter at least one keyword or one regex pattern.".into());
+            return Err(dc_intl::tr("Please enter at least one keyword or one regex pattern.").into());
         }
         if keywords.len() > KEYWORD_LIMIT {
-            return Err(format!(
-                "Please enter no more than {KEYWORD_LIMIT} keywords."
-            ));
+            return Err(dc_intl::msg!("mee4qd", limit = KEYWORD_LIMIT));
         }
         if keywords_problem(&keywords, KEYWORD_LIMIT).is_some() {
-            return Err(KEYWORD_ERRORS.into());
+            return Err(dc_intl::tr(KEYWORD_ERRORS).into());
         }
         if patterns.len() > REGEX_LIMIT {
-            return Err(format!(
-                "Please enter no more than {REGEX_LIMIT} regex patterns."
-            ));
+            return Err(dc_intl::msg!("tDjhF1", limit = REGEX_LIMIT));
         }
         if patterns.iter().any(|pattern| {
             let length = utf16_length(pattern);
             !(1..=REGEX_MAX_LENGTH).contains(&length)
         }) {
-            return Err(REGEX_ERRORS.into());
+            return Err(dc_intl::tr(REGEX_ERRORS).into());
         }
     }
     if rule.actions.is_empty() {
-        return Err("Please add at least one action to this rule.".into());
+        return Err(dc_intl::tr("Please add at least one action to this rule.").into());
     }
     Ok(())
 }
@@ -573,13 +562,13 @@ pub(in crate::ui) fn any_error_message(body: &Value) -> String {
         };
         errors = next;
     }
-    message.unwrap_or(GENERIC_ERROR).to_owned()
+    message.unwrap_or(dc_intl::t(GENERIC_ERROR)).to_owned()
 }
 
 /// `saveRule`'s catch.
 fn save_error(body: &Value) -> String {
     if body["code"] == 50035 && !body["errors"]["trigger_metadata"]["regex_patterns"].is_null() {
-        REGEX_ERRORS.to_owned()
+        dc_intl::tr(REGEX_ERRORS).to_owned()
     } else {
         any_error_message(body)
     }
@@ -607,7 +596,7 @@ fn regex_errors(body: &Value) -> Option<Vec<RegexError>> {
             message: entry["description"]
                 .as_str()
                 .or_else(|| entry["_errors"][0]["message"].as_str())
-                .unwrap_or(REGEX_ERRORS)
+                .unwrap_or(dc_intl::tr(REGEX_ERRORS))
                 .to_owned(),
             offset: entry["erroring_character_offset"]
                 .as_u64()
@@ -624,7 +613,7 @@ fn regex_errors(body: &Value) -> Option<Vec<RegexError>> {
             pattern: "_errors".to_owned(),
             message: whole[0]["message"]
                 .as_str()
-                .unwrap_or(REGEX_ERRORS)
+                .unwrap_or(dc_intl::tr(REGEX_ERRORS))
                 .to_owned(),
             offset: None,
             length: None,
@@ -664,26 +653,26 @@ fn stepper_input(text: &str) -> Option<(String, i64)> {
 /// `AH`'s name in a pill (`nl.x`), with its helper in brackets.
 fn action_title(kind: u64) -> &'static str {
     match kind {
-        BLOCK_MESSAGE => "Block message",
-        FLAG_TO_CHANNEL => "Send alert",
-        TIMEOUT => "Timeout member",
-        QUARANTINE_USER => "Block member interactions",
+        BLOCK_MESSAGE => dc_intl::tr("Block message"),
+        FLAG_TO_CHANNEL => dc_intl::tr("Send alert"),
+        TIMEOUT => dc_intl::tr("Timeout member"),
+        QUARANTINE_USER => dc_intl::t("NPO8ee"),
         _ => "",
     }
 }
 
 fn action_description(kind: u64, trigger_type: u64) -> &'static str {
     match (kind, trigger_type) {
-        (BLOCK_MESSAGE, MENTION_SPAM) => "Block messages with an excessive # of unique mentions.",
-        (BLOCK_MESSAGE, ML_SPAM) => "Block messages with spam-like content from being posted.",
-        (BLOCK_MESSAGE, _) => "Block messages containing these words from being posted.",
+        (BLOCK_MESSAGE, MENTION_SPAM) => dc_intl::tr("Block messages with an excessive # of unique mentions."),
+        (BLOCK_MESSAGE, ML_SPAM) => dc_intl::tr("Block messages with spam-like content from being posted."),
+        (BLOCK_MESSAGE, _) => dc_intl::tr("Block messages containing these words from being posted."),
         (FLAG_TO_CHANNEL, _) => {
-            "Sends an alert containing the flagged message to a chosen channel."
+            dc_intl::tr("Sends an alert containing the flagged message to a chosen channel.")
         }
         (TIMEOUT, _) => {
-            "Temporarily disables a member's ability to send messages or join voice channels."
+            dc_intl::tr("Temporarily disables a member's ability to send messages or join voice channels.")
         }
-        (QUARANTINE_USER, _) => "Prevents a member from using text, voice, or other interactions.",
+        (QUARANTINE_USER, _) => dc_intl::t("/7nL5R"),
         _ => "",
     }
 }
@@ -697,25 +686,25 @@ fn action_glyph(kind: u64) -> &'static str {
     }
 }
 
-fn duration_label(seconds: u64) -> Option<&'static str> {
+fn duration_label(seconds: u64) -> Option<SharedString> {
     DURATIONS
         .iter()
         .find(|(value, _)| *value == seconds)
-        .map(|(_, label)| *label)
+        .map(|(_, label)| super::message_text::filled(label))
 }
 
 /// `it`'s words and glyph for a rule card.
 fn trigger_description(kind: u64) -> &'static str {
     match kind {
-        KEYWORD => "Create your own filter to block specific language from your server.",
+        KEYWORD => dc_intl::tr("Create your own filter to block specific language from your server."),
         ML_SPAM => {
-            "Monitor messages, Forum posts, and threads for potentially spammy content or activity. (Support for English only)"
+            dc_intl::tr("Monitor messages, Forum posts, and threads for potentially spammy content or activity. (Support for English only)")
         }
         DEFAULT_KEYWORD_LIST => {
-            "Flag messages that contain profanity and more. (Support for English only)"
+            dc_intl::tr("Flag messages that contain profanity and more. (Support for English only)")
         }
-        MENTION_SPAM => "Block messages with an excessive # of role and user mentions",
-        USER_PROFILE => "Block specific language in your member's usernames.",
+        MENTION_SPAM => dc_intl::tr("Block messages with an excessive # of role and user mentions"),
+        USER_PROFILE => dc_intl::t("A35LyL"),
         _ => "",
     }
 }
@@ -734,21 +723,12 @@ fn rule_subtext(rule: &AutoRule) -> String {
     if !rule.is_saved() || rule.trigger_type != KEYWORD {
         return String::new();
     }
-    let plural = |count: usize, one: &str| {
-        if count == 1 {
-            format!("{count} {one}")
-        } else if one == "regex" {
-            format!("{count} regexes")
-        } else {
-            format!("{count} {one}s")
-        }
-    };
-    let words = rule.list("keyword_filter").len();
+    let words = ("keywordCount", dc_intl::Arg::Num(rule.list("keyword_filter").len() as f64));
     let patterns = rule.list("regex_patterns").len();
     if patterns > 0 {
-        format!("({}, {})", plural(words, "word"), plural(patterns, "regex"))
+        dc_intl::format("xZUvxR", &[words, ("regexPatternCount", dc_intl::Arg::Num(patterns as f64))])
     } else {
-        format!("({})", plural(words, "word"))
+        dc_intl::format("dJN7Lk", &[words])
     }
 }
 
@@ -1222,7 +1202,7 @@ impl Root {
             let message = if body["message"].is_string() || body["errors"].is_object() {
                 any_error_message(body)
             } else {
-                "An error occurred, please try again.".to_owned()
+                dc_intl::tr("An error occurred, please try again.").to_owned()
             };
             self.put_app_toast(message, false, cx);
         }
@@ -1312,16 +1292,16 @@ impl Root {
     fn automod_editor(
         &mut self,
         field: Field,
-        placeholder: &str,
+        placeholder: &'static str,
         text: &str,
         style: EditorStyle,
         cx: &mut Context<Self>,
     ) -> (Entity<Editor>, Subscription) {
-        let placeholder = placeholder.to_owned();
         let multiline = matches!(field, Field::Keywords | Field::Allow | Field::Message);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(style, cx);
-            editor.set_placeholder(placeholder);
+            // Read at each paint: the fields stay open while the language changes.
+            editor.set_placeholder_message(placeholder);
             editor.set_text(text);
             if multiline {
                 editor.set_enter_inserts_newline(true);
@@ -2201,7 +2181,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("AutoMod"),
+                    .child(dc_intl::tr("AutoMod")),
             )
             .child(
                 div()
@@ -2212,7 +2192,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
-                            .child("Give your mods a break while keeping your server safe! Set up filters to moderate content and automate a custom response when they\u{2019}re found, and AutoMod will make it happen."),
+                            .child(dc_intl::tr("Give your mods a break while keeping your server safe! Set up filters to moderate content and automate a custom response when they\u{2019}re found, and AutoMod will make it happen.")),
                     )
                     .child(
                         div()
@@ -2224,7 +2204,7 @@ impl Root {
                             .child(self.text_with_link(
                                 "automod-learn-more",
                                 "",
-                                "Learn More",
+                                dc_intl::t("FO0AIS"),
                                 "",
                                 cx,
                                 |_, cx| cx.open_url(LEARN_MORE),
@@ -2276,7 +2256,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child("Sensitive content filters"),
+                                .child(dc_intl::tr("Sensitive content filters")),
                         )
                         .child(
                             div()
@@ -2289,7 +2269,7 @@ impl Root {
                 .child(self.safety_picker(
                     guild,
                     1,
-                    "Change Explicit Content Filter Level",
+                    dc_intl::tr("Change Explicit Content Filter Level"),
                     content,
                     super::server_safety::content_options(community),
                     cx,
@@ -2355,7 +2335,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-link"))
-                                    .child(format!("Create {}", spec.name)),
+                                    .child(dc_intl::msg!("dNjRAf", ruleName = spec.name)),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let fresh = this.automod_new_rule(guild, kind);
@@ -2564,7 +2544,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-primary-text-default"))
-                    .child(if kind == KEYWORD { "Create" } else { "Set Up" })
+                    .child(if kind == KEYWORD { dc_intl::tr("Create") } else { dc_intl::tr("Set Up") })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         // `createNewEditingRule`: no question even with changes in another rule.
@@ -2597,7 +2577,7 @@ impl Root {
             .ml(px(8.))
             .child(self.with_tip(
                 format!("automod-more-tip-{}", rule.id),
-                Tip::text("More", Side::Top),
+                Tip::text(dc_intl::tr("More"), Side::Top),
                 more,
                 cx,
             ))
@@ -2684,7 +2664,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Rule Name"),
+                            .child(dc_intl::tr("Rule Name")),
                     )
                     .child(
                         div()
@@ -2735,29 +2715,29 @@ impl Root {
         let exempt_title;
         match rule.trigger_type {
             ML_SPAM => {
-                first = Self::automod_step(1, "If message is suspected of being spam...", None);
-                exempt_title = "Allow certain roles or channels (optional)";
+                first = Self::automod_step(1, dc_intl::tr("If message is suspected of being spam..."), None);
+                exempt_title = dc_intl::tr("Allow certain roles or channels (optional)");
             }
             MENTION_SPAM => {
                 first = self.automod_mention_step(guild, rule, cx);
-                exempt_title = "Allow certain roles or channels (optional)";
+                exempt_title = dc_intl::tr("Allow certain roles or channels (optional)");
             }
             DEFAULT_KEYWORD_LIST => {
                 first = self.automod_flagged_step(rule, cx);
-                exempt_title = "Allow certain roles or channels (optional)";
+                exempt_title = dc_intl::tr("Allow certain roles or channels (optional)");
             }
             USER_PROFILE => {
                 first = self.automod_words_step(rule, cx);
-                exempt_title = "Allow certain roles (optional)";
+                exempt_title = dc_intl::tr("Allow certain roles (optional)");
             }
             _ => {
                 first = self.automod_words_step(rule, cx);
-                exempt_title = "Allow certain roles or channels (optional)";
+                exempt_title = dc_intl::tr("Allow certain roles or channels (optional)");
             }
         }
         second = Self::automod_step(
             2,
-            "Choose a response",
+            dc_intl::tr("Choose a response"),
             Some(self.automod_actions(guild, rule, cx)),
         );
         let exempt = self.automod_exempt(guild, rule, cx);
@@ -2898,17 +2878,17 @@ impl Root {
         let plus = step_button("automod-mention-plus", "automod_plus", can_raise, 1, cx);
         let focus = editor.clone();
         let limit_row =
-            Self::automod_setting_row("automod_at", "Unique mentions (role + user) per message")
+            Self::automod_setting_row("automod_at", dc_intl::tr("Unique mentions (role + user) per message"))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .child(Self::automod_setting_title(
-                            "Unique mentions (role + user) per message",
+                            dc_intl::tr("Unique mentions (role + user) per message"),
                         ))
                         .child(
                             Self::automod_setting_text(
-                                "Limit the number of unique mentions in each message.",
+                                dc_intl::tr("Limit the number of unique mentions in each message."),
                             )
                             .mt(px(2.)),
                         ),
@@ -2960,10 +2940,10 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(Self::automod_setting_title("Enable mention raid detection"))
+                            .child(Self::automod_setting_title(dc_intl::tr("Enable mention raid detection")))
                             .child(
                                 Self::automod_setting_text(
-                                    "Allow automatic detection of mention raids in the server.",
+                                    dc_intl::tr("Allow automatic detection of mention raids in the server."),
                                 )
                                 .mt(px(2.)),
                             ),
@@ -2987,7 +2967,7 @@ impl Root {
                     ),
             );
         }
-        Self::automod_step(1, "Configure limits", Some(body.into_any_element()))
+        Self::automod_step(1, dc_intl::tr("Configure limits"), Some(body.into_any_element()))
     }
 
     fn automod_setting_row(glyph: &'static str, _title: &'static str) -> gpui::Div {
@@ -3068,9 +3048,9 @@ impl Root {
         } else {
             match kind {
                 BLOCK_MESSAGE => Some((
-                    "A custom error message can be shown to members.".to_owned(),
+                    dc_intl::tr("A custom error message can be shown to members.").to_owned(),
                     None,
-                    "Edit Custom Message",
+                    dc_intl::tr("Edit Custom Message"),
                     true,
                 )),
                 FLAG_TO_CHANNEL => {
@@ -3083,30 +3063,43 @@ impl Root {
                         .map(|channel| channel.name.clone());
                     Some(match channel {
                         Some(name) => {
-                            let start = "Alert message will be sent to ".len();
-                            let bold = format!("(#{name})");
+                            let (before, bold, after) = super::message_text::split_message(
+                                "8Sr/ar",
+                                &[("channelName", name.into())],
+                                "$b",
+                            );
                             (
-                                format!("Alert message will be sent to {bold}."),
-                                Some((start, start + bold.len())),
-                                "Edit Channel",
+                                format!("{before}{bold}{after}"),
+                                Some((before.len(), before.len() + bold.len())),
+                                dc_intl::tr("Edit Channel"),
                                 true,
                             )
                         }
-                        None => (String::new(), None, "Edit Channel", true),
+                        None => (String::new(), None, dc_intl::tr("Edit Channel"), true),
                     })
                 }
                 TIMEOUT => {
                     let label = action
                         .and_then(|action| action["metadata"]["duration_seconds"].as_u64())
                         .and_then(duration_label);
-                    let lead = if rule.trigger_type == MENTION_SPAM {
-                        "Members who exceed your set mention limit will be timed out for: "
+                    let message = if rule.trigger_type == MENTION_SPAM {
+                        "i3lsKD"
                     } else {
-                        "Members who use blocked words will be timed out for: "
+                        "mvHxze"
                     };
-                    let text = label.map_or(String::new(), |label| format!("{lead}{label}"));
-                    let bold = label.map(|label| (lead.len(), lead.len() + label.len()));
-                    Some((text, bold, "Edit Duration", can_timeout))
+                    let (text, bold) = match label {
+                        Some(label) => {
+                            let (before, bold, after) = super::message_text::split_message(
+                                message,
+                                &[("friendlyDurationString", label.to_string().into())],
+                                "$b",
+                            );
+                            let range = (before.len(), before.len() + bold.len());
+                            (format!("{before}{bold}{after}"), Some(range))
+                        }
+                        None => (String::new(), None),
+                    };
+                    Some((text, bold, dc_intl::tr("Edit Duration"), can_timeout))
                 }
                 _ => None,
             }
@@ -3172,7 +3165,7 @@ impl Root {
                 "automod-timeout-tip",
                 Tip::body(
                     Body::Text(
-                        "Timeout Members permission is required to configure this action.".into(),
+                        dc_intl::t("wx6Vb9").into(),
                     ),
                     Side::Top,
                 ),
@@ -3459,7 +3452,7 @@ impl Root {
                     count,
                     limit,
                     lowest: true,
-                    hint: ALLOW_HINT,
+                    hint: dc_intl::tr(ALLOW_HINT),
                     error,
                 },
                 cx,
@@ -3467,7 +3460,7 @@ impl Root {
         });
         Self::automod_collapse(
             "automod-allow-section",
-            "Allow words and phrases (optional)",
+            dc_intl::tr("Allow words and phrases (optional)"),
             open,
             cx,
             |fields| fields.allow_open = !fields.allow_open,
@@ -3485,7 +3478,7 @@ impl Root {
         let body = open.then(|| self.automod_regex_body(rule, cx));
         Self::automod_collapse(
             "automod-regex-section",
-            "Use regex patterns for advanced matching (optional)",
+            dc_intl::tr("Use regex patterns for advanced matching (optional)"),
             open,
             cx,
             |fields| fields.regex_open = !fields.regex_open,
@@ -3791,7 +3784,7 @@ impl Root {
                 count: rule.list("keyword_filter").len(),
                 limit: KEYWORD_LIMIT,
                 lowest: false,
-                hint: KEYWORD_HINT,
+                hint: dc_intl::tr(KEYWORD_HINT),
                 error: fields.keywords_error.clone(),
             },
             cx,
@@ -3800,7 +3793,7 @@ impl Root {
             .child(words)
             .child(self.automod_regex_section(rule, cx))
             .child(self.automod_allow_section(rule, cx));
-        Self::automod_step(1, "Choose your words", Some(body.into_any_element()))
+        Self::automod_step(1, dc_intl::tr("Choose your words"), Some(body.into_any_element()))
     }
 
     /// `nx`'s first step: the lists and the allow list.
@@ -3810,18 +3803,18 @@ impl Root {
         let presets: [(&str, &'static str, &'static str); 3] = [
             (
                 "1",
-                "Severe Profanity",
-                "Extreme forms of swearing or cursing",
+                dc_intl::tr("Severe Profanity"),
+                dc_intl::tr("Extreme forms of swearing or cursing"),
             ),
             (
                 "3",
-                "Insults & Slurs",
-                "Personally insulting terms and terms that may be considered hate speech",
+                dc_intl::tr("Insults & Slurs"),
+                dc_intl::tr("Personally insulting terms and terms that may be considered hate speech"),
             ),
             (
                 "2",
-                "Sexual Content",
-                "Terms that refer to sexually explicit behavior or activity",
+                dc_intl::t("URSMet"),
+                dc_intl::tr("Terms that refer to sexually explicit behavior or activity"),
             ),
         ];
         let mut group = div().pt(px(8.)).pb(px(4.)).flex().flex_col().gap(px(16.));
@@ -3875,7 +3868,7 @@ impl Root {
             .child(self.automod_allow_section(rule, cx));
         Self::automod_step(
             1,
-            "Select the type of language",
+            dc_intl::tr("Select the type of language"),
             Some(body.into_any_element()),
         )
     }
@@ -3981,7 +3974,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(channel.name.clone()),
+                            .child(crate::emoji_font::name(channel.name.clone())),
                     )
                     .into_any_element(),
                 cx,
@@ -4032,7 +4025,7 @@ impl Root {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(color("--text-default"))
-                    .child(EXEMPT_HINT),
+                    .child(dc_intl::tr(EXEMPT_HINT)),
             )
             .into_any_element()
     }
@@ -4073,7 +4066,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child(role.name.clone()),
+                    .child(crate::emoji_font::name(role.name.clone())),
             )
     }
 
@@ -4157,7 +4150,7 @@ impl Root {
             });
         // A section with no rows has no title either, and the line stands only between two.
         if !channel_list.is_empty() {
-            list = list.child(section("Channels"));
+            list = list.child(section(dc_intl::tr("Channels")));
             for row in &channel_list {
                 let id = row.id.to_string();
                 list = list.child(
@@ -4206,7 +4199,7 @@ impl Root {
             }
         }
         if !role_list.is_empty() {
-            list = list.child(section("Roles"));
+            list = list.child(section(dc_intl::tr("Roles")));
         }
         for role in &role_list {
             let id = role.id.clone();
@@ -4313,9 +4306,9 @@ impl Root {
                 .font_weight(FontWeight(500.))
                 .text_color(color("--white"))
                 .child(if state.has_changes {
-                    "Careful \u{2014} you have unsaved changes!".to_owned()
+                    dc_intl::tr("Careful \u{2014} you have unsaved changes!").to_owned()
                 } else {
-                    format!("Currently Editing \"{}\" Rule", rule.name)
+                    dc_intl::msg!("nula34", ruleName = rule.name)
                 }),
         };
         Some(
@@ -4356,7 +4349,8 @@ impl Root {
                         div()
                             .id("automod-cancel")
                             .flex_none()
-                            .w(px(60.))
+                            .min_w(px(60.))
+                            .px(px(4.))
                             .h(px(32.))
                             .cursor_pointer()
                             .flex()
@@ -4366,7 +4360,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-brand"))
-                            .child("Cancel")
+                            .child(dc_intl::t("ETE/oC"))
                             .when(!saving, |this| {
                                 this.on_click(cx.listener(|this, _, _, cx| this.automod_cancel(cx)))
                             }),
@@ -4388,7 +4382,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(gpui::white())
-                            .child("Save Changes")
+                            .child(dc_intl::tr("Save Changes"))
                             .when(!saving, |this| {
                                 this.on_click(cx.listener(move |this, _, _, cx| {
                                     this.automod_save(guild, cx);
@@ -4462,7 +4456,7 @@ impl Root {
                         cx.notify();
                     }))
                     .child(
-                        item("automod-menu-edit", "Edit Rule", editing).when(!editing, |this| {
+                        item("automod-menu-edit", dc_intl::tr("Edit Rule"), editing).when(!editing, |this| {
                             this.on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(state) = this.automod_mut() {
                                     state.menu = None;
@@ -4472,7 +4466,7 @@ impl Root {
                         }),
                     )
                     .when(saved, |this| {
-                        this.child(item("automod-menu-delete", "Delete Rule", false).on_click(
+                        this.child(item("automod-menu-delete", dc_intl::tr("Delete Rule"), false).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 let confirm = if community && removed.trigger_type == MENTION_SPAM {
                                     Confirm::CannotDelete
@@ -4511,24 +4505,22 @@ impl Root {
                 let next = next.clone();
                 super::modal::Spec {
                     id: "automod-unsaved",
-                    title: "Unsaved Changes".into(),
+                    title: dc_intl::tr("Unsaved Changes").into(),
                     subtitle: Some(
-                        format!(
-                            "You have unsaved changes to the \"{name}\" AutoMod rule. Are you sure you want to stop editing without saving?"
-                        )
+                        dc_intl::msg!("ff/gx7", ruleName = name)
                         .into_any_element(),
                     ),
                     body: None,
                     buttons: vec![
                         super::modal::button(
                             "automod-unsaved-cancel",
-                            "Cancel",
+                            dc_intl::t("ETE/oC"),
                             super::modal::Tone::Secondary,
                             move |this, _, _| close(this),
                         ),
                         super::modal::button(
                             "automod-unsaved-confirm",
-                            "Confirm",
+                            dc_intl::tr("Confirm"),
                             super::modal::Tone::Critical,
                             move |this, _, cx| {
                                 close(this);
@@ -4544,22 +4536,22 @@ impl Root {
                 let name = rule.name.clone();
                 super::modal::Spec {
                     id: "automod-remove",
-                    title: "Remove Rule".into(),
+                    title: dc_intl::tr("Remove Rule").into(),
                     subtitle: Some(
-                        format!("Are you sure you want to remove the \"{name}\" AutoMod rule?")
+                        dc_intl::msg!("hO7PgW", ruleName = name)
                             .into_any_element(),
                     ),
                     body: None,
                     buttons: vec![
                         super::modal::button(
                             "automod-remove-cancel",
-                            "Cancel",
+                            dc_intl::t("ETE/oC"),
                             super::modal::Tone::Secondary,
                             move |this, _, _| close(this),
                         ),
                         super::modal::button(
                             "automod-remove-confirm",
-                            "Confirm",
+                            dc_intl::tr("Confirm"),
                             super::modal::Tone::Critical,
                             move |this, _, cx| this.automod_delete(guild, &rule, cx),
                         ),
@@ -4569,15 +4561,15 @@ impl Root {
             }
             Confirm::CannotDelete => super::modal::Spec {
                 id: "automod-cannot-delete",
-                title: "Cannot delete rule".into(),
+                title: dc_intl::tr("Cannot delete rule").into(),
                 subtitle: Some(
-                    "The Mention Spam AutoMod rule cannot be deleted from community servers. Please disable the rule instead."
+                    dc_intl::tr("The Mention Spam AutoMod rule cannot be deleted from community servers. Please disable the rule instead.")
                         .into_any_element(),
                 ),
                 body: None,
                 buttons: vec![super::modal::button(
                     "automod-cannot-delete-ok",
-                    "Okay",
+                    dc_intl::tr("Okay"),
                     super::modal::Tone::Primary,
                     move |this, _, _| close(this),
                 )],
@@ -4687,8 +4679,8 @@ impl Root {
                 let focus = editor.clone();
                 (
                     "automod-message",
-                    "Edit Custom Message",
-                    "Your custom message will be shown when AutoMod blocks a member's message. This is a chance to help members understand your server's guidelines!",
+                    dc_intl::tr("Edit Custom Message"),
+                    dc_intl::tr("Your custom message will be shown when AutoMod blocks a member's message. This is a chance to help members understand your server's guidelines!"),
                     div()
                         .id("automod-message-field")
                         // `.textArea_uI0xjn` (module 148210, `rows` 3 by default): `padding: var(--space-12) 10px`
@@ -4707,7 +4699,7 @@ impl Root {
                         }))
                         .child(div().w_full().child(editor.clone()))
                         .into_any_element(),
-                    "Edit",
+                    dc_intl::t("bt75uw"),
                 )
             }
             Dialog::Alert {
@@ -4727,26 +4719,26 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-feedback-critical"))
-                        .child("Please select a channel.")
+                        .child(dc_intl::tr("Please select a channel."))
                 } else {
                     div()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-muted"))
-                        .child("Anyone with access to this text channel will see the alert.")
+                        .child(dc_intl::tr("Anyone with access to this text channel will see the alert."))
                 };
                 (
                     "automod-alert",
-                    "Send alert",
-                    "Choose a channel to post the alert message to. The alert will contain the flagged message contents, author, and channel it was originally posted to.",
+                    dc_intl::tr("Send alert"),
+                    dc_intl::tr("Choose a channel to post the alert message to. The alert will contain the flagged message contents, author, and channel it was originally posted to."),
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(self.automod_select(shown, "Select a text channel", *open, cx))
+                        .child(self.automod_select(shown, dc_intl::tr("Select a text channel"), *open, cx))
                         .child(note)
                         .into_any_element(),
-                    if *is_edit { "Edit" } else { "Save" },
+                    if *is_edit { dc_intl::t("bt75uw") } else { dc_intl::t("R3BPH+") },
                 )
             }
             Dialog::Timeout {
@@ -4755,15 +4747,15 @@ impl Root {
                 open,
             } => (
                 "automod-timeout",
-                "Timeout member",
-                "Choose how long you want to timeout a member if they break this rule. Members in timeout are temporarily not allowed to chat, react in text channels, or connect to voice or Stage channels.",
+                dc_intl::tr("Timeout member"),
+                dc_intl::tr("Choose how long you want to timeout a member if they break this rule. Members in timeout are temporarily not allowed to chat, react in text channels, or connect to voice or Stage channels."),
                 self.automod_select(
-                    duration_label(*seconds).map(str::to_owned),
-                    "Choose duration",
+                    duration_label(*seconds).map(|label| label.to_string()),
+                    dc_intl::tr("Choose duration"),
                     *open,
                     cx,
                 ),
-                if *is_edit { "Edit" } else { "Save" },
+                if *is_edit { dc_intl::t("bt75uw") } else { dc_intl::t("R3BPH+") },
             ),
         };
         Some(super::modal::render(
@@ -4775,7 +4767,7 @@ impl Root {
                 buttons: vec![
                     super::modal::button(
                         "automod-dialog-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
@@ -4811,7 +4803,7 @@ impl Root {
                 } => (
                     DURATIONS
                         .iter()
-                        .map(|(value, label)| (value.to_string(), (*label).to_owned()))
+                        .map(|(value, label)| (value.to_string(), super::message_text::filled(label).to_string()))
                         .collect(),
                     Some(seconds.to_string()),
                 ),
@@ -5107,7 +5099,7 @@ mod tests {
             "Limit"
         );
         assert_eq!(any_error_message(&json!({"name": ["Bad"]})), "Bad");
-        assert_eq!(any_error_message(&Value::Null), GENERIC_ERROR);
+        assert_eq!(any_error_message(&Value::Null), dc_intl::t(GENERIC_ERROR));
         let regex = json!({
             "code": 50035,
             "errors": {"trigger_metadata": {"regex_patterns": {"_errors": [{"message": "m"}]}}},
@@ -5276,8 +5268,8 @@ mod tests {
 
     #[test]
     fn durations_have_their_labels() {
-        assert_eq!(duration_label(60), Some("60 secs"));
-        assert_eq!(duration_label(604800), Some("1 week"));
+        assert_eq!(duration_label(60).as_deref(), Some("60 secs"));
+        assert_eq!(duration_label(604800).as_deref(), Some("1 week"));
         assert_eq!(duration_label(61), None);
     }
 }

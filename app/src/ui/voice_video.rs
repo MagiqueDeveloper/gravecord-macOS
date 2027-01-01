@@ -2045,7 +2045,7 @@ impl Root {
             let devices = dc_voice::camera_devices();
             let device = super::settings::voice_camera::chosen(&devices).unwrap_or_default();
             if self.own_stream_uses_camera_device(&device, &devices) {
-                self.camera_error = Some(GO_LIVE_CAMERA_CONFLICT.to_owned());
+                self.camera_error = Some(dc_intl::tr(GO_LIVE_CAMERA_CONFLICT).to_owned());
                 cx.notify();
                 return;
             }
@@ -2911,7 +2911,7 @@ impl Root {
             &devices,
             |chosen| crate::storage::set("audio.video_device", Value::String(chosen.to_owned())),
         ) {
-            self.camera_error = Some(error.to_owned());
+            self.camera_error = Some(dc_intl::tr(error).to_owned());
             cx.notify();
             return;
         }

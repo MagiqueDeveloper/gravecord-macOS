@@ -257,7 +257,7 @@ impl Root {
             wizard.error = Some(
                 report["body"]["message"]
                     .as_str()
-                    .unwrap_or("Something went wrong.")
+                    .unwrap_or(dc_intl::tr("Something went wrong."))
                     .to_owned(),
             );
         }
@@ -410,8 +410,8 @@ impl Root {
             .is_some_and(|wizard| wizard.open_select == Some(which));
         let key: SharedString = format!("community-select-{which}").into();
         let shown = match value {
-            None => "None".to_owned(),
-            Some(CREATE_CHANNEL) => "Create one for me".to_owned(),
+            None => dc_intl::tr("None").to_owned(),
+            Some(CREATE_CHANNEL) => dc_intl::tr("Create one for me").to_owned(),
             Some(id) => id
                 .parse::<Id>()
                 .ok()
@@ -470,7 +470,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))
-                            .child(shown),
+                            .child(crate::emoji_font::name(shown)),
                     )
                     .child(
                         gpui::svg()
@@ -642,10 +642,10 @@ impl Root {
             .on_click(close);
         let content: AnyElement = if step == Step::Intro {
             let art = self.images.get(CAMPFIRE_ART).cloned();
-            let start = button("community-intro-start", "Get Started", true, true)
+            let start = button("community-intro-start", dc_intl::t("LhlgY9"), true, true)
                 .flex_1()
                 .on_click(cx.listener(|this, _, _, cx| this.move_wizard(true, cx)));
-            let cancel = button("community-intro-cancel", "Cancel", false, true)
+            let cancel = button("community-intro-cancel", dc_intl::t("ETE/oC"), false, true)
                 .flex_1()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.close_community_wizard();
@@ -694,7 +694,7 @@ impl Root {
                                 .line_height(px(32.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child("Enable Community"),
+                                .child(dc_intl::tr("Enable Community")),
                         )
                         .child(
                             div()
@@ -703,7 +703,7 @@ impl Root {
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .text_color(color("--text-subtle"))
-                                .child("Community Servers are larger spaces built around shared interests. Enabling Community requires setting up safety settings, an Updates channel, and moderation settings."),
+                                .child(dc_intl::tr("Community Servers are larger spaces built around shared interests. Enabling Community requires setting up safety settings, an Updates channel, and moderation settings.")),
                         ),
                 )
                 .child(
@@ -722,19 +722,19 @@ impl Root {
         } else {
             let (title, subtitle): (&'static str, Option<&'static str>) = match step {
                 Step::Safety => (
-                    "Keep your community safe",
+                    dc_intl::tr("Keep your community safe"),
                     Some(
-                        "To ensure user safety, Community Servers must have the following moderation settings enabled.",
+                        dc_intl::tr("To ensure user safety, Community Servers must have the following moderation settings enabled."),
                     ),
                 ),
                 Step::Basics => (
-                    "Set up the basics",
+                    dc_intl::tr("Set up the basics"),
                     Some(
-                        "Tell us which channel has your server rules and which channel we should send announcements to!",
+                        dc_intl::tr("Tell us which channel has your server rules and which channel we should send announcements to!"),
                     ),
                 ),
-                Step::Finish => ("Update default settings", None),
-                _ => ("One last step", None),
+                Step::Finish => (dc_intl::tr("Update default settings"), None),
+                _ => (dc_intl::tr("One last step"), None),
             };
             let share = progress(&steps, step).unwrap_or(0.);
             let body: AnyElement = match step {
@@ -742,23 +742,23 @@ impl Root {
                     let mut list = div().flex().flex_col().gap(px(12.));
                     if !wizard.verification_met {
                         list = list.child(Self::wizard_check(
-                            "Verified email required".into_any_element(),
-                            "To minimize spam, members of the server must have a verified email before they can send messages. This does not apply to members with roles.",
+                            dc_intl::tr("Verified email required").into_any_element(),
+                            dc_intl::tr("To minimize spam, members of the server must have a verified email before they can send messages. This does not apply to members with roles."),
                         ));
                     }
                     if !wizard.content_met {
                         list = list.child(Self::wizard_check(
-                            "Explicit Media Content Filter".into_any_element(),
-                            "Discord will automatically scan and delete media sent in this server that contain explicit content (excludes age-restricted channels).",
+                            dc_intl::tr("Explicit Media Content Filter").into_any_element(),
+                            dc_intl::tr("Discord will automatically scan and delete media sent in this server that contain explicit content (excludes age-restricted channels)."),
                         ));
                     }
                     list.into_any_element()
                 }
                 Step::Basics => {
                     let helper = if wizard.updates_channel.is_none() && !wizard.has_alerts_channel {
-                        "Optional Without a moderator channel, raid alerts and lockdown notices won't be delivered."
+                        dc_intl::tr("Optional Without a moderator channel, raid alerts and lockdown notices won't be delivered.")
                     } else {
-                        "Optional"
+                        dc_intl::tr("Optional")
                     };
                     div()
                         .flex()
@@ -767,8 +767,8 @@ impl Root {
                         .child(self.wizard_select(
                             0,
                             (
-                                "Rules or Guidelines Channel",
-                                "Optionally select a channel for your server rules or guidelines, or choose None.",
+                                dc_intl::tr("Rules or Guidelines Channel"),
+                                dc_intl::tr("Optionally select a channel for your server rules or guidelines, or choose None."),
                                 None,
                             ),
                             wizard.rules_channel.as_deref(),
@@ -778,8 +778,8 @@ impl Root {
                         .child(self.wizard_select(
                             1,
                             (
-                                "Community Updates Channel",
-                                "This is the channel where Discord will send relevant updates for Community admins and moderators. As some info might be sensitive, we recommend selecting a role-restricted channel.",
+                                dc_intl::tr("Community Updates Channel"),
+                                dc_intl::tr("This is the channel where Discord will send relevant updates for Community admins and moderators. As some info might be sensitive, we recommend selecting a role-restricted channel."),
                                 Some(helper.to_owned()),
                             ),
                             wizard.updates_channel.as_deref(),
@@ -792,33 +792,25 @@ impl Root {
                     let enabled: Vec<&'static str> = RISKY
                         .iter()
                         .filter(|(bit, _)| wizard.everyone & bit == *bit)
-                        .map(|(_, name)| *name)
+                        .map(|(_, name)| dc_intl::tr(name))
                         .collect();
                     let disabled: Vec<&'static str> = RISKY
                         .iter()
                         .filter(|(bit, _)| wizard.everyone & bit != *bit)
-                        .map(|(_, name)| *name)
+                        .map(|(_, name)| dc_intl::tr(name))
                         .collect();
                     let all_off = disabled.len() == RISKY.len();
                     let mut list = div().flex().flex_col().gap(px(12.));
                     if !wizard.notifications_met {
                         list = list.child(Self::wizard_check(
-                            "Set default settings to Mentions Only".into_any_element(),
-                            "Because Community Servers tend to have a lot of people talking at once, defaulting Server Notifications for members to Mentions Only can help reduce members leaving. Members can always override this option.",
+                            dc_intl::tr("Set default settings to Mentions Only").into_any_element(),
+                            dc_intl::t("pf6ptp"),
                         ));
                     }
                     if !wizard.permissions_met {
                         list = list.child(Self::wizard_check(
-                            gpui::StyledText::new("Disable risky permissions for @everyone")
-                                .with_highlights([(
-                                    30..39,
-                                    gpui::HighlightStyle {
-                                        font_weight: Some(FontWeight(600.)),
-                                        ..Default::default()
-                                    },
-                                )])
-                                .into_any_element(),
-                            "This will remove the following permissions from the @everyone role: Administrator, Manage Server, Manage Channels, Manage Roles, Kick Members, Ban Members, Manage Messages, and Mention @everyone, @here, and All Roles.",
+                            super::message_text::bold_message("IYQeOA", &[]).into_any_element(),
+                            dc_intl::tr("This will remove the following permissions from the @everyone role: Administrator, Manage Server, Manage Channels, Manage Roles, Kick Members, Ban Members, Manage Messages, and Mention @everyone, @here, and All Roles."),
                         ));
                         list = list.child(
                             div()
@@ -828,16 +820,16 @@ impl Root {
                                 .gap(px(8.))
                                 .when(!enabled.is_empty(), |this| {
                                     this.child(Self::wizard_permissions(
-                                        "Disabling risky permissions...",
+                                        dc_intl::tr("Disabling risky permissions..."),
                                         enabled,
                                         true,
                                     ))
                                 })
                                 .child(Self::wizard_permissions(
                                     if all_off {
-                                        "All risky permissions disabled!"
+                                        dc_intl::tr("All risky permissions disabled!")
                                     } else {
-                                        "Currently Disabled"
+                                        dc_intl::tr("Currently Disabled")
                                     },
                                     disabled,
                                     false,
@@ -847,39 +839,16 @@ impl Root {
                     list.into_any_element()
                 }
                 _ => {
-                    let text = "By setting your server as a Community Server, you agree that your server complies with our Community Server Guidelines. Learn more about Community Servers.";
                     let accepted = wizard.accepted;
-                    let [guidelines, servers] = ["Community Server Guidelines", "Community Servers"]
-                        .map(|link| {
-                            let at = text.rfind(link).unwrap_or_default();
-                            at..at + link.len()
-                        });
-                    let links = gpui::InteractiveText::new(
+                    let links = super::message_text::linked_message(
                         "community-guidelines",
-                        gpui::StyledText::new(text).with_highlights([
-                            (
-                                guidelines.clone(),
-                                gpui::HighlightStyle {
-                                    color: Some(color("--text-link").into()),
-                                    ..Default::default()
-                                },
-                            ),
-                            (
-                                servers.clone(),
-                                gpui::HighlightStyle {
-                                    color: Some(color("--text-link").into()),
-                                    ..Default::default()
-                                },
-                            ),
-                        ]),
-                    )
-                    .on_click(vec![guidelines, servers], |at, _, cx| {
-                        cx.open_url(if at == 0 {
-                            GUIDELINES_ARTICLE
-                        } else {
-                            TYPES_ARTICLE
-                        });
-                    });
+                        "BwbW/Q",
+                        &[
+                            ("communityGuidelines", GUIDELINES_ARTICLE.into()),
+                            ("typesOfGuilds", TYPES_ARTICLE.into()),
+                        ],
+                        |url, _, cx| cx.open_url(url),
+                    );
                     div()
                         .child(
                             div()
@@ -887,7 +856,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
-                                .child("Follow the rules"),
+                                .child(dc_intl::tr("Follow the rules")),
                         )
                         .child(
                             div()
@@ -911,7 +880,7 @@ impl Root {
                                         .text_size(px(16.))
                                         .line_height(px(20.))
                                         .text_color(color("--text-default"))
-                                        .child("I agree and understand"),
+                                        .child(dc_intl::tr("I agree and understand")),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(wizard) = this.wizard_mut() {
@@ -925,9 +894,9 @@ impl Root {
             };
             let scrolling = step == Step::Finish && !wizard.permissions_met;
             let next_text = match step {
-                Step::Basics => "Next",
-                Step::Rules => "Finish Setup",
-                _ => "Enable",
+                Step::Basics => dc_intl::t("PDTjLN"),
+                Step::Rules => dc_intl::t("XGl4ba"),
+                _ => dc_intl::tr("Enable"),
             };
             let can_go = step != Step::Rules || (wizard.accepted && !wizard.busy);
             let next = button("community-next", next_text, true, can_go).on_click(cx.listener(
@@ -1038,7 +1007,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
-                                .child("Back")
+                                .child(dc_intl::tr("Back"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.move_wizard(false, cx)),
                                 ),
@@ -1064,6 +1033,7 @@ impl Root {
                     .child(div().posed(pose).child(content)),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1087,10 +1057,10 @@ impl Root {
         };
         let known = self.stores.guild(guild)?;
         let mut options: Vec<(Option<String>, String)> = vec![
-            (None, "None".to_owned()),
+            (None, dc_intl::tr("None").to_owned()),
             (
                 Some(CREATE_CHANNEL.to_owned()),
-                "Create one for me".to_owned(),
+                dc_intl::tr("Create one for me").to_owned(),
             ),
         ];
         options.extend(
@@ -1237,17 +1207,13 @@ impl Root {
             .into_any_element()
     }
 
-    fn community_strong(text: &'static str, range: std::ops::Range<usize>) -> AnyElement {
-        gpui::StyledText::new(text)
-            .with_highlights([(
-                range,
-                gpui::HighlightStyle {
-                    color: Some(color("--text-strong").into()),
-                    font_weight: Some(FontWeight(600.)),
-                    ..Default::default()
-                },
-            )])
-            .into_any_element()
+    fn community_strong(key: &str) -> AnyElement {
+        let style = gpui::HighlightStyle {
+            color: Some(color("--text-strong").into()),
+            font_weight: Some(FontWeight(600.)),
+            ..Default::default()
+        };
+        super::message_text::styled_message(key, &[], "featureHook", style).into_any_element()
     }
 
     /// The page (`c1`).
@@ -1331,14 +1297,14 @@ impl Root {
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
             .text_color(color("--control-primary-text-default"))
-            .child("Enable Community");
+            .child(dc_intl::tr("Enable Community"));
         let button: AnyElement = if admin {
             start.into_any_element()
         } else {
             self.with_tip(
                 "community-enable-tip",
                 super::tooltip::Tip::text(
-                    "Only server administrators are allowed to do this",
+                    dc_intl::tr("Only server administrators are allowed to do this"),
                     super::tooltip::Side::Top,
                 ),
                 start,
@@ -1381,7 +1347,7 @@ impl Root {
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Are you building a Community?"),
+                    .child(dc_intl::tr("Are you building a Community?")),
             )
             .child(
                 div()
@@ -1407,7 +1373,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("Community Servers are larger spaces where people with shared interests can come together."),
+                    .child(dc_intl::tr("Community Servers are larger spaces where people with shared interests can come together.")),
             )
             .child(
                 div()
@@ -1426,26 +1392,20 @@ impl Root {
                     .child(Self::community_card(
                         "community_analytics",
                         color("--green-360"),
-                        "Grow your community",
-                        Self::community_strong(
-                            "Apply to be in Server Discovery so more people can find your server directly on Discord.",
-                            15..31,
-                        ),
+                        dc_intl::tr("Grow your community"),
+                        Self::community_strong("A6G7ak"),
                     ))
                     .child(Self::community_card(
                         "community_analytics",
                         color("--platform-partner"),
-                        "Keep members engaged",
-                        Self::community_strong(
-                            "Access tools like Server Insights that can better help you moderate and keep your server engaged.",
-                            18..33,
-                        ),
+                        dc_intl::tr("Keep members engaged"),
+                        Self::community_strong("ZLgfVG"),
                     ))
                     .child(Self::community_card(
                         "community_info",
                         color("--red-360"),
-                        "Stay informed",
-                        "Get direct updates about new features built for communities from Discord."
+                        dc_intl::tr("Stay informed"),
+                        dc_intl::tr("Get direct updates about new features built for communities from Discord.")
                             .into_any_element(),
                     )),
             )
@@ -1573,12 +1533,12 @@ fn apply_guild_community_patch(guild: &mut dc_state::Guild, body: &Value, enabli
 /// `c5`: the language's own name, and plain English for `en-US`.
 pub(super) fn locale_name(value: &str) -> String {
     if value == "en-US" {
-        return "English".to_owned();
+        return dc_intl::t("WKEPHR").to_owned();
     }
     super::audit_spec::LOCALES
         .iter()
         .find(|(known, _)| *known == value)
-        .map_or_else(|| value.to_owned(), |(_, name)| (*name).to_owned())
+        .map_or_else(|| value.to_owned(), |(_, name)| dc_intl::tr(name).to_owned())
 }
 
 impl Root {
@@ -1668,7 +1628,7 @@ impl Root {
             style.line_height = 21.;
             let mut editor = Editor::new(style, cx);
             editor.set_max_height(px(3. * 21.));
-            editor.set_placeholder("Tell the world a bit about this server.".to_owned());
+            editor.set_placeholder_message("Tell the world a bit about this server.");
             editor.set_text(&values.description);
             editor
         });
@@ -1879,7 +1839,7 @@ impl Root {
                                     } else {
                                         color("--input-placeholder-text-default")
                                     })
-                                    .child(shown.unwrap_or_else(|| "Select...".to_owned())),
+                                    .child(shown.unwrap_or_else(|| dc_intl::tr("Select...").to_owned())),
                             )
                             .child(
                                 gpui::svg()
@@ -1994,14 +1954,14 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child("Your server is now a Community Server!"),
+                                .child(dc_intl::tr("Your server is now a Community Server!")),
                         )
                         .child(
                             div()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--text-default"))
-                                .child("You now have access to additional tools that can help you moderate, run, and grow your server. Check out some of them to get started!"),
+                                .child(dc_intl::tr("You now have access to additional tools that can help you moderate, run, and grow your server. Check out some of them to get started!")),
                         ),
                 )
                 .child(
@@ -2026,18 +1986,18 @@ impl Root {
                         .gap(px(8.))
                         .when(!has("GUILD_ONBOARDING"), |this| {
                             this.child(
-                                small("overview-onboarding", "Set up Onboarding", true)
+                                small("overview-onboarding", dc_intl::tr("Set up Onboarding"), true)
                                     .on_click(go(Page::Onboarding)),
                             )
                         })
                         .when(!has("DISCOVERABLE"), |this| {
                             this.child(
-                                small("overview-discovery", "Apply for Discovery", false)
+                                small("overview-discovery", dc_intl::tr("Apply for Discovery"), false)
                                     .on_click(go(Page::Access)),
                             )
                         })
                         .child(
-                            small("overview-insights", "Check Server Insights", false)
+                            small("overview-insights", dc_intl::tr("Check Server Insights"), false)
                                 .on_click(go(Page::Insights)),
                         ),
                 )
@@ -2062,7 +2022,7 @@ impl Root {
                         .line_height(px(24.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Community Settings"),
+                        .child(dc_intl::tr("Community Settings")),
                 )
                 .child(
                     div()
@@ -2083,9 +2043,9 @@ impl Root {
             dc_state::permissions::can_in_guild(known, me, dc_state::permissions::ADMINISTRATOR)
         });
         let updates_helper = if now.updates.is_none() && now.alerts.is_none() {
-            "Optional Without a moderator channel, raid alerts and lockdown notices won't be delivered."
+            dc_intl::tr("Optional Without a moderator channel, raid alerts and lockdown notices won't be delivered.")
         } else {
-            "Optional"
+            dc_intl::tr("Optional")
         };
         let focus = description.clone();
         let upsell = self.overview_upsell(guild, cx);
@@ -2099,19 +2059,19 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Community Settings"),
+                    .child(dc_intl::tr("Community Settings")),
             )
             .children(upsell)
             .child(self.overview_row(
                 OverviewSelect::Rules,
                 (
-                    "Rules or guidelines channel",
-                    "Please select the channel that hosts your rules. This channel will by default start from the top and will feature a special header.",
+                    dc_intl::tr("Rules or guidelines channel"),
+                    dc_intl::tr("Please select the channel that hosts your rules. This channel will by default start from the top and will feature a special header."),
                     None,
                 ),
                 Some(
                     self.overview_channel_name(guild, now.rules.as_deref())
-                        .unwrap_or_else(|| "None".to_owned()),
+                        .unwrap_or_else(|| dc_intl::tr("None").to_owned()),
                 ),
                 cx,
             ))
@@ -2119,13 +2079,13 @@ impl Root {
             .child(self.overview_row(
                 OverviewSelect::Updates,
                 (
-                    "Community Updates Channel",
-                    "This is the channel where Discord will send relevant updates for Community admins and moderators. As some info might be sensitive, we recommend selecting a role-restricted channel.",
+                    dc_intl::tr("Community Updates Channel"),
+                    dc_intl::tr("This is the channel where Discord will send relevant updates for Community admins and moderators. As some info might be sensitive, we recommend selecting a role-restricted channel."),
                     Some(updates_helper.to_owned()),
                 ),
                 Some(
                     self.overview_channel_name(guild, now.updates.as_deref())
-                        .unwrap_or_else(|| "None".to_owned()),
+                        .unwrap_or_else(|| dc_intl::tr("None").to_owned()),
                 ),
                 cx,
             ))
@@ -2133,8 +2093,8 @@ impl Root {
             .child(self.overview_row(
                 OverviewSelect::Alerts,
                 (
-                    "Safety Notifications Channel",
-                    "This is the channel where Discord will send you important safety updates about your server. As some info might be sensitive, we recommend selecting a role-restricted channel.",
+                    dc_intl::tr("Safety Notifications Channel"),
+                    dc_intl::tr("This is the channel where Discord will send you important safety updates about your server. As some info might be sensitive, we recommend selecting a role-restricted channel."),
                     None,
                 ),
                 self.overview_channel_name(guild, now.alerts.as_deref()),
@@ -2144,8 +2104,8 @@ impl Root {
             .child(self.overview_row(
                 OverviewSelect::Locale,
                 (
-                    "Server Primary Language",
-                    "This helps Discord customize features for you and your members.",
+                    dc_intl::tr("Server Primary Language"),
+                    dc_intl::tr("This helps Discord customize features for you and your members."),
                     None,
                 ),
                 Some(locale_name(&now.locale)),
@@ -2160,7 +2120,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Server Description"),
+                            .child(dc_intl::tr("Server Description")),
                     )
                     .child(
                         div()
@@ -2169,7 +2129,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-subtle"))
-                            .child("Describe your community. This description will be displayed in external embeds of this server\u{2019}s invite link."),
+                            .child(dc_intl::tr("Describe your community. This description will be displayed in external embeds of this server\u{2019}s invite link.")),
                     )
                     .child(
                         div()
@@ -2206,7 +2166,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child("Disable Community"),
+                                    .child(dc_intl::tr("Disable Community")),
                             )
                             .child(
                                 div()
@@ -2214,7 +2174,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-subtle"))
-                                    .child("This will remove specific features for Community Servers, like Server Discovery and Server Insights."),
+                                    .child(dc_intl::tr("This will remove specific features for Community Servers, like Server Discovery and Server Insights.")),
                             ),
                     )
                     .child(
@@ -2250,7 +2210,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--white"))
-                            .child("Disable Community"),
+                            .child(dc_intl::tr("Disable Community")),
                     ),
             )
             .children(error.map(|error| {
@@ -2285,7 +2245,7 @@ impl Root {
             .map(|channel| (channel.id.to_string(), format!("#{}", channel.name)));
         let (options, current): (Vec<(Option<String>, String)>, Option<String>) = match which {
             OverviewSelect::Rules | OverviewSelect::Updates => (
-                std::iter::once((None, "None".to_owned()))
+                std::iter::once((None, dc_intl::tr("None").to_owned()))
                     .chain(channels.map(|(id, name)| (Some(id), name)))
                     .collect(),
                 if which == OverviewSelect::Rules {
@@ -2419,22 +2379,22 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "overview-disable-modal",
-                title: "Are you sure?".into(),
+                title: dc_intl::t("iBnVHc").into(),
                 subtitle: Some(
-                    "Disabling Community will also remove your server from Server Discovery."
+                    dc_intl::tr("Disabling Community will also remove your server from Server Discovery.")
                         .into_any_element(),
                 ),
                 body: None,
                 buttons: vec![
                     super::modal::button(
                         "overview-disable-cancel",
-                        "Never Mind",
+                        dc_intl::tr("Never Mind"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
                     super::modal::button(
                         "overview-disable-confirm",
-                        "Confirm",
+                        dc_intl::tr("Confirm"),
                         super::modal::Tone::Critical,
                         |this, _, _| {
                             if let Some(overview) = this.overview_mut() {

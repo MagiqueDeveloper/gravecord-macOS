@@ -2,7 +2,7 @@
 //! resolves IANA / UTC offset timezones, formats local message/profile timestamps with optional 24h
 //! display and zone abbreviations, and parses `timezone.creations.works/list` payloads.
 
-use chrono::{DateTime, FixedOffset, Local, Timelike, Utc};
+use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -334,7 +334,7 @@ pub(crate) fn resolve_zone(zone: &str) -> Option<(FixedOffset, String)> {
 }
 
 pub(crate) fn is_local_offset(offset: FixedOffset) -> bool {
-    Local::now().offset().local_minus_utc() == offset.local_minus_utc()
+    dc_state::local_time::local_now().offset().local_minus_utc() == offset.local_minus_utc()
 }
 
 pub(crate) fn format_display(
@@ -350,12 +350,7 @@ pub(crate) fn format_display(
     let short = if twenty_four {
         format!("{:02}:{:02}", dt.hour(), dt.minute())
     } else {
-        let hour12 = match dt.hour() % 12 {
-            0 => 12,
-            h => h,
-        };
-        let suffix = if dt.hour() < 12 { "AM" } else { "PM" };
-        format!("{hour12}:{:02} {suffix}", dt.minute())
+        crate::ui::timestamps::time_words(dt.time())
     };
     let local = is_local_offset(offset);
     let is_hidden_local = local && !show_local_tz;
@@ -372,13 +367,12 @@ pub(crate) fn format_display(
     } else {
         short
     };
+    let date = crate::ui::timestamps::date_words(dt.date_naive(), "yMMMMEEEEd");
+    let time = dt.format("%H:%M").to_string();
     let long = if is_hidden_local {
-        format!(
-            "{} (Your local timezone)",
-            dt.format("%A, %B %-d, %Y at %H:%M")
-        )
+        dc_intl::msg!("plugin.timezones.own", date = date, time = time)
     } else {
-        format!("{} ({zone})", dt.format("%A, %B %-d, %Y at %H:%M"))
+        dc_intl::msg!("plugin.timezones.other", date = date, time = time, zone = zone)
     };
     Some((display, long))
 }

@@ -10,7 +10,9 @@
 
 use super::client_theme::solid;
 use super::{Root, color, panel_nudge};
-use crate::ui::{avatar_source, desaturated, format_timestamp, name_styles, saturation, scrollbar};
+use crate::ui::{
+    avatar_source, desaturated, format_timestamp, name_styles, saturation, scrollbar, status_ring,
+};
 use dc_intl::Arg;
 use dc_state::User;
 use gpui::{
@@ -289,6 +291,7 @@ impl Root {
             .size(px(32.))
             .flex_none()
             .children(image.map(|image| img(image).size(px(32.)).rounded_full()))
+            .children((status == "mobile").then(|| status_ring::around("online", 10.)).flatten())
             .child(if status == "mobile" {
                 mobile_status_32(surface).into_any_element()
             } else {

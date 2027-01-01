@@ -14,30 +14,32 @@ pub(crate) fn format_message_export(message: &Message) -> String {
         .unwrap_or(message.author.username.as_str());
     let timestamp = message.timestamp.to_rfc3339();
     let mut lines = vec![
-        format!(
-            "Author: {author} ({}, ID: {})",
-            message.author.username, message.author.id
+        dc_intl::msg!(
+            "plugin.export-messages.author",
+            author = author,
+            username = message.author.username,
+            id = message.author.id
         ),
-        format!("Message ID: {}", message.id),
-        format!("Channel ID: {}", message.channel_id),
-        format!("Timestamp: {timestamp}"),
+        dc_intl::msg!("plugin.export-messages.message-id", id = message.id),
+        dc_intl::msg!("plugin.export-messages.channel-id", channel_id = message.channel_id),
+        dc_intl::msg!("plugin.export-messages.timestamp", timestamp = timestamp),
     ];
     if let Some(edited) = message.edited_at {
-        lines.push(format!("Edited: {}", edited.to_rfc3339()));
+        lines.push(dc_intl::msg!("plugin.export-messages.edited", time = edited.to_rfc3339()));
     }
     lines.push(String::new());
     lines.push(message.content.clone());
 
     if !message.attachments.is_empty() {
         lines.push(String::new());
-        lines.push("Attachments:".to_owned());
+        lines.push(dc_intl::tr("Attachments:").to_owned());
         for attachment in &message.attachments {
             lines.push(format!("- {}: {}", attachment.filename, attachment.url));
         }
     }
     if !message.embeds.is_empty() {
         lines.push(String::new());
-        lines.push("Embeds:".to_owned());
+        lines.push(dc_intl::tr("Embeds:").to_owned());
         for embed in &message.embeds {
             let title = embed
                 .title
@@ -66,7 +68,7 @@ pub(crate) fn format_contacts_export(stores: &Stores) -> (usize, String) {
         .filter(|(_, rel)| **rel == RELATIONSHIP_FRIEND)
         .map(|(user_id, _)| {
             let label = stores.users.get(user_id).map_or_else(
-                || format!("Unknown User ({user_id})"),
+                || dc_intl::msg!("plugin.export-messages.unknown-user", user_id = user_id),
                 |user| match user.global_name.as_deref().filter(|n| !n.is_empty()) {
                     Some(display) if display != user.username => {
                         format!("{display} (@{}, ID: {user_id})", user.username)

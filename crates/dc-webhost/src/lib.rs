@@ -76,6 +76,57 @@ window.relay={open:s=>{fr.src=s},post:(d,o)=>{if(fr&&fr.contentWindow)fr.content
 if(document.getElementById('frame'))start();else document.addEventListener('DOMContentLoaded',start);
 })();"#;
 
+/// Runs in every frame of an activity before anything of the page does. The mouse's back and forward buttons are the
+/// app's: the page does not get them and does not walk through its own history, which Chromium does on a release nobody
+/// cancelled. A press goes to the relay page as a message under `__KEY__`, a name the page does not know, and from there
+/// to Rust ([`HostEvent::History`]); it does not reach the activity's own messages.
+///
+/// A page that holds the pointer (pointer lock) aims with the mouse: it keeps the two buttons, still without history.
+#[cfg(any(windows, test))]
+const BUTTONS_SCRIPT: &str = r#"(function(){
+const key='__KEY__',top=window.top,on=window.addEventListener.bind(window);
+if(window===top)on('message',e=>{
+const button=e.data&&e.data[key];
+if(button!==3&&button!==4)return;
+e.stopImmediatePropagation();
+window.chrome.webview.postMessage(JSON.stringify({t:'button',button}));
+});
+const send=top.postMessage.bind(top);
+for(const kind of ['pointerdown','pointerup','mousedown','mouseup','auxclick'])on(kind,e=>{
+if(!e.isTrusted||e.button!==3&&e.button!==4)return;
+if(!kind.startsWith('pointer'))e.preventDefault();
+if(document.pointerLockElement)return;
+e.stopImmediatePropagation();
+if(kind==='mousedown')send({[key]:e.button},'https://discord.com');
+},true);
+})();"#;
+
+/// [`BUTTONS_SCRIPT`] under a name of its own for each page.
+#[cfg(any(windows, test))]
+fn buttons_script() -> String {
+    BUTTONS_SCRIPT.replace("__KEY__", &format!("{:032x}", rand::random::<u128>()))
+}
+
+/// The buttons as the DOM numbers them (`MouseEvent.button`).
+#[cfg(any(windows, test))]
+fn history_button(button: &Value) -> Option<HostEvent> {
+    match button.as_u64()? {
+        3 => Some(HostEvent::History { back: true }),
+        4 => Some(HostEvent::History { back: false }),
+        _ => None,
+    }
+}
+
+/// The keyboard's own Back and Forward keys (`VK_BROWSER_BACK`, `VK_BROWSER_FORWARD`).
+#[cfg(any(windows, test))]
+fn history_key(vkey: u32) -> Option<HostEvent> {
+    match vkey {
+        0xa6 => Some(HostEvent::History { back: true }),
+        0xa7 => Some(HostEvent::History { back: false }),
+        _ => None,
+    }
+}
+
 fn corners_script(upper: f32, lower: f32) -> String {
     format!(
         "document.getElementById('frame').style.borderRadius='{upper}px {upper}px {lower}px {lower}px'"
@@ -900,6 +951,9 @@ pub enum HostEvent {
     Escape,
     /// A shortcut of the app was pressed in an activity's page. The page did not get it.
     Shortcut(KeyPress),
+    /// Back or forward was asked for in an activity's page, with the mouse's button or the keyboard's key. The page did
+    /// not get it.
+    History { back: bool },
     /// The surface could not be made.
     Failed(String),
 }
@@ -910,6 +964,8 @@ fn relay_event(body: &str) -> Option<HostEvent> {
     match message["t"].as_str()? {
         "ready" => Some(HostEvent::Ready),
         "load" => Some(HostEvent::Loaded),
+        #[cfg(windows)]
+        "button" => history_button(&message["button"]),
         "msg" => Some(HostEvent::Message {
             origin: message["origin"].as_str().unwrap_or_default().to_owned(),
             data: message["data"].clone(),
@@ -1359,6 +1415,14 @@ fn take_shortcuts(
         if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
             && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
         {
+            return Ok(());
+        }
+        if let Some(event) = history_key(vkey) {
+            // SAFETY: sets the answer of the event being handled.
+            unsafe { args.SetHandled(true)? };
+            if !status.WasKeyDown.as_bool() {
+                let _ = sender.send(event);
+            }
             return Ok(());
         }
         // SAFETY: reads this thread's keyboard state, which WebView2 keeps in step with the page's.
@@ -1975,7 +2039,8 @@ fn run(
     };
     let navigate_now = deferred_url.is_none();
     let builder = match page {
-        Page::ActivityRelay { .. } => builder,
+        // Before the relay's own script, whose listener would pass a press on as the page's message.
+        Page::ActivityRelay { .. } => builder.with_initialization_script(buttons_script()),
         Page::Framed { script, .. } => {
             let builder = builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT);
             match script {
@@ -2812,6 +2877,28 @@ mod tests {
         assert!(edges_script(false).contains("classList.remove('bars')"));
         assert!(RELAY_PAGE.contains("iframe.bars{--bars:1}"));
         assert!(RELAY_PAGE.contains("iframe.masked{"));
+    }
+
+    #[test]
+    fn the_back_and_forward_buttons_of_an_activity_are_the_apps() {
+        assert_eq!(
+            history_button(&json!(3)),
+            Some(HostEvent::History { back: true })
+        );
+        assert_eq!(
+            history_button(&json!(4)),
+            Some(HostEvent::History { back: false })
+        );
+        for other in [json!(0), json!(1), json!(2), json!(5), json!("3"), json!(null)] {
+            assert_eq!(history_button(&other), None, "{other}");
+        }
+        assert_eq!(history_key(0xa6), Some(HostEvent::History { back: true }));
+        assert_eq!(history_key(0xa7), Some(HostEvent::History { back: false }));
+        assert_eq!(history_key(0x25), None, "the left arrow is the page's");
+        // The name the frames report under is not one a page could have learned from another.
+        let (one, other) = (buttons_script(), buttons_script());
+        assert!(!one.contains("__KEY__"));
+        assert_ne!(one, other);
     }
 
     #[test]

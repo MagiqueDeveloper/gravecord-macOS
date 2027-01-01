@@ -99,9 +99,11 @@ pub(crate) fn category_tile_flags(
     }
 }
 
-fn gif_search_placeholder() -> String {
-    super::plugin_hooks::gif_provider_placeholder()
-        .unwrap_or_else(|| dc_intl::t("T1Frnm").to_owned())
+fn show_gif_placeholder(editor: &mut Editor) {
+    match super::plugin_hooks::gif_provider_placeholder() {
+        Some(text) => editor.set_placeholder(text),
+        None => editor.set_placeholder_key("T1Frnm"),
+    }
 }
 
 fn skeleton_masonry(heights: &[f32], count: usize) -> Vec<(usize, f32, f32)> {
@@ -491,7 +493,7 @@ impl Root {
             // `GIF_PICKER_QUERY` follows every change of the field, deleting included: a shortened query searches
             // again, and an emptied one returns to the front page.
             // Not in the pinned client: GifProviderSwitcher's provider (`plugin_hooks/gif_provider_switcher.rs`).
-            editor.set_placeholder(gif_search_placeholder());
+            show_gif_placeholder(&mut editor);
             editor
         });
         let events = cx.subscribe_in(&search, window, move |this, editor, event: &EditorEvent, window, cx| {
@@ -519,7 +521,7 @@ impl Root {
         let favorites_search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::t("+Kakw+").to_owned());
+            editor.set_placeholder_key("+Kakw+");
             editor
         });
         let favorites_events = cx.subscribe_in(
@@ -571,7 +573,6 @@ impl Root {
             .retain(|key, _| key != "gif:trending-preview" && !key.starts_with("gif-category:"));
         self.requested
             .retain(|key| key != "gif:trending-preview" && !key.starts_with("gif-category:"));
-        let placeholder = gif_search_placeholder();
         for target in [GifPickerTarget::SendToChat, GifPickerTarget::PickForCrop] {
             if let Some(gifs) = self.gifs_slot_mut(target) {
                 gifs.provider_menu_open = false;
@@ -580,8 +581,7 @@ impl Root {
                 gifs.categories_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 gifs.results_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 let search = gifs.search.clone();
-                let placeholder = placeholder.clone();
-                search.update(cx, |editor, _| editor.set_placeholder(placeholder));
+                search.update(cx, |editor, _| show_gif_placeholder(editor));
             }
         }
         true
@@ -661,14 +661,13 @@ impl Root {
             gifs.shown_search = None;
             gifs.categories_scroll = gpui::ScrollHandle::new();
             gifs.results_scroll = gpui::ScrollHandle::new();
-            let placeholder = gif_search_placeholder();
             gifs.search.update(cx, |editor, _| {
                 editor.set_text("");
-                editor.set_placeholder(placeholder);
+                show_gif_placeholder(editor);
             });
             gifs.favorites_search.update(cx, |editor, _| {
                 editor.set_text("");
-                editor.set_placeholder(dc_intl::t("+Kakw+").to_owned());
+                editor.set_placeholder_key("+Kakw+");
             });
         }
         if self.gifs.is_none() {
@@ -1710,11 +1709,11 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .child(card(
-                        "Click the star in the corner of a gif to favorite it",
+                        dc_intl::tr("Click the star in the corner of a gif to favorite it"),
                         true,
                     ))
-                    .child(card("Favorites will show up here!", false))
-                    .child(card("So uhh\u{2026} maybe go favorite some GIFs?", false)),
+                    .child(card(dc_intl::tr("Favorites will show up here!"), false))
+                    .child(card(dc_intl::tr("So uhh\u{2026} maybe go favorite some GIFs?"), false)),
             )
             .into_any_element()
     }
@@ -1760,7 +1759,7 @@ impl Root {
                 .justify_center()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("No GIFs in this collection yet.")
+                .child(dc_intl::tr("No GIFs in this collection yet."))
                 .into_any_element();
         }
         let scroll = self
@@ -1976,7 +1975,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .font_weight(FontWeight(700.))
-                                .child(label.to_uppercase())
+                                .child(dc_intl::uppercase(label))
                         }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| match target {
@@ -2425,7 +2424,7 @@ impl Root {
                                     this.child(
                                         super::plugin_hooks::action_chip(
                                             "gifs-export-btn",
-                                            "Save GIFs",
+                                            dc_intl::tr("Save GIFs"),
                                             false,
                                             false,
                                         )

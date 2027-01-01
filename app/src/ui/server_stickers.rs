@@ -227,7 +227,7 @@ fn prepare_file(
 ) -> Result<StickerFile, FileError> {
     use md5::{Digest, Md5};
     let unsupported = || FileError {
-        message: "Unsupported file format".to_owned(),
+        message: dc_intl::tr("Unsupported file format").to_owned(),
         blocking: true,
     };
     let extension = name
@@ -247,7 +247,7 @@ fn prepare_file(
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let invalid = || FileError {
-        message: "Invalid sticker file".to_owned(),
+        message: dc_intl::tr("Invalid sticker file").to_owned(),
         blocking: true,
     };
     let (bytes, file_type) = match file_type {
@@ -259,9 +259,7 @@ fn prepare_file(
     };
     if bytes.len() > MAX_FILE_SIZE {
         return Err(FileError {
-            message: format!(
-                "That sticker was too big! Stickers must be under {MAX_FILE_SIZE_TEXT}."
-            ),
+            message: dc_intl::msg!("3eK7Ru", maxSize = MAX_FILE_SIZE_TEXT),
             blocking: !had_file,
         });
     }
@@ -452,9 +450,9 @@ impl Root {
                 });
                 (editor, events)
             };
-        let (name, name_events) = make("ex: cat hug", 30, None, cx);
+        let (name, name_events) = make(dc_intl::tr("ex: cat hug"), 30, None, cx);
         let (description, description_events) = make(
-            "See our Help Center for tips on writing sticker descriptions.",
+            dc_intl::tr("See our Help Center for tips on writing sticker descriptions."),
             100,
             // `.textArea_uI0xjn` keeps `line-height: normal`: a 21px pitch.
             Some(21.),
@@ -809,7 +807,7 @@ impl Root {
                         } else {
                             color("--input-placeholder-text-default")
                         })
-                        .child(shown.unwrap_or_else(|| "Choose a file".to_owned())),
+                        .child(shown.unwrap_or_else(|| dc_intl::tr("Choose a file").to_owned())),
                 )
                 .child(
                     div()
@@ -827,7 +825,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--control-secondary-text-default"))
-                        .child("Browse")
+                        .child(dc_intl::tr("Browse"))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.browse_sticker_file(guild, cx)),
                         ),
@@ -856,7 +854,7 @@ impl Root {
                     .flex_col()
                     .gap(px(24.))
                     .child(
-                        div().child(label("Preview", false)).child(
+                        div().child(label(dc_intl::tr("Preview"), false)).child(
                             div()
                                 .h(px(216.))
                                 .rounded(px(8.))
@@ -872,16 +870,16 @@ impl Root {
                         div()
                             .child(label(
                                 if editing {
-                                    "File (This cannot be edited)"
+                                    dc_intl::tr("File (This cannot be edited)")
                                 } else {
-                                    "File"
+                                    dc_intl::tr("File")
                                 },
                                 true,
                             ))
                             .child(file_field),
                     )
                     .child(
-                        div().child(label("Related Emoji", true)).child(
+                        div().child(label(dc_intl::tr("Related Emoji"), true)).child(
                             div()
                                 .id("sticker-emoji")
                                 .group("sticker-emoji")
@@ -918,7 +916,7 @@ impl Root {
                                             emoji_text
                                                 .clone()
                                                 .map(|name| format!(":{name}:"))
-                                                .unwrap_or_else(|| "Click to select".to_owned()),
+                                                .unwrap_or_else(|| dc_intl::tr("Click to select").to_owned()),
                                         ),
                                 )
                                 .when(emoji_text.is_some(), |this| {
@@ -956,7 +954,7 @@ impl Root {
                         ),
                     )
                     .child(
-                        div().child(label("Sticker Name", true)).child(
+                        div().child(label(dc_intl::tr("Sticker Name"), true)).child(
                             focus_field("sticker-name", dialog.name.clone()).child(
                                 div()
                                     .h(px(40.))
@@ -979,7 +977,7 @@ impl Root {
                     )
                     .child(
                         div()
-                            .child(label("Description", false))
+                            .child(label(dc_intl::tr("Description"), false))
                             .child(
                                 focus_field("sticker-description", dialog.description.clone())
                                     .child(
@@ -1002,7 +1000,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-subtle"))
-                                    .child("You can add a description, sometimes called alt-text, to your stickers so they’re accessible to even more people, including those who are blind or visually impaired. Good descriptions are concise, but present what’s in your sticker with as much detail as possible."),
+                                    .child(dc_intl::t("S6jlDj")),
                             ),
                     )
                     .children(dialog.error.as_ref().map(|error| {
@@ -1038,22 +1036,22 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "sticker-upload-modal",
-                title: "Upload a file".into(),
+                title: dc_intl::tr("Upload a file").into(),
                 subtitle: Some(
-                    format!("File should be APNG, JPG, PNG, or GIF ({MAX_FILE_SIZE_TEXT} max)")
+                    dc_intl::msg!("kpcMft", fileSize = MAX_FILE_SIZE_TEXT)
                         .into_any_element(),
                 ),
                 body: Some(body),
                 buttons: vec![
                     super::modal::button(
                         "sticker-cancel",
-                        "Never Mind",
+                        dc_intl::tr("Never Mind"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),
                     super::modal::button(
                         "sticker-upload",
-                        if editing { "Update" } else { "Upload" },
+                        if editing { dc_intl::t("Arwnev") } else { dc_intl::t("3UB9ad") },
                         if ready {
                             super::modal::Tone::Primary
                         } else {
@@ -1162,7 +1160,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-default"))
-                                    .child(user.display_name().to_owned()),
+                                    .child(crate::emoji_font::name(user.display_name().to_owned())),
                             )
                     })),
             )
@@ -1310,11 +1308,11 @@ impl Root {
                 marker.into_any_element()
             } else {
                 let body = if disabled {
-                    Body::Text(format!("{} is disabled", TITLES[tier]).into())
+                    Body::Text(dc_intl::msg!("server.disabled", name = dc_intl::tr(TITLES[tier])).into())
                 } else {
                     Body::Rich(
-                        TITLES[tier].into(),
-                        format!("{}/{} Boosts", boosts.min(REQUIRED[tier]), REQUIRED[tier]).into(),
+                        dc_intl::tr(TITLES[tier]).into(),
+                        dc_intl::msg!("visU3a", subscriberCount = boosts.min(REQUIRED[tier]), numRequired = REQUIRED[tier]).into(),
                     )
                 };
                 self.with_tip(
@@ -1386,7 +1384,7 @@ impl Root {
             Some(
                 button(
                     format!("sticker-unlock-{tier}"),
-                    "Unlock More Slots",
+                    dc_intl::tr("Unlock More Slots"),
                     false,
                     color("--control-connected-background-default"),
                     color("--control-connected-border-default"),
@@ -1398,7 +1396,7 @@ impl Root {
             Some(
                 button(
                     format!("sticker-upload-{tier}"),
-                    "Upload Sticker",
+                    dc_intl::tr("Upload Sticker"),
                     false,
                     color("--control-primary-background-default"),
                     color("--control-primary-border-default"),
@@ -1421,7 +1419,7 @@ impl Root {
                     .text_size(px(12.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--white"))
-                    .child("UNLOCKED")
+                    .child(dc_intl::uppercase(dc_intl::t("dNGM0v")))
                     .into_any_element(),
             )
         } else if card.status {
@@ -1436,7 +1434,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))
-                            .child(format!("{} Boosts", REQUIRED[tier])),
+                            .child(dc_intl::msg!("vbAsA7", numBoostsRequired = REQUIRED[tier])),
                     )
                     .child(icon("sticker_tier_lock", 30., "--icon-muted"))
                     .into_any_element(),
@@ -1486,18 +1484,17 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(TITLES[tier]),
+                            .child(dc_intl::tr(TITLES[tier])),
                     )
                     .when(!card.locked, |this| {
-                        let free = slots_free(stickers.len(), tier);
-                        let total = ADDITIONAL[tier];
-                        let word = if total == 1 { "slot" } else { "slots" };
+                        let free = dc_intl::Arg::Num(slots_free(stickers.len(), tier) as f64);
+                        let total = dc_intl::Arg::Num(ADDITIONAL[tier] as f64);
                         this.child(
                             div()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(color("--text-default"))
-                                .child(format!("{free} of {total} {word} available")),
+                                .child(dc_intl::format("ZLoNtm", &[("numAvailable", free), ("numTotal", total)])),
                         )
                     }),
             )
@@ -1548,15 +1545,15 @@ impl Root {
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-default"))
-                        .child("Upload more stickers to make use of this unlocked level."),
+                        .child(dc_intl::tr("Upload more stickers to make use of this unlocked level.")),
                 )
                 .into_any_element()
         } else {
             let added = ADDITIONAL[tier];
             let line = if tier == 1 {
-                format!("+{added} Sticker Slots")
+                dc_intl::msg!("psMYux", numAdditional = added)
             } else {
-                format!("+{added} Sticker Slots ({} total)", TOTAL[tier])
+                dc_intl::msg!("bLykEe", numAdditional = added, numTotal = TOTAL[tier])
             };
             div()
                 .p(px(16.))
@@ -1582,7 +1579,7 @@ impl Root {
                         .child(
                             button(
                                 format!("sticker-buy-{tier}"),
-                                "Buy Level",
+                                dc_intl::tr("Buy Level"),
                                 true,
                                 color("--control-connected-background-default"),
                                 color("--control-connected-border-default"),
@@ -1654,7 +1651,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Stickers"),
+                    .child(dc_intl::t("R5nQkS")),
             )
             .child(intro)
             .child(
@@ -1683,7 +1680,7 @@ impl Root {
                                                 .line_height(px(20.))
                                                 .font_weight(FontWeight(500.))
                                                 .text_color(color("--text-strong"))
-                                                .child("No Server Boost"),
+                                                .child(dc_intl::tr("No Server Boost")),
                                         )
                                         .child(
                                             div()
@@ -1691,7 +1688,7 @@ impl Root {
                                                 .text_size(px(14.))
                                                 .line_height(px(18.))
                                                 .text_color(color("--text-default"))
-                                                .child("No one has bestowed Boosts to this server yet. See if any members would kindly bless your server for server-wide Boost Perks!"),
+                                                .child(dc_intl::tr("No one has bestowed Boosts to this server yet. See if any members would kindly bless your server for server-wide Boost Perks!")),
                                         ),
                                 )
                                 .children(tiers),
@@ -1769,7 +1766,7 @@ impl Root {
                             .line_height(px(32.))
                             .font_weight(FontWeight(600.))
                             .text_color(gpui::rgba(0xffffffff))
-                            .child("Get Boosted"),
+                            .child(dc_intl::tr("Get Boosted")),
                     )
                     .child(
                         div()
@@ -1780,14 +1777,14 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(gpui::rgba(0xffffffff))
-                            .child("Enjoy more stickers and other perks by boosting your server to Level 1. Each Level unlocks more sticker slots and new benefits for everyone."),
+                            .child(dc_intl::tr("Enjoy more stickers and other perks by boosting your server to Level 1. Each Level unlocks more sticker slots and new benefits for everyone.")),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(white("sticker-boost-server", "Boost Server", cx))
-                            .child(white("sticker-learn-more", "Learn More", cx)),
+                            .child(white("sticker-boost-server", dc_intl::tr("Boost Server"), cx))
+                            .child(white("sticker-learn-more", dc_intl::t("FO0AIS"), cx)),
                     ),
             )
             .into_any_element()
@@ -1805,14 +1802,14 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child("Upload Instructions"),
+                    .child(dc_intl::tr("Upload Instructions")),
             )
             .child(
                 div()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child(format!("Stickers can be static (JPG, PNG) or animated (APNG, GIF). Stickers must be exactly 320 x 320 pixels and no larger than {MAX_FILE_SIZE_TEXT}. We will automatically resize static JPG, PNG and animated GIF stickers for you.")),
+                    .child(dc_intl::msg!("hxLviw", fileSize = MAX_FILE_SIZE_TEXT)),
             )
             .child(
                 div()

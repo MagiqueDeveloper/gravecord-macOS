@@ -828,6 +828,9 @@ impl Root {
                     this.tip = anchor.map(|anchor| {
                         Active::new(hovered.clone(), tip.clone(), anchor).in_window(window)
                     });
+                    if let Body::Guild(guild) = tip.body {
+                        this.member_count_hovered(guild, cx);
+                    }
                 } else {
                     if this
                         .tip_pending
@@ -1166,7 +1169,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(700.))
-                    .child("In Voice Chat")
+                    .child(dc_intl::tr("In Voice Chat"))
                     .child(channel.clone())
                     .child(
                         div()
@@ -1218,7 +1221,7 @@ impl Root {
                             .when_some(picture.clone(), |this, picture| {
                                 this.child(img(picture).size(px(24.)).rounded(px(super::theme_radius(8.))))
                             })
-                            .when(picture.is_none(), |this| this.child(acronym)),
+                            .when(picture.is_none(), |this| this.child(crate::emoji_font::name(acronym))),
                     )
                     .child(
                         div()
@@ -1265,7 +1268,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child(name.clone()),
+                        .child(crate::emoji_font::name(name.clone())),
                 )
                 .child(
                     div()
@@ -1342,7 +1345,7 @@ impl Root {
                                     .line_height(px(16.))
                                     .font_weight(FontWeight(900.))
                                     .text_color(color("--text-strong"))
-                                    .child(title.to_uppercase()),
+                                    .child(dc_intl::uppercase(title)),
                             )
                             .children(body.clone().map(|body| {
                                 div()
@@ -1369,7 +1372,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(3.5))
-                        .child(div().min_w(px(0.)).child(name.clone()))
+                        .child(div().min_w(px(0.)).child(crate::emoji_font::name(name.clone())))
                         .when(*verified, |line| {
                             line.child(icon(
                                 "mod_info_verified",
@@ -1655,7 +1658,7 @@ impl Root {
                             .children(badge_image(guild).map(|badge| {
                                 img(badge).flex_none().mt(px(2.)).mr(px(8.)).size(px(18.))
                             }))
-                            .child(div().min_w(px(0.)).line_clamp(2).child(guild.name.clone())),
+                            .child(div().min_w(px(0.)).line_clamp(2).child(crate::emoji_font::name(guild.name.clone()))),
                     )
                     .children(rows.into_iter().map(|row| div().mt(px(8.)).child(row)))
                     .children(muted.map(|s| {
@@ -1820,6 +1823,17 @@ mod tests {
         let caret = caret_origin(anchor(), Bounds::new(origin, body), Side::Right);
         // Unrotated box of the capture's caret, which turns into 60..70 by 150..166.
         assert_eq!(caret, point(px(57.), px(153.)));
+    }
+
+    #[test]
+    fn a_tall_tooltip_of_the_server_list_stays_in_the_window() {
+        let viewport = size(px(1280.), px(720.));
+        let body = size(px(170.), px(170.));
+        for (y, top) in [(8., 8.), (300., 235.), (664., 542.)] {
+            let icon = Bounds::new(point(px(16.), px(y)), size(px(40.), px(40.)));
+            let origin = place(icon, body, Side::Right, px(12.), viewport);
+            assert_eq!(origin, point(px(68.), px(top)));
+        }
     }
 
     #[test]

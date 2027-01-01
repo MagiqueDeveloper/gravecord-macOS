@@ -119,14 +119,13 @@ impl ClipLength {
     }
 
     /// `bTFv/3` and `ICo9Nk`: "{count} Second(s)" and "{count} Minute(s)".
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn label(self) -> String {
+        let minutes = |count: u64| dc_intl::format("ICo9Nk", &[("count", dc_intl::Arg::Num(count as f64))]);
         match self {
-            ClipLength::Seconds30 => "30 Seconds",
-            ClipLength::Minutes1 => "1 Minute",
-            ClipLength::Minutes2 => "2 Minutes",
-            ClipLength::Extra(minutes) => {
-                super::super::plugin_hooks::clips_enhancements::minutes_label(minutes)
-            }
+            ClipLength::Seconds30 => dc_intl::format("bTFv/3", &[("count", dc_intl::Arg::Num(30.))]),
+            ClipLength::Minutes1 => minutes(1),
+            ClipLength::Minutes2 => minutes(2),
+            ClipLength::Extra(count) => minutes(count),
         }
     }
 }
@@ -643,19 +642,19 @@ impl ClipSelect {
         }
     }
 
-    fn labels(self) -> Vec<&'static str> {
+    fn labels(self) -> Vec<SharedString> {
         match self {
             ClipSelect::Length => ClipLength::choices()
                 .iter()
-                .map(|value| value.label())
+                .map(|value| value.label().into())
                 .collect(),
             ClipSelect::FrameRate => FrameRate::choices()
                 .iter()
-                .map(|value| value.label())
+                .map(|value| value.label().into())
                 .collect(),
             ClipSelect::Resolution => Resolution::choices()
                 .iter()
-                .map(|value| value.label())
+                .map(|value| value.label().into())
                 .collect(),
         }
     }
@@ -1219,7 +1218,7 @@ impl Root {
                 Some(self.text_with_link(
                     "clips-learn-more",
                     "Clip any fun or amazing gaming moments by saving them directly to your computer. ",
-                    dc_intl::tr("Learn more"),
+                    "Learn more",
                     "",
                     cx,
                     |_, cx| cx.open_url(LEARN_MORE),
@@ -1470,7 +1469,7 @@ impl Root {
         let key = select.key();
         let labels = select.labels();
         let open = enabled && self.clips.open == Some(select);
-        let shown = labels.get(chosen).copied().unwrap_or("");
+        let shown = labels.get(chosen).cloned().unwrap_or_default();
         let list_height = labels.len() as f32 * 40. + 10.;
         let anchor = format!("clips-select:{key}");
         let up = self
@@ -1501,7 +1500,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-strong"))
-                            .child(*option),
+                            .child(option.clone()),
                     )
                     .when(index == chosen, |this| {
                         this.child(div().p(px(4.)).child(crate::ui::icon(
@@ -1963,7 +1962,7 @@ impl Root {
                     }))
                     .child(button(
                         "clips-open-gallery-button",
-                        "Open Clips Gallery",
+                        dc_intl::tr("Open Clips Gallery"),
                         ButtonKind::Secondary,
                     )),
             )

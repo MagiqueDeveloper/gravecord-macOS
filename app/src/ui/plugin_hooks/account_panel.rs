@@ -32,15 +32,15 @@ pub(super) fn items(prioritize: bool, in_guild: bool) -> Vec<Entry> {
     let mut view = Row::new(
         Act::PluginAlternateProfile,
         if prioritize {
-            "View Account Profile"
+            dc_intl::tr("View Account Profile")
         } else {
-            "View Server Profile"
+            dc_intl::tr("View Server Profile")
         },
     );
     view.disabled = !in_guild;
     let mut check = Row::new(
         Act::PluginPrioritizeServerProfile,
-        "Prioritize Server Profile",
+        dc_intl::tr("Prioritize Server Profile"),
     );
     check.check = Some(prioritize);
     vec![Entry::Row(view), Entry::Row(check)]

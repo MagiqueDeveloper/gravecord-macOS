@@ -737,7 +737,7 @@ impl Root {
             if !aria_label.is_empty() {
                 aria_label.push(' ');
             }
-            aria_label.push_str(WINDOW_WAIT_MESSAGE);
+            aria_label.push_str(dc_intl::tr(WINDOW_WAIT_MESSAGE));
         }
         // Module 93067 (`popout_0_PsGx`): 200px popout 8px below icon with a transparent hover
         // bridge (`top: 20px, pt: 8px`) so pointer transit never flickers, plus `--shadow-high`.
@@ -780,7 +780,7 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-default"))
-                        .when(waiting, |this| this.child(div().child(WINDOW_WAIT_MESSAGE)))
+                        .when(waiting, |this| this.child(div().child(dc_intl::tr(WINDOW_WAIT_MESSAGE))))
                         .when_some(error, |this, error| {
                             this.child(
                                 div()

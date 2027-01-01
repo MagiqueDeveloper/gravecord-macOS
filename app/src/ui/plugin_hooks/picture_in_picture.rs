@@ -216,7 +216,7 @@ impl Render for PiPWindow {
                     div()
                         .text_size(px(12.))
                         .text_color(gpui::white())
-                        .child("Loading video..."),
+                        .child(dc_intl::tr("Loading video...")),
                 )
             })
             .child(
@@ -237,10 +237,10 @@ impl Render for PiPWindow {
                             .bg(rgba(0x00000099))
                             .text_size(px(11.))
                             .text_color(gpui::white())
-                            .child(if looping { "PiP • Loop" } else { "PiP" }),
+                            .child(if looping { dc_intl::tr("PiP • Loop") } else { "PiP" }),
                     )
                     .child(
-                        action_chip("pip-close-btn", "Close", false, false)
+                        action_chip("pip-close-btn", dc_intl::tr("Close"), false, false)
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -281,7 +281,7 @@ impl Render for PiPWindow {
                                     })
                                     .size(px(14.)),
                             )
-                            .child(if playing { "Pause" } else { "Play" })
+                            .child(if playing { dc_intl::tr("Pause") } else { dc_intl::t("nSHoxC") })
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
@@ -306,7 +306,7 @@ impl Render for PiPWindow {
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(gpui::white())
-                            .child(if muted { "Unmute" } else { "Mute" })
+                            .child(if muted { dc_intl::t("6QK4H+") } else { dc_intl::t("w4m945") })
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
@@ -381,7 +381,7 @@ impl Root {
         Some(
             self.with_tip(
                 format!("vp-pip-tip-{id_suffix}"),
-                Tip::text("Toggle Picture in Picture", Side::Top),
+                Tip::text(dc_intl::tr("Toggle Picture in Picture"), Side::Top),
                 btn,
                 cx,
             )
@@ -425,7 +425,7 @@ impl Root {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Picture in Picture".into()),
+                    title: Some(dc_intl::tr("Picture in Picture").into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),

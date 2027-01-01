@@ -756,7 +756,7 @@ impl Root {
                         .when_some(picture.clone(), |element, picture| {
                             element.child(img(picture).size_full().rounded(px(12.)))
                         })
-                        .when(picture.is_none(), |element| element.child(guild.acronym()));
+                        .when(picture.is_none(), |element| element.child(crate::emoji_font::name(guild.acronym())));
                     let row = div()
                         .id(gpui::SharedString::from(format!(
                             "golive-game-channel-{channel_id}"
@@ -794,14 +794,14 @@ impl Root {
                                             16.,
                                             "--interactive-text-default",
                                         ))
-                                        .child(div().min_w_0().child(channel.name.clone())),
+                                        .child(div().min_w_0().child(crate::emoji_font::name(channel.name.clone()))),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .line_height(px(16.))
                                         .text_color(color("--text-muted"))
-                                        .child(guild.name.clone()),
+                                        .child(crate::emoji_font::name(guild.name.clone())),
                                 ),
                         )
                         .on_click(cx.listener(move |root, _, _, cx| {

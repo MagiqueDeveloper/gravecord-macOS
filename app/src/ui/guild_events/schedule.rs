@@ -3,6 +3,7 @@
 //! (`Xx` and `nG`/`RX` of 688218), the schedule validation, the review card's relative day (`CC` of 974930) and the
 //! request times (UTC, millisecond ISO).
 
+use dc_state::local_time::ToLocal as _;
 use chrono::{
     DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
     Utc, Weekday,
@@ -25,17 +26,12 @@ pub(super) fn default_start(now: NaiveDateTime) -> NaiveDateTime {
 
 /// `moment.format("ll")`: `Nov 10, 2026`.
 pub(in super::super) fn date_label(date: NaiveDate) -> String {
-    date.format("%b %-d, %Y").to_string()
+    crate::ui::timestamps::date_words(date, "yMMMd")
 }
 
 /// `moment.format("LT")`: `2:00 PM`.
 pub(in super::super) fn time_label(time: NaiveTime) -> String {
-    let (pm, hour) = time.hour12();
-    format!(
-        "{hour}:{:02} {}",
-        time.minute(),
-        if pm { "PM" } else { "AM" }
-    )
+    crate::ui::timestamps::time_words(time)
 }
 
 /// The time picker's options: every 15 minutes of the day.
@@ -113,53 +109,40 @@ pub(super) enum Frequency {
     Weekday,
 }
 
-fn weekday_name(day: Weekday) -> &'static str {
-    match day {
-        Weekday::Mon => "Monday",
-        Weekday::Tue => "Tuesday",
-        Weekday::Wed => "Wednesday",
-        Weekday::Thu => "Thursday",
-        Weekday::Fri => "Friday",
-        Weekday::Sat => "Saturday",
-        Weekday::Sun => "Sunday",
+/// `MMM DD`: `Nov 10` in en-US.
+fn month_day(date: NaiveDate) -> String {
+    if dc_intl::locale() == dc_intl::DEFAULT_LOCALE {
+        return date.format("%b %d").to_string();
     }
-}
-
-fn nth_word(nth: u32) -> &'static str {
-    match nth {
-        1 => "first",
-        2 => "second",
-        3 => "third",
-        4 => "fourth",
-        _ => "fifth",
-    }
+    crate::ui::timestamps::date_words(date, "MMMd")
 }
 
 /// `Xx`: the options for a start date, with the strings of 0bK0B1, B8/yfp, z+aIuX, mjOEBk, 5DFcVl, JX8E1E and
 /// jYR/MY. The weekday option is left out on a weekend (the weekend option is staff only).
 pub(super) fn frequency_options(start: NaiveDate) -> Vec<(Frequency, String)> {
-    let weekday = weekday_name(start.weekday());
+    let weekday = crate::ui::timestamps::date_words(start, "EEEE");
     let mut options = vec![
-        (Frequency::None, "Does not repeat".to_owned()),
-        (Frequency::Weekly, format!("Weekly on {weekday}")),
-        (Frequency::Biweekly, format!("Every other {weekday}")),
+        (Frequency::None, dc_intl::tr("Does not repeat").to_owned()),
+        (Frequency::Weekly, dc_intl::t!("B8/yfp", weekday = &weekday)),
+        (Frequency::Biweekly, dc_intl::t!("z+aIuX", weekday = &weekday)),
         (
             Frequency::Monthly,
-            format!(
-                "Monthly on the {} {weekday}",
-                nth_word(start.day().div_ceil(7))
+            dc_intl::t!(
+                "mjOEBk",
+                nth = start.day().div_ceil(7),
+                weekday = &weekday
             ),
         ),
         (
             Frequency::Yearly,
-            format!("Annually on {}", start.format("%b %d")),
+            dc_intl::t!("5DFcVl", date = month_day(start)),
         ),
-        (Frequency::Daily, "Every day".to_owned()),
+        (Frequency::Daily, dc_intl::tr("Every day").to_owned()),
     ];
     if !matches!(start.weekday(), Weekday::Sat | Weekday::Sun) {
         options.push((
             Frequency::Weekday,
-            "Every weekday (Monday to Friday)".to_owned(),
+            dc_intl::tr("Every weekday (Monday to Friday)").to_owned(),
         ));
     }
     options
@@ -274,11 +257,11 @@ impl ScheduleError {
     /// M73YyN, H16p/w, AXR5Ss, LpjF4K and ViDcm2.
     pub(super) fn text(self) -> &'static str {
         match self {
-            Self::NoStart => "Events must have a start date and time.",
-            Self::EndRequired => "End date and time are required.",
-            Self::StartPast => "The start time must be in the future.",
-            Self::EndBeforeStart => "The end time must be after the start time.",
-            Self::EndPast => "The end time must be in the future.",
+            Self::NoStart => dc_intl::tr("Events must have a start date and time."),
+            Self::EndRequired => dc_intl::tr("End date and time are required."),
+            Self::StartPast => dc_intl::tr("The start time must be in the future."),
+            Self::EndBeforeStart => dc_intl::tr("The end time must be after the start time."),
+            Self::EndPast => dc_intl::tr("The end time must be in the future."),
         }
     }
 }
@@ -336,11 +319,16 @@ fn ordinal(day: u32) -> String {
 pub(super) fn local_time(text: &str) -> Option<NaiveDateTime> {
     DateTime::parse_from_rfc3339(text)
         .ok()
-        .map(|time| time.with_timezone(&Local).naive_local())
+        .map(|time| time.to_local().naive_local())
 }
 
 /// `S`: `Tue Nov 10th · 2:00 PM`, with the year when it is not this one.
 fn full_label(time: NaiveDateTime, now: NaiveDateTime) -> String {
+    if dc_intl::locale() != dc_intl::DEFAULT_LOCALE {
+        let skeleton = if time.year() == now.year() { "MMMEd" } else { "yMMMEd" };
+        let date = crate::ui::timestamps::date_words(time.date(), skeleton);
+        return format!("{date} \u{b7} {}", time_label(time.time()));
+    }
     let year = if time.year() == now.year() {
         String::new()
     } else {
@@ -360,8 +348,8 @@ fn full_label(time: NaiveDateTime, now: NaiveDateTime) -> String {
 pub(super) fn relative_label(start: NaiveDateTime, now: NaiveDateTime) -> String {
     let time = time_label(start.time());
     match (start.date() - now.date()).num_days() {
-        0 => format!("Today at {time}"),
-        1 => format!("Tomorrow at {time}"),
+        days @ 0..=1 => crate::ui::timestamps::near_day(days, start.hour(), &time)
+            .unwrap_or_else(|| full_label(start, now)),
         _ => full_label(start, now),
     }
 }
@@ -446,31 +434,42 @@ pub(super) fn status_line(
         Tone::Plain
     };
     let live = if external {
-        "Happening Now"
+        dc_intl::t("IyZxjH")
     } else {
-        "Live Now"
+        dc_intl::tr("Live Now")
     };
     match tone {
         Tone::Soon if strings.current_or_past => Status {
             tone,
-            text: "Starting soon".to_owned(),
+            text: dc_intl::tr("Starting soon").to_owned(),
             lead: None,
         },
         Tone::Soon => Status {
             tone,
             text: if strings.diff_minutes > 0 {
-                format!("Starting in {}m", strings.diff_minutes)
+                dc_intl::msg!("PQlCWk", minutes = strings.diff_minutes)
             } else {
-                "Starting soon".to_owned()
+                dc_intl::tr("Starting soon").to_owned()
             },
             lead: None,
         },
         Tone::Live => match end {
-            Some(end) => Status {
-                tone,
-                text: format!(" \u{2014} Ends {end}"),
-                lead: Some(live.to_owned()),
-            },
+            Some(end) => {
+                let (mut lead, mut text) = (String::new(), String::new());
+                let runs = dc_intl::format_runs(
+                    "vHYgJW",
+                    &[("start", dc_intl::Arg::shown(live)), ("end", dc_intl::Arg::shown(&end))],
+                );
+                for (run, tag) in runs {
+                    let part = if tag.is_some() { &mut lead } else { &mut text };
+                    part.push_str(&run);
+                }
+                Status {
+                    tone,
+                    text,
+                    lead: Some(lead),
+                }
+            }
             None => Status {
                 tone,
                 text: live.to_owned(),

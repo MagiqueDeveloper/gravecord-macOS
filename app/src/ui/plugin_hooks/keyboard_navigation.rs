@@ -138,67 +138,67 @@ impl Root {
             PaletteMode::Main => vec![
                 NavOption {
                     id: "open-settings".into(),
-                    label: "Open User Settings".into(),
+                    label: dc_intl::tr("Open User Settings").into(),
                     action: PaletteAction::OpenSettings("Account"),
                 },
                 NavOption {
                     id: "open-plugins".into(),
-                    label: "Open Plugins Tab".into(),
+                    label: dc_intl::tr("Open Plugins Tab").into(),
                     action: PaletteAction::OpenSettings("Plugins"),
                 },
                 NavOption {
                     id: "open-appearance".into(),
-                    label: "Open Appearance Tab".into(),
+                    label: dc_intl::tr("Open Appearance Tab").into(),
                     action: PaletteAction::OpenSettings("Appearance"),
                 },
                 NavOption {
                     id: "open-voice".into(),
-                    label: "Open Voice & Video Tab".into(),
+                    label: dc_intl::tr("Open Voice & Video Tab").into(),
                     action: PaletteAction::OpenSettings("Voice & Video"),
                 },
                 NavOption {
                     id: "open-quick-switcher".into(),
-                    label: "Open Quick Switcher".into(),
+                    label: dc_intl::tr("Open Quick Switcher").into(),
                     action: PaletteAction::OpenQuickSwitcher,
                 },
                 NavOption {
                     id: "open-friends".into(),
-                    label: "Navigate to Friends / Home".into(),
+                    label: dc_intl::tr("Navigate to Friends / Home").into(),
                     action: PaletteAction::OpenFriends,
                 },
                 NavOption {
                     id: "nav-to-server".into(),
-                    label: "Navigate to Server".into(),
+                    label: dc_intl::tr("Navigate to Server").into(),
                     action: PaletteAction::SwitchToServerPrompt,
                 },
                 NavOption {
                     id: "toggle-plugin".into(),
-                    label: "Toggle Plugin".into(),
+                    label: dc_intl::tr("Toggle Plugin").into(),
                     action: PaletteAction::TogglePluginPrompt,
                 },
                 NavOption {
                     id: "toggle-mute".into(),
-                    label: "Toggle Microphone Mute".into(),
+                    label: dc_intl::tr("Toggle Microphone Mute").into(),
                     action: PaletteAction::ToggleMute,
                 },
                 NavOption {
                     id: "toggle-deafen".into(),
-                    label: "Toggle Deafen".into(),
+                    label: dc_intl::tr("Toggle Deafen").into(),
                     action: PaletteAction::ToggleDeafen,
                 },
                 NavOption {
                     id: "open-url".into(),
-                    label: "Open URL in Browser".into(),
+                    label: dc_intl::tr("Open URL in Browser").into(),
                     action: PaletteAction::OpenUrlPrompt,
                 },
                 NavOption {
                     id: "quick-fetch".into(),
-                    label: "Quick Fetch (GET URL to Clipboard)".into(),
+                    label: dc_intl::tr("Quick Fetch (GET URL to Clipboard)").into(),
                     action: PaletteAction::QuickFetchPrompt,
                 },
                 NavOption {
                     id: "copy-debug-info".into(),
-                    label: "Copy Client Info".into(),
+                    label: dc_intl::tr("Copy Client Info").into(),
                     action: PaletteAction::CopyDebugInfo,
                 },
             ],
@@ -223,12 +223,12 @@ impl Root {
             PaletteMode::PickPluginState(id) => vec![
                 NavOption {
                     id: "enable".into(),
-                    label: format!("Enable {id}"),
+                    label: dc_intl::msg!("plugin.keyboard-navigation.enable", id = id),
                     action: PaletteAction::SetPluginEnabled(id, true),
                 },
                 NavOption {
                     id: "disable".into(),
-                    label: format!("Disable {id}"),
+                    label: dc_intl::msg!("plugin.keyboard-navigation.disable", id = id),
                     action: PaletteAction::SetPluginEnabled(id, false),
                 },
             ],
@@ -265,7 +265,7 @@ impl Root {
             ed
         });
         search.update(cx, |ed, _| {
-            ed.set_placeholder("Execute Action...".to_owned())
+            ed.set_placeholder(dc_intl::tr("Execute Action...").to_owned())
         });
         window.focus(&gpui::Focusable::focus_handle(search.read(cx), cx), cx);
         let sub = cx.subscribe(&search, |this, _, event: &EditorEvent, cx| match event {
@@ -331,7 +331,7 @@ impl Root {
                     key: QUICK_FETCH_KEY.to_owned(),
                     url: normalized,
                 });
-                self.put_app_toast("Fetching URL...".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Fetching URL...").to_owned(), false, cx);
             } else {
                 cx.open_url(&normalized);
             }
@@ -382,22 +382,22 @@ impl Root {
                     std::env::consts::OS
                 );
                 cx.write_to_clipboard(ClipboardItem::new_string(info));
-                self.show_success_toast("Copied client info to clipboard!".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Copied client info to clipboard!").to_owned(), cx);
             }
             PaletteAction::SwitchToServerPrompt => {
-                self.kn_switch_mode(PaletteMode::PickServer, "Select server...", cx)
+                self.kn_switch_mode(PaletteMode::PickServer, dc_intl::tr("Select server..."), cx)
             }
             PaletteAction::TogglePluginPrompt => {
-                self.kn_switch_mode(PaletteMode::PickPlugin, "Select plugin...", cx)
+                self.kn_switch_mode(PaletteMode::PickPlugin, dc_intl::tr("Select plugin..."), cx)
             }
             PaletteAction::OpenUrlPrompt => self.kn_switch_mode(
                 PaletteMode::PromptUrl { quick_fetch: false },
-                "Enter URL and press Enter...",
+                dc_intl::tr("Enter URL and press Enter..."),
                 cx,
             ),
             PaletteAction::QuickFetchPrompt => self.kn_switch_mode(
                 PaletteMode::PromptUrl { quick_fetch: true },
-                "Enter URL to GET and press Enter...",
+                dc_intl::tr("Enter URL to GET and press Enter..."),
                 cx,
             ),
             PaletteAction::OpenGuild(gid) => {
@@ -407,7 +407,7 @@ impl Root {
             PaletteAction::PickPlugin(id) => {
                 self.kn_switch_mode(
                     PaletteMode::PickPluginState(id),
-                    &format!("{id}: Enable or Disable"),
+                    &dc_intl::msg!("plugin.keyboard-navigation.enable-or-disable", id = id),
                     cx,
                 );
             }
@@ -416,8 +416,12 @@ impl Root {
                     s.set_enabled(id, enabled);
                 });
                 close();
-                let state = if enabled { "enabled" } else { "disabled" };
-                self.show_success_toast(format!("Successfully {state} {id}"), cx);
+                let text = if enabled {
+                    dc_intl::msg!("plugin.keyboard-navigation.enabled", id = id)
+                } else {
+                    dc_intl::msg!("plugin.keyboard-navigation.disabled", id = id)
+                };
+                self.show_success_toast(text, cx);
             }
         }
         cx.notify();
@@ -453,11 +457,11 @@ impl Root {
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.show_success_toast("Copied response to clipboard!".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Copied response to clipboard!").to_owned(), cx);
                 return true;
             }
         }
-        self.put_app_toast("Issue fetching URL.".to_owned(), false, cx);
+        self.put_app_toast(dc_intl::tr("Issue fetching URL.").to_owned(), false, cx);
         true
     }
 
@@ -483,7 +487,7 @@ impl Root {
             ) {
                 set_hotkey(combo);
                 HOLDER.with(|h| h.borrow_mut().recording = false);
-                self.show_success_toast("Updated KeyboardNavigation hotkey.".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Updated KeyboardNavigation hotkey.").to_owned(), cx);
                 cx.notify();
                 return true;
             }
@@ -639,9 +643,9 @@ impl Root {
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
                     .child(if quick_fetch {
-                        "Type an HTTP(S) URL above and press Enter to fetch its response to clipboard."
+                        dc_intl::tr("Type an HTTP(S) URL above and press Enter to fetch its response to clipboard.")
                     } else {
-                        "Type a URL above and press Enter to open it in your default browser."
+                        dc_intl::tr("Type a URL above and press Enter to open it in your default browser.")
                     }),
             );
         } else if visible.is_empty() {
@@ -650,7 +654,7 @@ impl Root {
                     .p(px(12.))
                     .text_size(px(13.))
                     .text_color(color("--text-muted"))
-                    .child("No matching commands."),
+                    .child(dc_intl::tr("No matching commands.")),
             );
         } else {
             for (idx, item) in visible {
@@ -684,8 +688,8 @@ impl Root {
 
         let card = plugin_modal::shell("keyboard-nav-modal", 460.)
             .child(plugin_modal::header(
-                "Keyboard Navigation",
-                Some("Up/Down to move, Enter to run, Esc to close.".to_owned()),
+                dc_intl::tr("Keyboard Navigation"),
+                Some(dc_intl::tr("Up/Down to move, Enter to run, Esc to close.").to_owned()),
                 cx.listener(|_, _, _, cx| {
                     close();
                     cx.notify();
@@ -721,9 +725,9 @@ impl Root {
         let fallback = hotkey_label(&current);
         let display = if label.is_empty() { fallback } else { label };
         let mouse_hint = if allow_mouse_control() {
-            "Mouse click & wheel enabled"
+            dc_intl::tr("Mouse click & wheel enabled")
         } else {
-            "Keyboard-only navigation enabled"
+            dc_intl::tr("Keyboard-only navigation enabled")
         };
 
         div()
@@ -750,7 +754,7 @@ impl Root {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child(format!("Hotkey: {display}")),
+                                    .child(dc_intl::msg!("plugin.keyboard-navigation.hotkey", display = display)),
                             )
                             .child(
                                 div()
@@ -767,9 +771,9 @@ impl Root {
                                 action_chip(
                                     "kn-record-key",
                                     if recording {
-                                        "Press Shortcut..."
+                                        dc_intl::tr("Press Shortcut...")
                                     } else {
-                                        "Record Hotkey"
+                                        dc_intl::tr("Record Hotkey")
                                     },
                                     recording,
                                     false,
@@ -785,7 +789,7 @@ impl Root {
                                 )),
                             )
                             .child(
-                                action_chip("kn-reset-key", "Reset Default", false, false)
+                                action_chip("kn-reset-key", dc_intl::tr("Reset Default"), false, false)
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         reset_hotkey();
                                         HOLDER.with(|h| h.borrow_mut().recording = false);
@@ -793,7 +797,7 @@ impl Root {
                                     })),
                             )
                             .child(
-                                action_chip("kn-open-now", "Open Now", false, false).on_click(
+                                action_chip("kn-open-now", dc_intl::tr("Open Now"), false, false).on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.keyboard_navigation_open(window, cx);
                                     }),

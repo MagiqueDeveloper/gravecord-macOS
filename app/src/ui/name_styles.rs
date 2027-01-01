@@ -24,7 +24,7 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Corners, Element, ElementId, EntityId, Font,
     FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     IntoElement, LayoutId, ParentElement as _, Pixels, RenderImage, ShapedLine, SharedString, Size,
-    Style, Styled as _, TextAlign, TextOverflow, TextRun, Window, WindowTextSystem, point, px,
+    Style, Styled as _, TextOverflow, TextRun, Window, WindowTextSystem, point, px,
     size,
 };
 use std::borrow::Cow;
@@ -1218,7 +1218,7 @@ impl IntoElement for StyledName {
                 Some((colors, moves)) => role_gradient::name(self.text, colors)
                     .animate(moves)
                     .into_any_element(),
-                None => self.text.into_any_element(),
+                None => crate::emoji_font::name(self.text),
             },
         }
     }
@@ -1599,11 +1599,10 @@ impl Element for NameText {
                 for (x, piece) in &left_out {
                     let line = shape(piece, &plan.font, plan.font_size, other_color, window);
                     let lift = baseline_shift(plan, &line, line_height);
-                    let _ = line.paint(
+                    super::emoji_names::paint_line(
+                        &line,
                         point(bounds.origin.x + *x, bounds.origin.y + lift),
                         line_height,
-                        TextAlign::Left,
-                        None,
                         window,
                         cx,
                     );
@@ -1657,11 +1656,10 @@ impl Element for NameText {
                 );
             }
             let lift = baseline_shift(plan, &line, line_height);
-            let _ = line.paint(
+            super::emoji_names::paint_line(
+                &line,
                 point(bounds.origin.x + cluster.x, bounds.origin.y + lift),
                 line_height,
-                TextAlign::Left,
-                None,
                 window,
                 cx,
             );

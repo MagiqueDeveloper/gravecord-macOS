@@ -77,15 +77,15 @@ pub(super) fn relative(diff_ms: u64) -> String {
     let hours = diff_ms / 3_600_000;
     let days = diff_ms / 86_400_000;
     if days >= 365 {
-        format!("{}y", days / 365)
+        dc_intl::format("I1E8p6", &[("years", dc_intl::Arg::Num((days / 365) as f64))])
     } else if days >= 30 {
-        format!("{}mo", days / 30)
+        dc_intl::format("XzBNbS", &[("months", dc_intl::Arg::Num((days / 30) as f64))])
     } else if days > 0 {
-        format!("{days}d")
+        dc_intl::format("GBLpQ8", &[("days", dc_intl::Arg::Num(days as f64))])
     } else if hours > 0 {
-        format!("{hours}h")
+        dc_intl::format("rhY1Rs", &[("hours", dc_intl::Arg::Num(hours as f64))])
     } else {
-        format!("{}m", minutes.max(1))
+        dc_intl::format("XIGt+W", &[("minutes", dc_intl::Arg::Num(minutes.max(1) as f64))])
     }
 }
 
@@ -100,7 +100,7 @@ fn plural(count: usize, word: &str) -> String {
 
 fn attachment_kind(content_type: Option<&str>) -> (PeekIcon, &'static str) {
     match content_type.unwrap_or("") {
-        "image/gif" => (PeekIcon::Gif, "GIF"),
+        "image/gif" => (PeekIcon::Gif, dc_intl::tr("GIF")),
         kind if kind.starts_with("image/") => (PeekIcon::Image, "image"),
         kind if kind.starts_with("video/") => (PeekIcon::Video, "video"),
         _ => (PeekIcon::File, "file"),
@@ -112,7 +112,7 @@ pub(super) fn content_of(message: &Message) -> Option<PeekContent> {
     if !message.content.is_empty() {
         if gif_url_regex().is_match(&message.content) {
             return Some(PeekContent::Label {
-                text: "sent a GIF".to_owned(),
+                text: dc_intl::tr("sent a GIF").to_owned(),
                 icon: PeekIcon::Gif,
             });
         }
@@ -120,7 +120,7 @@ pub(super) fn content_of(message: &Message) -> Option<PeekContent> {
     }
     if message.is_voice_message() {
         return Some(PeekContent::Label {
-            text: "voice message".to_owned(),
+            text: dc_intl::tr("voice message").to_owned(),
             icon: PeekIcon::Voice,
         });
     }
@@ -1010,7 +1010,7 @@ impl Root {
         // `isSystemDM`.
         if channel.kind == 1 && channel.recipients.first() == Some(&SYSTEM_USER) {
             return self.peek_row(
-                &plain_spans("Official Discord Message".to_owned()),
+                &plain_spans(dc_intl::tr("Official Discord Message").to_owned()),
                 None,
                 activity_icons,
                 hovered,
@@ -1022,7 +1022,7 @@ impl Root {
         let Some(message) = last else {
             return if channel.kind == 3 {
                 self.peek_row(
-                    &plain_spans(format!("{} Members", channel.recipients.len() + 1)),
+                    &plain_spans(dc_intl::msg!("LM4ufZ", members = channel.recipients.len() + 1)),
                     None,
                     activity_icons,
                     hovered,
@@ -1051,7 +1051,7 @@ impl Root {
         };
         let me = self.stores.current_user.as_ref().map(|user| user.id);
         let author = if me == Some(message.author.id) {
-            "You".to_owned()
+            dc_intl::tr("You").to_owned()
         } else {
             self.stores
                 .friend_nickname(message.author.id)
@@ -1164,7 +1164,7 @@ impl Root {
             let root = self.weak.clone();
             element = element.on_link_aux_click(marks, move |piece, _, cx| {
                 if let Some(Some((url, label))) = links.get(piece).cloned() {
-                    let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
+                    let _ = root.update(cx, |this, cx| this.middle_follow_link(&url, &label, cx));
                     cx.stop_propagation();
                 }
             });

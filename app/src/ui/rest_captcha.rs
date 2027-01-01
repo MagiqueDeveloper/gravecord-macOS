@@ -44,6 +44,8 @@ pub(super) enum CaptchaContext {
     GroupDm {
         key: String,
     },
+    /// A request that waits for the token itself (`captcha_wait`).
+    Waiting,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +145,9 @@ pub(super) struct RestCaptchaState {
     browser: Option<BrowserCaptcha>,
     _poll: Option<gpui::Task<()>>,
     pub retry_note: Option<String>,
+    /// Where the token of a [`CaptchaContext::Waiting`] goes. Dropped with the state, which tells the request that the
+    /// captcha was closed.
+    solved: Option<tokio::sync::oneshot::Sender<dc_http::CaptchaHeaders>>,
 }
 
 /// Where a new challenge is solved: in the app, unless a token solved there for the same request was just refused
@@ -197,6 +202,16 @@ fn host_watch(elapsed: Duration, script: bool, rendered: bool, reloaded: bool) -
     }
 }
 
+/// The solved token with the challenge's rqtoken and session id.
+fn headers(challenge: CaptchaChallenge, token: String) -> dc_http::CaptchaHeaders {
+    dc_http::CaptchaHeaders {
+        key: token,
+        rqtoken: challenge.rqtoken,
+        session_id: challenge.session_id,
+        super_properties_override: None,
+    }
+}
+
 /// The same request again, with the solved token and the challenge's rqtoken and session id.
 pub(super) fn retry_request(
     challenge: CaptchaChallenge,
@@ -208,12 +223,7 @@ pub(super) fn retry_request(
         method: pending.method,
         route: pending.route,
         body: pending.body,
-        captcha: dc_http::CaptchaHeaders {
-            key: token,
-            rqtoken: challenge.rqtoken,
-            session_id: challenge.session_id,
-            super_properties_override: None,
-        },
+        captcha: headers(challenge, token),
         context: pending.rest_context,
     }
 }
@@ -241,6 +251,7 @@ impl RestCaptchaState {
             browser: None,
             _poll: None,
             retry_note,
+            solved: None,
         }
     }
 
@@ -271,13 +282,13 @@ impl RestCaptchaState {
             (Source::Browser, CaptchaEvent::Expired) => {
                 self.browser = None;
                 self.retry_note =
-                    Some("Verification expired. Click \"Open it again\" to try again.".to_owned());
+                    Some(dc_intl::tr("Verification expired. Click \"Open it again\" to try again.").to_owned());
                 Outcome::Redraw
             }
             (Source::Browser, CaptchaEvent::Failed) => {
                 self.browser = None;
                 self.retry_note = Some(
-                    "Verification failed to load. Click \"Open it again\" to try again.".to_owned(),
+                    dc_intl::tr("Verification failed to load. Click \"Open it again\" to try again.").to_owned(),
                 );
                 Outcome::Redraw
             }
@@ -337,7 +348,7 @@ pub(super) fn first_nested_error_message(value: &Value) -> Option<String> {
 
 /// Returns the warning text when a previous CAPTCHA token was rejected.
 pub(super) fn invalid_retry_note(invalid_retry: bool) -> Option<String> {
-    invalid_retry.then(|| "Verification was not accepted. Please try again.".to_owned())
+    invalid_retry.then(|| dc_intl::tr("Verification was not accepted. Please try again.").to_owned())
 }
 
 /// Extracts the first human-readable message from an un-nested `oldFormErrors` flat body (`{"field": ["msg"]}`).
@@ -410,7 +421,7 @@ pub(super) fn extract_rest_error_message(wrapper: &Value, fallback: &str) -> Str
             .filter(|s| !s.is_empty())
             .collect();
         if !joined.is_empty() {
-            return format!("CAPTCHA verification failed: {}", joined.join(", "));
+            return dc_intl::msg!("captcha.failed", why = joined.join(", "));
         }
     }
     let status = wrapper["status"].as_u64().unwrap_or(0);
@@ -428,6 +439,29 @@ fn live() -> bool {
 }
 
 impl Root {
+    /// The captcha of a request that waits for its token (`captcha_wait`).
+    pub(super) fn show_waiting_captcha(
+        &mut self,
+        ask: crate::captcha_wait::Ask,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((challenge, invalid)) = parse_captcha_response(&ask.report) else {
+            return;
+        };
+        let pending = PendingRestRequest {
+            key: ask.key,
+            method: reqwest::Method::POST,
+            route: String::new(),
+            body: None,
+            rest_context: None,
+            context: CaptchaContext::Waiting,
+        };
+        self.open_rest_captcha(challenge, pending, invalid_retry_note(invalid), cx);
+        if let Some(state) = self.rest_captcha.as_mut() {
+            state.solved = Some(ask.solved);
+        }
+    }
+
     pub(super) fn open_rest_captcha(
         &mut self,
         challenge: CaptchaChallenge,
@@ -649,13 +683,17 @@ impl Root {
 
     /// A person solved it: the modal closes and the request goes again with the token.
     fn rest_captcha_solved(&mut self, source: Source, token: String, cx: &mut Context<Self>) {
-        let Some(state) = self.rest_captcha.take() else {
+        let Some(mut state) = self.rest_captcha.take() else {
             return;
         };
         self.rest_captcha_app_key = (source == Source::App).then(|| state.pending.key.clone());
-        let _ = self
-            .requests
-            .send(retry_request(state.challenge, state.pending, token));
+        if let Some(solved) = state.solved.take() {
+            let _ = solved.send(headers(state.challenge, token));
+        } else {
+            let _ = self
+                .requests
+                .send(retry_request(state.challenge, state.pending, token));
+        }
         cx.notify();
     }
 
@@ -695,7 +733,7 @@ impl Root {
             }
             Err(error) => {
                 tracing::warn!("rest_captcha: loopback page could not start: {error}");
-                state.retry_note = Some(format!("Verification page could not start ({error})."));
+                state.retry_note = Some(dc_intl::msg!("captcha.page-failed", error = error));
             }
         }
         cx.notify();
@@ -761,6 +799,7 @@ impl Root {
             CaptchaContext::GuildJoin { key } => self.guild_join_cancelled(key),
             CaptchaContext::GuildCreate { key } => self.guild_create_cancelled(key),
             CaptchaContext::GroupDm { key } => self.group_dm_flow_cancelled(key),
+            CaptchaContext::Waiting => {}
         }
         true
     }
@@ -832,8 +871,8 @@ impl Root {
                 } else {
                     "--text-default"
                 }))
-                .child(note.clone().unwrap_or_else(|| IN_BROWSER.to_owned()))
-                .child(browser_action("rest-captcha-open-browser", OPEN_AGAIN))
+                .child(note.clone().unwrap_or_else(|| dc_intl::tr(IN_BROWSER).to_owned()))
+                .child(browser_action("rest-captcha-open-browser", dc_intl::tr(OPEN_AGAIN)))
             });
         let panel = div()
             .id("rest-captcha-modal")
@@ -912,7 +951,7 @@ impl Root {
                         .w_full()
                         .flex()
                         .justify_center()
-                        .child(browser_action("rest-captcha-offer-browser", OFFER_BROWSER)),
+                        .child(browser_action("rest-captcha-offer-browser", dc_intl::tr(OFFER_BROWSER))),
                 )
             })
             .child(
@@ -950,6 +989,7 @@ impl Root {
                     .child(panel),
             )
             .with_priority(105)
+            .stacked()
             .into_any_element(),
         )
     }

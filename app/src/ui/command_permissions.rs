@@ -406,12 +406,12 @@ impl Root {
                                 m.picker_query.clear();
                                 m.picker_selected.clear();
                                 let placeholder = match picker_mode {
-                                    PickerMode::RolesAndMembers => dc_intl::t("wAfO5Y"),
-                                    PickerMode::Channels => dc_intl::t("TLQo/i"),
+                                    PickerMode::RolesAndMembers => "wAfO5Y",
+                                    PickerMode::Channels => "TLQo/i",
                                 };
                                 m.picker_search.update(cx, |ed, _| {
                                     ed.set_text("");
-                                    ed.set_placeholder(placeholder.to_owned());
+                                    ed.set_placeholder_key(placeholder);
                                 });
                                 Some(command_perm_request_members(m.guild_id, String::new()))
                             } else {

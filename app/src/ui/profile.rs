@@ -479,11 +479,13 @@ impl Root {
         let strong: Hsla = palette.text;
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.subtle;
-        let banner = if palette.themed {
-            palette.top
-        } else {
-            self.banner_color(&user)
-        };
+        // Not in the pinned client: a banner colour of EditUsers goes before the theme's (`plugin_hooks/edit_users.rs`).
+        let banner =
+            if palette.themed && crate::plugins::edit_users::banner_color(user.id).is_none() {
+                palette.top
+            } else {
+                self.banner_color(&user)
+            };
         let banner_img = self.profile_banner_image(user.id);
         let live_banner = self.live_banner(user.id, 300., 105., cx);
         let for_guild = self.guild.is_some_and(|guild| {
@@ -507,6 +509,8 @@ impl Root {
             })
             .filter(|pronouns| !pronouns.is_empty())
             .map(str::to_owned);
+        // Not in the pinned client: EditUsers' pronouns (`plugin_hooks/edit_users.rs`).
+        let pronouns = crate::plugins::edit_users::pronouns(user.id).or(pronouns);
         let bio = body_json
             .and_then(|body| {
                 for_guild
@@ -590,17 +594,16 @@ impl Root {
                                 cx,
                             )),
                     ),
-            )
-            .child({
-                let prompt = popout.prompt;
-                self.status_bubble(
-                    self.resolve_custom_status(user.id),
-                    prompt,
-                    &palette,
-                    Some((user.id, crate::inline::PROFILE_POPOUT)),
-                    cx,
-                )
-            });
+            );
+        // After the names, which an open bubble lies on.
+        let bubble = self.status_bubble(
+            self.resolve_custom_status(user.id),
+            popout.prompt,
+            &palette,
+            (("popout", user.id), Some(crate::inline::PROFILE_POPOUT)),
+            window,
+            cx,
+        );
         // The button on the banner is on the top layer, above the profile effect, so it is drawn after it.
         let more = div()
             .map(super::plugin_hooks::over_banner)
@@ -960,6 +963,7 @@ impl Root {
                             .child(super::scrollbar::thin_vertical_fade(popout.scroll.clone())),
                     )
                     .child(footer)
+                    .child(bubble)
                     .children(effect)
                     .child(more),
             )
@@ -1001,6 +1005,7 @@ impl Root {
                     ))),
             )
             .with_priority(1)
+            .stacked_as("user-popout")
             .into_any_element(),
         )
     }

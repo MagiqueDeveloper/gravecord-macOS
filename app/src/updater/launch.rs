@@ -581,6 +581,25 @@ pub enum Start {
 /// Fast enough to stay invisible on healthy connections while letting offline launches install the staged build
 /// immediately.
 const STAGED_FRESHNESS_DEADLINE: Duration = Duration::from_millis(1500);
+/// The same for a setup staged longer ago than [`STAGED_IS_OLD`]: a newer one is likely by then, and installing the old
+/// one means a second update right after this one.
+const OLD_STAGED_FRESHNESS_DEADLINE: Duration = Duration::from_millis(5000);
+const STAGED_IS_OLD: Duration = Duration::from_secs(60 * 60);
+
+/// How long to wait for the feed when a setup was staged `age` ago (`None`: not known).
+pub(super) fn freshness_deadline(age: Option<Duration>) -> Duration {
+    if age.is_some_and(|age| age >= STAGED_IS_OLD) {
+        OLD_STAGED_FRESHNESS_DEADLINE
+    } else {
+        STAGED_FRESHNESS_DEADLINE
+    }
+}
+
+/// How long ago the setup in `dir` was staged.
+fn staged_age(dir: &Path) -> Option<Duration> {
+    let written = std::fs::metadata(dir.join(STAGED_RECORD)).ok()?.modified().ok()?;
+    written.elapsed().ok()
+}
 
 /// Checks whether the feed already advertises a build strictly newer than the staged setup on disk, bounded by
 /// `deadline`. Returning `true` lets launch download and install the latest build directly instead of installing
@@ -640,7 +659,7 @@ async fn staged_superseded_by_feed(dir: &Path, current: &Version, channel: Chann
         &client,
         &feed,
         Policy::STRICT,
-        STAGED_FRESHNESS_DEADLINE,
+        freshness_deadline(staged_age(dir)),
     )
     .await
 }
@@ -667,12 +686,14 @@ struct Launch {
 }
 
 impl Launch {
-    /// Starts a setup the way this launch was started: hidden or without the focus.
-    fn run(&self) -> impl Fn(&Path, &[OsString]) -> std::io::Result<()> {
+    /// Starts a setup the way this launch was started: hidden or without the focus. `downloaded`: the splash has just
+    /// shown its download.
+    fn run(&self, downloaded: bool) -> impl Fn(&Path, &[OsString]) -> std::io::Result<()> {
         let window = super::SetupWindow {
             hidden: self.carried.minimized,
             inactive: self.carried.inactive,
             app_in_use: false,
+            downloaded,
         };
         move |path, args| super::spawn_detached_launch(path, args, window)
     }
@@ -691,7 +712,7 @@ impl Launch {
 
     /// The staged step, with a setup that is kept put behind the button. Whether the setup was started.
     fn install_staged(&self) -> bool {
-        match staged_step(&self.env(&self.run())) {
+        match staged_step(&self.env(&self.run(false))) {
             StagedOutcome::Installed => return true,
             StagedOutcome::Kept(ready) => stage_for_button(&self.dir, *ready, self.channel),
             StagedOutcome::Nothing => {}
@@ -711,8 +732,11 @@ impl Launch {
                 self.channel,
             ))
         {
-            progress.advance(Phase::Checking);
-            return runtime.block_on(self.check_and_install(progress, NEWER_DEADLINE));
+            let phase = runtime.block_on(self.check_and_install(progress, NEWER_DEADLINE));
+            // The newer one did not come: the staged one is still better than none.
+            if phase != Phase::Start || progress.is_skipped() {
+                return phase;
+            }
         }
         if self.install_staged() {
             tracing::info!("launch update: staged setup started; holding splash for handover");
@@ -789,7 +813,6 @@ pub fn begin(primary: bool, carried: Carried) -> Start {
         return ask_beside_the_start(launch);
     }
     let progress = Arc::new(Progress::default());
-    progress.set(Phase::Installing);
     let shown = progress.clone();
     let spawned = std::thread::Builder::new()
         .name("launch-update".into())
@@ -930,7 +953,7 @@ impl Launch {
             running: exe.as_deref(),
         };
         let until = tokio::time::Instant::now() + deadline;
-        let run = self.run();
+        let run = self.run(true);
         let (kept, phase) = run_check(
             &source,
             &self.env(&run),
@@ -1142,6 +1165,23 @@ mod start_tests {
             .expect("woken");
         assert!(matches!(phase, Phase::Downloading { .. }));
         assert!(answer.join().unwrap());
+    }
+
+    #[test]
+    fn a_setup_staged_long_ago_waits_longer_for_a_newer_one() {
+        let minutes = |minutes: u64| Some(Duration::from_secs(minutes * 60));
+        assert_eq!(freshness_deadline(None), STAGED_FRESHNESS_DEADLINE);
+        assert_eq!(freshness_deadline(minutes(59)), STAGED_FRESHNESS_DEADLINE);
+        assert_eq!(freshness_deadline(minutes(60)), OLD_STAGED_FRESHNESS_DEADLINE);
+        let dir = std::env::temp_dir().join(format!("gc-staged-age-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(staged_age(&dir), None);
+        let note = std::fs::File::create(dir.join(STAGED_RECORD)).unwrap();
+        assert_eq!(freshness_deadline(staged_age(&dir)), STAGED_FRESHNESS_DEADLINE);
+        note.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60)).unwrap();
+        assert_eq!(freshness_deadline(staged_age(&dir)), OLD_STAGED_FRESHNESS_DEADLINE);
+        drop(note);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

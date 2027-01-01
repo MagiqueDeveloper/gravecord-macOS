@@ -42,9 +42,9 @@ fn spotify_rows(accounts: &[(String, bool)]) -> Vec<Entry> {
         .enumerate()
         .map(|(index, (name, shared))| {
             let label = if accounts.len() == 1 {
-                "Share Spotify Activity".to_owned()
+                dc_intl::tr("Share Spotify Activity").to_owned()
             } else {
-                format!("Share Spotify Activity ({name})")
+                dc_intl::msg!("plugin.game-activity-toggle.share-spotify-activity-2", name = name)
             };
             let mut row = Row::new(Act::PluginSpotifyActivity(index), label);
             row.check = Some(*shared);
@@ -56,9 +56,9 @@ fn spotify_rows(accounts: &[(String, bool)]) -> Vec<Entry> {
 /// `tooltipText`.
 pub(super) fn tooltip(showing: bool) -> &'static str {
     if showing {
-        "Disable Game Activity"
+        dc_intl::tr("Disable Game Activity")
     } else {
-        "Enable Game Activity"
+        dc_intl::tr("Enable Game Activity")
     }
 }
 

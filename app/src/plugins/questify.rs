@@ -2,7 +2,7 @@
 //! pure decision helpers for hiding Quest surfaces, sorting/filtering, tile restyling,
 //! server-rail button indicators, notifications, and auto-completion.
 
-use chrono::{DateTime, Datelike, Timelike};
+use chrono::DateTime;
 use dc_state::quests::{ClaimedQuest, Quest};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -126,10 +126,10 @@ impl QuestOrderStatus {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Unclaimed => "Unclaimed",
-            Self::Claimed => "Claimed",
-            Self::Ignored => "Ignored",
-            Self::Expired => "Expired",
+            Self::Unclaimed => dc_intl::tr("Unclaimed"),
+            Self::Claimed => dc_intl::tr("Claimed"),
+            Self::Ignored => dc_intl::tr("Ignored"),
+            Self::Expired => dc_intl::tr("Expired"),
         }
     }
 
@@ -888,19 +888,7 @@ pub(crate) fn normalize_quest_name(quest_name: &str) -> String {
 
 /// Formats an Orbs balance with thousands separators (`toLocaleString`).
 pub(crate) fn format_orbs_balance(balance: u64) -> String {
-    let digits = balance.to_string();
-    let len = digits.len();
-    if len <= 3 {
-        return digits;
-    }
-    let mut out = String::with_capacity(len + (len - 1) / 3);
-    for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+    dc_intl::count(balance)
 }
 
 /// Formats `"Claim by M/D, H:MM AM/PM"` for completed, unclaimed Quest cards (`getQuestClaimDeadlineText`).
@@ -910,16 +898,9 @@ pub(crate) fn format_claim_deadline(quest: &Quest) -> Option<String> {
     }
     let raw = quest.config.rewards_expire_at.as_deref()?;
     let dt = DateTime::parse_from_rfc3339(raw).ok()?;
-    let (pm, hour12) = dt.hour12();
-    let suffix = if pm { "PM" } else { "AM" };
-    Some(format!(
-        "Claim by {}/{}, {}:{:02} {}",
-        dt.month(),
-        dt.day(),
-        hour12,
-        dt.minute(),
-        suffix
-    ))
+    let date = crate::ui::timestamps::date_words(dt.date_naive(), "Md");
+    let time = crate::ui::timestamps::time_words(dt.time());
+    Some(dc_intl::msg!("APddvF", expirationDate = format!("{date}, {time}")))
 }
 
 /// Notification title and body for newly detected quests (`getQuestNotificationText`).
@@ -928,13 +909,13 @@ pub(crate) fn new_quests_notification_text(quests: &[&Quest]) -> Option<(String,
     if quests.len() == 1 {
         let name = normalize_quest_name(&first.config.quest_name);
         Some((
-            "New Quest Detected!".to_owned(),
-            format!("The {name} Quest is now available."),
+            dc_intl::tr("New Quest Detected!").to_owned(),
+            dc_intl::msg!("plugin.questify.the-quest-is-now-available", name = name),
         ))
     } else {
         Some((
-            "New Quests Detected!".to_owned(),
-            format!("{} new Quests are now available.", quests.len()),
+            dc_intl::tr("New Quests Detected!").to_owned(),
+            dc_intl::msg!("plugin.questify.new-quests-are-now-available", quests = quests.len()),
         ))
     }
 }
@@ -944,13 +925,13 @@ pub(crate) fn new_excluded_notification_text(ids: &[String]) -> Option<(String, 
     let first = ids.first()?;
     if ids.len() == 1 {
         Some((
-            "New Excluded Quest Detected!".to_owned(),
-            format!("An excluded Quest was detected. ID: {first}"),
+            dc_intl::tr("New Excluded Quest Detected!").to_owned(),
+            dc_intl::msg!("plugin.questify.an-excluded-quest-was-detected-id", first = first),
         ))
     } else {
         Some((
-            "New Excluded Quests Detected!".to_owned(),
-            format!("{} new excluded Quests were detected.", ids.len()),
+            dc_intl::tr("New Excluded Quests Detected!").to_owned(),
+            dc_intl::msg!("plugin.questify.new-excluded-quests-were-detected", ids = ids.len()),
         ))
     }
 }
@@ -959,8 +940,8 @@ pub(crate) fn new_excluded_notification_text(ids: &[String]) -> Option<(String, 
 pub(crate) fn completed_quest_notification_text(quest_name: &str) -> (String, String) {
     let name = normalize_quest_name(quest_name);
     (
-        "Quest Completed!".to_owned(),
-        format!("The {name} Quest has completed."),
+        dc_intl::tr("Quest Completed!").to_owned(),
+        dc_intl::msg!("plugin.questify.the-quest-has-completed", name = name),
     )
 }
 
@@ -1212,26 +1193,26 @@ pub(crate) fn auto_complete_button_label(
     match state {
         QuestCompletionState::Completing { remaining_secs } => {
             if kind == AutoCompleteKind::Achievement {
-                "Completing...".to_owned()
+                dc_intl::tr("Completing...").to_owned()
             } else {
-                format!("Completing ({})", format_quest_time(remaining_secs))
+                dc_intl::msg!("plugin.questify.completing-2", time = format_quest_time(remaining_secs))
             }
         }
-        QuestCompletionState::Queued { position } => format!("Queued (#{position})"),
+        QuestCompletionState::Queued { position } => dc_intl::msg!("plugin.questify.queued", position = position),
         QuestCompletionState::Accepted { remaining_secs } => {
             if kind == AutoCompleteKind::Achievement {
-                "Complete Now".to_owned()
+                dc_intl::tr("Complete Now").to_owned()
             } else if progress_secs > 0.5 {
-                format!("Resume ({})", format_quest_time(remaining_secs))
+                dc_intl::msg!("ch+yrN", remainTime = format_quest_time(remaining_secs))
             } else {
-                format!("Complete ({})", format_quest_time(remaining_secs))
+                dc_intl::msg!("plugin.questify.complete", time = format_quest_time(remaining_secs))
             }
         }
         QuestCompletionState::Unenrolled { remaining_secs } => {
             if kind == AutoCompleteKind::Achievement {
-                "Accept & Complete".to_owned()
+                dc_intl::tr("Accept & Complete").to_owned()
             } else {
-                format!("Complete ({})", format_quest_time(remaining_secs))
+                dc_intl::msg!("plugin.questify.complete", time = format_quest_time(remaining_secs))
             }
         }
     }

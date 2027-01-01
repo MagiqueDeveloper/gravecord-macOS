@@ -240,9 +240,9 @@ impl Root {
             return None;
         }
         Some(if settings.users_to_block.contains(&user) {
-            "Unblock Locally"
+            dc_intl::tr("Unblock Locally")
         } else {
-            "Block Locally"
+            dc_intl::tr("Block Locally")
         })
     }
 
@@ -314,9 +314,9 @@ impl Root {
         self.rebuild_rows_in_place();
         self.show_success_toast(
             if added {
-                "Blocked user locally".to_owned()
+                dc_intl::tr("Blocked user locally").to_owned()
             } else {
-                "Removed local user block".to_owned()
+                dc_intl::tr("Removed local user block").to_owned()
             },
             cx,
         );

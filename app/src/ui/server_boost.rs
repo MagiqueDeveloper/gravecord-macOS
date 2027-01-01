@@ -402,7 +402,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(gpui::rgb(0x000000))
-                    .child("Unlock with Boosting"),
+                    .child(dc_intl::tr("Unlock with Boosting")),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.open_perks(perks, cx)))
             .into_any_element()
@@ -440,7 +440,7 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| this.open_perks(perks, cx)));
         self.with_tip(
             format!("{id}-tip"),
-            Tip::text("Click to learn more", Side::Top),
+            Tip::text(dc_intl::tr("Click to learn more"), Side::Top),
             badge,
             cx,
         )
@@ -475,9 +475,9 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--control-primary-text-default"))
             .child(if splash {
-                "Upload Background"
+                dc_intl::tr("Upload Background")
             } else {
-                "Upload Banner"
+                dc_intl::tr("Upload Banner")
             })
             .on_click(cx.listener(move |this, _, _, cx| this.pick_boost_image(splash, cx)));
         let id = if splash {
@@ -507,9 +507,9 @@ impl Root {
                         .line_height(px(18.))
                         .text_color(gpui::rgb(0xffffff))
                         .child(if splash {
-                            "Change Background"
+                            dc_intl::tr("Change Background")
                         } else {
-                            "Change Banner"
+                            dc_intl::tr("Change Banner")
                         }),
                 )
             })
@@ -637,14 +637,14 @@ impl Root {
             |_, cx| cx.open_url(VANITY_ARTICLE),
         );
         let divider = || div().h(px(1.)).bg(color("--border-subtle"));
-        let banner_badge = self.boost_badge("boost-badge-banner", "LVL 2", Perks::Banner, cx);
-        let splash_badge = self.boost_badge("boost-badge-splash", "LVL 1", Perks::Invite, cx);
-        let vanity_badge = self.boost_badge("boost-badge-vanity", "LVL 3", Perks::Vanity, cx);
+        let banner_badge = self.boost_badge("boost-badge-banner", dc_intl::tr("LVL 2"), Perks::Banner, cx);
+        let splash_badge = self.boost_badge("boost-badge-splash", dc_intl::tr("LVL 1"), Perks::Invite, cx);
+        let vanity_badge = self.boost_badge("boost-badge-vanity", dc_intl::tr("LVL 3"), Perks::Vanity, cx);
         let banner = self.boost_image_section(
             (
-                "Server Banner Background",
+                dc_intl::tr("Server Banner Background"),
                 banner_badge,
-                "This image will display at the top of your channels list.",
+                dc_intl::tr("This image will display at the top of your channels list."),
                 banner_words,
             ),
             (has("BANNER") && manage, false, now.banner.clone()),
@@ -653,9 +653,9 @@ impl Root {
         );
         let splash = self.boost_image_section(
             (
-                "Server Invite Background",
+                dc_intl::tr("Server Invite Background"),
                 splash_badge,
-                "This image will display when your server invite is viewed in a browser, as well as in invite confirmation screens and Server Onboarding.",
+                dc_intl::tr("This image will display when your server invite is viewed in a browser, as well as in invite confirmation screens and Server Onboarding."),
                 splash_words,
             ),
             (has("INVITE_SPLASH") && manage, true, now.splash.clone()),
@@ -681,7 +681,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-default"))
-                                .child("Invite URL"),
+                                .child(dc_intl::tr("Invite URL")),
                         )
                         .when(code_set, |this| {
                             this.child(
@@ -690,11 +690,7 @@ impl Root {
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-subtle"))
-                                    .child(if uses == 1 {
-                                        "1 use".to_owned()
-                                    } else {
-                                        format!("{uses} uses")
-                                    }),
+                                    .child(dc_intl::format("MVWOUY", &[("uses", dc_intl::Arg::Num(uses as f64))])),
                             )
                         }),
                 )
@@ -744,7 +740,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--control-critical-secondary-text-default"))
-                                .child("Remove Custom Invite Link")
+                                .child(dc_intl::tr("Remove Custom Invite Link"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let field = this.boost_mut().and_then(|state| {
                                         state.now.vanity.clear();
@@ -775,7 +771,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Boost Perks"),
+                    .child(dc_intl::tr("Boost Perks")),
             )
             .child(
                 div()
@@ -798,7 +794,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
-                                            .child("Show Boost progress bar"),
+                                            .child(dc_intl::tr("Show Boost progress bar")),
                                     )
                                     .child(
                                         div()
@@ -806,7 +802,7 @@ impl Root {
                                             .text_size(px(14.))
                                             .line_height(px(18.))
                                             .text_color(color("--text-subtle"))
-                                            .child("Servers with the Boost progress bar enabled get more Boosts. This progress bar will display in your channel list, attached to your server name (or server banner if you have one set)."),
+                                            .child(dc_intl::tr("Servers with the Boost progress bar enabled get more Boosts. This progress bar will display in your channel list, attached to your server name (or server banner if you have one set).")),
                                     ),
                             )
                             .child(
@@ -849,7 +845,7 @@ impl Root {
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--text-strong"))
-                                        .child("Custom Invite Link"),
+                                        .child(dc_intl::tr("Custom Invite Link")),
                                 )
                                 .child(vanity_badge),
                         )
@@ -917,7 +913,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-muted"))
-                            .child(text),
+                            .child(super::message_text::filled(text)),
                     )
                     .into_any_element()
             })
@@ -1000,7 +996,7 @@ impl Root {
                                             .child(if has_preview {
                                                 dc_intl::t("rv2H+1").to_owned()
                                             } else {
-                                                "Unlock perks for everyone with Boosts".to_owned()
+                                                dc_intl::tr("Unlock perks for everyone with Boosts").to_owned()
                                             }),
                                     )
                                     // `headerSubtitle` (module 20742): body-md/normal in `text-subtle`, 8px under.
@@ -1072,7 +1068,7 @@ impl Root {
                                                                 .line_height(px(20.))
                                                                 .font_weight(FontWeight(600.))
                                                                 .text_color(gpui::rgb(0xffffff))
-                                                                .child(guild_name.clone()),
+                                                                .child(crate::emoji_font::name(guild_name.clone())),
                                                         )
                                                         .child(icon(CHEVRON_DOWN, 16., "--white")),
                                                 ),
@@ -1120,7 +1116,7 @@ impl Root {
                                                 .line_height(px(20.))
                                                 .font_weight(FontWeight(500.))
                                                 .text_color(gpui::rgb(0x000000))
-                                                .child("Boost This Server"),
+                                                .child(dc_intl::tr("Boost This Server")),
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             // The account's free Boosts go to this server (`boost_apply.rs`).
@@ -1155,7 +1151,7 @@ impl Root {
                                     .on_click(close),
                             ),
                     ),
-            )
+            ).stacked()
             // Over the image cropper when its Boosting preview bar opened it (module 58767).
             .with_priority(if self.image_crop.crop.is_some() { 5 } else { 1 })
             .into_any_element(),
@@ -1182,9 +1178,9 @@ pub(super) fn boost_goal(features: &[String]) -> u64 {
 /// The bar's label, `/rbPDs` and `Ehpq+7` of the strings: "applied/max Boosts", or just the count at the goal.
 pub(super) fn boost_count_text(applied: u64, goal: u64) -> String {
     if applied >= goal {
-        format!("{applied} Boosts")
+        dc_intl::msg!("Ehpq+7", appliedBoostCount = applied)
     } else {
-        format!("{applied}/{goal} Boosts")
+        dc_intl::msg!("/rbPDs", appliedBoostCount = applied, maxBoostCount = goal)
     }
 }
 
@@ -1340,7 +1336,7 @@ impl Root {
                                         .line_height(px(16.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-default"))
-                                        .child(div().min_w(px(0.)).truncate().child("Boost Goal"))
+                                        .child(div().min_w(px(0.)).truncate().child(dc_intl::tr("Boost Goal")))
                                         .child(
                                             div()
                                                 .min_w(px(0.))

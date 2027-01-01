@@ -48,7 +48,7 @@ pub(super) fn app_tag_text_in(state: &State) -> &'static str {
     if read(state).is_some_and(|settings| settings.no_apps_allowed) {
         "BOT"
     } else {
-        "APP"
+        dc_intl::tr("APP")
     }
 }
 

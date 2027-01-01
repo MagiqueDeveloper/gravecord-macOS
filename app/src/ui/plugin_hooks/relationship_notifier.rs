@@ -176,10 +176,10 @@ impl About {
 
     fn text(self, name: &str) -> String {
         match self {
-            About::RemovedFriend => format!("{name} removed you as a friend."),
-            About::RemovedRequest => format!("A friend request from {name} has been removed."),
-            About::NoLongerFriends => format!("You are no longer friends with {name}."),
-            About::RequestRevoked => format!("Friend request from {name} has been revoked."),
+            About::RemovedFriend => dc_intl::msg!("plugin.relationship-notifier.removed-you-as-a-friend", name = name),
+            About::RemovedRequest => dc_intl::msg!("plugin.relationship-notifier.a-friend-request-from-has-been", name = name),
+            About::NoLongerFriends => dc_intl::msg!("plugin.relationship-notifier.you-are-no-longer-friends-with", name = name),
+            About::RequestRevoked => dc_intl::msg!("plugin.relationship-notifier.friend-request-from-has-been-revoked", name = name),
         }
     }
 }
@@ -195,12 +195,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if settings.notices {
-            self.plugin_notice(text.clone(), "OK".to_owned(), cx);
+            self.plugin_notice(text.clone(), dc_intl::tr("OK").to_owned(), cx);
         }
         let focused = self.notification_focused;
         self.plugin_notify(
             Notification {
-                title: TITLE.to_owned(),
+                title: dc_intl::tr(TITLE).to_owned(),
                 body: text,
                 icon,
                 action,
@@ -379,7 +379,7 @@ impl Root {
         });
         if settings.groups {
             for group in gone(old_groups.unwrap_or_default(), &groups, |_| false) {
-                let text = format!("You are no longer in the group {}.", group.name);
+                let text = dc_intl::msg!("plugin.relationship-notifier.you-are-no-longer-in-the", name = group.name);
                 self.relationship_notify(settings, text, group.icon, Action::None, cx);
             }
         }
@@ -388,7 +388,7 @@ impl Root {
             for guild in gone(old_guilds.unwrap_or_default(), &guilds, |id| {
                 unavailable.contains(&id)
             }) {
-                let text = format!("You are no longer in the server {}.", guild.name);
+                let text = dc_intl::msg!("plugin.relationship-notifier.you-are-no-longer-in-the-2", name = guild.name);
                 self.relationship_notify(settings, text, guild.icon, Action::None, cx);
             }
         }
@@ -500,11 +500,7 @@ impl Root {
                 None => format!("\"{role}\""),
             })
             .collect();
-        let text = format!(
-            "You lost the role(s) {} in {}",
-            names.join(", "),
-            guild.name
-        );
+        let text = dc_intl::msg!("plugin.relationship-notifier.you-lost-the-role-s-in", join = names.join(", "), name = guild.name);
         let icon = guild
             .icon
             .as_ref()
@@ -558,7 +554,7 @@ impl Root {
                 });
                 self.relationship_sync(true, false, false, cx);
                 if !manual && let Some(kept) = known {
-                    let text = format!("You were removed from the server {}.", kept.name);
+                    let text = dc_intl::msg!("plugin.relationship-notifier.you-were-removed-from-the-server", name = kept.name);
                     self.relationship_notify(settings, text, kept.icon, Action::None, cx);
                 }
             }
@@ -589,7 +585,7 @@ impl Root {
                 });
                 self.relationship_sync(false, true, false, cx);
                 if !manual && let Some(kept) = known {
-                    let text = format!("You were removed from the group {}.", kept.name);
+                    let text = dc_intl::msg!("plugin.relationship-notifier.you-were-removed-from-the-group", name = kept.name);
                     self.relationship_notify(settings, text, kept.icon, Action::None, cx);
                 }
             }

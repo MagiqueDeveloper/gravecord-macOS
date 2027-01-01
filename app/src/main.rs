@@ -10,9 +10,12 @@ mod avif_format;
 mod bidi;
 mod branding;
 mod bug_report;
+mod captcha_wait;
 mod clipboard_image;
 #[cfg(any(windows, target_os = "macos"))]
 mod clips_capture;
+#[cfg(windows)]
+mod crash;
 mod deep_link;
 mod editor;
 mod editor_atoms;
@@ -30,6 +33,7 @@ mod instance;
 mod intl;
 mod keep_awake;
 mod latency;
+mod log_writer;
 mod logging;
 #[cfg(target_os = "macos")]
 mod mac_titlebar;
@@ -45,6 +49,9 @@ mod memory_pressure;
 mod mp4_info;
 mod net;
 mod notifications;
+mod other_accounts;
+#[cfg(windows)]
+mod own_threads;
 mod palette;
 mod parity;
 #[cfg(feature = "capture")]
@@ -264,20 +271,21 @@ fn append_log(dir: &Path, text: &str) {
 
 /// What the user is told when startup fails: the whole error chain, plainly.
 fn fatal_text(error: &anyhow::Error) -> String {
-    format!("{} could not start.\n\n{error:#}", crate::branding::PRODUCT_NAME)
+    format!("{}\n\n{error:#}", dc_intl::tr("gravecord could not start."))
 }
 
 /// A fatal error returned from `main`: written to the active profile's `panic.log`, and shown in a message box
 /// unless this is a capture run, where it stays a logged error and a non-zero exit.
 fn report_fatal(error: &anyhow::Error) {
-    let text = fatal_text(error);
     tracing::error!(error = %format!("{error:#}"), "fatal startup error");
-    eprintln!("{text}");
+    eprintln!("{}", fatal_text(error));
     if let Some(dir) = storage::data_dir() {
         append_log(&dir, &format!("fatal startup error: {error:#}\n"));
     }
     if !storage::is_capture_run() {
-        native_message(crate::branding::PRODUCT_NAME, &text);
+        // Startup may have failed before it came to the language.
+        intl::speak();
+        native_message(crate::branding::PRODUCT_NAME, &fatal_text(error));
     }
 }
 
@@ -372,6 +380,20 @@ fn record_panics() {
         restore_audio_in_time();
         previous(info);
     }));
+    #[cfg(windows)]
+    if let Some(dir) = storage::data_dir() {
+        crash::record(
+            &dir,
+            format!(
+                "build {} commit {}",
+                crate::updater::current_version(),
+                crate::provenance::short()
+            ),
+        );
+        if !storage::is_capture_run() {
+            crash::come_back();
+        }
+    }
 }
 
 /// A panic aborts the process: other applications' volumes lowered by Global Attenuation are put back first. On
@@ -699,6 +721,7 @@ fn limit_the_quit() {
         .spawn(|| {
             std::thread::sleep(QUIT_LIMIT);
             tracing::warn!("quitting takes too long; the process ends now");
+            logging::drain();
             unsafe {
                 let _ = TerminateProcess(GetCurrentProcess(), 0);
             }
@@ -713,7 +736,9 @@ fn main() -> std::process::ExitCode {
     {
         return macos_bundle_check::run();
     }
-    match run() {
+    let ended = run();
+    logging::drain();
+    match ended {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             report_fatal(&error);
@@ -924,12 +949,15 @@ fn finish_exit_teardown(instance: &RefCell<Option<instance::Instance>>) {
         drop(instance.borrow_mut().take());
         // Ensure any debounced settings writes hit storage.json before exit.
         storage::flush();
+        plugins::flush_files();
         // The latency report of the last stretch, when it is logged.
         latency::flush();
         // The window closed: whatever Global Attenuation lowered goes back, and the call's recordings are written.
         dc_voice::shutdown();
         // A call still open leaves with the gateway's close.
         net::close_gateway_at_exit();
+        #[cfg(target_os = "macos")]
+        logging::drain();
     });
 }
 
@@ -985,7 +1013,11 @@ fn run() -> Result<()> {
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
-            native_message(crate::branding::PRODUCT_NAME, instance::NOT_RESPONDING);
+            intl::speak();
+            native_message(
+                crate::branding::PRODUCT_NAME,
+                dc_intl::tr("gravecord is already running but is not responding. Wait a moment and start it again."),
+            );
             return Ok(());
         }
         Ok(instance::Launch::Primary(instance)) => (instance, None),
@@ -995,6 +1027,7 @@ fn run() -> Result<()> {
     let restore_requests = instance
         .as_mut()
         .and_then(instance::Instance::take_requests);
+    ui::emoji_sets::load();
     // Start checking cached core font paths immediately so filesystem stat overlaps with startup and GPUI init.
     let font_read_task = std::thread::Builder::new()
         .name("fonts-read".to_owned())
@@ -1128,6 +1161,7 @@ fn run() -> Result<()> {
     #[cfg(windows)]
     gpui_platform::set_end_session_flush(|| {
         storage::flush();
+        plugins::flush_files();
         latency::flush();
     });
     icon_pack::warm();
@@ -1153,6 +1187,8 @@ fn run() -> Result<()> {
     let quit_instance = instance.clone();
     app.with_assets(Assets { root: assets_root })
         .run(move |cx: &mut App| {
+            slow_turns::start();
+            let _start = gpui::turns::turn("start of the program", gpui::turns::Detail::None);
             // Register top-level exit teardown inside `on_app_quit`'s async future so it runs
             // after `Root`'s synchronous quit/release work (drafts, clips, audio sync) and still
             // executes on macOS where `[NSApplication terminate:]` exits without returning from
@@ -1181,6 +1217,7 @@ fn run() -> Result<()> {
             #[cfg(windows)]
             if !storage::is_capture_run() {
                 cx.on_app_quit(|_| {
+                    crash::leaving();
                     limit_the_quit();
                     async {}
                 })
@@ -1278,6 +1315,9 @@ fn run() -> Result<()> {
                     cx,
                 );
                 let bounds = window_bounds.get_bounds();
+                let step = |name| gpui::turns::step(name, gpui::turns::Detail::None);
+                let opening = step("main window opened");
+                let making = step("window made");
                 let window = cx
                     .open_window(
                         WindowOptions {
@@ -1309,6 +1349,7 @@ fn run() -> Result<()> {
                             ..Default::default()
                         },
                         move |window, cx| {
+                            drop(making);
                             #[cfg(windows)]
                             editor::install_ime_input(window);
                             #[cfg(target_os = "macos")]
@@ -1319,18 +1360,27 @@ fn run() -> Result<()> {
                                 .detach();
                             notifications::observe_window(window);
                             start_trace::mark("window_created");
+                            let waiting = step("start cache waited for");
                             let cached = cache_task.and_then(|task| task.join().ok()).flatten();
+                            drop(waiting);
                             start_trace::mark("cache_joined");
+                            let building = step("main view built");
                             let shell = cx.new(|cx| {
-                                shell::Shell::new(handle, start, cached, session, window, cx)
+                                shell::Shell::new(
+                                    handle, start, cached, session, hidden, window, cx,
+                                )
                             });
+                            drop(building);
                             // Ensure core fonts are registered before GPUI's initial paint runs.
+                            let waiting = step("fonts waited for");
                             join_fonts(&main_fonts);
+                            drop(waiting);
                             start_trace::mark("fonts_added");
                             shell
                         },
                     )
                     .expect("the window must open");
+                drop(opening);
                 #[cfg(target_os = "macos")]
                 mac_main_window.set(Some(window));
                 {
@@ -1399,7 +1449,6 @@ fn run() -> Result<()> {
                     .detach();
                 }
                 let shell = window.entity(cx).expect("the shell exists");
-                slow_turns::start();
                 // A health line every minute and a stall watchdog, into the log (`ui/render_health.rs`).
                 #[cfg(windows)]
                 ui::render_health::start(window.into(), cx);

@@ -848,10 +848,7 @@ impl Root {
                             ),
                             Some(game) => this
                                 .child(name_line(
-                                    &format!(
-                                        "Is {} a game?",
-                                        game.name.as_deref().unwrap_or_default()
-                                    ),
+                                    &dc_intl::msg!("media.is-game", name = game.name.as_deref().unwrap_or_default()),
                                     "--interactive-text-active",
                                 ))
                                 .child(
@@ -860,7 +857,7 @@ impl Root {
                                         .line_height(px(18.))
                                         .text_color(color("--text-muted"))
                                         .child(
-                                            "It is not on the game list. Add it to show it in your status and record clips of it.",
+                                            dc_intl::tr("It is not on the game list. Add it to show it in your status and record clips of it."),
                                         ),
                                 ),
                         })
@@ -1274,7 +1271,7 @@ impl Root {
                                             .hover(|style| {
                                                 style.bg(color("--background-mod-normal"))
                                             })
-                                            .child("Enable Activity")
+                                            .child(dc_intl::tr("Enable Activity"))
                                             .child(super::context_menu::menu_check_box(checked))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.ignore_activities_toggle(&check_game, cx);

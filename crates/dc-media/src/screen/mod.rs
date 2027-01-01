@@ -91,7 +91,7 @@ pub struct Source {
     pub icon: Option<Picture>,
 }
 
-/// The displays and then the titled windows that can be shared, without this process's own windows.
+/// The displays and then the titled windows that can be shared, this process's own after the others.
 #[cfg(windows)]
 pub fn sources() -> Result<Vec<Source>> {
     enumerate::sources()

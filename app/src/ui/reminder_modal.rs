@@ -25,7 +25,7 @@ pub(crate) struct CustomReminder {
 
 impl CustomReminder {
     pub fn new(channel: Id, message: Id) -> Self {
-        let today = Local::now().date_naive();
+        let today = dc_state::local_time::local_now().date_naive();
         Self {
             channel,
             message,
@@ -100,7 +100,7 @@ impl Root {
                         .child("*"),
                 )
         };
-        let date_text = state.date.format("%b %-d, %Y").to_string();
+        let date_text = super::timestamps::date_words(state.date, "yMMMd");
         let time_text = state.time.map(time_label);
         let date_field = field("reminder-date", state.calendar_open)
             .px(px(12.))
@@ -145,7 +145,7 @@ impl Root {
                     } else {
                         color("--input-placeholder-text-default")
                     })
-                    .child(time_text.unwrap_or_else(|| "Select...".to_owned())),
+                    .child(time_text.unwrap_or_else(|| dc_intl::tr("Select...").to_owned())),
             )
             .child(
                 div().w(px(36.)).pr(px(4.)).flex().justify_center().child(
@@ -168,14 +168,14 @@ impl Root {
                 div()
                     .flex()
                     .flex_col()
-                    .child(label("Date"))
+                    .child(label(dc_intl::tr("Date")))
                     .child(date_field),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(label("Time"))
+                    .child(label(dc_intl::t("GOmEb8")))
                     .child(time_field),
             )
             .when(state.calendar_open, |this| {
@@ -187,19 +187,19 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "custom-reminder-modal",
-                title: "Set Custom Reminder".into(),
+                title: dc_intl::tr("Set Custom Reminder").into(),
                 subtitle: Some(div().into_any_element()),
                 body: Some(body),
                 buttons: vec![
                     super::modal::button(
                         "custom-reminder-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         super::modal::Tone::Secondary,
                         |this, _, _| this.custom_reminder = None,
                     ),
                     super::modal::button(
                         "custom-reminder-save",
-                        "Save",
+                        dc_intl::t("R3BPH+"),
                         super::modal::Tone::Primary,
                         move |this, _, cx| {
                             let Some(state) = this.custom_reminder.take() else {
@@ -230,7 +230,7 @@ impl Root {
         let Some(state) = self.custom_reminder.as_ref() else {
             return div().into_any_element();
         };
-        let today = Local::now().date_naive();
+        let today = dc_state::local_time::local_now().date_naive();
         let month = state.month;
         let selected = state.date;
         let can_go_back = month > today.with_day(1).unwrap_or(today);
@@ -368,13 +368,13 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child(month.format("%B %Y").to_string().to_uppercase())
+                        .child(dc_intl::uppercase(&super::timestamps::date_words(month, "yMMMM")))
                         .when(can_go_back, |this| this.child(nav("calendar-back", true)))
                         .child(nav("calendar-next", false)),
                 )
                 .child(
                     div().flex().mb(px(10.)).children(
-                        ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+                        super::timestamps::weekday_heads()
                             .into_iter()
                             .map(|name| {
                                 div()
@@ -385,7 +385,7 @@ impl Root {
                                     .line_height(px(13.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(gpui::hsla(0., 0., 0.98, 0.6))
-                                    .child(name.to_uppercase())
+                                    .child(name)
                             }),
                     ),
                 )

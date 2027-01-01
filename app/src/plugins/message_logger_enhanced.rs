@@ -2,7 +2,10 @@
 //! keeps and the original's rules, apart from the app. A record is a deleted, edited or ghost-pinging message as
 //! JSON with its status (`DBMessageRecord`); `should_ignore` is `shouldIgnore`, `re_add` the `reAddDeletedMessages`
 //! of a loaded page, `query` and `does_match` the log view's filter (`parseQuery`), `good_to_cache` the saved
-//! attachments' limits (`isAttachmentGoodToCache` and the native side's own checks).
+//! attachments' limits (`isAttachmentGoodToCache` and the native side's own checks). The records themselves are in
+//! `log`.
+
+pub(crate) mod log;
 
 use dc_state::Id;
 use serde_json::Value;
@@ -44,8 +47,8 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    pub(crate) fn from_value(value: &Value) -> Option<Self> {
-        let message = value.get("message")?.clone();
+    pub(crate) fn from_value(mut value: Value) -> Option<Self> {
+        let message = value.get_mut("message")?.take();
         let id = id_of(&value["message_id"]).or_else(|| id_of(&message["id"]))?;
         let channel = id_of(&value["channel_id"]).or_else(|| id_of(&message["channel_id"]))?;
         let status = value["status"]
@@ -57,15 +60,6 @@ impl Record {
             channel,
             status,
             message,
-        })
-    }
-
-    pub(crate) fn to_value(&self) -> Value {
-        serde_json::json!({
-            "message_id": self.id.to_string(),
-            "channel_id": self.channel.to_string(),
-            "status": self.status.as_str(),
-            "message": self.message,
         })
     }
 
@@ -823,6 +817,7 @@ mod tests {
             status: Status::Edited,
             message: json!({"id": "5"}),
         };
-        assert_eq!(Record::from_value(&record.to_value()), Some(record));
+        let written = json!({"message_id": "5", "channel_id": "6", "status": "EDITED", "message": {"id": "5"}});
+        assert_eq!(Record::from_value(written), Some(record));
     }
 }

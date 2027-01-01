@@ -15,7 +15,7 @@ use crate::ui::{set_theme, theme};
 use dc_tokens::Theme;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, MouseButton, ParentElement, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, div, img, prelude::*, px, rgba,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, img, prelude::*, px, rgba,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -161,6 +161,12 @@ pub(in crate::ui) fn editing() -> bool {
 /// What the regions' cache has to key on besides the preset: changes with every edit of the custom theme.
 pub(in crate::ui) fn generation() -> usize {
     GENERATION.load(Ordering::Relaxed)
+}
+
+/// Counts a change of the custom theme, as a test on another thread does while it shows one.
+#[cfg(all(test, feature = "capture"))]
+pub(in crate::ui) fn count_change_for_test() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// What [`overlay`] reads besides the name: changes with the colour theme and with every edit of the custom one.
@@ -1626,8 +1632,14 @@ impl Root {
     }
 
     /// The gradient or CSS theme wallpaper behind the app, painted first in the window.
-    pub(in crate::ui) fn theme_backdrop(&self, width: f32, height: f32) -> Option<AnyElement> {
-        if let Some(bg) = crate::themes::backdrop_image(theme()) {
+    pub(in crate::ui) fn theme_backdrop(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if let Some(bg) = self.playing_backdrop(window, cx) {
             let mut backdrop = div()
                 .absolute()
                 .top_0()
@@ -1912,7 +1924,7 @@ impl Root {
                         .child(
                             text(14., 400., "--text-default")
                                 .pt(px(8.))
-                                .child("Get Nitro and make Discord yours with unique colors."),
+                                .child(dc_intl::t("G8yQXi")),
                         ),
                 )
                 .child(

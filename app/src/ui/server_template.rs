@@ -78,11 +78,11 @@ impl Root {
             })
         };
         let title = field(
-            "Who is this server for? E.g. School Club, Artists' Community",
+            dc_intl::tr("Who is this server for? E.g. School Club, Artists' Community"),
             false,
             cx,
         );
-        let description = field("What can people do in this server?", true, cx);
+        let description = field(dc_intl::tr("What can people do in this server?"), true, cx);
         let notify = |this: &mut Root, event: &EditorEvent, cx: &mut Context<Root>| {
             if matches!(event, EditorEvent::Cancel) {
                 this.server_settings = None;
@@ -349,7 +349,7 @@ impl Root {
                 let ready = title_ok(&title);
                 Self::template_button(
                     "server-template-generate",
-                    "Generate Template".to_owned(),
+                    dc_intl::tr("Generate Template").to_owned(),
                     true,
                 )
                 .when(!ready, |this| this.opacity(0.5))
@@ -367,7 +367,7 @@ impl Root {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(label("Template Link", false))
+                    .child(label(dc_intl::tr("Template Link"), false))
                     .child(
                         div()
                             .w_full()
@@ -394,7 +394,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--control-primary-text-default"))
-                                    .child("Copy")
+                                    .child(dc_intl::tr("Copy"))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_link.clone()));
                                     })),
@@ -407,7 +407,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--text-feedback-warning"))
-                                .child("* You have unsynced changes. Update the channels, roles, and permissions in your template by syncing."),
+                                .child(dc_intl::tr("* You have unsynced changes. Update the channels, roles, and permissions in your template by syncing.")),
                         )
                     })
                     .child(
@@ -415,7 +415,7 @@ impl Root {
                             .mt(px(20.))
                             .flex()
                             .when(dirty, |this| {
-                                this.child(Self::template_button("server-template-sync", "Sync Template".to_owned(), true).on_click(cx.listener(move |this, _, _, cx| {
+                                this.child(Self::template_button("server-template-sync", dc_intl::tr("Sync Template").to_owned(), true).on_click(cx.listener(move |this, _, _, cx| {
                                     this.template_change(guild, reqwest::Method::PUT, format!("/guilds/{guild}/templates/{sync_code}"), None);
                                     cx.notify();
                                 })))
@@ -441,7 +441,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--control-critical-secondary-text-default"))
-                                            .child("Delete Template")
+                                            .child(dc_intl::tr("Delete Template"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(state) = this.server_settings.as_mut().and_then(|open| open.template.as_mut()) {
                                                     state.confirm_delete = true;
@@ -452,7 +452,7 @@ impl Root {
                                     .child(
                                         Self::template_button(
                                             "server-template-preview",
-                                            "Preview Template".to_owned(),
+                                            dc_intl::tr("Preview Template").to_owned(),
                                             false,
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -477,14 +477,14 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Server Template"),
+                    .child(dc_intl::tr("Server Template")),
             )
             .child(
                 div()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("A server template is an easy way to share your server setup and help anyone create a server instantly."),
+                    .children(super::message_text::paragraphs("c0m8bK", &[]).into_iter().next()),
             )
             .child(
                 div()
@@ -492,7 +492,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("When someone uses your server template link, they create a new server pre-filled with the same channels, roles, permissions, and settings as yours."),
+                    .children(super::message_text::paragraphs("c0m8bK", &[]).into_iter().nth(1)),
             )
             .child(
                 div()
@@ -504,24 +504,24 @@ impl Root {
                     .child(
                         div()
                             .flex_1()
-                            .child(div().text_size(px(14.)).line_height(px(18.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child("Templates will copy:"))
-                            .child(Self::template_row(true, "Channels and channel topics"))
-                            .child(Self::template_row(true, "Roles and permissions"))
-                            .child(Self::template_row(true, "Default server settings")),
+                            .child(div().text_size(px(14.)).line_height(px(18.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child(dc_intl::tr("Templates will copy:")))
+                            .child(Self::template_row(true, dc_intl::tr("Channels and channel topics")))
+                            .child(Self::template_row(true, dc_intl::tr("Roles and permissions")))
+                            .child(Self::template_row(true, dc_intl::tr("Default server settings"))),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .child(div().text_size(px(14.)).line_height(px(18.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child("Templates will not copy:"))
-                            .child(Self::template_row(false, "Messages or any content"))
-                            .child(Self::template_row(false, "Members or bots"))
-                            .child(Self::template_row(false, "Your server icon, Boosts, or other perks")),
+                            .child(div().text_size(px(14.)).line_height(px(18.)).font_weight(FontWeight(500.)).text_color(color("--text-strong")).child(dc_intl::tr("Templates will not copy:")))
+                            .child(Self::template_row(false, dc_intl::tr("Messages or any content")))
+                            .child(Self::template_row(false, dc_intl::tr("Members or bots")))
+                            .child(Self::template_row(false, dc_intl::tr("Your server icon, Boosts, or other perks"))),
                     ),
             )
             .child(div().my(px(20.)).h(px(1.)).bg(color("--border-subtle")))
-            .child(label("Template Title", true))
+            .child(label(dc_intl::tr("Template Title"), true))
             .child(input(state.title.clone(), 40., "server-template-title"))
-            .child(div().mt(px(20.)).child(label("Template Description", false)))
+            .child(div().mt(px(20.)).child(label(dc_intl::tr("Template Description"), false)))
             .child(input(state.description.clone(), 89., "server-template-description"))
             .child(div().mt(px(20.)).flex().child(actions))
             .into_any_element()
@@ -547,16 +547,16 @@ impl Root {
         Some(super::modal::render(
             super::modal::Spec {
                 id: "server-template-delete-modal",
-                title: "Delete Template".into(),
+                title: dc_intl::tr("Delete Template").into(),
                 subtitle: Some(
                     div()
-                        .child("Are you sure you want to delete your template? This will prevent anyone with the link from using it.")
+                        .child(dc_intl::tr("Are you sure you want to delete your template? This will prevent anyone with the link from using it."))
                         .into_any_element(),
                 ),
                 body: None,
                 buttons: vec![
-                    super::modal::button("server-template-delete-cancel", "Cancel", super::modal::Tone::Secondary, move |this, _, _| close(this)),
-                    super::modal::button("server-template-delete-confirm", "Delete Template", super::modal::Tone::Critical, move |this, _, cx| {
+                    super::modal::button("server-template-delete-cancel", dc_intl::t("ETE/oC"), super::modal::Tone::Secondary, move |this, _, _| close(this)),
+                    super::modal::button("server-template-delete-confirm", dc_intl::tr("Delete Template"), super::modal::Tone::Critical, move |this, _, cx| {
                         this.template_change(guild, reqwest::Method::DELETE, format!("/guilds/{guild}/templates/{code}"), None);
                         if let Some(list) = this.fetched.get_mut(&format!("{TEMPLATES_PREFIX}{guild}")).and_then(|body| body.as_array_mut()) {
                             list.clear();

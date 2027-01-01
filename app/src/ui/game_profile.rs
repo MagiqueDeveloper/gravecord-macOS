@@ -122,12 +122,12 @@ const STORE_XBOX_GAME_PASS: u64 = 100;
 fn store_button(category: u64) -> Option<(&'static str, Option<&'static str>)> {
     match category {
         13 => Some(("Steam", Some("activity_steam"))),
-        16 => Some(("Epic Games", Some("epic_games"))),
-        22 => Some(("Roblox", None)),
+        16 => Some((dc_intl::tr("Epic Games"), Some("epic_games"))),
+        22 => Some((dc_intl::tr("Roblox"), None)),
         20 => Some(("Battle.net", None)),
         21 => Some(("Riot Games", None)),
-        23 => Some(("Minecraft", None)),
-        STORE_XBOX_GAME_PASS => Some(("Xbox Game Pass", Some("platform_xbox"))),
+        23 => Some((dc_intl::tr("Minecraft"), None)),
+        STORE_XBOX_GAME_PASS => Some((dc_intl::tr("Xbox Game Pass"), Some("platform_xbox"))),
         _ => None,
     }
 }
@@ -184,7 +184,7 @@ fn mobile_reviews(game: &Value) -> Vec<(&'static str, String, f64, u64)> {
     let mut rows = Vec::new();
     for (key, title, categories) in [
         ("app_store", "App Store", &[10u64, 11][..]),
-        ("google_play", "Play Store", &[12u64][..]),
+        ("google_play", dc_intl::tr("Play Store"), &[12u64][..]),
     ] {
         let review = &game["reviews"][key];
         if let (Some(rating), Some(count), Some(url)) = (
@@ -200,15 +200,10 @@ fn mobile_reviews(game: &Value) -> Vec<(&'static str, String, f64, u64)> {
 
 /// `zdL4/T` and `u1m2hs`: "4.6 / 5" with one decimal, and the count with thousands separators in brackets.
 fn rating_texts(rating: f64, count: u64) -> (String, String) {
-    let digits = count.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    (format!("{rating:.1} / 5"), format!("({grouped})"))
+    (
+        dc_intl::msg!("zdL4/T", rating = dc_intl::fixed(rating, 1)),
+        format!("({})", dc_intl::count(count)),
+    )
 }
 
 /// The thumbnails under the trailer: the trailers' posters (`app-assets/{game}/store/{id}`), then the screenshots
@@ -263,30 +258,30 @@ fn detail_rows(game: &Value) -> Vec<(&'static str, String)> {
         .as_str()
         .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
         // moment's `LL` in English: "June 29, 2020".
-        .map(|date| date.format("%B %-d, %Y").to_string())
+        .map(|date| super::timestamps::date_words(date.date_naive(), "yMMMMd"))
         .unwrap_or_else(|| "-".to_owned());
     vec![
         (
-            if genre_count != 1 { "Genres" } else { "Genre" },
+            if genre_count != 1 { dc_intl::t("pDgwYB") } else { dc_intl::tr("Genre") },
             or_dash(genres(game)),
         ),
         (
             if publishers.len() != 1 {
-                "Publishers"
+                dc_intl::tr("Publishers")
             } else {
-                "Publisher"
+                dc_intl::tr("Publisher")
             },
             or_dash(publishers.join(", ")),
         ),
         (
             if developers.len() != 1 {
-                "Developers"
+                dc_intl::tr("Developers")
             } else {
-                "Developer"
+                dc_intl::tr("Developer")
             },
             or_dash(developers.join(", ")),
         ),
-        ("Release Date", released),
+        (dc_intl::t("H3mPDT"), released),
     ]
 }
 
@@ -547,7 +542,7 @@ impl Root {
                                     .line_height(px(16.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-subtle"))
-                                    .child("Not Enough Top Critic Reviews"),
+                                    .child(dc_intl::tr("Not Enough Top Critic Reviews")),
                             )
                         }),
                 )
@@ -837,9 +832,9 @@ impl Root {
                     .flex_1()
                     .flex()
                     .gap(px(32.))
-                    .child(tab_item("Overview", Tab::Overview))
+                    .child(tab_item(dc_intl::t("qHmbyh"), Tab::Overview))
                     .when(communities_tab, |this| {
-                        this.child(tab_item("Communities", Tab::Communities))
+                        this.child(tab_item(dc_intl::tr("Communities"), Tab::Communities))
                     }),
             )
             .child(
@@ -884,7 +879,7 @@ impl Root {
                         "share_link",
                         move |this, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
-                            this.show_success_toast("Link Copied!".to_owned(), cx);
+                            this.show_success_toast(dc_intl::tr("Link Copied!").to_owned(), cx);
                         },
                         cx,
                     ))
@@ -963,7 +958,7 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(rgb(0x000000))
                                     // `gameRankPill`: upper case, as the capture shows ("#2 GLOBAL RANK").
-                                    .child(format!("#{rank} Global Rank").to_uppercase()),
+                                    .child(dc_intl::uppercase(&dc_intl::msg!("ehZXlZ", rank = rank))),
                             )
                     }))
                     .child(
@@ -1249,7 +1244,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(section_title("Reviews"))
+                        .child(section_title(dc_intl::tr("Reviews")))
                         .child(
                             div()
                                 .rounded(px(16.))
@@ -1309,9 +1304,9 @@ impl Root {
                     .collect();
                 rows.push(row(
                     if platforms.len() > 1 {
-                        "Platforms"
+                        dc_intl::tr("Platforms")
                     } else {
-                        "Platform"
+                        dc_intl::tr("Platform")
                     },
                     glyph_row(
                         platforms
@@ -1322,7 +1317,7 @@ impl Root {
                     false,
                 ));
                 rows.push(row(
-                    "Links",
+                    dc_intl::tr("Links"),
                     glyph_row(
                         links
                             .iter()
@@ -1343,7 +1338,7 @@ impl Root {
                     false,
                 ));
                 rows.push(row(
-                    "Game metadata by",
+                    dc_intl::tr("Game metadata by"),
                     div()
                         .id("game-profile-igdb")
                         .cursor_pointer()
@@ -1362,7 +1357,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(section_title("Details"))
+                        .child(section_title(dc_intl::tr("Details")))
                         .child(
                             div()
                                 .rounded(px(16.))
@@ -1610,6 +1605,7 @@ impl Root {
                     .children(platform_picker_overlay),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }

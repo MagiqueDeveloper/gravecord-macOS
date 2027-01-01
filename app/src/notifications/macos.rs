@@ -1,7 +1,6 @@
-use super::Command;
+use super::{Command, Place};
 use crate::net::Update;
 use block2::RcBlock;
-use dc_state::Id;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
@@ -54,17 +53,17 @@ struct BadgeState {
     /// The unread/mention count from `dc-state` (`< 0` = unread dot, `0` = none, `> 0` = count).
     unread: i64,
     /// Desktop notifications delivered while the app was unfocused, cleared on focus.
-    unseen: HashMap<Id, u64>,
+    unseen: HashMap<Place, u64>,
 }
 
 impl BadgeState {
-    fn note(&mut self, channel: Id) {
-        let count = self.unseen.entry(channel).or_default();
+    fn note(&mut self, place: Place) {
+        let count = self.unseen.entry(place).or_default();
         *count = count.saturating_add(1);
     }
 
-    fn dismiss(&mut self, channel: Option<Id>) -> bool {
-        if let Some(id) = channel {
+    fn dismiss(&mut self, place: Option<Place>) -> bool {
+        if let Some(id) = place {
             return self.unseen.remove(&id).is_some();
         }
         let changed = !self.unseen.is_empty();
@@ -169,13 +168,13 @@ pub(super) fn restore_missing_badge(unread: i64) {
     }
 }
 
-fn note_notification(mtm: MainThreadMarker, channel: Id) {
+fn note_notification(mtm: MainThreadMarker, place: Place) {
     if crate::plugin_on!("NoSystemBadge") {
         return;
     }
     let count = {
         let mut state = badge_state().lock().unwrap();
-        state.note(channel);
+        state.note(place);
         state.count()
     };
     apply_badge(mtm, count);
@@ -183,10 +182,10 @@ fn note_notification(mtm: MainThreadMarker, channel: Id) {
 
 /// Reading a channel dismisses only that channel's notices. Focusing the app
 /// dismisses all transient notices, while preserving unread mentions and requests.
-fn dismiss_unseen(mtm: MainThreadMarker, channel: Option<Id>) {
+fn dismiss_unseen(mtm: MainThreadMarker, place: Option<Place>) {
     let count = {
         let mut state = badge_state().lock().unwrap();
-        if !state.dismiss(channel) {
+        if !state.dismiss(place) {
             return;
         }
         state.count()
@@ -253,6 +252,22 @@ fn badge_state() -> &'static std::sync::Mutex<BadgeState> {
     STATE.get_or_init(|| std::sync::Mutex::new(BadgeState::default()))
 }
 
+// The same channel may have notifications from several signed-in accounts.
+fn notification_tag(prefix: &str, (account, channel): Place) -> String {
+    match account {
+        Some(account) => format!("{prefix}{account}/{channel}"),
+        None => format!("{prefix}{channel}"),
+    }
+}
+
+fn notification_place(prefix: &str, tag: &str) -> Option<Place> {
+    let target = tag.strip_prefix(prefix)?;
+    match target.split_once('/') {
+        Some((account, channel)) => Some((Some(account.parse().ok()?), channel.parse().ok()?)),
+        None => Some((None, target.parse().ok()?)),
+    }
+}
+
 pub(super) fn start(
     cx: &gpui::App,
     mut commands: Receiver<Command>,
@@ -264,12 +279,8 @@ pub(super) fn start(
         let click_prefix = prefix.clone();
         cx.update(|cx| {
             cx.on_system_notification_response(move |response, _| {
-                if let Some(channel) = response
-                    .tag
-                    .strip_prefix(&click_prefix)
-                    .and_then(|id| id.parse().ok())
-                {
-                    let _ = updates.send(Update::NotificationClicked(channel));
+                if let Some((account, channel)) = notification_place(&click_prefix, &response.tag) {
+                    let _ = updates.send(Update::clicked(account, channel));
                 }
             });
         });
@@ -279,15 +290,19 @@ pub(super) fn start(
         while let Some(command) = commands.recv().await {
             match command {
                 Command::Show(notice, _) => {
-                    shown.insert(notice.channel);
+                    let place = notice.place();
+                    shown.insert(place);
                     if !NSApplication::sharedApplication(mtm).isActive() {
-                        note_notification(mtm, notice.channel);
+                        note_notification(mtm, place);
                     }
                     cx.update(|cx| {
                         cx.show_system_notification(gpui::SystemNotification {
-                            tag: format!("{prefix}{}", notice.channel).into(),
+                            tag: notification_tag(&prefix, place).into(),
                             title: notice.title.into(),
-                            body: notice.body.into(),
+                            body: match notice.account_line {
+                                Some(line) => format!("{}\n{line}", notice.body).into(),
+                                None => notice.body.into(),
+                            },
                             actions: Vec::new(),
                         });
                     });
@@ -303,18 +318,20 @@ pub(super) fn start(
                     })
                     .detach();
                 }
-                Command::Clear(channel) => {
-                    shown.remove(&channel);
-                    dismiss_unseen(mtm, Some(channel));
-                    cx.update(|cx| cx.dismiss_system_notification(&format!("{prefix}{channel}")));
+                Command::Clear(place) => {
+                    shown.remove(&place);
+                    dismiss_unseen(mtm, Some(place));
+                    cx.update(|cx| {
+                        cx.dismiss_system_notification(&notification_tag(&prefix, place))
+                    });
                 }
                 Command::ClearAll => {
                     clear_unseen_notifications();
-                    let channels: Vec<_> = shown.drain().collect();
-                    if !channels.is_empty() {
+                    let places: Vec<_> = shown.drain().collect();
+                    if !places.is_empty() {
                         cx.update(|cx| {
-                            for channel in channels {
-                                cx.dismiss_system_notification(&format!("{prefix}{channel}"));
+                            for place in places {
+                                cx.dismiss_system_notification(&notification_tag(&prefix, place));
                             }
                         });
                     }
@@ -334,19 +351,36 @@ pub(super) fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::{BadgeState, badge_text, effective_badge};
+    use super::{BadgeState, badge_text, effective_badge, notification_place, notification_tag};
+
+    #[test]
+    fn notification_clicks_and_dismissals_are_scoped_to_the_account() {
+        let mut state = BadgeState::default();
+        let active = (None, 22);
+        let other = (Some(7), 22);
+        for place in [active, other] {
+            let tag = notification_tag("session/", place);
+            assert_eq!(notification_place("session/", &tag), Some(place));
+            assert_eq!(notification_place("old/", &tag), None);
+            state.note(place);
+        }
+        assert!(state.dismiss(Some(active)));
+        assert_eq!(state.count(), 1);
+        assert!(state.dismiss(Some(other)));
+        assert_eq!(state.count(), 0);
+    }
 
     #[test]
     fn reading_one_channel_keeps_the_other_channels_dock_count() {
         let mut state = BadgeState::default();
-        state.note(11);
-        state.note(22);
-        state.note(22);
-        assert!(!state.dismiss(Some(33)));
+        state.note((None, 11));
+        state.note((None, 22));
+        state.note((None, 22));
+        assert!(!state.dismiss(Some((None, 33))));
         assert_eq!(state.count(), 3);
-        assert!(state.dismiss(Some(11)));
+        assert!(state.dismiss(Some((None, 11))));
         assert_eq!(badge_text(state.count()).as_deref(), Some("2"));
-        assert!(state.dismiss(Some(22)));
+        assert!(state.dismiss(Some((None, 22))));
         assert_eq!(badge_text(state.count()), None);
     }
 
@@ -354,8 +388,8 @@ mod tests {
     fn focusing_the_app_keeps_the_unread_count_until_acknowledged() {
         let mut state = BadgeState::default();
         state.unread = 93;
-        state.note(11);
-        state.note(22);
+        state.note((None, 11));
+        state.note((None, 22));
         assert_eq!(state.count(), 93);
         assert!(state.dismiss(None));
         assert_eq!(badge_text(state.count()).as_deref(), Some("93"));

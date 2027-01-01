@@ -56,18 +56,18 @@ pub(in crate::ui) struct Offers {
 pub(in crate::ui) fn items(offers: Offers) -> Vec<Entry> {
     let mut rows = Vec::new();
     if offers.manage {
-        rows.push(Row::new(Act::PluginEditRole, "Edit Role").icon("menu_edit_message"));
+        rows.push(Row::new(Act::PluginEditRole, dc_intl::tr("Edit Role")).icon("menu_edit_message"));
     }
     if offers.color {
         rows.push(
-            Row::new(Act::PluginCopyRoleColor, "Copy Role Color").icon("settings_appearance"),
+            Row::new(Act::PluginCopyRoleColor, dc_intl::tr("Copy Role Color")).icon("settings_appearance"),
         );
     }
     if offers.icon {
-        rows.push(Row::new(Act::PluginViewRoleIcon, "View Role Icon").icon("settings_image"));
+        rows.push(Row::new(Act::PluginViewRoleIcon, dc_intl::tr("View Role Icon")).icon("settings_image"));
     }
     rows.push(
-        Row::new(Act::PluginViewRoleMembers, "View Role Members").trailing("plugin_role_members"),
+        Row::new(Act::PluginViewRoleMembers, dc_intl::tr("View Role Members")).trailing("plugin_role_members"),
     );
     rows.push(Row::new(Act::CopyId, dc_intl::tr("Copy Role ID")).icon("menu_id"));
     rows.into_iter().map(Entry::Row).collect()

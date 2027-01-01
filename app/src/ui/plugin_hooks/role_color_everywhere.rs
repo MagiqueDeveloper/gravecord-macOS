@@ -172,19 +172,23 @@ pub(in crate::ui) fn paint(
     text: String,
 ) -> gpui::Div {
     match look {
-        None => holder.text_color(fallback).child(text),
+        None => holder
+            .text_color(fallback)
+            .child(crate::emoji_font::name(text)),
         Some(Look {
             gradient: Some(colors),
             ..
         }) => holder.child(super::super::role_gradient::name(text, colors)),
-        Some(Look { color, .. }) => holder.text_color(Hsla::from(gpui::rgb(color))).child(text),
+        Some(Look { color, .. }) => holder
+            .text_color(Hsla::from(gpui::rgb(color)))
+            .child(crate::emoji_font::name(text)),
     }
 }
 
 /// A member list group label `text` in `look`, or the plain label.
 pub(in crate::ui) fn label(look: Option<Look>, text: String) -> gpui::AnyElement {
     match look {
-        None => text.into_any_element(),
+        None => crate::emoji_font::name(text),
         Some(look) => paint(gpui::div(), Some(look), Hsla::default(), text).into_any_element(),
     }
 }

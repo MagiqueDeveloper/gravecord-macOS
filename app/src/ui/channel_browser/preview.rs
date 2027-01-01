@@ -220,7 +220,7 @@ impl Root {
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
                     .cursor_pointer()
-                    .child(channel.name.clone())
+                    .child(crate::emoji_font::name(channel.name.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select(guild, Some(channel_id));
                         this.request_images();
@@ -231,7 +231,7 @@ impl Root {
             .child(
                 self.with_tip(
                     "notifications",
-                    Tip::text("Notification Settings", Side::Bottom),
+                    Tip::text(dc_intl::tr("Notification Settings"), Side::Bottom),
                     tool(bell),
                     cx,
                 )
@@ -246,7 +246,7 @@ impl Root {
             .child(
                 self.with_tip(
                     "browser-preview-close",
-                    Tip::text("Close", Side::Bottom),
+                    Tip::text(dc_intl::tr("Close"), Side::Bottom),
                     tool("ob_x"),
                     cx,
                 )

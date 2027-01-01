@@ -157,12 +157,12 @@ pub(super) fn should_slug_channel_name(kind: ChannelKind) -> bool {
 fn rtc_region_label(region: Option<&str>) -> String {
     let code = region.unwrap_or("");
     if code.is_empty() {
-        return "Automatic".to_owned();
+        return dc_intl::t("JEmsap").to_owned();
     }
     RTC_REGIONS
         .iter()
         .find(|(k, _)| *k == code)
-        .map_or_else(|| code.to_owned(), |(_, label)| (*label).to_owned())
+        .map_or_else(|| code.to_owned(), |(_, label)| dc_intl::tr(label).to_owned())
 }
 
 fn channel_settings_patch_body(
@@ -274,23 +274,19 @@ fn overview_topic_label(kind: ChannelKind) -> &'static str {
 
 /// Module 879631 `$(seconds, false)`: "Off", "N seconds", "N minutes", "N hours", "N days".
 pub(super) fn slowmode_label(seconds: u64) -> String {
-    let plural = |count: u64, unit: &str| {
-        if count == 1 {
-            format!("1 {unit}")
-        } else {
-            format!("{count} {unit}s")
-        }
+    let span = |count: u64, key: &str, unit: &str| {
+        dc_intl::format(key, &[(unit, dc_intl::Arg::Num(count as f64))])
     };
     if seconds == 0 {
-        "Off".to_owned()
+        dc_intl::t("Yl1D84").to_owned()
     } else if seconds >= 86_400 {
-        plural(seconds / 86_400, "day")
+        span(seconds / 86_400, "k2UNz+", "days")
     } else if seconds >= 3_600 {
-        plural(seconds / 3_600, "hour")
+        span(seconds / 3_600, "xCjYxK", "hours")
     } else if seconds >= 60 {
-        plural(seconds / 60, "minute")
+        span(seconds / 60, "iXLF9W", "minutes")
     } else {
-        plural(seconds, "second")
+        span(seconds, "geSp4K", "seconds")
     }
 }
 
@@ -411,7 +407,7 @@ impl Root {
         });
         let topic = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
-            editor.set_placeholder("Let everyone know how to use this channel!".to_owned());
+            editor.set_placeholder_message("Let everyone know how to use this channel!");
             editor.set_text(&saved.topic);
             editor
         });
@@ -935,7 +931,7 @@ impl Root {
                 .mb(px(8.))
                 .flex()
                 .flex_col()
-                .child(Self::field_label("Slowmode"))
+                .child(Self::field_label(dc_intl::tr("Slowmode")))
                 .child(self.select_field(
                     Select::Slowmode,
                     slowmode_label(open.slowmode),
@@ -945,7 +941,7 @@ impl Root {
                 .child(Self::helper(if thread.is_some() {
                     dc_intl::t("OMmNCv")
                 } else {
-                    "Members will be restricted to sending one message and creating one thread per this interval, unless they have the Bypass Slowmode permission."
+                    dc_intl::tr("Members will be restricted to sending one message and creating one thread per this interval, unless they have the Bypass Slowmode permission.")
                 }))
         });
         let radio = |id: &'static str,
@@ -994,7 +990,7 @@ impl Root {
                 .py(px(8.))
                 .flex()
                 .flex_col()
-                .child(Self::field_label("Content Visibility"))
+                .child(Self::field_label(dc_intl::tr("Content Visibility")))
                 .child(
                     div()
                         .pt(px(8.))
@@ -1004,8 +1000,8 @@ impl Root {
                         .gap(px(16.))
                         .child(radio(
                             "channel-settings-visibility-default",
-                            "Default",
-                            "Channel content is always visible.",
+                            dc_intl::t("OtnNJE"),
+                            dc_intl::tr("Channel content is always visible."),
                             !open.spoiler && !open.nsfw,
                             false,
                             false,
@@ -1013,8 +1009,8 @@ impl Root {
                         .when(has_spoiler, |list| {
                             list.child(radio(
                                 "channel-settings-visibility-spoiler",
-                                "Spoiler Channel",
-                                "Mark this channel as containing spoilers, so that plot twists, heavy topics, or other sensitive discussions are hidden until users choose to view.",
+                                dc_intl::tr("Spoiler Channel"),
+                                dc_intl::tr("Mark this channel as containing spoilers, so that plot twists, heavy topics, or other sensitive discussions are hidden until users choose to view."),
                                 open.spoiler && !open.nsfw,
                                 true,
                                 false,
@@ -1033,13 +1029,13 @@ impl Root {
         let archive_label = ARCHIVE
             .iter()
             .find(|(minutes, _)| *minutes == open.archive)
-            .map_or_else(|| "3 Days".to_owned(), |(_, label)| (*label).to_owned());
+            .map_or_else(|| dc_intl::tr("3 Days").to_owned(), |(_, label)| dc_intl::tr(label).to_owned());
         let archive = has_archive.then(|| {
             held(div(), thread.is_some_and(|rights| !rights.manage))
                 .when(thread.is_none(), |field| field.mt(px(16.)))
                 .flex()
                 .flex_col()
-                .child(Self::field_label("Hide After Inactivity"))
+                .child(Self::field_label(dc_intl::tr("Hide After Inactivity")))
                 .child(self.select_field(
                     Select::Archive,
                     archive_label,
@@ -1050,7 +1046,7 @@ impl Root {
                     Some(rights) if rights.forum_post => dc_intl::t("3aJN9M"),
                     Some(_) => dc_intl::t("YUXr4Z"),
                     None => {
-                        "New threads will not show in the channel list after being inactive for the specified duration."
+                        dc_intl::tr("New threads will not show in the channel list after being inactive for the specified duration.")
                     }
                 }))
         });
@@ -1118,11 +1114,11 @@ impl Root {
             let quality_label = VIDEO_QUALITY
                 .iter()
                 .find(|(mode, _)| *mode == open.video_quality_mode)
-                .map_or_else(|| "Auto".to_owned(), |(_, label)| (*label).to_owned());
+                .map_or_else(|| dc_intl::t("jjKYpu").to_owned(), |(_, label)| dc_intl::tr(label).to_owned());
             let limit_label = if open.user_limit == 0 {
-                "No Limit".to_owned()
+                dc_intl::tr("No Limit").to_owned()
             } else {
-                format!("{} users", open.user_limit)
+                dc_intl::format("3uHFUR", &[("num", dc_intl::Arg::Num(open.user_limit as f64))])
             };
             let region_label = rtc_region_label(open.rtc_region.as_deref());
             div()
@@ -1181,14 +1177,14 @@ impl Root {
         let channel_id = open.channel;
         let forum_controls = is_forum.then(|| {
             let layout_label = if open.default_forum_layout == 2 {
-                "Gallery View".to_owned()
+                dc_intl::tr("Gallery View").to_owned()
             } else {
                 dc_intl::t("4HXEZG").to_owned()
             };
             let sort_label = FORUM_SORT
                 .iter()
                 .find(|(v, _)| *v == open.default_sort_order)
-                .map_or_else(|| "Recent Activity".to_owned(), |(_, l)| (*l).to_owned());
+                .map_or_else(|| dc_intl::t("ElZtzj").to_owned(), |(_, l)| dc_intl::tr(l).to_owned());
             let tag_pills: Vec<AnyElement> = channel
                 .available_tags
                 .iter()
@@ -1252,7 +1248,7 @@ impl Root {
                     div()
                         .flex()
                         .flex_col()
-                        .child(Self::field_label("Default Sort Order"))
+                        .child(Self::field_label(dc_intl::tr("Default Sort Order")))
                         .child(self.select_field(
                             Select::ForumSort,
                             sort_label,
@@ -1265,7 +1261,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(Self::field_label("Tags"))
+                        .child(Self::field_label(dc_intl::tr("Tags")))
                         .child(
                             div()
                                 .flex()
@@ -1296,7 +1292,7 @@ impl Root {
                                                 cx,
                                             );
                                         }))
-                                        .child("Create Tag"),
+                                        .child(dc_intl::tr("Create Tag")),
                                 )
                                 .child(
                                     div()
@@ -1316,7 +1312,7 @@ impl Root {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_forum_default_reaction(channel_id, cx);
                                         }))
-                                        .child("Default Reaction"),
+                                        .child(dc_intl::tr("Default Reaction")),
                                 ),
                         ),
                 )
@@ -1332,7 +1328,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child("Overview"),
+                    .child(dc_intl::t("/dp6yY")),
             )
             .child(
                 div()
@@ -1378,7 +1374,7 @@ impl Root {
                 .collect(),
             Select::Archive => ARCHIVE
                 .iter()
-                .map(|(minutes, label)| (None, *minutes, (*label).to_owned(), *minutes == open.archive))
+                .map(|(minutes, label)| (None, *minutes, dc_intl::tr(label).to_owned(), *minutes == open.archive))
                 .collect(),
             Select::Bitrate => BITRATE
                 .iter()
@@ -1386,15 +1382,15 @@ impl Root {
                 .collect(),
             Select::VideoQuality => VIDEO_QUALITY
                 .iter()
-                .map(|(mode, label)| (None, *mode, (*label).to_owned(), *mode == open.video_quality_mode))
+                .map(|(mode, label)| (None, *mode, dc_intl::tr(label).to_owned(), *mode == open.video_quality_mode))
                 .collect(),
             Select::UserLimit => USER_LIMIT
                 .iter()
                 .map(|lim| {
                     let lbl = if *lim == 0 {
-                        "No Limit".to_owned()
+                        dc_intl::tr("No Limit").to_owned()
                     } else {
-                        format!("{lim} users")
+                        dc_intl::format("3uHFUR", &[("num", dc_intl::Arg::Num(*lim as f64))])
                     };
                     (None, *lim, lbl, *lim == open.user_limit)
                 })
@@ -1407,7 +1403,7 @@ impl Root {
                         (
                             Some((*code).to_owned()),
                             0,
-                            (*label).to_owned(),
+                            dc_intl::tr(label).to_owned(),
                             *code == current_code,
                         )
                     })
@@ -1415,7 +1411,7 @@ impl Root {
             }
             Select::ForumLayout => [
                 (1u64, dc_intl::t("4HXEZG")),
-                (2u64, "Gallery View"),
+                (2u64, dc_intl::tr("Gallery View")),
             ]
             .into_iter()
             .map(|(v, label)| {
@@ -1425,7 +1421,7 @@ impl Root {
             .collect(),
             Select::ForumSort => FORUM_SORT
                 .iter()
-                .map(|(v, label)| (None, *v, (*label).to_owned(), *v == open.default_sort_order))
+                .map(|(v, label)| (None, *v, dc_intl::tr(label).to_owned(), *v == open.default_sort_order))
                 .collect(),
         };
         let height = (options.len() as f32 * 40. + 8.).min(208.) + 2.;
@@ -1648,7 +1644,7 @@ impl Root {
                     .child(header)
                     .child(self.sidebar_item(
                         "channel-settings-overview",
-                        "Overview",
+                        dc_intl::t("/dp6yY"),
                         section == Section::Overview,
                         false,
                         cx,
@@ -1657,7 +1653,7 @@ impl Root {
                     .when(show_permissions, |nav| {
                         nav.child(self.sidebar_item(
                             "channel-settings-permissions",
-                            "Permissions",
+                            dc_intl::t("xrmhRX"),
                             section == Section::Permissions,
                             false,
                             cx,
@@ -1667,7 +1663,7 @@ impl Root {
                     .when(show_invites, |nav| {
                         nav.child(self.sidebar_item(
                             "channel-settings-invites",
-                            "Invites",
+                            dc_intl::t("9F90ic"),
                             section == Section::Invites,
                             false,
                             cx,
@@ -1677,7 +1673,7 @@ impl Root {
                     .when(show_integrations, |nav| {
                         nav.child(self.sidebar_item(
                             "channel-settings-integrations",
-                            "Integrations",
+                            dc_intl::t("s69NLF"),
                             section == Section::Integrations,
                             false,
                             cx,
@@ -1755,12 +1751,13 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(gpui::white())
-                                .child("Careful \u{2014} you have unsaved changes!"),
+                                .child(dc_intl::tr("Careful \u{2014} you have unsaved changes!")),
                         )
                         .child(
                             div()
                                 .id("channel-settings-reset")
-                                .w(px(60.))
+                                .min_w(px(60.))
+                                .px(px(4.))
                                 .h(px(32.))
                                 .cursor_pointer()
                                 .flex()
@@ -1771,7 +1768,7 @@ impl Root {
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-brand"))
                                 .hover(|style| style.underline())
-                                .child("Reset")
+                                .child(dc_intl::tr("Reset"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.reset_channel_settings(cx)),
                                 ),
@@ -1793,7 +1790,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(gpui::white())
-                                .child("Save Changes")
+                                .child(dc_intl::tr("Save Changes"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.save_channel_settings(cx)),
                                 ),
@@ -1866,6 +1863,7 @@ impl Root {
                     .child(div().absolute().top_0().right_0().child(window_controls())),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1906,7 +1904,7 @@ impl Root {
                 buttons: vec![
                     super::modal::button(
                         "delete-channel-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         super::modal::Tone::Secondary,
                         |this, _, _| {
                             if let Some(settings) = this.channel_settings.as_mut() {

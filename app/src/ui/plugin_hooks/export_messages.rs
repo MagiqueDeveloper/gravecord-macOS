@@ -51,7 +51,7 @@ impl Root {
         crate::plugins::note(ID);
         let text = format_message_export(message);
         let Some(folder) = crate::storage::home_dir().map(|home| home.join("Downloads")) else {
-            self.put_app_toast("Could not locate Downloads folder.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("Could not locate Downloads folder.").to_owned(), false, cx);
             return;
         };
         let _ = std::fs::create_dir_all(&folder);
@@ -65,10 +65,10 @@ impl Root {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "message.txt".to_owned());
-                self.put_app_toast(format!("Exported message to {name}"), true, cx);
+                self.put_app_toast(dc_intl::msg!("plugin.export-messages.exported-message-to", name = name), true, cx);
             }
             Err(_) => {
-                self.put_app_toast("Failed to export message.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Failed to export message.").to_owned(), false, cx);
             }
         }
     }
@@ -81,7 +81,7 @@ impl Root {
         crate::plugins::note(ID);
         let (count, text) = format_contacts_export(&self.stores);
         if count == 0 {
-            self.put_app_toast("No friends to export.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No friends to export.").to_owned(), false, cx);
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -93,7 +93,7 @@ impl Root {
             }
         }
         self.put_app_toast(
-            format!("Exported {count} contact(s) to clipboard and Downloads."),
+            dc_intl::msg!("plugin.export-messages.exported-contact-s-to-clipboard-and", count = count),
             true,
             cx,
         );

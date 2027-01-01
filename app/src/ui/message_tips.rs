@@ -3,6 +3,7 @@
 //! delay: the long date of `editedTimestamp`) and a timestamp markdown (`<t:...>`, module 678473: a tooltip whose text
 //! is the node's full date).
 
+use dc_state::local_time::ToLocal as _;
 use super::Root;
 use super::timestamps;
 use super::tooltip::{Active, Body, Side, Tip};
@@ -13,7 +14,7 @@ use gpui::{Bounds, Context, Pixels, SharedString};
 pub(super) fn edited_tip(at: DateTime<Utc>) -> Option<Tip> {
     Some(
         Tip::body(
-            Body::Text(timestamps::full_time(at.with_timezone(&Local)).into()),
+            Body::Text(timestamps::full_time(at.to_local()).into()),
             Side::Top,
         )
         .after(timestamps::DELAY_MS),

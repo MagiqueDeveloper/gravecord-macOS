@@ -70,17 +70,17 @@ pub(crate) fn count_heap() {
 
 /// Where the report goes when it was asked for: `mem-report.txt` in the app's data folder.
 pub(crate) fn requested_path() -> Option<PathBuf> {
+    // The reports count their seconds from the first time this is asked, just before the window opens.
+    uptime_secs();
     if !requested() {
         return None;
     }
-    // The reports count their seconds from the first time this is asked, just before the window opens.
-    uptime_secs();
     Some(crate::storage::data_dir()?.join("mem-report.txt"))
 }
 
 /// Appends one report to `path`; `stage` says when it was taken.
 pub(crate) fn write(path: &std::path::Path, rows: &[Row], unfocused: bool, stage: &str) {
-    let text = render(&process(), rows, unfocused, uptime_secs(), stage);
+    let text = render(&process(None), rows, unfocused, uptime_secs(), stage);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -90,7 +90,7 @@ pub(crate) fn write(path: &std::path::Path, rows: &[Row], unfocused: bool, stage
     }
 }
 
-fn uptime_secs() -> u64 {
+pub(crate) fn uptime_secs() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START
         .get_or_init(std::time::Instant::now)
@@ -144,6 +144,10 @@ pub(crate) struct Process {
     pub heap_committed: u64,
     pub heap_allocated: u64,
     pub heaps: usize,
+    /// How long the walk over the default heap stopped the threads that allocate, and whether it ended before the
+    /// heap did: the segments and large blocks it did not come to then count as other private allocations.
+    pub heap_held: Duration,
+    pub heap_cut: bool,
     /// Committed address space by kind.
     pub image: u64,
     pub mapped: u64,
@@ -391,9 +395,12 @@ fn render_process(process: &Process, out: &mut String) {
         ));
     }
     if !process.thread_groups.is_empty() {
+        let since = match process.cpu_window_ms {
+            0 => "since each began".to_owned(),
+            window => format!("over the last {window} ms"),
+        };
         out.push_str(&format!(
-            "threads by processor time over the last {} ms (name | start module: count, total ms, busiest ms):\n",
-            process.cpu_window_ms
+            "threads by processor time {since} (name | start module: count, total ms, busiest ms):\n"
         ));
         for group in &process.thread_groups {
             let share = if process.cpu_window_ms == 0 {
@@ -493,8 +500,10 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// The process as it is now. `heap_walk`: how long the walk over the default heap may take, during which no thread can
+/// allocate; `None` walks it to its end.
 #[cfg(windows)]
-pub(crate) fn process() -> Process {
+pub(crate) fn process(heap_walk: Option<Duration>) -> Process {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -586,8 +595,15 @@ pub(crate) fn process() -> Process {
         const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;
         let mut found: Vec<usize> = Vec::with_capacity(ROOM);
         if unsafe { HeapLock(default_heap) }.is_ok() {
+            let began = std::time::Instant::now();
             let mut entry = PROCESS_HEAP_ENTRY::default();
+            let mut walked = 0u32;
             while unsafe { HeapWalk(default_heap, &mut entry) }.is_ok() {
+                walked = walked.wrapping_add(1);
+                if walked.is_multiple_of(1024) && heap_walk.is_some_and(|most| began.elapsed() >= most) {
+                    process.heap_cut = true;
+                    break;
+                }
                 let region = entry.wFlags & PROCESS_HEAP_REGION != 0;
                 let large =
                     entry.wFlags & PROCESS_HEAP_ENTRY_BUSY != 0 && entry.cbData as u64 >= 1 << 18;
@@ -596,6 +612,7 @@ pub(crate) fn process() -> Process {
                 }
             }
             let _ = unsafe { HeapUnlock(default_heap) };
+            process.heap_held = began.elapsed();
         }
         heap_bases.extend(found.into_iter().filter_map(allocation_base));
     }
@@ -903,12 +920,12 @@ fn snapshot_modules(own: u32) -> Vec<(String, usize, u32)> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn process() -> Process {
+pub(crate) fn process(_: Option<Duration>) -> Process {
     linux::process()
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn process() -> Process {
+pub(crate) fn process(_: Option<Duration>) -> Process {
     Process::default()
 }
 

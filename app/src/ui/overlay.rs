@@ -3353,7 +3353,7 @@ impl Root {
                         if !this.overlay.locked {
                             this.overlay_toggle_lock(cx);
                         }
-                        this.open_settings_section(dc_intl::tr("Game Overlay"), cx);
+                        this.open_settings_section("Game Overlay", cx);
                     }))
             })
             .child(text);
@@ -3658,7 +3658,7 @@ fn voice_row(
         .line_height(px(16.))
         .font_weight(FontWeight(500.))
         .text_color(onyx("--text-default"))
-        .child(row.name.clone());
+        .child(crate::emoji_font::name(row.name.clone()));
     // The joined pill covers this one. The row's opacity reaches every element on its own here, not the row as one
     // picture, so a covered name would show through.
     let uncovered = 1. - joined.map_or(0., |joined| joined.opacity);
@@ -3818,7 +3818,7 @@ fn others_pill(
         .line_height(px(16.))
         .font_weight(FontWeight(500.))
         .text_color(onyx("--text-default"))
-        .child(format!("+{count} others in voice"));
+        .child(format!("+{}", dc_intl::msg!("d90MfZ", count = count)));
     div()
         .flex()
         .items_center()
@@ -3996,7 +3996,7 @@ impl Root {
                 .stores
                 .members
                 .get(guild, state.user_id)
-                .and_then(|member| member.nick.clone());
+                .and_then(|member| member.shown_nick().map(str::to_owned));
             let name = nick.unwrap_or_else(|| user.display_name().to_owned());
             self.overlay
                 .connected

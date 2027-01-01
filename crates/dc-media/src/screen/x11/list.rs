@@ -65,7 +65,7 @@ pub(super) fn monitors(server: &Server) -> std::result::Result<Vec<Monitor>, Rep
     Ok(monitors)
 }
 
-/// The monitors, then the windows, without this process's own, minimised ones and the desktop's parts.
+/// The monitors, then the windows, without minimised ones and the desktop's parts.
 pub(in crate::screen) fn sources() -> Result<Vec<Source>> {
     let server = Server::connect()?;
     // `eA` of module 742527 reads these names in the user's language.

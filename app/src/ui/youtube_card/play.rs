@@ -267,7 +267,10 @@ impl Root {
                         session.hear(ORIGINS[0], youtube_player::Report::Error(0), now);
                     }
                 }
-                HostEvent::Ready | HostEvent::Loaded | HostEvent::Shortcut(_) => {}
+                HostEvent::Ready
+                | HostEvent::Loaded
+                | HostEvent::Shortcut(_)
+                | HostEvent::History { .. } => {}
             }
         }
     }

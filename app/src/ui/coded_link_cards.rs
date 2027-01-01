@@ -1037,7 +1037,7 @@ impl Root {
                     .rounded(px(15.))
                     .object_fit(ObjectFit::Cover),
             ),
-            None => tile.child(acronym),
+            None => tile.child(crate::emoji_font::name(acronym)),
         }
     }
 
@@ -1087,16 +1087,16 @@ impl Root {
                 20.,
                 "--text-muted",
             ))
-            .child(div().ml(px(4.)).truncate().child(name))
+            .child(div().ml(px(4.)).truncate().child(crate::emoji_font::name(name)))
             .on_click(cx.listener(move |this, _, _, cx| join(this, cx)));
         let detail = div()
             .flex()
             .items_center()
             .overflow_hidden()
-            .child(dc_intl::format(
+            .child(crate::emoji_font::name(dc_intl::format(
                 "2wimj5",
                 &[("guildName", dc_intl::Arg::from(guild_name.as_str()))],
-            ))
+            )))
             .into_any_element();
         let button = ds_button(
             format!("coded-channel-join-{channel_id}"),
@@ -1159,7 +1159,7 @@ impl Root {
         };
         let guild = self.stores.guild(guild_id);
         let member = guild.is_some();
-        let now = chrono::Local::now().naive_local();
+        let now = dc_state::local_time::local_now().naive_local();
         let status = super::guild_events::list::event_status(&event, now, false);
         let creator = event
             .creator_id
@@ -1524,7 +1524,7 @@ impl Root {
             let icon_key = fetched
                 .filter(|v| v["icon"].as_str().is_some_and(|s| !s.is_empty()))
                 .map(|_| format!("{APP_ICON_KEY}{app_id}"));
-            (name.unwrap_or_else(|| "Discord App".to_owned()), summary, icon_key)
+            (name.unwrap_or_else(|| dc_intl::tr("Discord App").to_owned()), summary, icon_key)
         };
         let url = link.url.clone();
         let code = link.code.clone();
@@ -1535,19 +1535,19 @@ impl Root {
                     .stores
                     .guild(guild_id)
                     .map(|g| g.name.clone())
-                    .unwrap_or_else(|| "Server Shop".to_owned());
+                    .unwrap_or_else(|| dc_intl::tr("Server Shop").to_owned());
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-server-shop-{guild_id}"),
-                        header_label: "Server Shop",
+                        header_label: dc_intl::tr("Server Shop"),
                         glyph: "storefront_badge",
                         image_key: self
                             .stores
                             .guild(guild_id)
                             .and_then(|g| g.icon.as_ref().map(|_| format!("guild:{guild_id}"))),
                         title: name,
-                        detail: Some("Browse server products and perks".to_owned()),
-                        button_label: "View Shop",
+                        detail: Some(dc_intl::tr("Browse server products and perks").to_owned()),
+                        button_label: dc_intl::tr("View Shop"),
                     },
                     move |this, _, cx| {
                         this.open_server_shop(guild_id, cx);
@@ -1560,18 +1560,18 @@ impl Root {
                 let title = self
                     .stores
                     .guild(guild_id)
-                    .map(|g| format!("{} Shop", g.name))
-                    .unwrap_or_else(|| "Server Product".to_owned());
-                let detail = sku_id.map(|sku| format!("Product #{sku}"));
+                    .map(|g| dc_intl::msg!("HDT/rg", applicationName = g.name))
+                    .unwrap_or_else(|| dc_intl::tr("Server Product").to_owned());
+                let detail = sku_id.map(|sku| dc_intl::msg!("cards.product-number", id = sku));
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-guild-product-{guild_id}"),
-                        header_label: "Server Shop Product",
+                        header_label: dc_intl::tr("Server Shop Product"),
                         glyph: "storefront_badge",
                         image_key: None,
                         title,
                         detail,
-                        button_label: "View Product",
+                        button_label: dc_intl::tr("View Product"),
                     },
                     move |this, _, cx| {
                         this.open_server_shop(guild_id, cx);
@@ -1589,12 +1589,12 @@ impl Root {
                     Kind::AppDirectoryStorefront | Kind::AppDirectoryStorefrontSku
                 );
                 let header_label = if is_store {
-                    "App Storefront"
+                    dc_intl::tr("App Storefront")
                 } else {
-                    "App Directory"
+                    dc_intl::tr("App Directory")
                 };
-                let btn_label = if is_store { "View Shop" } else { "View App" };
-                let detail = summary.or_else(|| sku_id.map(|sku| format!("Item #{sku}")));
+                let btn_label = if is_store { dc_intl::tr("View Shop") } else { dc_intl::tr("View App") };
+                let detail = summary.or_else(|| sku_id.map(|sku| dc_intl::msg!("cards.item-number", id = sku)));
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-app-{app_id}"),
@@ -1621,13 +1621,13 @@ impl Root {
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-oauth2-{app_id}"),
-                        header_label: "Authorize App",
+                        header_label: dc_intl::tr("Authorize App"),
                         glyph: "link_external_small",
                         image_key: icon_key,
                         title: name,
                         detail: summary
-                            .or_else(|| Some("Add app to server or account".to_owned())),
-                        button_label: "Authorize",
+                            .or_else(|| Some(dc_intl::tr("Add app to server or account").to_owned())),
+                        button_label: dc_intl::tr("Authorize"),
                     },
                     move |this, _, cx| {
                         this.follow_link(&url, &url, cx);
@@ -1640,16 +1640,16 @@ impl Root {
                     .parse::<Id>()
                     .ok()
                     .map(app_summary)
-                    .unwrap_or_else(|| ("Discord Activity".to_owned(), None, None));
+                    .unwrap_or_else(|| (dc_intl::tr("Discord Activity").to_owned(), None, None));
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-activity-{code}"),
-                        header_label: "Activity",
+                        header_label: dc_intl::tr("Activity"),
                         glyph: "system_game_controller",
                         image_key: icon_key,
                         title: name,
                         detail: summary,
-                        button_label: "Launch Activity",
+                        button_label: dc_intl::tr("Launch Activity"),
                     },
                     move |this, _, cx| {
                         this.follow_link(&url, &url, cx);
@@ -1662,16 +1662,16 @@ impl Root {
                     .parse::<Id>()
                     .ok()
                     .map(app_summary)
-                    .unwrap_or_else(|| ("Game Profile".to_owned(), None, None));
+                    .unwrap_or_else(|| (dc_intl::tr("Game Profile").to_owned(), None, None));
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-game-{code}"),
-                        header_label: "Game Profile",
+                        header_label: dc_intl::tr("Game Profile"),
                         glyph: "system_game_controller",
                         image_key: icon_key,
                         title: name,
                         detail: summary,
-                        button_label: "View Game",
+                        button_label: dc_intl::tr("View Game"),
                     },
                     move |this, _, cx| {
                         this.open_game_profile(code.clone(), cx);
@@ -1684,12 +1684,12 @@ impl Root {
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-social-shop-{guild_or_tenant}"),
-                        header_label: "Game Shop",
+                        header_label: dc_intl::tr("Game Shop"),
                         glyph: "shop",
                         image_key: None,
-                        title: "In-Game Storefront".to_owned(),
+                        title: dc_intl::tr("In-Game Storefront").to_owned(),
                         detail: None,
-                        button_label: "View Shop",
+                        button_label: dc_intl::tr("View Shop"),
                     },
                     move |this, _, cx| {
                         this.follow_link(&url, &url, cx);
@@ -1703,12 +1703,12 @@ impl Root {
                 Some(self.coded_action_card(
                     CodedActionSpec {
                         id: format!("coded-social-app-{app_id}"),
-                        header_label: "Game Shop",
+                        header_label: dc_intl::tr("Game Shop"),
                         glyph: "shop",
                         image_key: icon_key,
                         title: name,
                         detail: summary,
-                        button_label: "View Shop",
+                        button_label: dc_intl::tr("View Shop"),
                     },
                     move |this, _, cx| {
                         this.open_game_profile(app_id.to_string(), cx);
@@ -1719,12 +1719,12 @@ impl Root {
             Kind::CollectiblesShop => Some(self.coded_action_card(
                 CodedActionSpec {
                     id: "coded-collectibles-shop".to_owned(),
-                    header_label: "Discord Shop",
+                    header_label: dc_intl::tr("Discord Shop"),
                     glyph: "shop",
                     image_key: None,
-                    title: "Collectibles Shop".to_owned(),
-                    detail: Some("Avatar decorations, profile effects, and bundles".to_owned()),
-                    button_label: "Open Shop",
+                    title: dc_intl::tr("Collectibles Shop").to_owned(),
+                    detail: Some(dc_intl::tr("Avatar decorations, profile effects, and bundles").to_owned()),
+                    button_label: dc_intl::tr("Open Shop"),
                 },
                 |this, _, cx| {
                     this.open_shop(cx);
@@ -1747,7 +1747,7 @@ impl Root {
                                 .map(str::to_owned)
                         })
                     })
-                    .unwrap_or_else(|| format!("User {uid}"));
+                    .unwrap_or_else(|| dc_intl::msg!("cards.user", id = uid));
                 let handle = known
                     .map(|u| format!("@{}", u.username))
                     .or_else(|| {
@@ -1765,9 +1765,9 @@ impl Root {
                             .map(|_| format!("{USER_AVATAR_KEY}{uid}"))
                     });
                 let (header_label, title, btn_label) = if wishlist {
-                    ("User Wishlist", format!("{display}'s Wishlist"), "View Wishlist")
+                    (dc_intl::tr("User Wishlist"), dc_intl::msg!("YcL/Vr", username = display), dc_intl::tr("View Wishlist"))
                 } else {
-                    ("User Profile", display, "View Profile")
+                    (dc_intl::tr("User Profile"), display, dc_intl::tr("View Profile"))
                 };
                 Some(self.coded_action_card(
                     CodedActionSpec {

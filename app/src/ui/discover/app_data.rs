@@ -194,24 +194,9 @@ pub fn cover_url(application: Id, assets: &Value) -> Option<String> {
     ))
 }
 
-/// Server counts as the detail page writes them: 361K, 1.6M.
+/// Server counts as the detail page writes them (`notation: "compact"`, module 643932): 361K, 1.6M.
 pub fn short_count(count: u64) -> String {
-    let scaled = |value: f64, suffix: &str| {
-        let text = format!("{value:.1}");
-        format!(
-            "{}{suffix}",
-            text.trim_end_matches('0').trim_end_matches('.')
-        )
-    };
-    if count >= 1_000_000 {
-        scaled(count as f64 / 1_000_000., "M")
-    } else if count >= 10_000 {
-        format!("{}K", count / 1_000)
-    } else if count >= 1_000 {
-        scaled(count as f64 / 1_000., "K")
-    } else {
-        count.to_string()
-    }
+    dc_intl::compact(count as f64)
 }
 
 /// Application flag bits of the gateway intents (module 652215 `gfo`: `1 << n`).
@@ -287,7 +272,7 @@ pub fn install_permissions(body: &Value) -> Vec<&'static str> {
     PERMISSION_LABELS
         .iter()
         .filter(|(bit, _)| mask & (1u64 << bit) != 0)
-        .map(|(_, label)| *label)
+        .map(|(_, label)| dc_intl::tr(label))
         .collect()
 }
 
@@ -404,6 +389,7 @@ mod tests {
     fn counts_are_shortened() {
         assert_eq!(short_count(361_000), "361K");
         assert_eq!(short_count(1_600_000), "1.6M");
+        assert_eq!(short_count(12_345_678), "12M");
         assert_eq!(short_count(1_500), "1.5K");
         assert_eq!(short_count(12), "12");
     }

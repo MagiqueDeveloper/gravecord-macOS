@@ -249,6 +249,7 @@ impl Root {
                         .child(alert),
                 )
                 .with_priority(95)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -418,10 +419,11 @@ impl Root {
                             .child(reject_dialog),
                     )
                     .with_priority(95)
+                    .stacked()
                     .into_any_element(),
                 );
             }
-            let name_arg = guild_name.unwrap_or("this server");
+            let name_arg = guild_name.unwrap_or(dc_intl::tr("this server"));
             let subtitle_runs = match kind {
                 JoinConfirmKind::Withdraw => {
                     format_bold_runs("9ZezpN", &[("name", Arg::Str(Cow::Borrowed(name_arg)))])
@@ -541,7 +543,7 @@ impl Root {
                             cx.notify();
                         }))
                         .child(confirm_dialog),
-                )
+                ).stacked()
                 .into_any_element(),
             );
         }
@@ -823,7 +825,7 @@ impl Root {
                         cx.notify();
                     }))
                     .child(card),
-            )
+            ).stacked()
             .into_any_element(),
         )
     }

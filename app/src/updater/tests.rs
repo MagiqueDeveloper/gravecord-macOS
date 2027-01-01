@@ -29,6 +29,10 @@ async fn a_running_game_slows_the_download() {
 fn a_setup_started_from_the_background_runs_at_normal_priority() {
     let args = ["-n", "30", "127.0.0.1"].map(OsString::from);
     let command = detached_launch(Path::new("ping"), &args, SetupWindow::default());
+    // The setup's windows speak the language of the app.
+    assert!(command.get_envs().any(|(name, value)| {
+        name == "GRAVECORD_SETUP_LANGUAGE" && value == Some(std::ffi::OsStr::new(dc_intl::DEFAULT_LOCALE))
+    }));
     let class = crate::power::class_started_from_idle(command);
     assert_eq!(class, crate::power::START_PRIORITY);
 }

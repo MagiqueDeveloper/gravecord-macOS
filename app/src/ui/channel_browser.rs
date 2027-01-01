@@ -600,6 +600,7 @@ impl Root {
         to.channel_browser = true;
         self.history.visit(from, to);
         self.favorites_view = false;
+        self.note_reading_place();
         self.channel = None;
         self.guild_guide_open = false;
         self.guild_space_open = false;
@@ -638,7 +639,7 @@ impl Root {
                 style.placeholder = "--input-placeholder-text-default".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_scrolling_single_line();
-                editor.set_placeholder(dc_intl::tr("Search Channels").into());
+                editor.set_placeholder_message("Search Channels");
                 editor
             });
             let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -1140,7 +1141,7 @@ impl Root {
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .child(channel.name.clone()),
+                                    .child(crate::emoji_font::name(channel.name.clone())),
                             ),
                     )
                     .when(!subtitles.is_empty(), |row| {

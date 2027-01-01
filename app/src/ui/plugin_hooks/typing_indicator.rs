@@ -64,7 +64,7 @@ pub(super) fn shown_users(
 
 /// `buildSeveralUsers({ users: [a, b], count })`.
 fn several(a: &str, b: &str, others: usize) -> String {
-    format!("{a}, {b}, and {others} others are typing...")
+    dc_intl::msg!("plugin.typing-indicator.and-others-are-typing", a = a, b = b, others = others)
 }
 
 impl Root {
@@ -115,7 +115,7 @@ impl Root {
             }
             let nick = guild
                 .and_then(|guild| self.stores.members.get(guild, user))
-                .and_then(|member| member.nick.clone());
+                .and_then(|member| member.shown_nick().map(str::to_owned));
             nick.or_else(|| {
                 self.stores
                     .users

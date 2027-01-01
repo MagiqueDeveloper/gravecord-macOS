@@ -19,7 +19,7 @@ use dc_state::Id;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, img, px, relative,
+    StatefulInteractiveElement, Styled, div, img, px, relative,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -140,6 +140,8 @@ impl Root {
             });
             self.notification_runtime
                 .show(crate::notifications::Notice {
+                    account: None,
+                    account_line: None,
                     channel,
                     message: 0,
                     title: notification.title,
@@ -363,7 +365,9 @@ impl Root {
                                                     .line_height(px(20.))
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(color("--text-strong"))
-                                                    .child(notification.title.to_uppercase()),
+                                                    .child(crate::emoji_font::name(dc_intl::uppercase(
+                                                        &notification.title,
+                                                    ))),
                                             )
                                             .child(
                                                 div()
@@ -395,7 +399,7 @@ impl Root {
                                             .mt(px(8.))
                                             .text_size(px(16.))
                                             .line_height(relative(1.4))
-                                            .child(SharedString::from(notification.body)),
+                                            .child(crate::emoji_font::name(notification.body)),
                                     ),
                             ),
                     )
@@ -484,7 +488,7 @@ impl Root {
                 .line_height(px(36.))
                 .font_weight(FontWeight(500.))
                 .text_color(text)
-                .child(message)
+                .child(crate::emoji_font::name(message))
                 .child(
                     div()
                         .id("plugin-notice-button")
@@ -598,8 +602,30 @@ mod tests {
 
 #[cfg(all(test, feature = "capture"))]
 mod window_tests {
+    use super::super::super::emoji_names::asked_for;
+    use super::super::super::emoji_sets::tests::Shown;
     use super::super::super::watched::{in_a_guild, one_channel};
     use super::*;
+
+    /// A card's title and text hold names: their emoji are drawn in the chosen style.
+    #[test]
+    fn a_card_draws_its_names_in_the_chosen_style() {
+        in_a_guild(one_channel(), |root, cx, _| {
+            let _shown = Shown::new("apple");
+            root.update(cx, |root, cx| {
+                let card = Notification {
+                    title: "River \u{1f308}".into(),
+                    body: "Server#\u{1f389}-general".into(),
+                    icon: None,
+                    action: Action::None,
+                };
+                root.plugin_notify(card, true, cx);
+            });
+            cx.run_until_parked();
+            assert!(asked_for("\u{1f308}"), "the title");
+            assert!(asked_for("\u{1f389}"), "the text");
+        });
+    }
 
     /// The card that counts down redraws the main view, which draws it, and no region. Held by the pointer its bar
     /// rests, and so does the window.

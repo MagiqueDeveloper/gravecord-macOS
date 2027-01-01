@@ -51,9 +51,9 @@ impl Mode {
     /// The button's name (`CaptionDefinition.name`).
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::None => "None",
-            Self::Caption => "Caption",
-            Self::Bubble => "Bubble",
+            Self::None => dc_intl::tr("None"),
+            Self::Caption => dc_intl::tr("Caption"),
+            Self::Bubble => dc_intl::tr("Bubble"),
         }
     }
 }
@@ -443,7 +443,7 @@ pub(crate) fn make(
     stale: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     let caption = caption_height(face, options);
-    let over = overlay(face, options, caption).ok_or("Invalid size")?;
+    let over = overlay(face, options, caption).ok_or(dc_intl::tr("Invalid size"))?;
     let mut out = Vec::new();
     // Frames are written as they come, each with its own palette; the GIF loops (`gifenc`'s default).
     let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(&mut out, 10);
@@ -487,7 +487,7 @@ pub(crate) fn make(
     }
     drop(encoder);
     if written == 0 {
-        return Err("No frames".into());
+        return Err(dc_intl::tr("No frames").into());
     }
     Ok(out)
 }
@@ -538,10 +538,10 @@ fn video_frames(
 ) -> Result<(), String> {
     use openh264::formats::YUVSource;
     let track = crate::spinner::H264Track::read(bytes)?;
-    let durations = track.durations().ok_or("Invalid video")?;
+    let durations = track.durations().ok_or(dc_intl::tr("Invalid video"))?;
     let duration: f64 = durations.iter().map(std::time::Duration::as_secs_f64).sum();
     if track.len() == 0 || duration <= 0. {
-        return Err("Invalid video".into());
+        return Err(dc_intl::tr("Invalid video").into());
     }
     let (count, interval, delay) = video_samples(duration);
     let mut decoder = openh264::decoder::Decoder::new().map_err(|error| error.to_string())?;
@@ -562,14 +562,14 @@ fn video_frames(
             if picture.is_none() {
                 let (width, height) = yuv.dimensions();
                 if width * height > 4096 * 4096 {
-                    return Err("Video too large".into());
+                    return Err(dc_intl::tr("Video too large").into());
                 }
                 let mut rgba = vec![0; width * height * 4];
                 yuv.write_rgba8(&mut rgba);
                 picture = RgbaImage::from_raw(width as u32, height as u32, rgba);
             }
             let Some(picture) = picture.as_ref() else {
-                return Err("Invalid frame".into());
+                return Err(dc_intl::tr("Invalid frame").into());
             };
             frame(picture, delay)?;
             sent += 1;
@@ -595,7 +595,7 @@ fn video_frames(
         take(&yuv, frame)?;
     }
     if sent == 0 {
-        return Err("No frames".into());
+        return Err(dc_intl::tr("No frames").into());
     }
     Ok(())
 }

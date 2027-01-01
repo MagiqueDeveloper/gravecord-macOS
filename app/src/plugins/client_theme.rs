@@ -10,7 +10,7 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("Crimson", "992D22"),
     ("Forest", "1F8B4C"),
     ("Teal", "1ABC9C"),
-    ("Gold", "C27C0E"),
+    ("word.gold", "C27C0E"),
     ("Plum", "71368A"),
 ];
 
@@ -69,9 +69,9 @@ pub(crate) fn prefers_light_base(rgb: [u8; 3]) -> bool {
 pub(crate) fn contrast_warning(rgb: [u8; 3], theme_is_light: bool) -> Option<&'static str> {
     let lum = relative_luminance(rgb);
     if !theme_is_light && lum > 0.48 {
-        Some("Selected color is very bright and may reduce contrast against light text.")
+        Some(dc_intl::tr("Selected color is very bright and may reduce contrast against light text."))
     } else if theme_is_light && lum < 0.08 {
-        Some("Selected color is very dark and may reduce contrast against dark text.")
+        Some(dc_intl::tr("Selected color is very dark and may reduce contrast against dark text."))
     } else {
         None
     }

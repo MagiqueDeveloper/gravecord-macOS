@@ -97,10 +97,13 @@ fn listed_from() -> Option<Duration> {
     None
 }
 
-/// The clock is read as each turn begins: the watching thread rests until then.
+/// The clock is read as each turn begins, and once more at the end of a slow one: the watching thread rests until then.
 fn turn_clock() -> Option<(u64, u64)> {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    watch::wake();
+    {
+        watch::faults::read();
+        watch::wake();
+    }
     thread_clock()
 }
 
@@ -108,7 +111,10 @@ fn report(slow: SlowTurn) {
     let now = Instant::now();
     let trimmed = crate::heap_trim::beside(now.checked_sub(slow.took).unwrap_or(now), now);
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let seen = watch::seen_since(now.checked_sub(slow.took).unwrap_or(now));
+    let seen = watch::seen_since(
+        now.checked_sub(slow.took).unwrap_or(now),
+        watch::faults::between_reads(),
+    );
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let seen = String::new();
     let line = describe(&slow, trimmed) + &seen;

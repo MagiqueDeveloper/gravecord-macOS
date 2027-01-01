@@ -428,14 +428,8 @@ pub(crate) fn render_awaiting_authentication_body(
                         .child(dc_intl::t("eALkIR")),
                 )
                 .when_some(redirect, |col, url| {
-                    let raw = intl_or("fJnl1h", "Don't see the payment window?");
-                    let prefix = raw
-                        .replace("{reopenHook}", "")
-                        .trim()
-                        .strip_suffix("Reopen")
-                        .unwrap_or(raw)
-                        .trim()
-                        .to_owned();
+                    let (prefix, reopen, _) =
+                        crate::ui::message_text::split_message("fJnl1h", &[], "reopenHook");
                     col.child(
                         div()
                             .flex()
@@ -444,14 +438,14 @@ pub(crate) fn render_awaiting_authentication_body(
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))
-                            .child(SharedString::from(prefix))
+                            .child(SharedString::from(prefix.trim_end().to_owned()))
                             .child(
                                 div()
                                     .id("checkout-awaiting-auth-reopen")
                                     .cursor_pointer()
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-link"))
-                                    .child(dc_intl::tr("Reopen"))
+                                    .child(reopen)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.open_url(&url);
                                     })),
@@ -578,9 +572,7 @@ pub(crate) fn render_express_checkout_block(
                 dc_intl::Arg::Str(std::borrow::Cow::Borrowed(amount)),
             )],
         ),
-        Some(amount) => format!(
-            "Pay the remaining {amount} in one step. We'll save your payment method for next time."
-        ),
+        Some(amount) => dc_intl::msg!("BMVyQO", amount = amount),
         None => intl_or("gVM8va", "Pay in one step. We'll save it for next time.").to_owned(),
     };
     div()
@@ -679,26 +671,18 @@ pub(crate) fn render_purchase_legal_fine_print(
     plan_or_item: &str,
 ) -> AnyElement {
     let main_copy: String = match variant {
-        LegalFinePrintVariant::Subscription => format!(
-            "By completing your purchase of {plan_or_item}, you agree to Discord's Paid Services Terms. Your subscription will automatically renew until you cancel in User Settings."
-        ),
-        LegalFinePrintVariant::SubscriptionTrial => format!(
-            "By starting your {plan_or_item} trial, you agree to Discord's Paid Services Terms. After the trial ends, your subscription will renew automatically unless canceled."
-        ),
+        LegalFinePrintVariant::Subscription => dc_intl::msg!("pay.terms-plan", item = plan_or_item),
+        LegalFinePrintVariant::SubscriptionTrial => dc_intl::msg!("pay.terms-trial", item = plan_or_item),
         LegalFinePrintVariant::OrbsRedemption => {
-            "By redeeming Orbs for this item, you agree to Discord's Paid Services Terms and Virtual Goods Policy.".to_owned()
+            dc_intl::tr("By redeeming Orbs for this item, you agree to Discord's Paid Services Terms and Virtual Goods Policy.").to_owned()
         }
-        LegalFinePrintVariant::GiftNitro | LegalFinePrintVariant::GiftShop => format!(
-            "By purchasing a gift of {plan_or_item}, you agree to Discord's Paid Services Terms."
-        ),
-        LegalFinePrintVariant::Shop => format!(
-            "By purchasing {plan_or_item}, you agree to Discord's Paid Services Terms."
-        ),
+        LegalFinePrintVariant::GiftNitro | LegalFinePrintVariant::GiftShop => dc_intl::msg!("pay.terms-gift", item = plan_or_item),
+        LegalFinePrintVariant::Shop => dc_intl::msg!("pay.terms", item = plan_or_item),
     };
     let source_notice: Option<&'static str> = match method {
         Some(CheckoutMethod::Paysafecard) => Some(intl_or(
             "kj9VLI",
-            "Please note that Discord can't refund purchases made with a Paysafecard.",
+            "Please note that Discord can’t refund purchases made with a Paysafecard.",
         )),
         Some(CheckoutMethod::Sofort) => Some(intl_or(
             "UYy1/h",
@@ -1627,6 +1611,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

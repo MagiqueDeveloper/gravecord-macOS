@@ -730,6 +730,7 @@ impl Root {
     /// long as the microphone's permission is not known (`audioPermissionReady`), which it is here from the start.
     fn after_voice_toggle(&mut self, before: (bool, bool), cx: &mut Context<Self>) {
         super::local_audio::save_self_voice(self.self_mute, self.self_deaf);
+        self.sync_ptt_sounds();
         self.clips_sync_mic_muted();
         // Deafened, nothing the soundboard plays is heard.
         if self.self_deaf {
@@ -1484,7 +1485,7 @@ impl Root {
         } else {
             self.with_tip(
                 "voice-krisp-tip",
-                Tip::text("Noise Suppression powered by DPDFNet", Side::Top),
+                Tip::text(dc_intl::tr("Noise Suppression powered by DPDFNet"), Side::Top),
                 noise,
                 cx,
             )
@@ -1874,12 +1875,12 @@ impl Root {
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child(match guild {
+                                                .child(crate::emoji_font::name(match guild {
                                                     Some(guild) => {
                                                         format!("{channel} / {}", guild.name)
                                                     }
                                                     None => channel.clone(),
-                                                }),
+                                                })),
                                         )
                                         // Not in the pinned client: CallTimer (`plugin_hooks/call_timer.rs`).
                                         .children(call_timer),
@@ -2215,7 +2216,7 @@ impl Root {
             let user = self.voice_user_identity(scope, member);
             let display_name = scope
                 .and_then(|id| self.stores.members.get(id, member))
-                .and_then(|m| m.nick.clone())
+                .and_then(|m| m.shown_nick().map(str::to_owned))
                 .unwrap_or_else(|| user.display_name().to_owned());
             let (key, url) = self.guild_avatar_source_in(&user, scope);
             let avatar = self.images.get(&key).cloned();
@@ -2346,7 +2347,7 @@ impl Root {
         members.sort_by_cached_key(|state| {
             let name = scope
                 .and_then(|id| self.stores.members.get(id, state.user_id))
-                .and_then(|member| member.nick.clone())
+                .and_then(|member| member.shown_nick().map(str::to_owned))
                 .unwrap_or_else(|| {
                     let display = self
                         .voice_user_identity(scope, state.user_id)
@@ -2496,7 +2497,9 @@ impl Root {
                         scope,
                         super::plugin_hooks::show_me_your_name::Place::VoiceChannels,
                     )
-                    .or_else(|| member_info.and_then(|member| member.nick.clone()))
+                    .or_else(|| {
+                        member_info.and_then(|member| member.shown_nick().map(str::to_owned))
+                    })
                     .unwrap_or_else(|| user.display_name().to_owned());
                 let voice_name = if voice_name.is_empty() {
                     "...".to_owned()
@@ -2659,7 +2662,7 @@ impl Root {
                     } else {
                         right_icons.push(icon_with_tip(
                             "game",
-                            format!("Playing {game_name}").into(),
+                            dc_intl::msg!("nmMsyj", game = game_name).into(),
                             game_el,
                             cx,
                         ));
@@ -2680,7 +2683,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(700.))
                             .text_color(gpui::rgba(0xffffffff))
-                            .child(dc_intl::t("dI3q4h").to_uppercase())
+                            .child(dc_intl::uppercase(dc_intl::t("dI3q4h")))
                             .into_any_element(),
                     );
                 }
@@ -2987,7 +2990,7 @@ pub(super) fn voice_member_rows_in(from: f32, to: f32, total: usize) -> (usize, 
 fn stage_listening_label(audience: usize) -> String {
     let raw = dc_intl::format("+v2pN2", &[("count", dc_intl::Arg::Num(audience as f64))]);
     if raw == "+v2pN2" {
-        format!("{audience} listening")
+        dc_intl::msg!("L9FN16", userCount = audience)
     } else {
         raw
     }

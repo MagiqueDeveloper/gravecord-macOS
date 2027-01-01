@@ -615,11 +615,16 @@ impl Encoder {
             self.live_refused = true;
             self.bitrate = hardware.opened_bitrate();
         }
+        #[cfg(windows)]
+        let by_time = self
+            .hardware
+            .as_ref()
+            .is_some_and(|hardware| hardware.spends_by_time());
         #[cfg(target_os = "macos")]
-        let paced = !self.clips_preset && !(self.hardware.is_some() && self.live_refused);
-        #[cfg(not(target_os = "macos"))]
-        let paced = !self.clips_preset;
-        let bitrate = if paced {
+        let by_time = self.hardware.is_some() && self.live_refused;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let by_time = false;
+        let bitrate = if !self.clips_preset && !by_time {
             paced_rate(self.target, self.config.fps, self.input_fps())
         } else {
             self.target

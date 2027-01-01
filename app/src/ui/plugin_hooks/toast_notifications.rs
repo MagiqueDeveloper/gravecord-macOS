@@ -257,7 +257,7 @@ impl Root {
         self.request_image(avatar_key.clone(), avatar_url);
         let body = self.notification_body(message);
         let body = if body.trim().is_empty() {
-            "Sent an attachment".to_owned()
+            dc_intl::tr("Sent an attachment").to_owned()
         } else {
             body
         };
@@ -384,7 +384,7 @@ impl Root {
             .child(
                 action_chip(
                     "toast-notif-example",
-                    "Show Example Notification",
+                    dc_intl::tr("Show Example Notification"),
                     true,
                     false,
                 )
@@ -398,8 +398,8 @@ impl Root {
                     });
                     push_card(
                         &cfg,
-                        "Example Notification".to_owned(),
-                        "This is an example toast notification!".to_owned(),
+                        dc_intl::tr("Example Notification").to_owned(),
+                        dc_intl::tr("This is an example toast notification!").to_owned(),
                         key,
                         None,
                         None,

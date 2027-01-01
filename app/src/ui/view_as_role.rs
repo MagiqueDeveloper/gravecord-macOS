@@ -314,7 +314,7 @@ impl Root {
                 cx.new(|cx| {
                     let mut e = Editor::new(super::editor_style(), cx);
                     e.set_scrolling_single_line();
-                    e.set_placeholder(dc_intl::t("Sojqsr").to_owned());
+                    e.set_placeholder_key("Sojqsr");
                     e
                 })
             });

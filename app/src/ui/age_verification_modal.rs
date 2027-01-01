@@ -511,6 +511,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -687,7 +688,7 @@ impl Root {
                                             .text_color(color("--text-muted"))
                                             .child(av_copy(
                                                 "ARmJ0M",
-                                                "Use a driver's license, passport, or other government ID.",
+                                                "Use a driver’s license, passport, or other government ID.",
                                             )),
                                     ),
                             ),
@@ -985,6 +986,7 @@ impl Root {
                     .child(body),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1133,6 +1135,7 @@ impl Root {
                         ),
                 )
                 .with_priority(3)
+                .stacked()
                 .into_any_element(),
             ),
             AgeVerifyAuxDialog::ResetConfirm { submitting } => Some(
@@ -1296,6 +1299,7 @@ impl Root {
                         ),
                 )
                 .with_priority(3)
+                .stacked()
                 .into_any_element(),
             ),
             AgeVerifyAuxDialog::RetryUpdateAgeGroup => {

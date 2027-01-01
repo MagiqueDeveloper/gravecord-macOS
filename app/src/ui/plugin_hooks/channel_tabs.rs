@@ -18,7 +18,6 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,7 +36,6 @@ pub(in crate::ui) struct Cfg {
     pub wider_tabs_and_bookmarks: bool,
     pub tab_width_scale: f32,
     pub tab_height_scale: f32,
-    pub render_all_tabs: bool,
     pub switch_to_existing_tab: bool,
     pub create_new_tab_if_not_exists: bool,
     pub enable_rapid_navigation: bool,
@@ -102,7 +100,8 @@ struct CtState {
     preset_tabs: Vec<PersistedTab>,
     last_nav_ms: u64,
     last_observed_channel: Option<(Option<Id>, Id)>,
-    scroll_cache: HashMap<Id, f32>,
+    /// The next channel comes from the switcher of the plus button: it gets a tab of its own.
+    next_in_new_tab: bool,
 }
 
 /// Which tabs a row of the tab's menu closes. The ones that close several leave the pinned tabs.
@@ -196,6 +195,7 @@ impl CtState {
             return false;
         }
         self.last_observed_channel = Some((guild, channel));
+        let asked = std::mem::take(&mut self.next_in_new_tab);
         if self.tabs.is_empty() {
             let id = self.add(guild, channel, cfg);
             self.active_tab_id = Some(id);
@@ -218,13 +218,14 @@ impl CtState {
         let on_pinned = active.is_some_and(|index| self.tabs[index].pinned);
         // A channel with a pinned tab goes to that tab, so that no second tab shows it.
         let known = self.tabs.iter().find(|tab| {
-            tab.channel_id == channel && (tab.pinned || on_pinned || cfg.switch_to_existing_tab)
+            tab.channel_id == channel && (tab.pinned || on_pinned || asked || cfg.switch_to_existing_tab)
         });
         if let Some(id) = known.map(|tab| tab.id) {
             self.active_tab_id = Some(id);
             return true;
         }
         if cfg.one_tab_per_server
+            && !asked
             && guild.is_some()
             && let Some(tab) = self
                 .tabs
@@ -235,7 +236,7 @@ impl CtState {
             self.active_tab_id = Some(tab.id);
             return true;
         }
-        if on_pinned || (cfg.create_new_tab_if_not_exists && !rapid) {
+        if on_pinned || asked || (cfg.create_new_tab_if_not_exists && !rapid) {
             self.make_room(cfg, true);
             let id = self.add(guild, channel, cfg);
             self.active_tab_id = Some(id);
@@ -365,7 +366,6 @@ fn read_in(state: &State) -> Option<Cfg> {
         wider_tabs_and_bookmarks: flag("widerTabsAndBookmarks"),
         tab_width_scale: key("tabWidthScale").as_f64().unwrap_or(100.0) as f32,
         tab_height_scale: key("tabHeightScale").as_f64().unwrap_or(100.0) as f32,
-        render_all_tabs: flag("renderAllTabs"),
         switch_to_existing_tab: flag("switchToExistingTab"),
         create_new_tab_if_not_exists: flag("createNewTabIfNotExists"),
         enable_rapid_navigation: flag("enableRapidNavigation"),
@@ -513,6 +513,13 @@ pub(in crate::ui) fn open_channel_in_new_tab(
     switched
 }
 
+/// The channel the window goes to next gets a tab of its own, or the one it has.
+pub(in crate::ui) fn next_channel_in_new_tab() {
+    if config().is_some() {
+        STATE.with(|c| c.borrow_mut().next_in_new_tab = true);
+    }
+}
+
 /// Whether the bar shows the channel, in a tab or a bookmark, and with it whether the channel has unread messages.
 pub(in crate::ui) fn shows_channel(channel: Id) -> bool {
     crate::plugins::with(|plugins| plugins.master && plugins.enabled(ID))
@@ -531,7 +538,7 @@ fn channel_label(root: &Root, guild_id: Option<Id>, channel_id: Id) -> String {
         return channel
             .map(|channel| channel.name.clone())
             .or_else(|| thread().map(|thread| thread.name.clone()))
-            .unwrap_or_else(|| "Channel".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Channel").to_owned());
     }
     if let Some(dm) = root
         .stores
@@ -540,15 +547,15 @@ fn channel_label(root: &Root, guild_id: Option<Id>, channel_id: Id) -> String {
         .find(|d| d.id == channel_id)
     {
         if dm.kind == 3 {
-            return dm.name.clone().unwrap_or_else(|| "Group DM".to_owned());
+            return dm.name.clone().unwrap_or_else(|| dc_intl::tr("Group DM").to_owned());
         }
         return root
             .stores
             .dm_recipient(dm)
-            .map_or("Direct Message", |user| user.display_name())
+            .map_or(dc_intl::tr("Direct Message"), |user| user.display_name())
             .to_owned();
     }
-    "Channel".to_owned()
+    dc_intl::tr("Channel").to_owned()
 }
 
 /// A tab's picture: the server's icon or its letters, the person's avatar or the group's icon, and a glyph while
@@ -584,7 +591,7 @@ impl Picture {
                 .line_height(px(side))
                 .font_weight(FontWeight(600.))
                 .text_color(color("--text-default"))
-                .child(letters.clone()),
+                .child(crate::emoji_font::name(letters.clone())),
             Picture::Glyph(name) => disc.flex().items_center().justify_center().child(icon(
                 name,
                 (side * 0.7).round(),
@@ -622,7 +629,7 @@ impl gpui::Render for DragPicture {
                 .truncate()
                 .text_size(px(12.))
                 .text_color(color("--text-default"))
-                .child(name)
+                .child(crate::emoji_font::name(name))
         });
         div()
             .max_w(px(190.))
@@ -647,7 +654,7 @@ struct Sizes {
 }
 
 fn bookmark_bar_row(cfg: &Cfg) -> Entry {
-    Entry::Row(Row::new(Act::PluginBookmarkBar, "Bookmark Bar").check(cfg.show_bookmark_bar))
+    Entry::Row(Row::new(Act::PluginBookmarkBar, dc_intl::tr("Bookmark Bar")).check(cfg.show_bookmark_bar))
 }
 
 impl Root {
@@ -677,22 +684,17 @@ impl Root {
         STATE.with(|c| {
             c.borrow_mut().last_observed_channel = Some((tab.guild_id, tab.channel_id));
         });
-        if let Some(guild) = tab.guild_id {
-            self.select(guild, Some(tab.channel_id));
-        } else {
-            self.select_home(Some(tab.channel_id));
-        }
+        self.returning_to_a_tab(|this| {
+            if let Some(guild) = tab.guild_id {
+                this.select(guild, Some(tab.channel_id));
+            } else {
+                this.select_home(Some(tab.channel_id));
+            }
+        });
         self.request_images();
     }
 
     fn channel_tabs_switch_to(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if let Some(prev_ch) = self.channel
-            && config().is_some_and(|c| c.render_all_tabs)
-        {
-            STATE.with(|c| {
-                c.borrow_mut().scroll_cache.insert(prev_ch, 0.0);
-            });
-        }
         let target = STATE.with(|c| {
             let mut st = c.borrow_mut();
             let tab = st.tabs.iter().find(|t| t.id == tab_id)?.clone();
@@ -701,7 +703,6 @@ impl Root {
         });
         if let Some(tab) = target {
             self.channel_tabs_show(&tab);
-            let _ = STATE.with(|c| c.borrow().scroll_cache.get(&tab.channel_id).copied());
             cx.notify();
         }
     }
@@ -740,7 +741,7 @@ impl Root {
                     dc_intl::t(if tab.pinned { "LvKSA8" } else { "Aiucjd" }),
                 )),
                 Entry::Row(
-                    Row::new(Act::PluginTabCompact, "Compact")
+                    Row::new(Act::PluginTabCompact, dc_intl::tr("Compact"))
                         .check(tab.compact)
                         // A pinned tab that is an icon has no wider form.
                         .disabled(tab.pinned && cfg.pinned_as_icons),
@@ -765,7 +766,7 @@ impl Root {
                     ),
                     (
                         Act::PluginTabsCloseLeft,
-                        "Close Tabs to the Left",
+                        dc_intl::tr("Close Tabs to the Left"),
                         Close::Left,
                     ),
                 ] {
@@ -774,7 +775,7 @@ impl Root {
                     ));
                 }
                 out.push(Entry::Row(
-                    Row::new(Act::PluginTabReopen, "Reopen Closed Tab")
+                    Row::new(Act::PluginTabReopen, dc_intl::tr("Reopen Closed Tab"))
                         .disabled(st.closed_history.is_empty()),
                 ));
             }
@@ -804,7 +805,7 @@ impl Root {
         out.extend([
             Entry::Row(Row::new(Act::OpenInNewTab, dc_intl::t("5Qo0S6"))),
             Entry::Separator,
-            Entry::Row(Row::new(Act::PluginBookmarkDelete, "Delete Bookmark")),
+            Entry::Row(Row::new(Act::PluginBookmarkDelete, dc_intl::tr("Delete Bookmark"))),
             Entry::Separator,
             bookmark_bar_row(&cfg),
         ]);
@@ -1032,7 +1033,13 @@ impl Root {
         self.own_stream_active() || self.streamer_hides_personal()
     }
 
-    fn channel_tab_look(&self, tab: &TabItem, cfg: &Cfg, cx: &mut Context<Self>) -> Look {
+    fn channel_tab_look(
+        &self,
+        guild: Option<Id>,
+        channel: Id,
+        cfg: &Cfg,
+        cx: &mut Context<Self>,
+    ) -> Look {
         let mut picture = |(key, url): (String, String), glyph: &'static str| {
             if let Some(image) = self.images.get(&key) {
                 return Picture::Image(image.clone());
@@ -1040,8 +1047,8 @@ impl Root {
             self.want_image(key, url, cx);
             Picture::Glyph(glyph)
         };
-        let label = || SharedString::from(channel_label(self, tab.guild_id, tab.channel_id));
-        if let Some(guild) = tab.guild_id.and_then(|id| self.stores.guild(id)) {
+        let label = || SharedString::from(channel_label(self, guild, channel));
+        if let Some(guild) = guild.and_then(|id| self.stores.guild(id)) {
             return Look {
                 name: label(),
                 server: Some(guild.name.clone()),
@@ -1053,10 +1060,7 @@ impl Root {
                         || Picture::Letters(guild.acronym().into()),
                         Picture::Image,
                     ),
-                glyph: Some(super::super::desktop_tabs::channel_glyph(
-                    guild,
-                    tab.channel_id,
-                )),
+                glyph: Some(super::super::desktop_tabs::channel_glyph(guild, channel)),
                 status: None,
             };
         }
@@ -1064,7 +1068,7 @@ impl Root {
             .stores
             .private_channels
             .iter()
-            .find(|dm| dm.id == tab.channel_id);
+            .find(|dm| dm.id == channel);
         if let Some(group) = dm.filter(|dm| dm.kind == 3) {
             return Look {
                 name: self.private_channel_name(group).into(),
@@ -1169,7 +1173,7 @@ impl Root {
     ) -> AnyElement {
         const BEHIND: &str = "--background-base-lowest";
         let id = tab.id;
-        let look = self.channel_tab_look(tab, cfg, cx);
+        let look = self.channel_tab_look(tab.guild_id, tab.channel_id, cfg, cx);
         // Two pixels above and below hold what stands out of the picture.
         let side = sizes.height - 4.;
         let mark = div()
@@ -1268,7 +1272,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = tab.id;
-        let look = self.channel_tab_look(tab, cfg, cx);
+        let look = self.channel_tab_look(tab.guild_id, tab.channel_id, cfg, cx);
         let side = (sizes.height - 8.).clamp(12., 24.);
         let compact = tab.compact && !(selected && cfg.compact_auto_expand_selected);
         let full = sizes.width;
@@ -1361,7 +1365,7 @@ impl Root {
                                 } else {
                                     "--text-default"
                                 }))
-                                .child(look.name.clone()),
+                                .child(crate::emoji_font::name(look.name.clone())),
                         ),
                 )
             })
@@ -1455,14 +1459,9 @@ impl Root {
                 .cursor_pointer()
                 .hover(|s| s.bg(color("--background-mod-subtle")))
                 .child(icon("plus_small", 14., "--interactive-icon-default"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let (Some(acc), Some(ch)) = (acc_id, cur_ch) {
-                        open_channel_in_new_tab(acc, cur_guild, ch, true);
-                        cx.notify();
-                    } else {
-                        this.open_quick_switcher(window, cx);
-                    }
-                })),
+                .debug_selector(|| "channel-tabs-new".to_owned())
+                // As the built-in bar's own picker (module 716099): what is chosen gets a tab of its own.
+                .on_click(cx.listener(|this, _, window, cx| this.open_quick_switcher_for_new_tab(window, cx))),
         );
 
         let resize_controls = cfg.show_resize_handle.then(|| {
@@ -1642,7 +1641,10 @@ impl Root {
                             };
                             let bch = bm.channel_id;
                             let bg = bm.guild_id;
-                            let mentions = self.stores.read_states.mentions(bch);
+                            let look = self.channel_tab_look(bg, bch, &cfg, cx);
+                            let mark = cfg.bookmark_notification_dot;
+                            let mentions = if mark { self.stores.read_states.mentions(bch) } else { 0 };
+                            let unread = mark && mentions == 0 && self.has_unread_or_mentions(bch);
                             let indep = cfg.bookmarks_independent;
                             Some(
                                 div()
@@ -1666,13 +1668,39 @@ impl Root {
                                     .gap(px(4.))
                                     .text_size(px(11.))
                                     .text_color(color("--text-default"))
-                                    .child(bm.name.clone())
-                                    .when(cfg.bookmark_notification_dot && mentions > 0, |row| {
+                                    // `BookmarkIcon`: the server's or the person's picture at 16px.
+                                    .child(
+                                        Self::channel_tab_picture(&look, 16., "--background-base-lower")
+                                            .debug_selector(move || format!("ct-bm-picture-{bch}")),
+                                    )
+                                    .child(crate::emoji_font::name(bm.name.clone()))
+                                    .when(mentions > 0, |row| {
                                         row.child(
                                             div()
+                                                .debug_selector(move || format!("ct-bm-count-{bch}"))
+                                                .min_w(px(14.))
+                                                .px(px(4.))
+                                                .rounded(px(8.))
+                                                .flex()
+                                                .justify_center()
+                                                .bg(color("--status-danger"))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight(700.))
+                                                .text_color(color("--white"))
+                                                .child(if mentions > 99 {
+                                                    "99+".to_owned()
+                                                } else {
+                                                    mentions.to_string()
+                                                }),
+                                        )
+                                    })
+                                    .when(unread, |row| {
+                                        row.child(
+                                            div()
+                                                .debug_selector(move || format!("ct-bm-unread-{bch}"))
                                                 .size(px(6.))
                                                 .rounded_full()
-                                                .bg(color("--status-danger")),
+                                                .bg(color("--text-strong")),
                                         )
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1708,9 +1736,7 @@ impl Root {
                 div()
                     .text_size(px(12.))
                     .text_color(color("--text-muted"))
-                    .child(format!(
-                        "{tab_count} open tab(s), {preset_count} saved preset tab(s), {bm_count} bookmark(s)."
-                    )),
+                    .child(dc_intl::msg!("plugin.channel-tabs.open-tab-s-saved-preset-tab", tabs = tab_count, presets = preset_count, bookmarks = bm_count)),
             )
             .child(
                 div()
@@ -1718,7 +1744,7 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        action_chip("ct-save-preset", "Save Current Tabs as Preset", true, false)
+                        action_chip("ct-save-preset", dc_intl::tr("Save Current Tabs as Preset"), true, false)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 STATE.with(|c| {
                                     let mut st = c.borrow_mut();
@@ -1736,18 +1762,18 @@ impl Root {
                                 if let Some(a) = acc {
                                     save_to_storage(a);
                                 }
-                                this.show_success_toast("Saved startup tab preset.".to_owned(), cx);
+                                this.show_success_toast(dc_intl::tr("Saved startup tab preset.").to_owned(), cx);
                                 cx.notify();
                             })),
                     )
                     .child(
-                        action_chip("ct-clear-preset", "Clear Preset", false, false).on_click(
+                        action_chip("ct-clear-preset", dc_intl::tr("Clear Preset"), false, false).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 STATE.with(|c| c.borrow_mut().preset_tabs.clear());
                                 if let Some(a) = acc {
                                     save_to_storage(a);
                                 }
-                                this.show_success_toast("Cleared startup tab preset.".to_owned(), cx);
+                                this.show_success_toast(dc_intl::tr("Cleared startup tab preset.").to_owned(), cx);
                                 cx.notify();
                             }),
                         ),
@@ -1843,6 +1869,27 @@ mod tests {
         assert!(st.follow(None, 30, &cfg, 1));
         assert_eq!(channels(&st), [30, 12]);
         assert_eq!(st.tabs[0].guild_id, None);
+    }
+
+    #[test]
+    fn a_channel_picked_for_a_new_tab_leaves_the_selected_one() {
+        for change in [(|_| {}) as fn(&mut Cfg), |cfg| cfg.one_tab_per_server = true] {
+            let cfg = cfg(change);
+            let mut st = tabs(0, 2);
+            st.next_in_new_tab = true;
+            assert!(!st.follow(Some(1), 11, &cfg, 1), "the window is still where it was");
+            assert!(st.follow(Some(1), 30, &cfg, 1));
+            assert_eq!(channels(&st), [11, 12, 30]);
+            assert_eq!(active(&st), Some(30));
+            // Once: the next one goes into the selected tab again.
+            assert!(st.follow(None, 31, &cfg, 1));
+            assert_eq!(channels(&st).len(), 3);
+            // One that has a tab gets no second one.
+            st.next_in_new_tab = true;
+            assert!(st.follow(Some(1), 12, &cfg, 1));
+            assert_eq!(channels(&st).len(), 3);
+            assert_eq!(active(&st), Some(12));
+        }
     }
 
     #[test]
@@ -2179,6 +2226,46 @@ mod window_tests {
     }
 
     #[test]
+    fn a_bookmark_shows_its_picture_and_what_is_unread() {
+        run(&[("showBookmarkBar", true)], |root, cx| {
+            STATE.with(|c| {
+                let mut st = c.borrow_mut();
+                toggle_bookmark_channel(&mut st.bookmarks, ELSEWHERE, Some(OTHER), "elsewhere".to_owned());
+                toggle_bookmark_channel(&mut st.bookmarks, DM, None, "A Friend".to_owned());
+            });
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            for channel in [ELSEWHERE, DM] {
+                let picture = drawn(cx, format!("ct-bm-picture-{channel}")).expect("the picture");
+                assert_eq!((picture.size.width, picture.size.height), (px(16.), px(16.)));
+            }
+            let dot = format!("ct-bm-unread-{ELSEWHERE}");
+            let count = format!("ct-bm-count-{ELSEWHERE}");
+            assert!(drawn(cx, dot.clone()).is_none() && drawn(cx, count.clone()).is_none());
+
+            let arrive = |cx: &mut VisualTestContext, id: Id, mentions: Value| {
+                let message = json!({
+                    "id": id.to_string(), "channel_id": ELSEWHERE.to_string(),
+                    "guild_id": OTHER.to_string(), "type": 0, "content": "hi",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "author": {"id": FRIEND.to_string(), "username": "friend"},
+                    "member": {"roles": []}, "mentions": mentions,
+                });
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch("MESSAGE_CREATE", &message);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+            arrive(cx, 1 << 60, json!([]));
+            assert!(drawn(cx, dot.clone()).is_some() && drawn(cx, count.clone()).is_none());
+            arrive(cx, (1 << 60) + 1, json!([{"id": ME.to_string(), "username": "me"}]));
+            assert!(drawn(cx, dot).is_none(), "the count stands for the dot");
+            assert!(drawn(cx, count).is_some());
+        });
+    }
+
+    #[test]
     fn the_tooltip_of_an_icon_tab_names_nothing_in_streamer_mode() {
         run(&[("pinnedTabsAsIcons", true)], |root, cx| {
             choose(root, cx, GENERAL, "Pin Tab");
@@ -2202,6 +2289,81 @@ mod window_tests {
             let personal = "streamer_mode_hide_personal_information";
             crate::notifications::set_switch(personal, false, Some(ME));
             assert!(hover(cx).is_some());
+        });
+    }
+
+    #[test]
+    fn the_plus_button_opens_what_is_picked_in_a_new_tab() {
+        run(&[], |root, cx| {
+            let pick = |cx: &mut VisualTestContext, name: &str| {
+                let plus = drawn(cx, "channel-tabs-new".to_owned()).expect("the plus button");
+                press(cx, plus.center(), MouseButton::Left);
+                root.read_with(cx, |root, _| assert!(root.quick_switcher.is_some()));
+                cx.simulate_input(name);
+                cx.run_until_parked();
+                cx.simulate_keystrokes("enter");
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| assert!(root.quick_switcher.is_none()));
+            };
+            pick(cx, "#second");
+            assert_eq!(tabs(), [(GENERAL, false), (SECOND, false)]);
+            assert_eq!(selected(), Some(SECOND));
+            // From the Friends page too.
+            root.update(cx, |root, cx| {
+                root.select_home(None);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            pick(cx, "#elsewhere");
+            assert_eq!(tabs(), [(GENERAL, false), (SECOND, false), (ELSEWHERE, false)]);
+            assert_eq!(selected(), Some(ELSEWHERE));
+            // The channel that already shows: nothing is left over for the next one.
+            pick(cx, "#elsewhere");
+            go(root, cx, None, DM);
+            assert_eq!(tabs(), [(GENERAL, false), (SECOND, false), (DM, false)]);
+        });
+    }
+
+    #[test]
+    fn a_tab_opens_where_it_was_left() {
+        run(&[("openInNewTabAutoSwitch", false)], |root, cx| {
+            let page: Vec<_> = (0..50)
+                .map(|i| {
+                    json!({"id": (900_100 - i).to_string(), "channel_id": GENERAL.to_string(),
+                        "author": {"id": FRIEND.to_string(), "username": "friend"}, "type": 0,
+                        "timestamp": "2026-11-01T12:00:00Z", "content": "A row of history"})
+                })
+                .collect();
+            root.update(cx, |root, cx| {
+                root.stores.load_messages(GENERAL, &json!(page));
+                root.rebuild_rows();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            open_channel_in_new_tab(ME, Some(GUILD), SECOND, false);
+            assert_eq!(selected(), Some(GENERAL));
+            // Counted from the end: the loading placeholders above the page are a random number of rows.
+            root.update(cx, |root, cx| {
+                root.list.scroll_to(gpui::ListOffset {
+                    item_ix: root.list.item_count() - 48,
+                    offset_in_item: px(5.),
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            for channel in [SECOND, GENERAL] {
+                let tab = tab_of(channel);
+                root.update(cx, |root, cx| root.channel_tabs_switch_to(tab, cx));
+                cx.run_until_parked();
+                assert_eq!(root.read_with(cx, |root, _| root.channel), Some(channel));
+            }
+            root.read_with(cx, |root, _| {
+                let top = root.list.logical_scroll_top();
+                assert_eq!(
+                    (root.list.item_count() - top.item_ix, top.offset_in_item),
+                    (48, px(5.))
+                );
+            });
         });
     }
 

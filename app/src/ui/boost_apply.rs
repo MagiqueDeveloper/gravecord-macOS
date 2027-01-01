@@ -155,41 +155,26 @@ pub(super) fn apply_body(slots: &[String]) -> Value {
 
 /// `ZU5x5w`: the confirm button.
 pub(super) fn boost_label(count: usize) -> String {
-    if count == 1 {
-        "Boost".to_owned()
-    } else {
-        format!("Boost {count} times")
-    }
+    dc_intl::msg!("ZU5x5w", slotCount = count)
 }
 
 /// `KPnDlu`: the warning of the confirm step.
 pub(super) fn transfer_warning(count: usize) -> String {
-    let which = if count == 1 {
-        "this Boost"
-    } else {
-        "these Boosts"
-    };
-    format!(
-        "Boosting this server will prevent transferring {which} to another server for {TRANSFER_DAYS} days."
-    )
+    dc_intl::msg!("KPnDlu", slotCount = count, days = TRANSFER_DAYS)
 }
 
-/// `IeFTQu`: the line of "Boost Activated".
-pub(super) fn success_line(guild: &str, count: usize) -> String {
-    let times = if count == 1 {
-        "1 time".to_owned()
-    } else {
-        format!("{count} times")
-    };
-    format!("You just Boosted {guild} {times}.")
-}
-
-/// `IeFTQu` with its `$b` run: the text and the byte range drawn bold ("N time(s)").
+/// `IeFTQu`, the line of "Boost Activated", with its `$b` run: the text and the byte range drawn bold ("N time(s)").
 pub(super) fn success_runs(guild: &str, count: usize) -> (String, std::ops::Range<usize>) {
-    let before = format!("You just Boosted {guild} ");
-    let line = success_line(guild, count);
-    let bold = before.len()..line.len() - 1;
-    (line, bold)
+    let (before, times, after) = super::message_text::split_message(
+        "IeFTQu",
+        &[
+            ("guildName", guild.into()),
+            ("guildSubscriptionQuantity", dc_intl::Arg::Num(count as f64)),
+        ],
+        "$b",
+    );
+    let bold = before.len()..before.len() + times.len();
+    (format!("{before}{times}{after}"), bold)
 }
 
 /// The tier gem of `w` in module 710802 (module 313375): none and level 1 share the outline.
@@ -225,9 +210,9 @@ pub(super) fn tier_for(boosts: u64) -> u64 {
 
 fn tier_label(tier: u64) -> String {
     if tier == 0 {
-        "No Level".to_owned()
+        dc_intl::tr("No Level").to_owned()
     } else {
-        format!("Level {tier}")
+        super::message_text::level_name(tier)
     }
 }
 
@@ -501,7 +486,7 @@ impl Root {
             .text_color(color("--text-strong"));
         let chip = match picture {
             Some(picture) => chip.child(img(picture).size(px(48.)).rounded(px(13.))),
-            None => chip.child(guild.acronym()),
+            None => chip.child(crate::emoji_font::name(guild.acronym())),
         };
         div()
             .my(px(16.))
@@ -524,7 +509,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(guild.name.clone()),
+                            .child(crate::emoji_font::name(guild.name.clone())),
                     )
                     // `tierInfo__zrNpV`; `k` adds module 61780's double chevron (`levelUpIcon__zrNpV`, 16px with 4px
                     // each side, or `levelDownIcon__zrNpV`) and the new level when it differs.
@@ -692,7 +677,7 @@ impl Root {
                                                 .font_weight(FontWeight(500.))
                                                 .text_color(color("--text-strong"))
                                                 .truncate()
-                                                .child(name),
+                                                .child(crate::emoji_font::name(name)),
                                         )
                                         .child(
                                             div()
@@ -824,6 +809,7 @@ impl Root {
                 ),
         )
         .with_priority(96)
+        .stacked()
         .into_any_element()
     }
 
@@ -875,7 +861,7 @@ impl Root {
             .flex()
             .flex_col()
             .child(Self::body_text(
-                "You have some unused Boosts. How many do you want to use for this server?",
+                dc_intl::tr("You have some unused Boosts. How many do you want to use for this server?"),
             ))
             .child(
                 div()
@@ -940,20 +926,20 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))
-                            .child("Server Boost(s)"),
+                            .child(dc_intl::t("Vl8TC+")),
                     ),
             )
             .into_any_element();
         modal::render_over_layers(
             modal::Spec {
                 id: "boost-apply-quantity",
-                title: "Unused Boosts".into(),
+                title: dc_intl::tr("Unused Boosts").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![
                     modal::button(
                         "boost-apply-cancel",
-                        "Cancel",
+                        dc_intl::t("1BPTsK"),
                         modal::Tone::Secondary,
                         |this, _, cx| {
                             this.close_boost_apply();
@@ -962,7 +948,7 @@ impl Root {
                     ),
                     modal::button(
                         "boost-apply-next",
-                        "Next",
+                        dc_intl::t("/uwYda"),
                         modal::Tone::Primary,
                         |this, _, cx| {
                             if let Some(open) = this.boost_apply.as_mut() {
@@ -1022,9 +1008,9 @@ impl Root {
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
                     .child(if success {
-                        "Boost Activated"
+                        dc_intl::tr("Boost Activated")
                     } else {
-                        "Boost this server"
+                        dc_intl::t("7KP/fI")
                     }),
             );
         let guild_name = self
@@ -1060,7 +1046,7 @@ impl Root {
                 .px(px(32.))
                 .flex()
                 .flex_col()
-                .child(Self::body_text("Ready to Boost this server?"))
+                .child(Self::body_text(dc_intl::tr("Ready to Boost this server?")))
                 .child(self.boost_apply_card(open.guild, open.count))
                 .child(Self::body_text(transfer_warning(open.count)).mt(px(4.)))
                 .children(open.error.clone().map(|message| {
@@ -1076,7 +1062,7 @@ impl Root {
         let action = if success {
             modal::button(
                 "boost-apply-done",
-                "Nice!",
+                dc_intl::tr("Nice!"),
                 modal::Tone::Primary,
                 |this, _, cx| {
                     this.close_boost_apply();
@@ -1168,6 +1154,7 @@ impl Root {
                 .child(panel),
         )
         .with_priority(4)
+        .stacked()
         .into_any_element()
     }
 
@@ -1299,8 +1286,8 @@ mod tests {
             transfer_warning(2),
             "Boosting this server will prevent transferring these Boosts to another server for 7 days."
         );
-        assert_eq!(success_line("Home", 1), "You just Boosted Home 1 time.");
-        assert_eq!(success_line("Home", 2), "You just Boosted Home 2 times.");
+        assert_eq!(success_runs("Home", 1).0, "You just Boosted Home 1 time.");
+        assert_eq!(success_runs("Home", 2).0, "You just Boosted Home 2 times.");
     }
 
     #[test]

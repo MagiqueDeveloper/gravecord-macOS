@@ -66,7 +66,7 @@ pub fn reset_hotkey() {
 
 pub fn hotkey_label(combo: &[String]) -> String {
     if combo.is_empty() {
-        return "Unbound".to_owned();
+        return dc_intl::tr("Unbound").to_owned();
     }
     combo
         .iter()

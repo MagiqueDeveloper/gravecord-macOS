@@ -47,11 +47,11 @@ pub(crate) fn badge_index(count: i64) -> Option<usize> {
 /// "9 notifications").
 fn badge_description(count: i64) -> String {
     if count <= -1 {
-        return "Unread messages".to_owned();
+        return dc_intl::tr("Unread messages").to_owned();
     }
     match badge_index(count) {
-        None => "No Notifications".to_owned(),
-        Some(index) => format!("{index} notifications"),
+        None => dc_intl::tr("No Notifications").to_owned(),
+        Some(index) => dc_intl::msg!("taskbar.count", index = index),
     }
 }
 
@@ -336,7 +336,7 @@ impl Taskbar {
                     api.SetOverlayIcon(
                         self.hwnd,
                         HICON::default(),
-                        &HSTRING::from("No Notifications"),
+                        &HSTRING::from(dc_intl::tr("No Notifications")),
                     )?;
                 }
             }

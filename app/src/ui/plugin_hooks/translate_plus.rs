@@ -153,7 +153,7 @@ impl Root {
         let size = self.chat_font_size();
         let translation = Translation {
             text: &text,
-            language: crate::plugins::translate_plus::language_name(&src),
+            language: dc_intl::tr(crate::plugins::translate_plus::language_name(&src)),
             note_below: false,
             line: (size * 1.375).round(),
             dismiss: |id| {
@@ -229,33 +229,54 @@ impl Root {
             pieces.push(self.piece(&plain("\n".to_owned()), muted, size, 400., emoji));
         }
         let gap = if translation.note_below { "" } else { " " };
-        let name = translation.language;
-        pieces.push(self.piece(
-            &plain(format!("{gap}(translated from {name} - ")),
-            muted,
-            size,
-            400.,
-            emoji,
-        ));
-        let dismiss_at = pieces.len();
-        // `.eq-trans-dismiss`: the link colour, underlined on hover and focus.
-        let mut dismiss = self.piece(
-            &plain("Dismiss".to_owned()),
-            super::super::color("--text-link").into(),
-            size,
-            400.,
-            emoji,
-        );
-        dismiss.hover_underline = true;
-        pieces.push(dismiss);
-        pieces.push(self.piece(&plain(")".to_owned()), muted, size, 400., emoji));
+        if !gap.is_empty() {
+            pieces.push(self.piece(&plain(gap.to_owned()), muted, size, 400., emoji));
+        }
+        let mut dismiss_at = usize::MAX;
+        for (text, tag) in dc_intl::format_runs(
+            "plugin.translate-plus.translated",
+            &[("name", translation.language.into())],
+        ) {
+            if tag.is_none() {
+                pieces.push(self.piece(&plain(text), muted, size, 400., emoji));
+                continue;
+            }
+            dismiss_at = pieces.len();
+            // `.eq-trans-dismiss`: the link colour, underlined on hover and focus.
+            let mut dismiss = self.piece(
+                &plain(text),
+                super::super::color("--text-link").into(),
+                size,
+                400.,
+                emoji,
+            );
+            dismiss.hover_underline = true;
+            pieces.push(dismiss);
+        }
         let dismiss = translation.dismiss;
         let root = cx.weak_entity();
+        // The icon is the first piece.
+        let anchors: Vec<Option<(String, String)>> = std::iter::once(None)
+            .chain(
+                links
+                    .iter()
+                    .zip(&covered)
+                    .map(|(link, spoiler)| link.clone().filter(|_| spoiler.is_none())),
+            )
+            .collect();
+        let marks = anchors.iter().map(Option::is_some).collect();
+        let middle = root.clone();
         div()
             .mt(px(size / 2.))
             .child(
                 crate::inline::inline(pieces, px(line))
                     .direction(crate::inline::Direction::AutoLeft)
+                    .on_link_aux_click(marks, move |piece, _, cx| {
+                        if let Some(Some((url, label))) = anchors.get(piece).cloned() {
+                            let _ = middle
+                                .update(cx, |this, cx| this.middle_follow_link(&url, &label, cx));
+                        }
+                    })
                     .on_piece_click(
                         move |piece, _, cx| {
                             if piece == dismiss_at {

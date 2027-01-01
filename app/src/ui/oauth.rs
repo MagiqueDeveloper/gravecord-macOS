@@ -12,7 +12,7 @@
 //! sends an `authorize: true` POST, and does not post the Cancel button's `authorize: false` either; it answers the
 //! page as the close button does. `GRAVECORD_ALLOW_AUTHORIZE` lifts that for a deliberate run.
 
-use super::oauth_spec::{self as spec, P};
+use super::oauth_spec as spec;
 use super::{Root, avatar_source, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -676,53 +676,37 @@ pub(super) enum Seg {
     Link(String, String),
 }
 
-fn flatten(parts: &[P], vars: &[(&str, String)]) -> String {
-    parts
+/// A catalog message with its variables, as runs of plain, bold and link text.
+pub(super) fn segs(key: &str, vars: &[(&str, String)]) -> Vec<Seg> {
+    let values: Vec<_> = vars
         .iter()
-        .map(|part| match part {
-            P::Text(text) => (*text).to_owned(),
-            P::Var(name) | P::Number(name) | P::Date(name) => vars
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
-                .unwrap_or_default(),
-            P::Bold(inner) | P::Link(inner, _) => flatten(inner, vars),
-        })
-        .collect()
-}
-
-/// An ICU message with its variables, as runs of plain, bold and link text.
-pub(super) fn segs(parts: &[P], vars: &[(&str, String)]) -> Vec<Seg> {
+        .map(|(name, value)| (*name, dc_intl::Arg::from(value)))
+        .collect();
     let mut out: Vec<Seg> = Vec::new();
-    let mut push = |seg: Seg| match (out.last_mut(), &seg) {
-        (Some(Seg::Text(last)), Seg::Text(more)) => last.push_str(more),
-        _ => out.push(seg),
-    };
-    for part in parts {
-        match part {
-            P::Bold(inner) => push(Seg::Bold(flatten(inner, vars))),
-            P::Link(inner, url) => {
-                let url = vars
-                    .iter()
-                    .find(|(key, _)| key == url)
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or_default();
-                push(Seg::Link(flatten(inner, vars), url));
-            }
-            other => push(Seg::Text(flatten(std::slice::from_ref(other), vars))),
+    for (text, tag, url) in dc_intl::link_runs(key, &values) {
+        match (tag.as_deref(), out.last_mut()) {
+            (Some("$b"), _) => out.push(Seg::Bold(text)),
+            (Some("$link"), _) => out.push(Seg::Link(text, url.unwrap_or_default())),
+            (_, Some(Seg::Text(last))) => last.push_str(&text),
+            _ => out.push(Seg::Text(text)),
         }
     }
     out
 }
 
-pub(super) fn plain(parts: &[P], vars: &[(&str, String)]) -> String {
-    flatten(parts, vars)
+/// A catalog message with its variables as plain text.
+pub(super) fn plain(key: &str, vars: &[(&str, String)]) -> String {
+    let values: Vec<_> = vars
+        .iter()
+        .map(|(name, value)| (*name, dc_intl::Arg::from(value)))
+        .collect();
+    dc_intl::format(key, &values)
 }
 
 /// `rY` (647053): the lines one scope is listed as.
 pub(super) fn scope_lines(scope: &str, scopes: &[&str]) -> Vec<String> {
     let lines =
-        |parts: &[&[P]]| -> Vec<String> { parts.iter().map(|part| plain(part, &[])).collect() };
+        |keys: &[&str]| -> Vec<String> { keys.iter().map(|key| plain(key, &[])).collect() };
     match scope {
         "guilds.members.read" => {
             if scopes.contains(&"voice") {
@@ -757,7 +741,7 @@ pub(super) fn scope_lines(scope: &str, scopes: &[&str]) -> Vec<String> {
             spec::SIMPLE
                 .iter()
                 .find(|(name, _)| *name == other)
-                .map_or_else(|| other.to_owned(), |(_, text)| (*text).to_owned()),
+                .map_or_else(|| other.to_owned(), |(_, text)| dc_intl::tr(text).to_owned()),
         ],
     }
 }
@@ -792,7 +776,7 @@ pub(super) fn scope_rows(
         });
     }
     rows.push(ScopeRow {
-        text: spec::FAKE[fake % spec::FAKE.len()].to_owned(),
+        text: dc_intl::tr(spec::FAKE[fake % spec::FAKE.len()]).to_owned(),
         fake: true,
     });
     rows
@@ -809,7 +793,7 @@ pub(super) fn scopes_heading(application: &str, trusted: bool) -> String {
 }
 
 /// `i4`: what the application can do with messages.
-pub(super) fn messages_line(requested: &[String]) -> &'static [P] {
+pub(super) fn messages_line(requested: &[String]) -> &'static str {
     if requested
         .iter()
         .any(|scope| scope == "dm_channels.messages.write" || scope == "sdk.social_layer")
@@ -841,14 +825,13 @@ fn flags_of(application: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// A snowflake's creation time as `Feb 27, 2024` (`Intl` `date` default, en-US) in the time zone `zone`.
-fn snowflake_date_in<Z: chrono::TimeZone>(id: &str, zone: &Z) -> String
-where
-    Z::Offset: std::fmt::Display,
-{
+/// A snowflake's creation time as `Feb 27, 2024` (`Intl` `date` default) in the time zone `zone`.
+fn snowflake_date_in<Z: chrono::TimeZone>(id: &str, zone: &Z) -> String {
     let millis = (id.parse::<u64>().unwrap_or(0) >> 22) as i64 + 1_420_070_400_000;
     chrono::DateTime::from_timestamp_millis(millis)
-        .map(|time| time.with_timezone(zone).format("%b %-d, %Y").to_string())
+        .map(|time| {
+            super::timestamps::date_words(time.with_timezone(zone).date_naive(), "yMMMd")
+        })
         .unwrap_or_default()
 }
 
@@ -903,7 +886,7 @@ pub(super) fn details(
     if let Some(count) = guild_count.filter(|_| requested.iter().any(|scope| scope == BOT)) {
         out.push(Entry {
             icon: "oauth_entry_robot",
-            segs: segs(spec::USED_IN, &[("guildCount", group_digits(count))]),
+            segs: segs(spec::USED_IN, &[("guildCount", count.to_string())]),
         });
     }
     out.push(Entry {
@@ -922,18 +905,6 @@ pub(super) fn details(
             }),
             _ => {}
         }
-    }
-    out
-}
-
-fn group_digits(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
     }
     out
 }
@@ -1407,7 +1378,7 @@ impl Root {
             }
             "oauth-get" | "oauth-disc" => {
                 if !ok {
-                    let why = failure_message(body).unwrap_or_else(|| "Unknown Error".to_owned());
+                    let why = failure_message(body).unwrap_or_else(|| dc_intl::tr("Unknown Error").to_owned());
                     self.oauth_finish(
                         Err((
                             sdk::code::OAUTH2_ERROR,
@@ -1573,7 +1544,7 @@ impl Root {
                 cx,
             ),
             (false, _, Some(Posting::Silent)) => {
-                let why = failure_message(body).unwrap_or_else(|| "Unknown Error".to_owned());
+                let why = failure_message(body).unwrap_or_else(|| dc_intl::tr("Unknown Error").to_owned());
                 self.oauth_finish(
                     Err((
                         sdk::code::OAUTH2_ERROR,
@@ -2066,7 +2037,7 @@ impl Root {
             ("applicationName", application.to_owned()),
             ("guildName", guild.name.clone()),
         ];
-        let heading = |id: &'static str, parts: &[P], cx: &mut Context<Self>| {
+        let heading = |id: &'static str, key: &str, cx: &mut Context<Self>| {
             div()
                 .text_size(px(14.))
                 .line_height(px(18.))
@@ -2074,7 +2045,7 @@ impl Root {
                 .text_color(color("--text-default"))
                 .child(rich(
                     id,
-                    &segs(parts, &vars),
+                    &segs(key, &vars),
                     color("--text-link").into(),
                     cx,
                 ))
@@ -3345,7 +3316,7 @@ impl Root {
                     cx.notify();
                 }))
                 .child(modal.posed(pose)),
-        )
+        ).stacked()
         // Above the profile editor and the settings, which plugins open it from.
         .with_priority(4)
         .into_any_element()

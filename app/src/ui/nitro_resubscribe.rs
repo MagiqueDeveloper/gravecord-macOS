@@ -55,7 +55,7 @@ impl NitroResubscribeModal {
     ) -> Self {
         Self {
             subscription_id,
-            discounted_price: "$0.00".to_owned(),
+            discounted_price: dc_state::premium::format_currency(0, 2, "usd"),
             price,
             renewal_date,
             billing_period,
@@ -426,6 +426,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

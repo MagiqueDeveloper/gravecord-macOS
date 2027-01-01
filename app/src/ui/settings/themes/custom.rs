@@ -58,8 +58,11 @@ fn overridden(places: &[String]) -> Option<gpui::Div> {
     (!places.is_empty()).then(|| {
         let shown = places.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
         let more = places.len().saturating_sub(3);
-        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-        warning(format!("The theme also sets this where it wins over a value here: {shown}{more}."))
+        warning(if more > 0 {
+            dc_intl::msg!("themes.overridden-more", places = shown, more = more)
+        } else {
+            dc_intl::msg!("themes.overridden", places = shown)
+        })
     })
 }
 
@@ -139,17 +142,17 @@ impl Root {
     /// The panel under a local theme's card.
     pub(super) fn themes_custom_panel(&mut self, file: &str, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some((custom, saved)) = themes::theme_customisation(file) else {
-            return note("The theme's file can't be read.").into_any_element();
+            return note(dc_intl::tr("The theme's file can't be read.")).into_any_element();
         };
         let reset_key = format!("theme-values:{file}");
         let confirming = UI_STATE.with(|s| s.borrow().confirm.as_deref() == Some(reset_key.as_str()));
         let intro = match (enabled, custom.settings.is_empty()) {
-            (false, _) => "The theme is off. Values set here apply once it's on, and stay when the theme updates.",
+            (false, _) => dc_intl::tr("The theme is off. Values set here apply once it's on, and stay when the theme updates."),
             (true, true) => {
-                "Variables this theme sets for you to change. A change applies right away and stays when the theme \
-                 updates."
+                dc_intl::tr("Variables this theme sets for you to change. A change applies right away and stays when the theme \
+                 updates.")
             }
-            (true, false) => "A change applies right away and stays when the theme updates.",
+            (true, false) => dc_intl::tr("A change applies right away and stays when the theme updates."),
         };
         let mut top = row().justify_between().flex_wrap().child(note(intro).flex_1());
         if !saved.is_empty() {
@@ -158,7 +161,7 @@ impl Root {
                 row()
                     .child(cancel(cx))
                     .child(
-                        quiet("theme-values-reset-confirm", "Reset all")
+                        quiet("theme-values-reset-confirm", dc_intl::tr("Reset all"))
                             .text_color(color("--text-feedback-critical"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 confirm(None);
@@ -174,7 +177,7 @@ impl Root {
                     )
                     .into_any_element()
             } else {
-                quiet(format!("theme-values-reset-{file}"), "Reset all")
+                quiet(format!("theme-values-reset-{file}"), dc_intl::tr("Reset all"))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         confirm(Some(reset_key.clone()));
                         cx.notify();
@@ -215,13 +218,13 @@ impl Root {
             .warnings
             .iter()
             .filter(|w| !custom.settings.iter().any(|s| s.property == w.property))
-            .map(|w| format!("{} (line {}) {}", w.property, w.line, w.message))
+            .map(|w| dc_intl::msg!("themes.on-line", property = w.property, line = w.line, message = w.message))
             .collect();
         if !skipped.is_empty() {
             panel = panel.child(
                 column()
                     .gap(px(2.))
-                    .child(note("Not shown as settings:").text_size(px(12.)))
+                    .child(note(dc_intl::tr("Not shown as settings:")).text_size(px(12.)))
                     .children(skipped.into_iter().map(|line| note(line).text_size(px(12.)).line_height(px(16.)))),
             );
         }
@@ -269,7 +272,7 @@ impl Root {
     fn custom_refused(&self, property: &str) -> Option<gpui::Div> {
         UI_STATE
             .with(|s| s.borrow().refused.contains(property))
-            .then(|| warning("That value doesn't fit here, so the last one that did stays."))
+            .then(|| warning(dc_intl::tr("That value doesn't fit here, so the last one that did stays.")))
     }
 
     fn custom_setting_row(
@@ -323,10 +326,10 @@ impl Root {
                 self.custom_choices(file, property, options, Some(value), None, cx).into_any_element()
             }
             SettingControl::Slider { min, max, step, units } => {
-                let caption = format!(
-                    "{} to {}",
-                    ts::write_number(*min, units.first().map_or("", String::as_str)),
-                    ts::write_number(*max, units.first().map_or("", String::as_str))
+                let caption = dc_intl::msg!(
+                    "themes.range",
+                    least = ts::write_number(*min, units.first().map_or("", String::as_str)),
+                    most = ts::write_number(*max, units.first().map_or("", String::as_str))
                 );
                 column()
                     .gap(px(4.))
@@ -434,7 +437,7 @@ impl Root {
         }
         if let Some((chosen, starter)) = custom {
             let (owned, prop) = (file.to_owned(), property.to_owned());
-            list = list.child(option(options.len(), "Custom".to_owned(), chosen).on_click(cx.listener(
+            list = list.child(option(options.len(), dc_intl::t("2ArXy1").to_owned(), chosen).on_click(cx.listener(
                 move |_, _, _, cx| {
                     if chosen {
                         return;

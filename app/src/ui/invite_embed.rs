@@ -725,7 +725,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--interactive-text-active"))
-                        .child(role.name.clone()),
+                        .child(crate::emoji_font::name(role.name.clone())),
                 )
         });
         Some(
@@ -1460,7 +1460,7 @@ impl Root {
                             .when_some(icon.clone(), |this, picture| {
                                 this.child(img(picture).size(px(64.)).rounded(px(18.)))
                             })
-                            .when(icon.is_none(), |this| this.child(acronym)),
+                            .when(icon.is_none(), |this| this.child(crate::emoji_font::name(acronym))),
                     ),
             )
             .into_any_element();
@@ -1503,7 +1503,7 @@ impl Root {
                                     }),
                                 )
                             })
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     .children(badge.map(|image| img(image).size(px(18.)).flex_none()))
                     .children(tag_chip)
@@ -1721,7 +1721,7 @@ impl Root {
                     .when_some(picture.clone(), |this, picture| {
                         this.child(img(picture).size(px(64.)).rounded(px(18.)))
                     })
-                    .when(picture.is_none(), |this| this.child(acronym)),
+                    .when(picture.is_none(), |this| this.child(crate::emoji_font::name(acronym))),
             )
             .into_any_element()
     }
@@ -1964,7 +1964,7 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(div().min_w(px(0.)).truncate().child(name))
+                                .child(div().min_w(px(0.)).truncate().child(crate::emoji_font::name(name)))
                                 .children(badge.map(|image| img(image).size(px(18.)).flex_none()))
                                 .children(tag_chip),
                         )

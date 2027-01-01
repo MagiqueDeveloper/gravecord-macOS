@@ -145,7 +145,7 @@ pub(crate) fn compile_regex(spec: &str) -> Result<CompiledRegex, String> {
         }
     }
     if seen.contains('u') && seen.contains('v') {
-        return Err("Invalid flags: cannot use both 'u' and 'v'".to_owned());
+        return Err(dc_intl::tr("Invalid flags: cannot use both 'u' and 'v'").to_owned());
     }
     let regex = RegexBuilder::new(pattern)
         .case_insensitive(seen.contains('i'))
@@ -237,12 +237,12 @@ pub(crate) fn import_rules_json(
     existing_regex: &Value,
 ) -> Result<(Value, Value), String> {
     let data: Value = serde_json::from_slice(bytes)
-        .map_err(|_| "Could not import rules. Choose a valid TextReplace JSON file.".to_owned())?;
+        .map_err(|_| dc_intl::tr("Could not import rules. Choose a valid TextReplace JSON file.").to_owned())?;
     let Some(obj) = data.as_object() else {
-        return Err("Could not import rules. Choose a valid TextReplace JSON file.".to_owned());
+        return Err(dc_intl::tr("Could not import rules. Choose a valid TextReplace JSON file.").to_owned());
     };
     if !obj.contains_key("stringRules") && !obj.contains_key("regexRules") {
-        return Err("Could not import rules. Choose a valid TextReplace JSON file.".to_owned());
+        return Err(dc_intl::tr("Could not import rules. Choose a valid TextReplace JSON file.").to_owned());
     }
     let merge = |existing: &Value, key: &str| -> Value {
         let mut out: Vec<Value> = rules_from_value(existing)

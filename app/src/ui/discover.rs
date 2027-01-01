@@ -168,6 +168,7 @@ impl Root {
     /// The part of `open_discover` that history replays also run.
     pub(super) fn set_discover_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.favorites_view = false;
+        self.note_reading_place();
         self.guild = None;
         self.channel = None;
         self.nitro_open = false;
@@ -259,7 +260,7 @@ impl Root {
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder("Search".into());
+            editor.set_placeholder_key("5h0QOP");
             editor
         });
         let events = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
@@ -344,7 +345,7 @@ impl Root {
             .child(
                 self.with_tip(
                     "discover",
-                    super::tooltip::Tip::rail(super::tooltip::Body::Heading("Discover".into())),
+                    super::tooltip::Tip::rail(super::tooltip::Body::Heading(dc_intl::tr("Discover").into())),
                     div()
                         .flex_none()
                         .size(px(40.))
@@ -449,7 +450,7 @@ impl Root {
                     .pl(px(17.))
                     .flex()
                     .items_center()
-                    .child(text(20., 24., 600., "--text-strong").child("Discover")),
+                    .child(text(20., 24., 600., "--text-strong").child(dc_intl::tr("Discover"))),
             )
             .child(
                 div()
@@ -463,7 +464,7 @@ impl Root {
                         row(
                             "discover-apps",
                             "discover_nav_apps",
-                            "Apps",
+                            dc_intl::tr("Apps"),
                             matches!(place, Place::Apps | Place::App(_)),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -474,7 +475,7 @@ impl Root {
                         row(
                             "discover-servers",
                             "discover_nav_servers",
-                            "Servers",
+                            dc_intl::tr("Servers"),
                             place == Place::Servers,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -483,7 +484,7 @@ impl Root {
                     )
                     .children(
                         (!super::plugin_hooks::questify::hides_discovery_quests_tab()).then(|| {
-                            row("discover-quests", "discover_nav_quests", "Quests", false)
+                            row("discover-quests", "discover_nav_quests", dc_intl::tr("Quests"), false)
                                 .on_click(cx.listener(|this, _, _, cx| this.open_quests(cx)))
                         }),
                     ),
@@ -927,7 +928,7 @@ impl Root {
                             .top(px(-4.))
                             .max_w(px(740.))
                             .font_family(super::nitro::NITRO_FONT)
-                            .child(title.to_uppercase()),
+                            .child(dc_intl::uppercase(title)),
                     )
                     .child(
                         text(16., 20., 500., "--text-muted")

@@ -50,6 +50,8 @@ pub(crate) struct Report {
     pub pinned_categories: Option<Value>,
     /// CustomFolderIcons' pictures by folder (`folderIcons`), for the caller to keep.
     pub folder_icons: Option<Value>,
+    /// EditUsers' edits by person (`users`), for the caller to keep.
+    pub edited_users: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,11 +65,10 @@ pub(crate) enum ImportError {
 impl std::fmt::Display for ImportError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ImportError::NotABackup => formatter.write_str("This file is not a plugin backup."),
-            ImportError::NewerVersion(version) => write!(
-                formatter,
-                "This backup was made by a newer version (format {version})."
-            ),
+            ImportError::NotABackup => formatter.write_str(dc_intl::tr("This file is not a plugin backup.")),
+            ImportError::NewerVersion(version) => {
+                formatter.write_str(&dc_intl::msg!("plugin.backup.newer", version = version))
+            }
         }
     }
 }
@@ -112,7 +113,7 @@ pub(crate) fn import(state: &mut State, file: &Value) -> Result<Report, ImportEr
             .filter(|(key, _)| !matches!(key.as_str(), "enabled" | "isFavorite"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        // Two plugins keep their data among their settings there and in a place of its own here.
+        // Three plugins keep their data among their settings there and in a place of its own here.
         if id == "PinDMs"
             && let Some(list) = settings.remove("userBasedCategoryList")
         {
@@ -122,6 +123,11 @@ pub(crate) fn import(state: &mut State, file: &Value) -> Result<Report, ImportEr
             && let Some(icons) = settings.remove("folderIcons")
         {
             report.folder_icons = folder_icons(&icons);
+        }
+        if id == "EditUsers"
+            && let Some(users) = settings.remove("users")
+        {
+            report.edited_users = super::edit_users::checked(&users);
         }
         // A plugin renamed upstream goes to the one it is here, unless the file has that one too.
         let id = native::renamed(id)
@@ -142,7 +148,7 @@ pub(crate) fn import(state: &mut State, file: &Value) -> Result<Report, ImportEr
             .and_then(Value::as_array)
             .is_some_and(|links| !links.is_empty())
     {
-        report.skipped.push("Quick CSS and themes");
+        report.skipped.push(dc_intl::tr("Quick CSS and themes"));
     }
     if let Some(store) = file.get("dataStore") {
         // The data store is a list of `[key, value]`. One key is read, by name: VoiceStats' totals (user ids and
@@ -164,7 +170,7 @@ pub(crate) fn import(state: &mut State, file: &Value) -> Result<Report, ImportEr
         }) {
             report
                 .skipped
-                .push("plugin data (logs and other services' logins)");
+                .push(dc_intl::tr("plugin data (logs and other services' logins)"));
         }
     }
     report.ported.sort_unstable();
@@ -523,6 +529,10 @@ mod tests {
                     "36": { "url": "file:///C:/a.png", "size": 100 },
                     "x": { "url": "https://example.com/b.png", "size": 100 },
                 } },
+                "EditUsers": { "enabled": true, "users": {
+                    "41": { "username": "Boss", "avatarUrl": "C:\\pictures\\a.png", "tag": "", "flags": 1 },
+                    "42": { "username": "" },
+                } },
             } }),
         )
         .unwrap();
@@ -539,6 +549,10 @@ mod tests {
                 "31": { "url": "https://example.com/a.png", "size": 150 },
                 "35": { "url": "data:image/png;base64,AAAA", "size": 200 },
             }))
+        );
+        assert_eq!(
+            report.edited_users,
+            Some(json!({ "41": { "username": "Boss", "flags": 1 } }))
         );
         // The plugins' settings come as before, without a second copy of the data.
         assert_eq!(state.value("PinDMs", "pinOrder"), json!(1));

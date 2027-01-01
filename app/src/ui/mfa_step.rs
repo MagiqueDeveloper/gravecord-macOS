@@ -503,7 +503,7 @@ impl Root {
                     .into_any_element(),
             ),
             (Slide::BackupWarning, _) => Some(backup_warning(step.countdown)),
-            (Slide::Unsupported, _) => Some(paragraph(UNSUPPORTED.into()).into_any_element()),
+            (Slide::Unsupported, _) => Some(paragraph(dc_intl::tr(UNSUPPORTED).into()).into_any_element()),
             (_, Some(typed)) => Some(
                 div()
                     .flex()
@@ -681,7 +681,7 @@ impl Root {
                     .justify_center()
                     .on_click(cx.listener(move |this, _, _, cx| this.close_mfa_step(id, cx)))
                     .child(card),
-            )
+            ).stacked()
             // Over every dialog whose button may have sent the request.
             .with_priority(122)
             .into_any_element(),

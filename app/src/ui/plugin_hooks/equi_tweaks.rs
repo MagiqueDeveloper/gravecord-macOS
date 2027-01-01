@@ -117,13 +117,16 @@ pub(in crate::ui) fn platform_url(kind: &str, id: &str, name: &str) -> Option<St
 
 /// `StandingConfig`: the label, the colour under the pointer and the icon.
 fn standing_look(standing: Option<Standing>) -> (&'static str, &'static str, &'static str) {
-    match standing {
-        None | Some(Standing::AllGood) => ("All good!", "--status-positive", "plugin_shield"),
-        Some(Standing::Limited) => ("Limited", "--status-warning", "warning_triangle"),
-        Some(Standing::VeryLimited) => ("Very limited", "--orange-345", "warning_triangle"),
-        Some(Standing::AtRisk) => ("At risk", "--status-danger", "warning_triangle"),
-        Some(Standing::Suspended) => ("Suspended", "--interactive-muted", "warning_triangle"),
-    }
+    let (tint, glyph) = match standing {
+        None | Some(Standing::AllGood) => {
+            return (dc_intl::tr("All good!"), "--status-positive", "plugin_shield");
+        }
+        Some(Standing::Limited) => ("--status-warning", "warning_triangle"),
+        Some(Standing::VeryLimited) => ("--orange-345", "warning_triangle"),
+        Some(Standing::AtRisk) => ("--status-danger", "warning_triangle"),
+        Some(Standing::Suspended) => ("--interactive-muted", "warning_triangle"),
+    };
+    (standing.unwrap_or(Standing::AllGood).label(), tint, glyph)
 }
 
 thread_local! {

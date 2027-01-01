@@ -87,7 +87,7 @@ impl StickerPicker {
     fn clear_inspection(&mut self, cx: &mut Context<Root>) {
         if self.hovered.take().is_some() {
             self.search.update(cx, |editor, cx| {
-                editor.set_placeholder("Find the perfect sticker".to_owned());
+                editor.set_placeholder_message("Find the perfect sticker");
                 cx.notify();
             });
         }
@@ -109,6 +109,12 @@ pub(crate) struct Stickers {
 impl Stickers {
     pub fn search(&self) -> Option<Entity<Editor>> {
         self.picker.as_ref().map(|picker| picker.search.clone())
+    }
+
+    /// Where the list of the open picker was laid out.
+    #[cfg(all(test, feature = "capture"))]
+    pub(super) fn list_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.picker.as_ref().map(|picker| picker.list.viewport_bounds())
     }
 
     pub(crate) fn take_staged(&mut self) -> Option<Id> {
@@ -406,8 +412,8 @@ impl Root {
                 can_manage_current: can_manage,
                 can_use_external,
                 frequent: &frequent,
-                favorites_name: "Favorites",
-                recent_name: "Frequently Used",
+                favorites_name: dc_intl::t("y3LQCG"),
+                recent_name: dc_intl::t("6hjpXW"),
             },
             now,
         )
@@ -436,7 +442,7 @@ impl Root {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
-            editor.set_placeholder("Find the perfect sticker".to_owned());
+            editor.set_placeholder_message("Find the perfect sticker");
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -747,7 +753,7 @@ impl Root {
     fn inspect_sticker(&mut self, cell: Cell, cx: &mut Context<Self>) {
         let name = match &cell {
             Cell::Sticker(sticker) => sticker.name.clone(),
-            Cell::Create => "Upload a sticker to this server".to_owned(),
+            Cell::Create => dc_intl::tr("Upload a sticker to this server").to_owned(),
         };
         let Some(picker) = self.sticker_ui.picker.as_mut() else {
             return;
@@ -956,7 +962,7 @@ impl Root {
             .text_color(color("--text-default"))
             .map(|this| match picture {
                 Some(picture) => this.child(img(picture).size(px(size)).rounded(px(radius))),
-                None => this.child(acronym),
+                None => this.child(crate::emoji_font::name(acronym)),
             })
             .into_any_element()
     }
@@ -1019,7 +1025,7 @@ impl Root {
             .w_full()
             .pl(px(8.))
             .pr(px(4.))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid("--background-surface-high"))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -1038,7 +1044,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(600.))
-                            .child(category.name.clone()),
+                            .child(crate::emoji_font::name(category.name.clone())),
                     )
                     .child(
                         svg()
@@ -1068,8 +1074,8 @@ impl Root {
         // Module 357354 `tt` shows "Upload 15+ custom stickers with Server Boosting." only when the Boost level's
         // sticker slot count is 0, which the slot table (5, 15, 30, 60) never gives; every guild sees the first text.
         let (text, button) = (
-            "Your server is waiting for you to upload some stickers!",
-            "Manage Stickers",
+            dc_intl::tr("Your server is waiting for you to upload some stickers!"),
+            dc_intl::tr("Manage Stickers"),
         );
         div()
             .w_full()
@@ -1184,7 +1190,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--interactive-text-active"))
-                                    .child("Add Sticker"),
+                                    .child(dc_intl::tr("Add Sticker")),
                             ),
                     )
                     .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
@@ -1242,6 +1248,7 @@ impl Root {
                 let chosen = sticker.id;
                 div()
                     .id(id)
+                    .relative()
                     .size(px(CELL))
                     .p(px(1.))
                     .rounded(px(12.))
@@ -1272,8 +1279,30 @@ impl Root {
                     .children(picture.map(|picture| {
                         picture
                             .size(px(96.))
-                            .when(locked, |this| this.grayscale(true))
+                            .when(locked, |this| this.opacity(0.6))
                     }))
+                    // `lockBadge_1AAMiH` (module 814750).
+                    .when(locked, |this| {
+                        this.child(
+                            div()
+                                .debug_selector(move || format!("sticker-lock-{chosen}"))
+                                .absolute()
+                                .right(px(3.))
+                                .bottom(px(3.))
+                                .size(px(16.))
+                                .rounded_full()
+                                .bg(super::settings::client_theme::solid("--background-surface-high"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path("icons/sticker_tier_lock.svg")
+                                        .size(px(10.))
+                                        .text_color(color("--icon-strong")),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
         }
@@ -1504,7 +1533,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
-                        .child("Upload a sticker to this server"),
+                        .child(dc_intl::tr("Upload a sticker to this server")),
                 )
                 .into_any_element(),
             Cell::Sticker(sticker) => {
@@ -1570,7 +1599,7 @@ impl Root {
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-muted"))
-                        .child("Try searching for another term or select one below"),
+                        .child(dc_intl::tr("Try searching for another term or select one below")),
                 )
                 .child(
                     div()
@@ -1761,9 +1790,12 @@ impl Root {
             .children(sticky.map(|section| {
                 div()
                     .absolute()
-                    .top_0()
+                    // A pixel over the list's edge, which a scaled display can round to the row above.
+                    .top(px(-1.))
+                    .pt(px(1.))
+                    .bg(super::settings::client_theme::solid("--background-surface-high"))
                     .left_0()
-                    .right(px(16.))
+                    .right(px(8.))
                     .block_mouse_except_scroll()
                     .debug_selector(|| "sticker-sticky-heading".into())
                     .child(self.sticker_heading(section, true, cx))

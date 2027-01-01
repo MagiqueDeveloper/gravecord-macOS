@@ -135,7 +135,7 @@ impl Root {
             let app_id = item["application_id"].as_str().unwrap_or("0").to_owned();
             let app_name = item["application_name"]
                 .as_str()
-                .unwrap_or("Linked App")
+                .unwrap_or(dc_intl::tr("Linked App"))
                 .to_owned();
             let app_icon_url = item["application_icon"].as_str().map(|hash| {
                 format!("https://cdn.discordapp.com/app-icons/{app_id}/{hash}.webp?size=64")
@@ -237,7 +237,7 @@ impl Root {
                                         .text_size(px(12.))
                                         .line_height(px(16.))
                                         .text_color(color("--text-muted"))
-                                        .child(ch_name),
+                                        .child(crate::emoji_font::name(ch_name)),
                                 )
                             }),
                     ),
@@ -722,6 +722,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

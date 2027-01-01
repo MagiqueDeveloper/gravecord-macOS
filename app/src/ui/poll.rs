@@ -198,11 +198,7 @@ fn look(model: &Model, poll: &Poll, index: usize) -> Look {
 
 /// "{count} vote(s)" (`XRkuof`).
 fn votes_label(count: u64) -> String {
-    if count == 1 {
-        "1 vote".to_owned()
-    } else {
-        format!("{count} votes")
-    }
+    dc_intl::format("XRkuof", &[("count", dc_intl::Arg::Num(count as f64))])
 }
 
 /// `Easing.inOut(Easing.ease)` of React Native's `Animated` (module 703806: `ease` is `bezier(.42, 0, 1, 1)`), the
@@ -433,7 +429,7 @@ impl Root {
                             cx.notify();
                         }))
                         .child(
-                            super::sticker_popout::small_button("poll-view", "View Poll", false)
+                            super::sticker_popout::small_button("poll-view", dc_intl::tr("View Poll"), false)
                                 .w_auto(),
                         )
                 }))
@@ -524,9 +520,9 @@ impl Root {
 
         // Prompt: "Select one answer" / "Select one or more answers" while the poll is open.
         let prompt = (!model.expired).then_some(if poll.multiselect {
-            "Select one or more answers" // yCXvxa
+            dc_intl::tr("Select one or more answers") // yCXvxa
         } else {
-            "Select one answer" // 9Y2wKO
+            dc_intl::tr("Select one answer") // 9Y2wKO
         });
         let header = div()
             .flex()
@@ -537,7 +533,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(poll.question.clone()),
+                    .child(crate::emoji_font::name(poll.question.clone())),
             )
             .children(prompt.map(|prompt| {
                 div()
@@ -555,7 +551,7 @@ impl Root {
         let link = show_link.then(|| {
             text_button(
                 SharedString::from(format!("poll-show-results-{id}")),
-                "Show results", // /KHAUF
+                dc_intl::tr("Show results"), // /KHAUF
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.poll_toggle_results(channel, id);
@@ -619,7 +615,7 @@ impl Root {
         let label = model
             .time_left
             .clone()
-            .unwrap_or_else(|| "Poll closed".to_owned()); // e+J3JZ
+            .unwrap_or_else(|| dc_intl::tr("Poll closed").to_owned()); // e+J3JZ
         div()
             .flex()
             .flex_row()
@@ -657,11 +653,11 @@ impl Root {
         }
         let (channel, id) = (message.channel_id, message.id);
         let (label, primary, enabled, action) = if model.can_remove {
-            ("Remove Vote", false, true, Action::Remove) // XhQEh8
+            (dc_intl::tr("Remove Vote"), false, true, Action::Remove) // XhQEh8
         } else if !model.has_voted && model.show_results {
-            ("Go back to vote", false, true, Action::ToggleResults) // gNj6In
+            (dc_intl::tr("Go back to vote"), false, true, Action::ToggleResults) // gNj6In
         } else {
-            ("Vote", true, model.can_submit, Action::Submit) // JwkNU4
+            (dc_intl::tr("Vote"), true, model.can_submit, Action::Submit) // JwkNU4
         };
         let button_id: &'static str = match action {
             Action::Remove => "poll-remove-vote",
@@ -1168,7 +1164,7 @@ impl Root {
             let text = body["body"]["message"]
                 .as_str()
                 .filter(|_| !refused)
-                .unwrap_or("Seems like something's gone wrong. Sorry about that.")
+                .unwrap_or(dc_intl::tr("Seems like something's gone wrong. Sorry about that."))
                 .to_owned();
             self.polls.error = Some(text);
         }
@@ -1279,17 +1275,17 @@ impl Root {
             out.push(modal::render_small(
                 modal::Spec {
                     id: "poll-end-modal",
-                    title: "End Poll Now?".into(), // +rfkTK
+                    title: dc_intl::tr("End Poll Now?").into(), // +rfkTK
                     subtitle: Some(
                         div()
-                            .child("This will close the poll immediately and reveal the results.") // H2I1gL
+                            .child(dc_intl::tr("This will close the poll immediately and reveal the results.")) // H2I1gL
                             .into_any_element(),
                     ),
                     body: None,
                     buttons: vec![
                         modal::button(
                             "poll-end-cancel",
-                            "Cancel",
+                            dc_intl::t("ETE/oC"),
                             modal::Tone::Secondary,
                             |this, _, _| {
                                 this.polls.end = None;
@@ -1297,7 +1293,7 @@ impl Root {
                         ),
                         modal::button(
                             "poll-end-okay",
-                            "Okay",
+                            dc_intl::tr("Okay"),
                             modal::Tone::Primary,
                             move |this, _, _| {
                                 this.polls.end = None;
@@ -1314,12 +1310,12 @@ impl Root {
             out.push(modal::render_small(
                 modal::Spec {
                     id: "poll-error-modal",
-                    title: "Oh no! Something went wrong.".into(), // iufib1
+                    title: dc_intl::tr("Oh no! Something went wrong.").into(), // iufib1
                     subtitle: Some(div().child(text).into_any_element()),
                     body: None,
                     buttons: vec![modal::button(
                         "poll-error-okay",
-                        "Okay",
+                        dc_intl::tr("Okay"),
                         modal::Tone::Primary,
                         |this, _, _| this.polls.error = None,
                     )],
@@ -1466,7 +1462,7 @@ impl Root {
                         .line_height(px(24.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Nothing to see here"), // vhQK3o
+                        .child(dc_intl::tr("Nothing to see here")), // vhQK3o
                 )
                 .child(
                     div()
@@ -1474,7 +1470,7 @@ impl Root {
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-muted"))
-                        .child("There are no votes for this answer"), // bwytdh
+                        .child(dc_intl::tr("There are no votes for this answer")), // bwytdh
                 )
                 .into_any_element()
         };

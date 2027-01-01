@@ -142,6 +142,13 @@ mod tests {
             (Request::EmojiSheet, Inert::Allow),
             (Request::EmojiCells(vec!["sprite:0".into()]), Inert::Allow),
             (
+                Request::NameEmoji {
+                    look: 0,
+                    emoji: vec![0],
+                },
+                Inert::Allow,
+            ),
+            (
                 Request::Presence {
                     status: "online".into(),
                     activities: Vec::new(),

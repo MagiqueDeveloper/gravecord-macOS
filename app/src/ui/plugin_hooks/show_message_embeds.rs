@@ -39,9 +39,9 @@ pub(in crate::ui) fn menu_action(message: &Message) -> Option<(&'static str, Men
     }
     let missing_any = urls.iter().any(|u| !has_embed_for(&message.embeds, u));
     if missing_any {
-        Some(("Show Embed", MenuAction::Show))
+        Some((dc_intl::tr("Show Embed"), MenuAction::Show))
     } else if !message.embeds.is_empty() {
-        Some(("Remove Embed", MenuAction::Remove))
+        Some((dc_intl::tr("Remove Embed"), MenuAction::Remove))
     } else {
         None
     }
@@ -126,11 +126,11 @@ impl Root {
             return true;
         };
         let Some(raw_embeds) = body["embeds"].as_array() else {
-            self.put_app_toast("No embeds returned for link.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No embeds returned for link.").to_owned(), false, cx);
             return true;
         };
         if raw_embeds.is_empty() {
-            self.put_app_toast("No embeds returned for link.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No embeds returned for link.").to_owned(), false, cx);
             return true;
         }
         let added: Vec<Embed> = raw_embeds

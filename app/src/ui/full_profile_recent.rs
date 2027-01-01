@@ -143,10 +143,10 @@ fn time_text(entry: &Entry, matching: Option<&Value>, now_ms: i64) -> String {
 /// `us` of module 583846 with `intervalToDuration` (date-fns, module 665697): "Returning after" the months part of the
 /// gap, else its days part; the duration has no weeks, so the weeks plural is always empty.
 pub(super) fn returning_text(last_played_ms: i64, now_ms: i64) -> String {
-    use chrono::{Datelike, TimeZone};
+    use chrono::Datelike;
     let (Some(start), Some(end)) = (
-        chrono::Local.timestamp_millis_opt(last_played_ms).single(),
-        chrono::Local.timestamp_millis_opt(now_ms).single(),
+        dc_state::local_time::local_ms(last_played_ms),
+        dc_state::local_time::local_ms(now_ms),
     ) else {
         return String::new();
     };
@@ -493,8 +493,8 @@ impl Root {
                             cx.listener(|this, _, _, cx| {
                                 this.close_full_profile(cx);
                                 this.open_settings_category(
-                                    dc_intl::tr("Connected Apps"),
-                                    dc_intl::tr("Connections"),
+                                    "Connected Apps",
+                                    "Connections",
                                     cx,
                                 );
                             }),
@@ -506,8 +506,8 @@ impl Root {
                                 this.close_full_profile(cx);
                                 // `CONNECTED_GAMES_CATEGORY`: "Messaging in Connected Games".
                                 this.open_settings_category(
-                                    dc_intl::tr("Messaging Permissions"),
-                                    dc_intl::tr("Messaging in Connected Games"),
+                                    "Messaging Permissions",
+                                    "Messaging in Connected Games",
                                     cx,
                                 );
                             }),
@@ -781,8 +781,8 @@ impl Root {
                                     this.open_settings_page("activity_privacy", cx);
                                 } else {
                                     this.open_settings_category(
-                                        dc_intl::tr("Connected Apps"),
-                                        dc_intl::tr("Connections"),
+                                        "Connected Apps",
+                                        "Connections",
                                         cx,
                                     );
                                 }
@@ -942,6 +942,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

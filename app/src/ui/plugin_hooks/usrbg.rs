@@ -707,7 +707,7 @@ impl Root {
             .bg(color("--control-secondary-background-default"))
             .text_color(color("--control-secondary-text-default"))
             .text_size(px(16.))
-            .child("Get your own USRBG banner")
+            .child(dc_intl::tr("Get your own USRBG banner"))
             .child(icon(
                 "link_external_small",
                 16.,

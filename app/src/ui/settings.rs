@@ -23,6 +23,7 @@ mod connections;
 mod content_filters;
 mod controls;
 mod custom_theme;
+mod emoji_style;
 pub(in crate::ui) mod footer;
 pub(in crate::ui) mod gear_menu;
 pub(in crate::ui) mod gift_inventory_page;
@@ -149,6 +150,7 @@ pub(super) const ALL_PAGES: &[Page] = &[
     Page::GameOverlay,
     Page::ConnectedApps,
     Page::Developer,
+    Page::Gravecord,
 ];
 
 struct Entry {
@@ -659,7 +661,7 @@ pub(super) fn mask_email(email: &str) -> String {
 
 /// `G7zwOk`: "{count} device" or "{count} devices".
 fn devices(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "device" } else { "devices" })
+    dc_intl::msg!("G7zwOk", count = count)
 }
 
 /// The add-game popout's buttons (module 158935 `fv`): the settings button, secondary or primary.
@@ -787,22 +789,30 @@ fn noticed(parts: &[(&str, bool)], base: &str) -> impl IntoElement {
     )
 }
 
-/// The text of the runs and the byte ranges of its link runs.
-fn run_ranges(parts: &[(&str, bool)]) -> (String, Vec<std::ops::Range<usize>>) {
+/// The text of the runs in the interface's language, the byte ranges of its link runs, and each one's place among the
+/// links of `parts`.
+fn run_ranges(parts: &[(&str, bool)]) -> (String, Vec<std::ops::Range<usize>>, Vec<usize>) {
+    use dc_intl::parts::Style;
+    let parts: Vec<(&str, Style)> = parts
+        .iter()
+        .map(|(part, link)| (*part, if *link { Style::Link } else { Style::Plain }))
+        .collect();
     let mut text = String::new();
     let mut links = Vec::new();
-    for (part, link) in parts {
+    let mut places = Vec::new();
+    for (part, style, place) in dc_intl::parts::linked(&parts) {
         let start = text.len();
-        text.push_str(part);
-        if *link {
+        text.push_str(&part);
+        if style == Style::Link {
             links.push(start..text.len());
+            places.push(place);
         }
     }
-    (text, links)
+    (text, links, places)
 }
 
 fn styled_runs(parts: &[(&str, bool)], base: &str, link_style: HighlightStyle) -> impl IntoElement {
-    let (text, links) = run_ranges(parts);
+    let (text, links, _) = run_ranges(parts);
     div()
         .text_size(px(14.))
         .line_height(px(18.))
@@ -888,7 +898,7 @@ fn linked_runs_styled(
     link_style: HighlightStyle,
     press: LinkPress,
 ) -> impl IntoElement + use<> {
-    let (text, links) = run_ranges(parts);
+    let (text, links, places) = run_ranges(parts);
     let styled = StyledText::new(text)
         .with_highlights(links.iter().map(|range| (range.clone(), link_style)));
     div()
@@ -900,7 +910,7 @@ fn linked_runs_styled(
                 // `e.stopPropagation()`: a link in a pressable row does not also press the row.
                 .on_click(links, move |index, _, cx| {
                     cx.stop_propagation();
-                    press(index, cx);
+                    press(places[index], cx);
                 }),
         )
 }
@@ -957,14 +967,19 @@ impl Row {
     }
 
     /// A clickable row ends in its value and a chevron, 12px apart.
-    fn link(mut self, value_text: Option<String>) -> Self {
+    fn link(self, value_text: Option<String>) -> Self {
+        self.link_with(value_text.map(|text| value(text).into_any_element()))
+    }
+
+    /// [`Row::link`] with an element where the value goes.
+    fn link_with(mut self, shown: Option<AnyElement>) -> Self {
         self.clickable = true;
         self.trailing = Some(
             div()
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .children(value_text.map(value))
+                .children(shown)
                 .child(mask_icon(
                     "settings_chevron",
                     24.,
@@ -1043,11 +1058,11 @@ pub(super) fn new_badge() -> impl IntoElement {
 
 /// The BETA pill.
 pub(super) fn beta_badge() -> impl IntoElement {
-    badge("BETA")
+    badge(dc_intl::uppercase(dc_intl::t("oW0eUd")))
 }
 
 /// `badge_...`: a pill beside a title, NEW or BETA.
-fn badge(text: &'static str) -> impl IntoElement {
+fn badge(text: impl IntoElement) -> impl IntoElement {
     div()
         .flex_none()
         .h(px(16.))
@@ -1058,6 +1073,8 @@ fn badge(text: &'static str) -> impl IntoElement {
         .line_height(px(16.))
         .font_weight(FontWeight(600.))
         .text_color(color("--badge-primary-text"))
+        // One word on a tile narrower than it: it goes on past the edge instead of breaking.
+        .whitespace_nowrap()
         .child(text)
 }
 
@@ -1074,13 +1091,38 @@ fn tile(icon_name: &str, background: &str, tint: &str) -> impl IntoElement {
 }
 
 /// `heading-xl/medium` with its note 4px under it, 20px of space, then a 1px spacer before the rows. `beta` puts the
-/// BETA pill after the title.
+/// BETA pill after the title. The buttons of `useHeaderDecoration` stand 24px after the text and centred on it (`eN` of
+/// module 528689); the text wraps before it reaches them.
 fn category_header(
     title: &'static str,
     beta: bool,
     description: Runs,
     marker: Option<AnyElement>,
+    decoration: Option<AnyElement>,
 ) -> impl IntoElement {
+    let words = div()
+        .debug_selector(|| "settings-header-words".to_owned())
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(24.))
+                .line_height(px(32.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-strong"))
+                .child(div().min_w_0().child(dc_intl::tr(title)))
+                .when(beta, |this| this.child(beta_badge())),
+        )
+        .when(!description.is_empty(), |this| {
+            // `runs_text` takes the link presses for the category `link_owner` named (Profile Privacy's Learn more).
+            this.child(render::runs_text(description, "--text-subtle"))
+        });
     div()
         .flex()
         .flex_col()
@@ -1088,25 +1130,10 @@ fn category_header(
             div()
                 .pb(px(20.))
                 .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(24.))
-                        .line_height(px(32.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--text-strong"))
-                        .child(div().min_w_0().child(dc_intl::tr(title)))
-                        .when(beta, |this| this.child(beta_badge())),
-                )
-                .when(!description.is_empty(), |this| {
-                    // `runs_text` takes the link presses for the category `link_owner` named (Profile Privacy's
-                    // Learn more).
-                    this.child(render::runs_text(description, "--text-subtle"))
-                }),
+                .items_center()
+                .gap(px(24.))
+                .child(words)
+                .children(decoration.map(|buttons| div().flex_none().child(buttons))),
         )
         // The spacer carries `data-settings-category-key`: the scroll-spy watches it.
         .child(div().relative().h(px(1.)).children(marker))
@@ -1117,7 +1144,7 @@ fn category(title: Option<&'static str>, rows: Vec<Row>) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .children(title.map(|title| category_header(title, false, &[], None)))
+        .children(title.map(|title| category_header(title, false, &[], None, None)))
         .child(
             div()
                 .flex()
@@ -1133,7 +1160,7 @@ fn category_marked(title: &'static str, marker: AnyElement, rows: Vec<Row>) -> A
     div()
         .flex()
         .flex_col()
-        .child(category_header(title, false, &[], Some(marker)))
+        .child(category_header(title, false, &[], Some(marker), None))
         .child(
             div()
                 .flex()
@@ -2023,7 +2050,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child(user.display_name().to_owned()),
+                        .child(crate::emoji_font::name(user.display_name().to_owned())),
                 )
                 .child(
                     div()
@@ -2336,7 +2363,8 @@ impl Root {
         let kept = |entry: &&Entry| {
             self.settings_page_available(entry.page)
                 && (search::page_matches(entry.page, entry.label, &query)
-                    || (typing && typing_indicator::matches(entry.page, &query)))
+                    || (typing && typing_indicator::matches(entry.page, &query))
+                    || emoji_style::matches(entry.page, &query))
         };
         let visible: Vec<_> = sections()
             .filter(|(label, entries)| {
@@ -2915,7 +2943,7 @@ impl Root {
                                 )
                                 .into_any_element(),
                                 None => described(
-                                    &[(dc_intl::tr("Loading your account standing..."), false)],
+                                    &[("Loading your account standing...", false)],
                                     "--text-subtle",
                                 )
                                 .into_any_element(),
@@ -2942,7 +2970,7 @@ impl Root {
                 Row::new(dc_intl::tr("Set up Family Center"))
                     .description(described(
                         &[(
-                            dc_intl::tr("Connect with a parent or guardian so they can stay in the loop. Your messages stay private and you\u{2019}ll always see exactly what they see."),
+                            "Connect with a parent or guardian so they can stay in the loop. Your messages stay private and you\u{2019}ll always see exactly what they see.",
                             false,
                         )],
                         "--text-subtle",
@@ -2961,7 +2989,7 @@ impl Root {
             vec![
                 Row::new(dc_intl::tr("Disable your account"))
                     .description(described(
-                        &[(dc_intl::tr("Temporarily disable your account."), false)],
+                        &[("Temporarily disable your account.", false)],
                         "--text-subtle",
                     ))
                     .trailing(opens(
@@ -2973,7 +3001,7 @@ impl Root {
                     )),
                 Row::new(dc_intl::tr("Close your account"))
                     .description(described(
-                        &[(dc_intl::tr("Permanently close your account."), false)],
+                        &[("Permanently close your account.", false)],
                         "--text-subtle",
                     ))
                     .trailing(opens(
@@ -3062,7 +3090,7 @@ impl Root {
                 Page::Experiments => self.experiments_page(cx),
                 Page::Gravecord => match nested_subpage {
                     Some(actions::Subpage::ReportBug) => self.report_bug_page(cx),
-                    _ => self.gravecord_page(cx),
+                    _ => self.gravecord_page(panel_width, window, cx),
                 },
                 Page::Plugins => match nested_subpage {
                     Some(actions::Subpage::BackupRestore) => self.backup_page(cx),
@@ -3276,8 +3304,8 @@ impl Root {
                         self.nested_header(panel.title(), cx)
                     } else if let Some(subpage) = nested_subpage {
                         self.nested_header_with_parent(
-                            subpage.parent_label(),
-                            subpage.title(),
+                            dc_intl::tr(subpage.parent_label()),
+                            dc_intl::tr(subpage.title()),
                             false,
                             cx,
                         )
@@ -3436,7 +3464,8 @@ impl Root {
                 .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)))
                 .child(modal),
         )
-        .with_priority(1);
+        .with_priority(1)
+        .stacked();
         // The window's own buttons and the drag area above the scrim are the app's fixed system bar
         // (`Root::system_bar`), drawn over every dialog, so the copy of the dialog that plays its exit does not
         // carry them.
@@ -3833,7 +3862,7 @@ mod tests {
             age_gated_article(stores.location_metadata.get_country_code())
                 .ends_with("38860612202775-Age-Assurance-for-Brazilian-Users")
         );
-        let (text, links) = run_ranges(&[("see ", false), ("blog", true), (".", false)]);
+        let (text, links, _) = run_ranges(&[("see ", false), ("blog", true), (".", false)]);
         assert_eq!(&text[links[0].clone()], "blog");
     }
 
@@ -4033,6 +4062,58 @@ mod gravecord_gpui_tests {
         );
     }
 
+    /// The NEW pill on a 48px tile is one line in every language, wider than the tile or not.
+    #[gpui::test]
+    fn a_long_badge_on_a_tile_does_not_break(cx: &mut gpui::TestAppContext) {
+        struct Tile;
+        impl Render for Tile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let at = |name: &'static str| div().absolute().left(px(2.)).debug_selector(move || name.to_owned());
+                div()
+                    .size_full()
+                    .child(div().relative().size(px(48.)).child(at("on-tile").child(badge("WWWWWWWWWW"))))
+                    .child(div().relative().size(px(480.)).child(at("free").child(badge("WWWWWWWWWW"))))
+            }
+        }
+        let (_view, cx) = cx.add_window_view(|_, _| Tile);
+        cx.run_until_parked();
+        let free = cx.debug_bounds("free").unwrap().size;
+        assert!(free.width > px(48.), "{free:?}");
+        assert_eq!(cx.debug_bounds("on-tile").unwrap().size, free);
+    }
+
+    /// A header's text wraps before the buttons beside it.
+    #[gpui::test]
+    fn a_long_header_stops_before_its_buttons(cx: &mut gpui::TestAppContext) {
+        struct Header;
+        impl Render for Header {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let buttons = div()
+                    .debug_selector(|| "header-buttons".to_owned())
+                    .w(px(300.))
+                    .h(px(40.));
+                let words = "Keybinds are custom shortcuts that let you do certain actions within Discord without having to navigate menus.";
+                let description: Runs = Box::leak(Box::new([(words, false)]));
+                div().w(px(696.)).child(category_header(
+                    "Custom Keybinds",
+                    false,
+                    description,
+                    None,
+                    Some(buttons.into_any_element()),
+                ))
+            }
+        }
+        let (_view, cx) = cx.add_window_view(|_, _| Header);
+        cx.run_until_parked();
+        let words = cx.debug_bounds("settings-header-words").unwrap();
+        let buttons = cx.debug_bounds("header-buttons").unwrap();
+        assert_eq!(buttons.right(), px(696.));
+        assert_eq!(words.right() + px(24.), buttons.left());
+        // The title, the space and at least two lines of the description.
+        assert!(words.size.height >= px(32. + 4. + 36.), "{words:?}");
+        assert_eq!(words.center().y, buttons.center().y);
+    }
+
     /// The card is 220px wide: a long name ends in an ellipsis and leaves the avatar whole.
     #[gpui::test]
     fn a_long_name_leaves_the_settings_avatar_its_size(cx: &mut gpui::TestAppContext) {
@@ -4180,8 +4261,11 @@ mod gravecord_gpui_tests {
     fn the_app_behind_the_settings_is_not_drawn_again_while_they_open() {
         use crate::ui::watched::{frame, in_a_guild, one_channel};
         in_a_guild(one_channel(), |root, cx, watch| {
+            motion::step_clock();
             root.update(cx, |root, cx| root.open_settings_page("appearance", cx));
             cx.run_until_parked();
+            // On a slow computer the page takes longer to come than the whole entrance.
+            std::thread::sleep(std::time::Duration::from_secs(1));
             let panes = Rc::new(Cell::new(0));
             let _watching: Vec<_> = root.update(cx, |root, cx| {
                 let views = &root.settings_views;
@@ -4199,7 +4283,7 @@ mod gravecord_gpui_tests {
             assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
             cx.run_until_parked();
             watch.take();
-            for _ in 0..3 {
+            for _ in 0..6 {
                 frame(cx, 16);
             }
             watch.main_alone("the entrance");

@@ -6,6 +6,7 @@
 //! Create goes through `group_dm_create.rs`: one person opens the DM, more make a group, non-friends get an invite link.
 //! Measured in `design/dom/friends/group-dm-darker-cozy.json` and `group-dm-selected-darker-cozy.json`.
 
+use super::friend_nickname::found_by;
 use super::{Root, avatar_source, color, editor_style, icon, modal};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -65,13 +66,15 @@ pub(super) fn affinities(body: &Value) -> Vec<(Id, f64)> {
 }
 
 /// Store `L()` with an empty query, then the name filter: friends and non-friend affinity users, without blocked
-/// people, bots and yourself, sorted by affinity and then by lowercased name.
-pub(super) fn candidates(
+/// people, bots and yourself, sorted by affinity and then by lowercased name. A friend's nickname goes before the
+/// display name, and either one finds them.
+pub(super) fn candidates<'a>(
     friends: &[User],
     affinity: &[(Id, f64)],
     relationships: &std::collections::HashMap<Id, u64>,
     users: &dc_state::users::Users,
     me: Option<Id>,
+    nickname: impl Fn(Id) -> Option<&'a str>,
     query: &str,
 ) -> Vec<User> {
     let probability = |user: Id| {
@@ -98,20 +101,17 @@ pub(super) fn candidates(
         }
     }
     let query = query.trim().to_lowercase();
-    list.retain(|user| {
-        query.is_empty()
-            || user.display_name().to_lowercase().contains(&query)
-            || user.username.to_lowercase().contains(&query)
-    });
+    list.retain(|user| query.is_empty() || found_by(nickname(user.id), user, &query));
+    let name = |user: &User| {
+        nickname(user.id)
+            .unwrap_or(user.display_name())
+            .to_lowercase()
+    };
     list.sort_by(|a, b| {
         probability(b.id)
             .partial_cmp(&probability(a.id))
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                a.display_name()
-                    .to_lowercase()
-                    .cmp(&b.display_name().to_lowercase())
-            })
+            .then_with(|| name(a).cmp(&name(b)))
     });
     list
 }
@@ -148,7 +148,7 @@ impl Root {
         });
         let search = cx.new(|cx| {
             let mut editor = Editor::search(editor_style(), cx);
-            editor.set_placeholder("Search".to_owned());
+            editor.set_placeholder_key("5h0QOP");
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -211,6 +211,7 @@ impl Root {
             &self.stores.relationships,
             &self.stores.users,
             self.stores.current_user.as_ref().map(|user| user.id),
+            |user| self.nickname_for(user),
             &picker.query,
         );
         // The people already in the conversation are not offered again.
@@ -328,7 +329,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-strong"))
-                    .child(user.display_name().to_owned()),
+                    .child(crate::emoji_font::name(self.picker_name(user))),
             )
             .child(
                 div()
@@ -406,7 +407,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(user.display_name().to_owned()),
+                            .child(crate::emoji_font::name(self.picker_name(user))),
                     )
                     .child(
                         div()
@@ -466,20 +467,18 @@ impl Root {
                 .map(|known| known.kind == 3)
         });
         let title = match group {
-            None => "New Message",
-            Some(true) => "Invite to Group DM",
-            Some(false) => "Add to DM",
+            None => dc_intl::tr("New Message"),
+            Some(true) => dc_intl::tr("Invite to Group DM"),
+            Some(false) => dc_intl::tr("Add to DM"),
         };
         // `getSubtitle`: the room left, counting you and the people already there.
         let remaining = GROUP_LIMIT as i64 - (members.len() + picker.selected.len() + 1) as i64;
         let subtitle = if picker.channel.is_none() {
-            format!("Group DMs can have up to {GROUP_LIMIT} members.")
+            dc_intl::msg!("t9mhPt", number = GROUP_LIMIT)
         } else if remaining <= 0 {
-            format!("This group has a {GROUP_LIMIT} member limit.")
-        } else if remaining == 1 {
-            "You can add 1 more person.".to_owned()
+            dc_intl::msg!("xYr004", number = GROUP_LIMIT)
         } else {
-            format!("You can add {remaining} more people.")
+            dc_intl::msg!("barkEr", number = remaining)
         };
         let waiting = picker.channel.is_some() && picker.selected.is_empty();
         let rows = self.group_dm_rows();
@@ -495,7 +494,7 @@ impl Root {
         let empty_tags = tags.is_empty();
         search.update(cx, |editor, _| {
             editor.set_placeholder(if empty_tags {
-                "Search".to_owned()
+                dc_intl::t("5h0QOP").to_owned()
             } else {
                 String::new()
             })
@@ -559,7 +558,7 @@ impl Root {
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
             .text_color(color("--control-primary-text-default"))
-            .child("Add")
+            .child(dc_intl::tr("Add"))
             .when(waiting, |this| this.opacity(0.5))
             .when(!waiting, |this| {
                 this.cursor_pointer()
@@ -578,7 +577,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Or, send an invite link"),
+                    .child(dc_intl::tr("Or, send an invite link")),
             )
             .child(
                 div()
@@ -610,7 +609,8 @@ impl Root {
                         div()
                             .id("group-dm-invite-link")
                             .h(px(26.))
-                            .w(px(82.))
+                            .min_w(px(82.))
+                            .px(px(4.))
                             .rounded(px(4.))
                             .flex()
                             .items_center()
@@ -623,9 +623,9 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-primary-text-default"))
                             .child(if invite_code.is_some() {
-                                "Copy"
+                                dc_intl::tr("Copy")
                             } else {
-                                "Create"
+                                dc_intl::tr("Create")
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let Some(channel) = invite_channel else {
@@ -716,7 +716,7 @@ impl Root {
                 } else if picker.channel.is_some() {
                     vec![modal::button(
                         "group-dm-create",
-                        "Create Group Message",
+                        dc_intl::tr("Create Group Message"),
                         if waiting {
                             modal::Tone::PrimaryDisabled
                         } else {
@@ -728,16 +728,16 @@ impl Root {
                     vec![
                         modal::button(
                             "group-dm-cancel",
-                            "Cancel",
+                            dc_intl::t("ETE/oC"),
                             modal::Tone::Secondary,
                             |this, _, _| this.group_dm = None,
                         ),
                         modal::button(
                             "group-dm-create",
                             if several {
-                                "Create Group Message"
+                                dc_intl::tr("Create Group Message")
                             } else {
-                                "Create Message"
+                                dc_intl::tr("Create Message")
                             },
                             if waiting {
                                 modal::Tone::PrimaryDisabled
@@ -784,11 +784,32 @@ mod tests {
         let users = dc_state::users::Users::from(users);
         let relationships = HashMap::from([(1, 1), (2, 1), (4, 2)]);
         let affinity = vec![(3, 0.5), (4, 0.9), (1, 0.1)];
-        let list = candidates(&friends, &affinity, &relationships, &users, Some(9), "");
+        let list = candidates(&friends, &affinity, &relationships, &users, Some(9), |_| None, "");
         let names: Vec<&str> = list.iter().map(|user| user.username.as_str()).collect();
         assert_eq!(names, ["mor", "zed", "amy"]);
-        let found = candidates(&friends, &affinity, &relationships, &users, Some(9), "AM");
+        let found = candidates(&friends, &affinity, &relationships, &users, Some(9), |_| None, "AM");
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn a_friend_is_found_and_ranked_by_the_nickname_too() {
+        let mut amy = user(2, "amy");
+        amy.global_name = Some("Amelia".to_owned());
+        let friends = vec![user(1, "bob"), amy];
+        let relationships = HashMap::from([(1, 1), (2, 1)]);
+        let users = dc_state::users::Users::from(HashMap::new());
+        let nickname = |user: Id| (user == 2).then_some("Zebra");
+        let find = |query: &str| -> Vec<Id> {
+            candidates(&friends, &[], &relationships, &users, Some(9), nickname, query)
+                .iter()
+                .map(|user| user.id)
+                .collect()
+        };
+        assert_eq!(find(""), [1, 2], "the nickname ranks her last");
+        for query in ["zeb", "AMEL", "amy"] {
+            assert_eq!(find(query), [2], "{query}");
+        }
+        assert!(find("nobody").is_empty());
     }
 
     #[test]
@@ -812,7 +833,7 @@ mod tests {
             dc_state::users::Users::from(HashMap::from([(12, bot_aff), (13, user(13, "bob"))]));
         let relationships = HashMap::from([(10, 1), (11, 1)]);
         let affinity = vec![(12, 0.9), (13, 0.4)];
-        let list = candidates(&friends, &affinity, &relationships, &users, Some(9), "");
+        let list = candidates(&friends, &affinity, &relationships, &users, Some(9), |_| None, "");
         let ids: Vec<Id> = list.into_iter().map(|u| u.id).collect();
         assert_eq!(ids, [13, 11]);
     }

@@ -99,7 +99,7 @@ fn rows(board: &[UserWidget], game: &str) -> Vec<(u8, String, &'static str, Opti
                 index as u8,
                 dc_intl::tr(if inside { remove } else { add }).to_string(),
                 *icon,
-                full.then_some("Max games reached"),
+                full.then_some(dc_intl::tr("Max games reached")),
             )
         })
         .collect()

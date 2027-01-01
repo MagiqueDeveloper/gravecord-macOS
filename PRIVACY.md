@@ -51,6 +51,7 @@ gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/graveco
 | Activities (`*.discordsays.com`) | Only when you launch an Activity | The Activity loads in a web view |
 | Cloudflare (`1.1.1.1`) and Google (`8.8.8.8`) DNS-over-HTTPS | Only after your system's DNS fails to reach Discord, for the rest of that session | The names of Discord's hosts to look up, without any Discord identity. They also see your IP address. |
 | BetterDiscord's theme store (`api.betterdiscord.app`) | Only when you open the Store tab in Themes settings or press Load BetterDiscord Store | A plain request for the theme list |
+| jsDelivr (`cdn.jsdelivr.net`) | Only after you choose an emoji style other than Discord's, or scroll to the list of styles in Appearance settings | Picture requests for the emoji on screen, each kept on disk afterwards. The address names the emoji. |
 | Hosts named by your themes | Only for themes you install or add as online links | Plain requests for the CSS, fonts and pictures the theme points to |
 
 **How these requests reach other sites:**
@@ -197,7 +198,7 @@ The client stores this data in `%LOCALAPPDATA%\gravecord` on Windows and in
 | Playing media | An audio or video attachment over 16 MB, in a temporary file while it plays. It is deleted when the player lets go of it |
 | Web view data | Cookies of the captcha, Activities and video players, kept as a browser would keep them |
 | Debug logs | Only while Debug Logging is on (Voice & Video > Advanced), or always in a nightly tester build. The newest five files are kept. They leave your PC only if you click Upload Logs, which sends them to Discord, or attach them to a report yourself. |
-| `panic.log` | The error message and code location of a crash. It is never sent anywhere. |
+| `panic.log` | The error message and code location of a crash. It is never sent anywhere. A file you save with Report a Bug also lists the crashes of gravecord that Windows noted in its own log in the last two weeks: time, version, and the module and place of the fault. |
 | Clips | Clips you save |
 | Clip voice command | Off by default. While clips are being recorded, it looks for "gravecord, clip that" in the sound of the microphone that is already open, also while you are muted. That sound stays in memory for a moment and is never saved, logged or sent. |
 

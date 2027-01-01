@@ -116,6 +116,7 @@ pub(super) fn one_channel() -> Value {
 pub(super) fn frame(cx: &mut VisualTestContext, wait: u64) {
     let wait = Duration::from_millis(wait);
     std::thread::sleep(wait);
+    super::motion::pass(wait);
     cx.executor().advance_clock(wait);
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();

@@ -236,11 +236,7 @@ fn app_icon_key(id: &str) -> String {
 
 /// `AioIGb`: "1 connection" or "N connections".
 pub(super) fn count_line(count: usize) -> String {
-    if count == 1 {
-        "1 connection".to_owned()
-    } else {
-        format!("{count} connections")
-    }
+    dc_intl::format("AioIGb", &[("count", dc_intl::Arg::Num(count as f64))])
 }
 
 /// One connected account as a row shows it: its platform, its name and the route that removes it.
@@ -282,37 +278,57 @@ pub(in crate::ui) struct App {
     pub scopes: Vec<String>,
 }
 
-/// Maps Discord OAuth2 scopes to human-readable permission descriptions (`X.rY` in module 361328).
+/// What an authorized app may do, by its OAuth2 scope: the messages of module 179771. `webhook.incoming` has none there.
+const SCOPES: &[(&str, &str)] = &[
+    ("identify", "DD9KQh"),
+    ("identify.premium", "xhQsxx"),
+    ("openid", "R5IKv1"),
+    ("email", "rvFS2t"),
+    ("bot", "pRpdox"),
+    ("connections", "1AwaU1"),
+    ("messages.read", "jVXrHb"),
+    ("guilds", "QKGJkC"),
+    ("guilds.join", "ETGDR9"),
+    ("guilds.members.read", "o6M1aS"),
+    ("guilds.channels.read", "BWGAgt"),
+    ("gdm.join", "55B4wA"),
+    ("rpc", "EDBEeK"),
+    ("rpc.notifications.read", "6kDHWV"),
+    ("rpc.voice.read", "rznmpz"),
+    ("rpc.voice.write", "531s7c"),
+    ("rpc.video.read", "zbUSWO"),
+    ("rpc.video.write", "y+MdAM"),
+    ("rpc.screenshare.read", "b0i0CO"),
+    ("rpc.screenshare.write", "9Rmxux"),
+    ("rpc.activities.write", "KQwJDf"),
+    ("applications.builds.upload", "Iwbtgk"),
+    ("applications.builds.read", "ZkZCCW"),
+    ("applications.commands", "H4q49X"),
+    ("applications.commands.update", "mxeq6u"),
+    ("applications.commands.permissions.update", "7SIoW7"),
+    ("applications.store.update", "Rba/Xn"),
+    ("applications.entitlements", "xeNgGI"),
+    ("activities.read", "4+tSce"),
+    ("activities.write", "6OsWXX"),
+    ("activities.invites.write", "IM4Cje"),
+    ("relationships.read", "521/7W"),
+    ("relationships.write", "qR/txQ"),
+    ("voice", "XK5zdO"),
+    ("dm_channels.read", "w8emlT"),
+    ("dm_channels.messages.read", "FHeB8p"),
+    ("dm_channels.messages.write", "mdh+xY"),
+    ("role_connections.write", "Bv0wZj"),
+    ("presences.read", "JUWeyf"),
+    ("presences.write", "apHLwv"),
+    ("gateway.connect", "uJd+85"),
+    ("payment_sources.country_code", "hycwLK"),
+    ("application_identities.write", "1zioRF"),
+    ("webhook.incoming", "settings.webhook-scope"),
+];
+
+/// A scope in words, a scope no message names as it is.
 pub(super) fn scope_description(scope: &str) -> String {
-    match scope {
-        "identify" => dc_intl::tr("Access your username, avatar, and banner").to_owned(),
-        "email" => dc_intl::tr("Access your email address").to_owned(),
-        "connections" => "Access third-party connections".to_owned(),
-        "guilds" => dc_intl::tr("Know what servers you're in").to_owned(),
-        "guilds.join" => dc_intl::tr("Join servers for you").to_owned(),
-        "guilds.members.read" => "Read your server member info".to_owned(),
-        "gdm.join" => "Add you to a group DM".to_owned(),
-        "bot" => dc_intl::tr("Add a bot to a server").to_owned(),
-        "webhook.incoming" => "Create a webhook in a server".to_owned(),
-        "applications.commands" => "Create commands in a server".to_owned(),
-        "applications.commands.permissions.update" => {
-            "Update command permissions in servers".to_owned()
-        }
-        "messages.read" => "Read messages in local client channels".to_owned(),
-        "relationships.read" => "Know who your friends are".to_owned(),
-        "activities.read" => "Access your activity data".to_owned(),
-        "activities.write" => "Update your activity status".to_owned(),
-        "voice" => "See voice channel activity".to_owned(),
-        "rpc" => "Control your Discord client".to_owned(),
-        "rpc.notifications.read" => "Read Discord notifications".to_owned(),
-        "rpc.voice.read" => "Read your voice settings".to_owned(),
-        "rpc.voice.write" => "Change your voice settings".to_owned(),
-        "rpc.activities.write" => "Update your Rich Presence".to_owned(),
-        "role_connections.write" => "Update your Linked Roles connection metadata".to_owned(),
-        "dm_channels.read" => "Access your direct messages list".to_owned(),
-        "openid" => "Verify your identity using OpenID Connect".to_owned(),
-        _ => scope.to_owned(),
-    }
+    SCOPES.iter().find(|(known, _)| *known == scope).map_or(scope, |(_, key)| dc_intl::t(key)).to_owned()
 }
 
 pub(super) fn apps_of(list: &[Value]) -> Vec<App> {
@@ -750,7 +766,7 @@ impl Root {
         let editor = cx.new(|cx| {
             let mut editor = crate::editor::Editor::new(crate::ui::editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::t("5prvKe").to_owned());
+            editor.set_placeholder_key("5prvKe");
             if !query.is_empty() {
                 editor.set_text(&query);
             }
@@ -878,7 +894,7 @@ impl Root {
                             None => SharedString::from(initial).into_any_element(),
                         });
                     let permissions = if app.scopes.is_empty() {
-                        vec!["\u{2022} No permissions requested".to_owned()]
+                        vec![format!("\u{2022} {}", dc_intl::tr("No permissions requested"))]
                     } else {
                         app.scopes
                             .iter()
@@ -1037,6 +1053,9 @@ mod tests {
             "Access your username, avatar, and banner"
         );
         assert_eq!(scope_description("custom.scope"), "custom.scope");
+        for (scope, key) in SCOPES {
+            assert!(dc_intl::has_key(key), "{scope}: {key}");
+        }
         let Request::Rest { route, .. } = app_removal(&apps[0]) else {
             panic!("a rest request");
         };

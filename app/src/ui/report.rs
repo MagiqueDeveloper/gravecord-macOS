@@ -239,7 +239,7 @@ impl Root {
                     open.menu = Some(body.clone());
                 } else {
                     self.report = None;
-                    self.put_app_toast("Unable to load report menu.".to_owned(), false, cx);
+                    self.put_app_toast(dc_intl::tr("Unable to load report menu.").to_owned(), false, cx);
                 }
             }
             cx.notify();
@@ -271,11 +271,11 @@ impl Root {
                 } else {
                     open.error = Some(
                         if report["body"]["code"].as_u64() == Some(INVALID_FORM_BODY) {
-                            "We couldn't locate the content you are trying to report. Please review the details of \
-                         your submission and re-submit."
+                            dc_intl::tr("We couldn't locate the content you are trying to report. Please review the details of \
+                         your submission and re-submit.")
                             .to_owned()
                         } else {
-                            "There was an error trying to submit this report. Please try again!"
+                            dc_intl::tr("There was an error trying to submit this report. Please try again!")
                                 .to_owned()
                         },
                     );
@@ -503,7 +503,7 @@ impl Root {
                             .line_height(px(22.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child(shown.author.display_name().to_owned()),
+                            .child(crate::emoji_font::name(shown.author.display_name().to_owned())),
                     )
                     .children(tag)
                     .child(
@@ -515,7 +515,7 @@ impl Root {
                             .text_size(px(12.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-muted"))
-                            .child(header_time(shown.local_time(), chrono::Local::now())),
+                            .child(header_time(shown.local_time(), dc_state::local_time::local_now())),
                     ),
             )
             .child(self.content(shown));
@@ -524,7 +524,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(Self::report_heading("Selected Message", 500.))
+            .child(Self::report_heading(dc_intl::tr("Selected Message"), 500.))
             .child(
                 div()
                     .relative()
@@ -560,7 +560,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(Self::report_heading("Selected User", 500.))
+            .child(Self::report_heading(dc_intl::tr("Selected User"), 500.))
             .child(
                 div()
                     .p(px(16.))
@@ -615,7 +615,7 @@ impl Root {
             .flex()
             .flex_col()
             .when(!hidden, |this| {
-                this.child(Self::report_heading("Learn More", 500.).mb(px(8.)))
+                this.child(Self::report_heading(dc_intl::t("hvVgAZ"), 500.).mb(px(8.)))
             })
             .child(
                 div()
@@ -817,7 +817,7 @@ impl Root {
                 .mb(px(8.))
                 .flex()
                 .flex_col()
-                .child(Self::report_heading("Report Category", 600.).mb(px(8.)))
+                .child(Self::report_heading(dc_intl::tr("Report Category"), 600.).mb(px(8.)))
                 .children(lines.into_iter().enumerate().map(|(index, line)| {
                     div()
                         .relative()
@@ -952,9 +952,9 @@ impl Root {
             rows.push(
                 row(
                     "report-ignore",
-                    format!("Ignore {name}"),
-                    "Get space without letting them know",
-                    if done { "Ignored" } else { "Ignore" },
+                    dc_intl::msg!("U3yyFs", username = name),
+                    dc_intl::tr("Get space without letting them know"),
+                    if done { dc_intl::tr("Ignored") } else { dc_intl::t("ICYEfY") },
                     done,
                     false,
                 )
@@ -973,9 +973,9 @@ impl Root {
             rows.push(
                 row(
                     "report-block",
-                    format!("Block {name}"),
-                    "Stop seeing their messages",
-                    if blocked { "Blocked" } else { "Block" },
+                    dc_intl::msg!("Q1o/f3", username = name),
+                    dc_intl::tr("Stop seeing their messages"),
+                    if blocked { dc_intl::tr("Blocked") } else { dc_intl::t("l+7PZY") },
                     blocked,
                     true,
                 )
@@ -1002,7 +1002,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
-                        .child("More you can do"),
+                        .child(dc_intl::tr("More you can do")),
                 )
                 .child(
                     div()
@@ -1137,10 +1137,10 @@ impl Root {
             );
         }
         let label = match kind.as_str() {
-            "submit" => "Submit Report",
-            "next" => "Next",
-            "cancel" => "Cancel",
-            _ => "Done",
+            "submit" => dc_intl::tr("Submit Report"),
+            "next" => dc_intl::t("PDTjLN"),
+            "cancel" => dc_intl::t("ETE/oC"),
+            _ => dc_intl::tr("Done"),
         };
         let tone = match kind.as_str() {
             "submit" => "critical",
@@ -1164,7 +1164,7 @@ impl Root {
                             .when(open.submitting, |this| this.opacity(0.5))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.report_back(cx)))
-                            .child("Back"),
+                            .child(dc_intl::tr("Back")),
                     )
                 })
                 .when(forward, |this| {
@@ -1319,6 +1319,7 @@ impl Root {
                     .child(modal.posed(pose)),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }

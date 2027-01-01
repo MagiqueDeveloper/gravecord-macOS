@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[path = "src/own.rs"]
+mod own;
 
 #[derive(Clone, Copy)]
 struct RawEntry {
@@ -256,8 +260,63 @@ fn parse_entries(text: &str) -> Vec<RawEntry> {
     entries
 }
 
+/// The table of `entries`, each in the source `source_idx`.
+fn write_entries(writer: &mut impl Write, entries: &[(u8, RawEntry)]) {
+    writeln!(writer, "&[").expect("write entries header");
+    for (source_idx, entry) in entries {
+        writeln!(
+            writer,
+            "Entry {{ key_off: {}, raw_off: {}, raw_len: {}, source_idx: {source_idx}, key_len: {} }},",
+            entry.key_off, entry.raw_off, entry.raw_len, entry.key_len
+        )
+        .expect("write entry");
+    }
+    write!(writer, "]").expect("write entries footer");
+}
+
+fn key_in(text: &str, entry: RawEntry) -> &str {
+    &text[entry.key_off as usize..][..entry.key_len as usize]
+}
+
+/// The messages of a file of own messages: each key with its value in a catalog's JSON form and, when it is plain text,
+/// with its text.
+fn own_messages(path: &Path) -> Vec<(String, String, Option<String>)> {
+    let shown = path.display();
+    println!("cargo:rerun-if-changed={shown}");
+    let file = fs::read_to_string(path).unwrap_or_else(|error| panic!("read {shown}: {error}"));
+    let messages = own::read(&file).unwrap_or_else(|error| panic!("{shown}: {error}"));
+    let value = |(key, message): (&str, &str)| {
+        let value = own::json(message).unwrap_or_else(|error| panic!("{shown}: {key}: {error}"));
+        (key.to_owned(), value, own::literal(message).ok().flatten())
+    };
+    messages.into_iter().map(value).collect()
+}
+
+/// The own messages of a language in the lines `src/own_texts.rs` describes.
+fn own_lines(path: &Path, own_keys: &[&str]) -> String {
+    let mut values = BTreeMap::new();
+    for (key, value, _) in own_messages(path) {
+        assert!(values.insert(key.clone(), value).is_none(), "{}: {key} is there twice", path.display());
+    }
+    let mut lines = String::new();
+    for key in own_keys {
+        lines.push_str(&values.remove(*key).unwrap_or_default());
+        lines.push('\n');
+    }
+    for (key, value) in values {
+        assert!(own::official(&key), "{}: {key} is not in English", path.display());
+        lines.push_str(&format!("{key} {value}\n"));
+    }
+    lines
+}
+
+/// Locales that read the own messages of another one, with their own numbers.
+const READERS: [(&str, &str); 1] = [("es-419", "es-ES")];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/own.rs");
+    println!("cargo:rerun-if-changed=data/own");
     println!("cargo:rerun-if-changed=data/en-US.json.zst");
     let compressed = fs::read("data/en-US.json.zst").expect("read data/en-US.json.zst");
     let decoded = zstd::decode_all(&compressed[..]).expect("decompress data/en-US.json.zst");
@@ -265,19 +324,60 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("en-US.json"), text.as_bytes()).expect("write OUT_DIR/en-US.json");
 
-    let entries = parse_entries(text);
+    let own_folder = Path::new("data/own");
+    let own_english = own_messages(&own_folder.join("en-US.txt"));
+    let values: Vec<String> =
+        own_english.iter().map(|(key, value, _)| format!("{}:{value}", own::quoted(key))).collect();
+    let own_text = format!("{{{}}}", values.join(","));
+    let mut own_literals: Vec<(&str, &str)> =
+        own_english.iter().filter_map(|(key, _, text)| Some((text.as_deref()?, key.as_str()))).collect();
+    own_literals.sort_unstable();
+    fs::write(out_dir.join("own-en-US.json"), &own_text).expect("write OUT_DIR/own-en-US.json");
+    let mut entries: Vec<(u8, RawEntry)> = parse_entries(text).into_iter().map(|entry| (0, entry)).collect();
+    let own_entries = parse_entries(&own_text);
+    entries.extend(own_entries.iter().map(|entry| (1, *entry)));
+    let key_of = |(source, entry): (u8, RawEntry)| key_in(if source == 0 { text } else { &own_text }, entry);
+    entries.sort_by(|a, b| key_of(*a).cmp(key_of(*b)));
     let table_path = out_dir.join("en-US-entries.rs");
     let file = File::create(&table_path).expect("create OUT_DIR/en-US-entries.rs");
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    writeln!(writer, "&[").expect("write entries header");
-    for entry in entries {
-        writeln!(
-            writer,
-            "Entry {{ key_off: {}, raw_off: {}, raw_len: {}, source_idx: 0, key_len: {} }},",
-            entry.key_off, entry.raw_off, entry.raw_len, entry.key_len
-        )
-        .expect("write entry");
-    }
-    writeln!(writer, "]").expect("write entries footer");
+    write_entries(&mut writer, &entries);
     writer.flush().expect("flush OUT_DIR/en-US-entries.rs");
+
+    // The other languages of the own messages, and the plain English ones by their text.
+    let mut locales: Vec<PathBuf> = fs::read_dir(own_folder)
+        .expect("read data/own")
+        .map(|file| file.expect("read data/own").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
+        .collect();
+    locales.sort();
+    let own_keys: Vec<&str> = own_entries.iter().map(|entry| key_in(&own_text, *entry)).collect();
+    let starts: Vec<u32> = own_entries.iter().map(|entry| entry.key_off).collect();
+    let mut code = format!("static KEYS: [u32; {}] = {starts:?};\n", starts.len());
+    let mut languages = Vec::new();
+    for path in locales {
+        let locale = path.file_stem().and_then(|name| name.to_str()).expect("a locale's name");
+        if locale == "en-US" {
+            continue;
+        }
+        let lines = own_lines(&path, &own_keys);
+        let packed = zstd::bulk::compress(lines.as_bytes(), 22).expect("compress own messages");
+        let (length, size) = (lines.len(), packed.len());
+        let name = format!("PACKED_{}", languages.len());
+        let file = format!("own-{locale}.zst");
+        fs::write(out_dir.join(&file), packed).expect("write OUT_DIR/own-<locale>.zst");
+        code.push_str(&format!(
+            "static {name}: [u8; {size}] = *include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\"));\n"
+        ));
+        let readers = READERS.iter().filter(|(_, read)| *read == locale).map(|(reader, _)| *reader);
+        for locale in std::iter::once(locale).chain(readers) {
+            languages.push(format!(
+                "Language {{ locale: {locale:?}, packed: &{name}, length: {length}, texts: OnceLock::new() }}"
+            ));
+        }
+    }
+    let count = languages.len();
+    code.push_str(&format!("pub(crate) static LANGUAGES: [Language; {count}] = [{}];\n", languages.join(",\n")));
+    fs::write(out_dir.join("own.rs"), code).expect("write OUT_DIR/own.rs");
+    fs::write(out_dir.join("own-texts.rs"), format!("&{own_literals:?}")).expect("write OUT_DIR/own-texts.rs");
 }

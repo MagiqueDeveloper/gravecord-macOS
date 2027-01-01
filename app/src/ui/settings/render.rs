@@ -168,19 +168,20 @@ pub(super) fn label_extent(
     badge: bool,
     description: Runs,
 ) -> (Pixels, Pixels) {
-    let text: String = description.iter().map(|(part, _)| *part).collect();
+    let drawn = dc_intl::tr(label);
+    let (text, ..) = super::run_ranges(description);
     let description_cap = description_max_width(window);
     // The NEW badge: 8px gap, 8px padding each side around 12px semibold text.
     let badge_width = if badge {
-        px(8. + 16.) + measure(window, badge_text(label), 12., 600.)
+        px(8. + 16.) + measure(window, &badge_text(label), 12., 600.)
     } else {
         px(0.)
     };
-    let widest = measure(window, label, 16., 500.)
+    let widest = measure(window, drawn, 16., 500.)
         .max(measure(window, &text, 14., 400.).min(description_cap));
-    let max_content = (measure(window, label, 16., 500.) + badge_width).max(widest);
+    let max_content = (measure(window, drawn, 16., 500.) + badge_width).max(widest);
     let min_content = badge_width
-        .max(longest_word(window, label, 16., 500.))
+        .max(longest_word(window, drawn, 16., 500.))
         .max(longest_word(window, &text, 14., 400.));
     (max_content, min_content)
 }
@@ -202,8 +203,13 @@ pub(super) fn label_track(available: f32, label: (Pixels, Pixels), control: f32)
 /// How tall a select's open list gets before it scrolls (the language list has 31 rows). The official list's own
 /// limit is not in the extracted dom; this holds eight rows.
 const SELECT_LIST_MAX: f32 = 336.;
-const VOICE_SOUNDS_LIST: &str = "voice_and_video_sounds_list";
-const SOUNDS_SHOWN_NODES: usize = 7;
+pub(super) const VOICE_SOUNDS_LIST: &str = "voice_and_video_sounds_list";
+pub(super) const SOUNDS_SHOWN_NODES: usize = 7;
+
+/// The words of a row's button in the interface language.
+fn button_text(text: &'static str) -> &'static str {
+    dc_intl::tr(text)
+}
 
 pub(super) fn runs_text(runs: Runs, base: &str) -> impl IntoElement {
     let mut text = String::new();
@@ -221,11 +227,18 @@ pub(super) fn runs_text(runs: Runs, base: &str) -> impl IntoElement {
         })
         .collect();
     // The links keep their English words for the clicks, in their order.
-    let mut english_links = english
+    let english_links: Vec<&'static str> = english
         .iter()
         .filter(|(_, style)| *style == dc_intl::parts::Style::Link)
-        .map(|(part, _)| *part);
-    for (part, style) in dc_intl::parts::parts(&english) {
+        .map(|(part, _)| *part)
+        .collect();
+    let parts = match runs {
+        [(text, false)] if !text.starts_with('\u{2}') => {
+            vec![(crate::ui::message_text::filled(text).to_string(), dc_intl::parts::Style::Plain, 0)]
+        }
+        _ => dc_intl::parts::linked(&english),
+    };
+    for (part, style, place) in parts {
         let start = text.len();
         let (link, bold) = (
             style == dc_intl::parts::Style::Link,
@@ -234,7 +247,7 @@ pub(super) fn runs_text(runs: Runs, base: &str) -> impl IntoElement {
         text.push_str(&part);
         if link {
             ranges.push(start..text.len());
-            words.push(english_links.next().unwrap_or_default());
+            words.push(english_links.get(place).copied().unwrap_or_default());
             links.push((
                 start..text.len(),
                 HighlightStyle {
@@ -276,11 +289,11 @@ pub(super) fn runs_text(runs: Runs, base: &str) -> impl IntoElement {
 }
 
 /// The badge beside a row's title: NEW, and BETA for Show Favorites server (`badge: "beta"`, module 158935 `ne`).
-fn badge_text(label: &str) -> &'static str {
+fn badge_text(label: &str) -> String {
     if label == "Show Favorites server" {
-        "BETA"
+        dc_intl::uppercase(dc_intl::t("oW0eUd"))
     } else {
-        dc_intl::tr("NEW")
+        dc_intl::tr("NEW").to_owned()
     }
 }
 
@@ -300,6 +313,10 @@ fn label_block_capped(
 fn toggle_switch(this: &mut Root, key: &'static str, on: bool, cx: &mut Context<Root>) {
     if key == "focus_mode" {
         this.toggle_focus_mode(cx);
+        return;
+    }
+    if key == super::notifications_page::OTHER_ACCOUNTS {
+        this.set_account_notifications(!on, cx);
         return;
     }
     if key == super::clips::DECOUPLED {
@@ -361,7 +378,7 @@ fn label_block_with(
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
-                .child(dc_intl::tr(label)),
+                .child(crate::ui::message_text::filled(label)),
         )
         .when(badge, |this| this.child(super::badge(badge_text(label))));
     let line = match title {
@@ -1056,7 +1073,7 @@ impl Root {
             .unwrap_or(0);
         let labels: Vec<SharedString> = options
             .iter()
-            .map(|option| dc_intl::tr(option).into())
+            .map(|option| crate::ui::message_text::filled(option))
             .collect();
         self.select_with_list(key, open_key, &labels, current, captured, width, cx)
     }
@@ -1377,9 +1394,11 @@ impl Root {
                 // Each row keeps its official key as its id, the anchor the subnav and search scroll to.
                 // Rows the generated page lacks go after the row they follow; rows whose predicate fails are left out.
                 let mut shown: Vec<&'static Node> = Vec::new();
+                let each_account = crate::other_accounts::Switches::load().enabled;
                 for child in children.iter() {
                     shown.push(child);
                     shown.extend(self.voice_rows_after(child.key()));
+                    shown.extend(super::notifications_page::rows_after(child.key(), each_account));
                 }
                 shown.retain(|child| {
                     self.voice_row_shown(child.key()) && self.appearance_row_shown(child.key())
@@ -1418,42 +1437,21 @@ impl Root {
                         let marker = self
                             .anchor_probe(format!("settings-marker:{key}"))
                             .into_any_element();
-                        let header = category_header(
+                        // `useHeaderDecoration`: Add a Keybind, and the App Icon header's two buttons.
+                        let decoration = if *key == super::keybinds::CATEGORY {
+                            Some(self.kb_add_button(cx))
+                        } else if *key == "appearance_in_app_icon_category" {
+                            Some(self.app_icon_buttons(cx))
+                        } else {
+                            None
+                        };
+                        category_header(
                             title,
                             super::typing_indicator::has_beta_badge(key),
                             self.detect_description(key, description),
                             Some(marker),
-                        );
-                        // `useHeaderDecoration`: the App Icon header carries its buttons at the right.
-                        if *key == super::keybinds::CATEGORY {
-                            // `useHeaderDecoration`: the Add a Keybind button at the right of the header.
-                            div()
-                                .relative()
-                                // The description stops before the button (`system.json`: 517px wide).
-                                .child(div().max_w(px(517.)).child(header))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(16.))
-                                        .right_0()
-                                        .child(self.kb_add_button(cx)),
-                                )
-                                .into_any_element()
-                        } else if *key == "appearance_in_app_icon_category" {
-                            div()
-                                .relative()
-                                .child(header)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(7.))
-                                        .right_0()
-                                        .child(self.app_icon_buttons(cx)),
-                                )
-                                .into_any_element()
-                        } else {
-                            header.into_any_element()
-                        }
+                            decoration,
+                        )
                     }))
                     // A top-level category keeps its 1px spacer without a title too (the input profile rows).
                     .when(*key == "voice_input_profile_category", |this| {
@@ -1479,7 +1477,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(legend)
+                            .child(dc_intl::tr(legend))
                     }))
                     .child(
                         div()
@@ -1495,7 +1493,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-muted"))
-                                    .child(group)
+                                    .child(dc_intl::tr(group))
                             }))
                             .children(rows),
                     )
@@ -1785,14 +1783,21 @@ impl Root {
                 if *badge {
                     row = row.badge();
                 }
-                if !description.is_empty() {
+                let activity = *key == super::privacy::ACTIVITY_ROW;
+                if activity {
+                    row = row.description(self.activity_row_text());
+                } else if !description.is_empty() {
                     row = row.description(runs_text(description, "--text-subtle"));
                 }
                 if let Some(icon) = icon {
                     row = row.leading(super::tile(icon, "--background-mod-muted", "--icon-strong"));
                 }
                 if *clickable {
-                    row = row.link((!value.is_empty()).then(|| (*value).to_owned()));
+                    row = if activity {
+                        row.link_with(self.activity_row_servers())
+                    } else {
+                        row.link((!value.is_empty()).then(|| (*value).to_owned()))
+                    };
                     // A navigator opens the page of its `destinationKey`. The press is the row's own, so its whole
                     // hover box answers, the 12px it reaches past the panel's column included (a wrapper sized by
                     // the column left those edges dead).
@@ -1840,7 +1845,7 @@ impl Root {
                                             && self.unsubscribe_disabled(),
                                         |this| this.opacity(0.5),
                                     )
-                                    .child(button(id, *text, *kind))
+                                    .child(button(id, button_text(text), *kind))
                             })),
                     );
                 }
@@ -1902,14 +1907,14 @@ impl Root {
                         this.setting_choices.insert(key, Choice::On(!open));
                         cx.notify();
                     }))
-                    .child(if *key == voice::ADVANCED_ACCORDION {
+                    .child(if let Some(subtitle) = self.accordion_subtitle(key, children) {
                         // `useCollapsedSubtitle`: the titles of the rows it holds now.
                         label_block(label, false, &[]).flex_1().child(
                             div()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--text-subtle"))
-                                .child(self.voice_accordion_subtitle(children)),
+                                .child(subtitle),
                         )
                     } else {
                         label_block(label, false, description).flex_1()
@@ -1980,6 +1985,9 @@ impl Root {
                 "appearance_custom_themes_upsell" => self.custom_theme_card(window, cx),
                 "appearance_client_themes" => self.color_themes(cx),
                 "appearance_in_app_icon" => self.app_icon_grid(cx),
+                super::notifications_page::OTHER_ACCOUNT_LIST => self
+                    .account_notification_rows("settings", cx)
+                    .unwrap_or_else(|| div().into_any_element()),
                 // The Accessibility preview's place: its box follows the window height (`max-height: 25vh`).
                 "decoration"
                     if self
@@ -1994,6 +2002,7 @@ impl Root {
                     .or_else(|| self.voice_custom(key, width, window, cx))
                     .or_else(|| self.detect_custom(key, window, cx))
                     .or_else(|| self.typing_custom(key, cx))
+                    .or_else(|| self.emoji_style_custom(key, window, cx))
                     .unwrap_or_else(|| div().h(px(*height)).into_any_element()),
             },
         }
@@ -2058,7 +2067,7 @@ impl Root {
                 &[("When installing games from the Discord Store.", false)]
             }
         };
-        debug_assert_eq!(runs[0].0, description);
+        debug_assert_eq!(dc_intl::tr(runs[0].0), description);
         self.switch_row(key, label, false, runs, on, false, 660., window, cx)
     }
 
@@ -2091,6 +2100,27 @@ impl Root {
             }
         };
         let label_side = match preview {
+            // The description ends in the emoji itself (`emojiHook` of `GejoQK`), a block of 1.375em under its line.
+            _ if key == EMOTICONS => {
+                let (before, _, after) =
+                    crate::ui::message_text::split_message("GejoQK", &[], "emojiHook");
+                block(&[], cx).child(
+                    div()
+                        .max_w(cap)
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-subtle"))
+                        .child(before.trim_end().to_owned())
+                        .child(
+                            div().size(px(19.25)).children(
+                                self.images
+                                    .get(&format!("emoji:{EMOTICON_EXAMPLE}"))
+                                    .map(|image| img(image.clone()).size(px(19.25))),
+                            ),
+                        )
+                        .children(Some(after.trim_start().to_owned()).filter(|text| !text.is_empty())),
+                )
+            }
             Some(sound) => block(&[], cx).child(
                 div()
                     .max_w(cap)
@@ -2104,18 +2134,7 @@ impl Root {
                     ),
             ),
             None => block(description, cx),
-        }
-        .when(key == EMOTICONS, |this| {
-            // The description ends in the emoji itself (`emojiHook` of `GejoQK`), a block of 1.375em under its line.
-            this.child(
-                div()
-                    .mt(px(-4.))
-                    .size(px(19.25))
-                    .children(self.images.get(&format!("emoji:{EMOTICON_EXAMPLE}")).map(
-                        |image| img(image.clone()).size(px(19.25)),
-                    )),
-            )
-        });
+        };
         div()
             .flex()
             .when(description.is_empty(), |this| this.items_center())
@@ -2212,8 +2231,33 @@ mod voice_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::label_track;
+    use super::{button_text, label_track};
     use gpui::px;
+
+    /// The buttons of the generated rows are in the interface language. The language is the whole process's, so the
+    /// check runs in one of its own.
+    #[test]
+    fn a_row_button_follows_the_language() {
+        const CHILD: &str = "GRAVECORD_TEST_ROW_BUTTON";
+        const NAME: &str = "a_row_button_follows_the_language";
+        if std::env::var_os(CHILD).is_none() {
+            let path = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{path}::{NAME}")])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let key = dc_intl::keys_of("Request Data").next().unwrap();
+        dc_intl::install("lt", &[&format!("{{\"{key}\":[\"Prašyti duomenų\"]}}")]).unwrap();
+        dc_intl::set_locale("lt");
+        assert_eq!(button_text("Request Data"), "Prašyti duomenų");
+        dc_intl::set_locale(dc_intl::DEFAULT_LOCALE);
+        assert_eq!(button_text("Request Data"), "Request Data");
+    }
 
     #[test]
     fn short_labels_split_the_spare_width_evenly() {

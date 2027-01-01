@@ -431,7 +431,7 @@ impl Root {
             4 if super::plugin_hooks::cancel_friend_request() => list.push(
                 small_button(
                     "welcome-cancel-request",
-                    super::plugin_hooks::CANCEL_FRIEND_REQUEST,
+                    dc_intl::tr(super::plugin_hooks::CANCEL_FRIEND_REQUEST),
                     Tone::CriticalPrimary,
                     true,
                 )
@@ -572,7 +572,7 @@ impl Root {
                     .ml(px(4.))
                     .text_size(px(12.))
                     .font_weight(FontWeight(500.))
-                    .child(header_time(message.local_time(), chrono::Local::now())),
+                    .child(header_time(message.local_time(), dc_state::local_time::local_now())),
             )
             .into_any_element()
     }
@@ -816,7 +816,7 @@ impl Root {
                             .ml(px(4.))
                             .text_size(px(12.))
                             .font_weight(FontWeight(500.))
-                            .child(header_time(message.local_time(), chrono::Local::now())),
+                            .child(header_time(message.local_time(), dc_state::local_time::local_now())),
                     ),
             )
             .children(self.thread_embed(message, false, cx))
@@ -919,7 +919,7 @@ impl Root {
                 .text_size(px(12.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-muted"))
-                .child(header_time(message.local_time(), chrono::Local::now())),
+                .child(header_time(message.local_time(), dc_state::local_time::local_now())),
         )
         .into_any_element()
     }
@@ -994,7 +994,7 @@ impl Root {
                                             .font_weight(FontWeight(500.))
                                             .child(header_time(
                                                 message.local_time(),
-                                                chrono::Local::now(),
+                                                dc_state::local_time::local_now(),
                                             )),
                                     ),
                             )

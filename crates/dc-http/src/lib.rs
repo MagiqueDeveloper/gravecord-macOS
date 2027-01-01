@@ -2061,6 +2061,26 @@ impl Client {
             .await
     }
 
+    /// [`Self::request`] for something nobody pressed: a 429 is not waited out and a refusal for the password / 2FA
+    /// step opens none, the caller gets the first answer.
+    pub async fn request_once(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, Error> {
+        self.request_with_client(
+            None,
+            method,
+            route,
+            self.use_alt_origin(),
+            body,
+            Extras::default(),
+            0,
+        )
+        .await
+    }
+
     pub async fn request_with_captcha(
         &self,
         method: Method,

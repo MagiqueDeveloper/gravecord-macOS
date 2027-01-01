@@ -69,14 +69,16 @@ impl Root {
                                 .flex()
                                 .flex_col()
                                 .child(
-                                    // `title_jScFSg`: 24px semibold, an 8px line, 24px above the note.
+                                    // `title_jScFSg`: 24px semibold, an 8px line, 24px above the note. Drawn as a 28px
+                                    // line in the same place, so a title of two lines does not lie over itself.
                                     div()
                                         .text_center()
                                         .text_size(px(24.))
-                                        .line_height(px(8.))
+                                        .line_height(px(28.))
+                                        .mt(px(-10.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
-                                        .mb(px(24.))
+                                        .mb(px(14.))
                                         .child(title(dc_intl::locale())),
                                 )
                                 .child(

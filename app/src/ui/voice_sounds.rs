@@ -3,6 +3,7 @@
 //! them from the call and plays the result through [`crate::sounds::play_event`], which checks the sound's switch.
 
 use dc_state::experiments::Assignments;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `Si` (module 955283), `2026-09-voice-connect-feedback`: variations 1 and 2 set `rtcConnectionJoinSounds`.
 pub(super) const CONNECT_FEEDBACK: &str = "2026-09-voice-connect-feedback";
@@ -28,6 +29,23 @@ pub(super) fn toggle_sound(before: (bool, bool), after: (bool, bool)) -> Option<
 /// `So`: push to talk went down or up, in push to talk mode, while not muted.
 pub(super) fn ptt_sound(held: bool, push_to_talk: bool, muted: bool) -> Option<&'static str> {
     (push_to_talk && !muted).then_some(if held { "ptt_start" } else { "ptt_stop" })
+}
+
+/// Whether push to talk sounds now: in a call, in push to talk mode, while not muted.
+static PTT_SOUNDS: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_ptt_sounds(on: bool) {
+    PTT_SOUNDS.store(on, Ordering::Release);
+}
+
+/// Push to talk went down or up. Plays the sound on the thread that saw the key: behind a game the window's thread
+/// can be late, and it sees a short press only when it is over.
+pub(super) fn ptt_moved(held: bool) {
+    if PTT_SOUNDS.load(Ordering::Acquire)
+        && let Some(sound) = ptt_sound(held, true, false)
+    {
+        crate::sounds::play_event(sound);
+    }
 }
 
 /// `Nd`: a Push to Mute key went down or up, in Voice Activity, while not muted.
@@ -213,6 +231,14 @@ mod tests {
         assert_eq!(ptt_sound(false, true, false), Some("ptt_stop"));
         assert_eq!(ptt_sound(true, false, false), None, "voice activity mode");
         assert_eq!(ptt_sound(true, true, true), None, "muted");
+        // A press and its release, however short, are two sounds.
+        let count = |sound: &str| crate::sounds::played().iter().filter(|name| *name == sound).count();
+        let before = (count("ptt_start"), count("ptt_stop"));
+        set_ptt_sounds(true);
+        ptt_moved(true);
+        ptt_moved(false);
+        set_ptt_sounds(false);
+        assert!(count("ptt_start") > before.0 && count("ptt_stop") > before.1);
     }
 
     #[test]

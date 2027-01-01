@@ -39,6 +39,10 @@ pub(super) fn formatted(body: &Value, guild: Option<Id>, capitalized: bool) -> O
         .and_then(|_| body["guild_member_profile"]["pronouns"].as_str())
         .filter(|pronouns| !pronouns.is_empty());
     let pronouns = guild_pronouns.or_else(|| body["user_profile"]["pronouns"].as_str())?;
+    one_line(pronouns, capitalized)
+}
+
+fn one_line(pronouns: &str, capitalized: bool) -> Option<String> {
     let mut text: String = pronouns.trim().split('\n').collect();
     if !capitalized {
         text = text.to_lowercase();
@@ -70,8 +74,12 @@ impl Root {
         if own && !show_self {
             return None;
         }
-        let body = self.fetched.get(&format!("profile:{}", author.id))?;
-        let text = formatted(body, self.guild, capitalized)?;
+        let text = if let Some(edited) = crate::plugins::edit_users::pronouns(author.id) {
+            one_line(&edited, capitalized)
+        } else {
+            let body = self.fetched.get(&format!("profile:{}", author.id))?;
+            formatted(body, self.guild, capitalized)
+        }?;
         Some(
             self.with_tip(
                 format!("message-pronouns-{}", message.id),

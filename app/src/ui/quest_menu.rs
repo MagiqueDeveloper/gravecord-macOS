@@ -430,7 +430,7 @@ impl Root {
                     .account
                     .email
                     .clone()
-                    .unwrap_or_else(|| "your email".to_owned()),
+                    .unwrap_or_else(|| dc_intl::tr("your email").to_owned()),
                 send_failed: false,
             });
             cx.notify();
@@ -567,7 +567,7 @@ impl Root {
                 };
                 (name, video)
             })
-            .unwrap_or_else(|| (String::from("this Quest"), false));
+            .unwrap_or_else(|| (String::from(dc_intl::tr("this Quest")), false));
         self.open_quest_survey_modal(quest_id.to_owned(), entity_name, is_video, cx);
         cx.notify();
     }
@@ -586,7 +586,7 @@ impl Root {
         let surface = open.surface;
         let is_orbs_intro = qid == ORBS_INTRO_QUEST_ID;
         let play_label = if quest.config.cta_button_label.is_empty() {
-            "Play Game".to_owned()
+            dc_intl::tr("Play Game").to_owned()
         } else {
             quest.config.cta_button_label.clone()
         };
@@ -902,6 +902,7 @@ impl Root {
                     ),
             )
             .with_priority(7)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1099,6 +1100,7 @@ impl Root {
                         ),
                 )
                 .with_priority(7)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -1195,6 +1197,7 @@ impl Root {
                     ),
             )
             .with_priority(7)
+            .stacked()
             .into_any_element(),
         )
     }

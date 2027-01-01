@@ -795,7 +795,7 @@ impl Root {
         let interactive = self
             .with_tip(
                 "questify-rail-tip",
-                Tip::rail(Body::Heading("Quests".into())),
+                Tip::rail(Body::Heading(dc_intl::tr("Quests").into())),
                 tile,
                 cx,
             )
@@ -933,7 +933,7 @@ impl Root {
                             .child(
                                 row(
                                     "questify-menu-mark-all-ignored",
-                                    "Mark All Ignored",
+                                    dc_intl::tr("Mark All Ignored"),
                                     mark_all_disabled,
                                 )
                                 .when(!mark_all_disabled, |el| {
@@ -952,7 +952,7 @@ impl Root {
                             .child(
                                 row(
                                     "questify-menu-reset-ignored",
-                                    "Reset Ignored List",
+                                    dc_intl::tr("Reset Ignored List"),
                                     reset_disabled,
                                 )
                                 .when(!reset_disabled, |el| {
@@ -964,7 +964,7 @@ impl Root {
                                 }),
                             )
                             .child(
-                                row("questify-menu-fetch-quests", "Fetch Quests", false).on_click(
+                                row("questify-menu-fetch-quests", dc_intl::tr("Fetch Quests"), false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         RUNTIME.with(|cell| cell.borrow_mut().button_menu = None);
                                         this.questify_fetch_quests_now(cx);
@@ -978,7 +978,7 @@ impl Root {
                                     .child(
                                         row(
                                             "questify-menu-queue-all",
-                                            "Queue All Quests",
+                                            dc_intl::tr("Queue All Quests"),
                                             queue_disabled,
                                         )
                                         .when(
@@ -996,7 +996,7 @@ impl Root {
                                     .child(
                                         row(
                                             "questify-menu-clear-queue",
-                                            "Clear Quest Queue",
+                                            dc_intl::tr("Clear Quest Queue"),
                                             clear_disabled,
                                         )
                                         .when(
@@ -1016,9 +1016,9 @@ impl Root {
                                             row(
                                                 "questify-menu-toggle-auto-enroll",
                                                 if enroll_paused {
-                                                    "Unpause Auto-Enrollment"
+                                                    dc_intl::tr("Unpause Auto-Enrollment")
                                                 } else {
-                                                    "Pause Auto-Enrollment"
+                                                    dc_intl::tr("Pause Auto-Enrollment")
                                                 },
                                                 false,
                                             )
@@ -1040,9 +1040,9 @@ impl Root {
                                             row(
                                                 "questify-menu-toggle-auto-complete",
                                                 if auto_paused {
-                                                    "Unpause Auto-Processing"
+                                                    dc_intl::tr("Unpause Auto-Processing")
                                                 } else {
-                                                    "Pause Auto-Processing"
+                                                    dc_intl::tr("Pause Auto-Processing")
                                                 },
                                                 false,
                                             )
@@ -1063,6 +1063,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1278,7 +1279,7 @@ impl Root {
                 .quests
                 .iter()
                 .find(|q| q.id == quest_id)
-                .map_or("Quest", |q| q.config.quest_name.as_str());
+                .map_or(dc_intl::t("P84bAD"), |q| q.config.quest_name.as_str());
             let (title, body) = completed_quest_notification_text(quest_name);
             self.plugin_notify(
                 Notification {
@@ -1341,9 +1342,9 @@ impl Root {
             item(
                 "questify-tile-toggle-ignore",
                 if ignored {
-                    "Unmark as Ignored"
+                    dc_intl::tr("Unmark as Ignored")
                 } else {
-                    "Mark as Ignored"
+                    dc_intl::tr("Mark as Ignored")
                 },
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1361,7 +1362,7 @@ impl Root {
         if can_enroll {
             let qid_enroll = quest_id.to_owned();
             items.push(
-                item("questify-tile-enroll", "Enroll in Quest")
+                item("questify-tile-enroll", dc_intl::tr("Enroll in Quest"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.quests.menus.menu = None;
                         this.send_quest_enroll(
@@ -1377,7 +1378,7 @@ impl Root {
         if in_queue {
             let qid_stop = quest_id.to_owned();
             items.push(
-                item("questify-tile-stop-auto", "Stop Auto-Complete")
+                item("questify-tile-stop-auto", dc_intl::tr("Stop Auto-Complete"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.quests.menus.menu = None;
                         this.questify_stop_auto_complete(&qid_stop, true, cx);
@@ -1387,7 +1388,7 @@ impl Root {
         } else if can_auto {
             let qid_start = quest_id.to_owned();
             items.push(
-                item("questify-tile-start-auto", "Start Auto-Complete")
+                item("questify-tile-start-auto", dc_intl::tr("Start Auto-Complete"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.quests.menus.menu = None;
                         this.questify_start_auto_complete(&qid_start, true, cx);
@@ -1397,11 +1398,11 @@ impl Root {
         }
 
         items.push(
-            item("questify-tile-copy-id", "Copy Quest ID")
+            item("questify-tile-copy-id", dc_intl::tr("Copy Quest ID"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.quests.menus.menu = None;
                     cx.write_to_clipboard(ClipboardItem::new_string(qid_copy.clone()));
-                    this.put_app_toast("Copied Quest ID.".to_owned(), true, cx);
+                    this.put_app_toast(dc_intl::tr("Copied Quest ID.").to_owned(), true, cx);
                 }))
                 .into_any_element(),
         );
@@ -1514,7 +1515,7 @@ impl Root {
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                btn(format!("questify-order-up-{}", status.wire()), "Up", false)
+                                btn(format!("questify-order-up-{}", status.wire()), dc_intl::tr("Up"), false)
                                     .when(!disabled && idx > 0, |el| {
                                         el.on_click(cx.listener(move |_, _, _, cx| {
                                             let next = move_status_in_order(&order_up, status, -1);
@@ -1529,7 +1530,7 @@ impl Root {
                             .child(
                                 btn(
                                     format!("questify-order-down-{}", status.wire()),
-                                    "Down",
+                                    dc_intl::tr("Down"),
                                     false,
                                 )
                                 .when(
@@ -1549,7 +1550,7 @@ impl Root {
                             .child(
                                 btn(
                                     format!("questify-order-hide-{}", status.wire()),
-                                    if is_hidden { "Hidden" } else { "Visible" },
+                                    if is_hidden { dc_intl::tr("Hidden") } else { dc_intl::tr("Visible") },
                                     is_hidden,
                                 )
                                 .when(!disabled, |el| {
@@ -1599,13 +1600,13 @@ impl Root {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Quest Button Preview"),
+                                    .child(dc_intl::tr("Quest Button Preview")),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
-                                    .child(format!("Ignored Quests: {ignored_count}")),
+                                    .child(dc_intl::msg!("plugin.questify.ignored-quests", ignored_count = ignored_count)),
                             ),
                     )
                     .child(
@@ -1652,7 +1653,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Quest Status Order & Visibility"),
+                            .child(dc_intl::tr("Quest Status Order & Visibility")),
                     )
                     .children(status_rows),
             )
@@ -1677,7 +1678,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Fetch Quests Now")
+                            .child(dc_intl::tr("Fetch Quests Now"))
                             .when(!disabled, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| {
                                     this.questify_fetch_quests_now(cx);
@@ -1705,7 +1706,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Reset Ignored List"),
+                            .child(dc_intl::tr("Reset Ignored List")),
                     )
                     .child(
                         div()
@@ -1721,7 +1722,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Clear Saved Resume Queue")
+                            .child(dc_intl::tr("Clear Saved Resume Queue"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 clear_saved_resume_queue();
                                 this.questify_clear_queue(cx);
@@ -1747,15 +1748,13 @@ impl Root {
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child(format!(
-                                    "Auto-Complete Enabled (Active / Queued: {queued})"
-                                )),
+                                .child(dc_intl::msg!("plugin.questify.auto-complete-enabled-active-queued", queued = queued)),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(color("--text-muted"))
-                                .child("Auto-complete sends quest enrollment, video-progress, heartbeat, and (for Activity achievement quests) temporary OAuth2 + discordsays.com progress requests. All automation switches are off by default."),
+                                .child(dc_intl::tr("Auto-complete sends quest enrollment, video-progress, heartbeat, and (for Activity achievement quests) temporary OAuth2 + discordsays.com progress requests. All automation switches are off by default.")),
                         ),
                 )
             })
@@ -2247,9 +2246,9 @@ impl Root {
             entry
         });
         if !ok && !body["refused"].as_bool().unwrap_or(false) {
-            let name = removed.as_ref().map_or("Quest", |e| e.quest_name.as_str());
+            let name = removed.as_ref().map_or(dc_intl::t("P84bAD"), |e| e.quest_name.as_str());
             self.put_app_toast(
-                format!("Activity auto-complete failed for {name}."),
+                dc_intl::msg!("plugin.questify.activity-auto-complete-failed-for", name = name),
                 false,
                 cx,
             );
@@ -2368,13 +2367,13 @@ impl Root {
             let subtitle = match entry.status {
                 EntryStatus::Running => {
                     if entry.task.kind == AutoCompleteKind::Achievement {
-                        "Auto-completing Activity Quest...".to_owned()
+                        dc_intl::tr("Auto-completing Activity Quest...").to_owned()
                     } else {
                         let rem = (entry.task.target_adjusted - entry.progress).max(0.0);
-                        format!("Auto-completing ({} remaining)", format_quest_time(rem))
+                        dc_intl::msg!("plugin.questify.auto-completing-remaining", format_quest_time = format_quest_time(rem))
                     }
                 }
-                EntryStatus::Queued => format!("Queued for auto-complete (#{})", idx + 1),
+                EntryStatus::Queued => dc_intl::msg!("plugin.questify.queued-for-auto-complete", idx = idx + 1),
             };
             Some((pct, subtitle))
         })

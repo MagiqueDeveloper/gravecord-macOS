@@ -78,7 +78,7 @@ const TYPES: &[(&str, u64)] = &[
     ("Playing", 0),
     ("Streaming", 1),
     ("Listening", 2),
-    ("Watching", 3),
+    ("word.watching", 3),
     ("Competing", 5),
 ];
 const MODES: &[(&str, u64)] = &[
@@ -378,7 +378,7 @@ impl Root {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::super::editor_style(), cx);
                 editor.set_single_line(true);
-                editor.set_placeholder("Enter a value".to_owned());
+                editor.set_placeholder(dc_intl::tr("Enter a value").to_owned());
                 editor.set_text(&text);
                 editor
             });
@@ -408,7 +408,7 @@ impl Root {
             let name = cx.new(|cx| {
                 let mut editor = Editor::new(super::super::editor_style(), cx);
                 editor.set_single_line(true);
-                editor.set_placeholder("Preset name".to_owned());
+                editor.set_placeholder(dc_intl::tr("Preset name").to_owned());
                 editor
             });
             let name_sub = cx.subscribe(&name, |_, _, _: &EditorEvent, cx| cx.notify());
@@ -500,7 +500,7 @@ impl Root {
             ),
         );
         FORM.with(|form| form.borrow_mut().selected_preset = name.clone());
-        self.show_success_toast(format!("Saved preset {name}."), cx);
+        self.show_success_toast(dc_intl::msg!("plugin.custom-rpc.saved-preset", name = name), cx);
     }
 
     fn custom_rpc_load_preset(&mut self, cx: &mut Context<Self>) {
@@ -530,7 +530,7 @@ impl Root {
             form.fields.clear();
             form.errors.clear();
         });
-        self.show_success_toast(format!("Loaded preset {name}."), cx);
+        self.show_success_toast(dc_intl::msg!("plugin.custom-rpc.loaded-preset", name = name), cx);
     }
 
     fn custom_rpc_delete_preset(&mut self, cx: &mut Context<Self>) {
@@ -553,7 +553,7 @@ impl Root {
             ),
         );
         FORM.with(|form| form.borrow_mut().selected_preset.clear());
-        self.show_success_toast(format!("Deleted preset {selected}."), cx);
+        self.show_success_toast(dc_intl::msg!("plugin.custom-rpc.deleted-preset", name = selected), cx);
     }
 
     /// The plugin card's own section: the notices, the help, your activity, then the form.
@@ -625,11 +625,11 @@ impl Root {
         if !enabled() {
             about.push(
                 card(
-                    "Custom RPC disabled",
-                    "The \"Enable Presence\" setting is disabled, so your presence won't show. If this was unintentional, enable it below.",
+                    dc_intl::tr("Custom RPC disabled"),
+                    dc_intl::tr("The \"Enable Presence\" setting is disabled, so your presence won't show. If this was unintentional, enable it below."),
                     false,
                 )
-                .child(button("crpc-enable", "Enable Presence", false, false).on_click(cx.listener(
+                .child(button("crpc-enable", dc_intl::tr("Enable Presence"), false, false).on_click(cx.listener(
                     |_, _, _, cx| {
                         crate::plugins::update(|state| {
                             state.set_value(ID, "enablePresence", &Value::Bool(true));
@@ -643,12 +643,12 @@ impl Root {
         if !self.pref_on("activity_privacy_setting", true) {
             about.push(
                 card(
-                    "Activity Sharing disabled",
-                    "Activity Sharing isn't enabled, so people won't be able to see your custom rich presence!",
+                    dc_intl::tr("Activity Sharing disabled"),
+                    dc_intl::tr("Activity Sharing isn't enabled, so people won't be able to see your custom rich presence!"),
                     true,
                 )
                 .child(
-                    button("crpc-sharing", "Enable Activity Sharing", false, false).on_click(
+                    button("crpc-sharing", dc_intl::tr("Enable Activity Sharing"), false, false).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.toggle_pref("activity_privacy_setting", true);
                             cx.notify();
@@ -658,50 +658,39 @@ impl Root {
                 .into_any_element(),
             );
         }
-        let link = |key: &'static str, label: &'static str, url: &'static str| {
+        let linked = |id: &'static str, message: &'static str, url: &'static str| {
+            let root = cx.entity().downgrade();
             div()
-                .id(key)
-                .text_color(color("--text-link"))
-                .cursor_pointer()
-                .hover(|style| style.underline())
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.follow_link(url, label, cx)))
-        };
-        about.push(
-            div()
-                .flex()
-                .flex_wrap()
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .text_color(color("--text-default"))
-                .child("Go to the\u{a0}")
-                .child(link(
-                    "crpc-portal",
-                    "Discord Developer Portal",
-                    "https://discord.com/developers/applications",
+                .child(super::super::message_text::linked_message(
+                    id,
+                    message,
+                    &[],
+                    move |_, _, cx| {
+                        let _ = root.update(cx, |this, cx| this.follow_link(url, url, cx));
+                    },
                 ))
-                .child("\u{a0}to create an application and get the application ID.")
+                .into_any_element()
+        };
+        about.push(linked(
+            "crpc-portal",
+            "plugin.custom-rpc.go-to-the-portal",
+            "https://discord.com/developers/applications",
+        ));
+        about.push(
+            paragraph(dc_intl::tr("Upload images in the Rich Presence tab to get the image keys."))
                 .into_any_element(),
         );
+        about.push(linked(
+            "crpc-imgur",
+            "plugin.custom-rpc.reupload-to-imgur",
+            "https://imgur.com",
+        ));
+        about.push(paragraph(dc_intl::tr("You can't see your own buttons on your profile, but everyone else can see it fine.")).into_any_element());
         about.push(
-            paragraph("Upload images in the Rich Presence tab to get the image keys.")
-                .into_any_element(),
-        );
-        about.push(
-            div()
-                .flex()
-                .flex_wrap()
-                .text_size(px(14.))
-                .line_height(px(18.))
-                .text_color(color("--text-default"))
-                .child("If you want to use an image link, download your image and reupload the image to\u{a0}")
-                .child(link("crpc-imgur", "Imgur", "https://imgur.com"))
-                .child("\u{a0}and get the image link by right-clicking the image and selecting \"Copy image address\".")
-                .into_any_element(),
-        );
-        about.push(paragraph("You can't see your own buttons on your profile, but everyone else can see it fine.").into_any_element());
-        about.push(
-            paragraph("Some weird unicode text (\"fonts\" 𝖑𝖎𝖐𝖊 𝖙𝖍𝖎𝖘) may cause the rich presence to not show up, try using normal letters instead.")
+            paragraph(dc_intl::tr("Some weird unicode text (\"fonts\" 𝖑𝖎𝖐𝖊 𝖙𝖍𝖎𝖘) may cause the rich presence to not show up, try using normal letters instead."))
                 .into_any_element(),
         );
         about.push(divider().into_any_element());
@@ -758,7 +747,7 @@ impl Root {
                 .child(child)
         };
         let mut form: Vec<AnyElement> = Vec::new();
-        form.push(heading("Presets").into_any_element());
+        form.push(heading(dc_intl::t("r15Wrn")).into_any_element());
         form.push(
             div()
                 .flex()
@@ -770,7 +759,7 @@ impl Root {
                         .child(field_box(editor.into_any_element(), false))
                 }))
                 .child(
-                    button("crpc-save", "Save", false, typed_name.is_empty()).when(
+                    button("crpc-save", dc_intl::tr("Save"), false, typed_name.is_empty()).when(
                         !typed_name.is_empty(),
                         |this| {
                             this.on_click(
@@ -782,7 +771,7 @@ impl Root {
                 .into_any_element(),
         );
         if presets.is_empty() {
-            form.push(paragraph("No saved presets yet.").into_any_element());
+            form.push(paragraph(dc_intl::tr("No saved presets yet.")).into_any_element());
         } else {
             let rows = presets.iter().enumerate().map(|(index, (name, _))| {
                 let chosen = *name == selected;
@@ -809,14 +798,14 @@ impl Root {
                     .gap(px(8.))
                     .child(div().flex_1().flex().flex_col().gap(px(2.)).children(rows))
                     .child(
-                        button("crpc-load", "Load", false, none).when(!none, |this| {
+                        button("crpc-load", dc_intl::tr("Load"), false, none).when(!none, |this| {
                             this.on_click(
                                 cx.listener(|this, _, _, cx| this.custom_rpc_load_preset(cx)),
                             )
                         }),
                     )
                     .child(
-                        button("crpc-delete", "Delete", true, none).when(!none, |this| {
+                        button("crpc-delete", dc_intl::t("oyYWHE"), true, none).when(!none, |this| {
                             this.on_click(
                                 cx.listener(|this, _, _, cx| this.custom_rpc_delete_preset(cx)),
                             )
@@ -862,7 +851,7 @@ impl Root {
                                         .text_size(px(16.))
                                         .line_height(px(20.))
                                         .text_color(color("--text-default"))
-                                        .child(*name),
+                                        .child(crate::plugins::word(name)),
                                 )
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     crate::plugins::update(|state| {
@@ -874,7 +863,7 @@ impl Root {
                 )
                 .into_any_element()
         };
-        form.push(select("type", "Activity Type", TYPES, config.kind, cx));
+        form.push(select("type", dc_intl::tr("Activity Type"), TYPES, config.kind, cx));
         let (fields, errors) = FORM.with(|form| {
             let form = form.borrow();
             (
@@ -890,7 +879,7 @@ impl Root {
                 let label = FIELDS
                     .iter()
                     .find(|(known, _, _)| *known == key)
-                    .map_or("", |(_, label, _)| *label);
+                    .map_or("", |(_, label, _)| dc_intl::tr(label));
                 let off = disabled(key, &config);
                 div()
                     .flex_1()
@@ -937,7 +926,7 @@ impl Root {
         form.push(divider().into_any_element());
         form.push(select(
             "timestampMode",
-            "Timestamp Mode",
+            dc_intl::tr("Timestamp Mode"),
             MODES,
             config.timestamp_mode,
             cx,

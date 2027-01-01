@@ -162,7 +162,7 @@ pub(super) fn live_pill() -> gpui::Div {
         .line_height(px(16.))
         .font_weight(FontWeight(600.))
         .text_color(gpui::rgba(0xffffffff))
-        .child(dc_intl::t("dI3q4h").to_uppercase())
+        .child(dc_intl::uppercase(dc_intl::t("dI3q4h")))
 }
 
 impl Root {
@@ -202,7 +202,7 @@ impl Root {
                         ..User::default()
                     });
                 let name = member
-                    .and_then(|member| member.nick.clone())
+                    .and_then(|member| member.shown_nick().map(str::to_owned))
                     .unwrap_or_else(|| user.display_name().to_owned());
                 VoicePerson {
                     user,
@@ -672,7 +672,7 @@ impl Root {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .font_weight(FontWeight(500.))
-                    .child(format!("{guild_name} / {}", channel.name)),
+                    .child(crate::emoji_font::name(format!("{guild_name} / {}", channel.name))),
             )
             .child(tint("bot_chevron_small_right"))
             .on_click(cx.listener(move |this, _, _, cx| {

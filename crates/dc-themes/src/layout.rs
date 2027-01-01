@@ -158,6 +158,20 @@ pub(crate) enum Panel {
     CategoryLabel,
     /// `.membersGroup_86es0b`: a group's heading in the member list.
     MemberGroupLabel,
+    /// `.members_86es0b`: the rows of the member list, in `.container_86es0b`.
+    MembersInner,
+    /// `.containerDefault_yOdhm_`: a category's row in the channel list.
+    CategoryRow,
+    /// `.content_4TfzT5`: the date on the line between two days (560338).
+    DateLabel,
+    /// `.isUnread_4TfzT5 .content_4TfzT5`: the date the unread messages start under.
+    DateLabelUnread,
+    /// `.wrapper_TNyK-N`: a channel's row in the channel list (f4b2f93f).
+    ChannelRow(RowState),
+    /// `.link_TNyK-N`: the box in that row official fills when it is hovered or selected.
+    ChannelLink(RowState),
+    /// The selected channel's `.link_TNyK-N::before`, which some themes paint the selection on.
+    ChannelLinkMark,
     /// The `::after` of the chat header while the member list is open: a title over the list's column.
     MembersTitle,
     /// `.mentioned_SY_P2T::before` and `::after`, where a theme fills the row with one and marks its edge with the
@@ -181,6 +195,13 @@ pub(crate) enum Panel {
     LoaderText,
     /// The `svg` or the `path` of an icon inside one of the boxes of [`IconBox`].
     Icon(IconBox, IconPart),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RowState {
+    Rest,
+    Hover,
+    Selected,
 }
 
 impl Panel {
@@ -348,6 +369,9 @@ pub(crate) fn panel_of_class(class: &str) -> Option<Panel> {
         "name_TNyK-N" => Panel::ChannelName,
         "name_yOdhm_" => Panel::CategoryLabel,
         "membersGroup_86es0b" => Panel::MemberGroupLabel,
+        "members_86es0b" => Panel::MembersInner,
+        "containerDefault_yOdhm_" => Panel::CategoryRow,
+        "content_4TfzT5" => Panel::DateLabel,
         "container_ejC3ZL" => Panel::ComposerGift,
         "app-launcher-entrypoint" => Panel::ComposerApps,
         "avatarDecoration_XpIUHy" => Panel::AvatarDecorationHide,
@@ -719,6 +743,37 @@ pub struct ThemeSurfaces {
     pub members_title: LabelStyle,
     /// How a theme draws a message that mentions the user.
     pub mention: Option<MentionLook>,
+    /// The fills of a channel's row (`.wrapper_TNyK-N`) and of the link in it (`.link_TNyK-N`), whose stock ones show
+    /// where a theme names none (f4b2f93f).
+    pub channel_row: RowFills,
+    pub channel_link: RowFills,
+    /// The boxes a theme fills behind a member group's heading, a category's name and a date between messages.
+    pub member_group_box: Option<LabelBox>,
+    pub category_box: Option<LabelBox>,
+    pub date_box: Option<LabelBox>,
+    pub date_box_unread: Option<LabelBox>,
+}
+
+/// The fills a theme gives a row at rest, hovered and selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RowFills {
+    pub rest: Option<u32>,
+    pub hover: Option<u32>,
+    pub selected: Option<u32>,
+}
+
+/// A filled box behind a small heading. `None` keeps the stock value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LabelBox {
+    pub background: u32,
+    pub color: Option<u32>,
+    pub radius: Option<f32>,
+    /// With the padding.
+    pub height: Option<f32>,
+    /// `[top, right, left]`.
+    pub margin: [f32; 3],
+    /// `[top, left]`.
+    pub padding: [Option<f32>; 2],
 }
 
 /// A mention's fill over the whole row, in place of the stock tint, and the mark on its left edge.
@@ -878,6 +933,28 @@ pub(crate) fn derive_surfaces(props: &HashMap<(Panel, String), String>) -> Theme
             mark: fill(Panel::MentionMark).filter(|c| c & 0xff != 0),
             mark_width: first_length(Panel::MentionMark, "width").unwrap_or(2.).clamp(1., 8.),
         });
+    // A row's gradient or picture is not drawn, so it keeps the stock fill rather than none.
+    let drawn = |value: &str| {
+        let value = value.to_ascii_lowercase();
+        !value.contains("gradient(") && !value.contains("url(")
+    };
+    let plain = |panel: Panel| {
+        get(panel, "background-color").filter(|value| drawn(value)).map(crate::parser::shorthand_fill)
+    };
+    let link_mark = get(Panel::ChannelLinkMark, "background-color");
+    let label_box = |panel: Panel| {
+        let length = |prop: &str| first_length(panel, prop).map(|length| length.clamp(0., 24.));
+        Some(LabelBox {
+            background: plain(panel).filter(|c| c & 0xff != 0)?,
+            color: color(panel, "color"),
+            radius: length("border-radius"),
+            height: first_length(panel, "height").filter(|height| *height > 0.).map(|height| {
+                height + length("padding-top").unwrap_or(0.) + length("padding-bottom").unwrap_or(0.)
+            }),
+            margin: ["margin-top", "margin-right", "margin-left"].map(|side| length(side).unwrap_or(0.)),
+            padding: ["padding-top", "padding-left"].map(length),
+        })
+    };
     ThemeSurfaces {
         settings_sidebar_bg: color(Panel::SettingsSidebar, "background-color"),
         settings_search_bg: color(Panel::SettingsSearch, "background-color"),
@@ -919,7 +996,32 @@ pub(crate) fn derive_surfaces(props: &HashMap<(Panel, String), String>) -> Theme
         member_group_label: label(Panel::MemberGroupLabel),
         members_title: label(Panel::MembersTitle),
         mention,
+        channel_row: RowFills {
+            rest: plain(Panel::ChannelRow(RowState::Rest)),
+            hover: plain(Panel::ChannelRow(RowState::Hover)),
+            selected: plain(Panel::ChannelRow(RowState::Selected)),
+        },
+        channel_link: RowFills {
+            rest: plain(Panel::ChannelLink(RowState::Rest)),
+            hover: plain(Panel::ChannelLink(RowState::Hover)),
+            // The `::before` is not drawn either: a selection painted there keeps the stock fill.
+            selected: plain(Panel::ChannelLink(RowState::Selected))
+                .filter(|c| link_mark.is_none_or(|mark| c & 0xff != 0 && drawn(mark))),
+        },
+        member_group_box: label_box(Panel::MemberGroupLabel),
+        category_box: label_box(Panel::CategoryRow),
+        date_box: label_box(Panel::DateLabel),
+        date_box_unread: label_box(Panel::DateLabelUnread),
     }
+}
+
+/// The fill of a member list with a wallpaper behind the window, where a theme clears `.container_86es0b`: what
+/// `.members_86es0b` in it has, which official fills as well (428197).
+pub(crate) fn members_over_wallpaper(props: &HashMap<(Panel, String), String>) -> Option<u32> {
+    let fill = |panel: Panel| {
+        props.get(&(panel, "background-color".to_owned())).map(|value| crate::parser::shorthand_fill(value))
+    };
+    Some(crate::color::over(fill(Panel::MembersInner)?, fill(Panel::Members)?))
 }
 
 /// An inset rounded chat panel drawn behind messages by a `chatContent_*::before` backdrop rule.

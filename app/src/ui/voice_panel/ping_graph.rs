@@ -377,8 +377,7 @@ impl Frame {
 
 /// `toLocaleTimeString(timeLocales, {timeStyle: "short"})`.
 fn short_time(ms: f64) -> String {
-    use chrono::TimeZone as _;
-    match chrono::Local.timestamp_millis_opt(ms as i64).single() {
+    match dc_state::local_time::local_ms(ms as i64) {
         Some(local) => crate::ui::timestamps::long("LT", &local),
         None => String::new(),
     }
@@ -386,8 +385,7 @@ fn short_time(ms: f64) -> String {
 
 /// Hover timestamp including seconds (`timeStyle: "medium"`).
 fn hover_time(ms: f64) -> String {
-    use chrono::TimeZone as _;
-    match chrono::Local.timestamp_millis_opt(ms as i64).single() {
+    match dc_state::local_time::local_ms(ms as i64) {
         Some(local) => crate::ui::timestamps::long("LTS", &local),
         None => String::new(),
     }

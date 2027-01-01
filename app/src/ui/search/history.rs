@@ -216,7 +216,7 @@ impl Root {
             _ => None,
         };
         match named {
-            Some((mark, name)) => pill.children(mark).child(name),
+            Some((mark, name)) => pill.children(mark).child(crate::emoji_font::name(name)),
             None => pill.child(part.to_owned()),
         }
         .into_any_element()

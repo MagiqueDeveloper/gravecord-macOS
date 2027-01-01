@@ -140,10 +140,10 @@ fn texts(definition: &Definition) -> Vec<String> {
 /// The option's short label: `getExperimentBucketName` of a legacy bucket, `Variant N` of an apex one.
 pub(crate) fn short_label(system: System, bucket: i64) -> String {
     match (system, bucket) {
-        (System::Apex, _) => format!("Variant {bucket}"),
-        (System::Legacy, 0) => "Control".to_owned(),
-        (System::Legacy, -1) => "Not Eligible".to_owned(),
-        (System::Legacy, _) => format!("Treatment {bucket}"),
+        (System::Apex, _) => dc_intl::msg!("plugin.experiments.variant", bucket = bucket),
+        (System::Legacy, 0) => dc_intl::tr("Control").to_owned(),
+        (System::Legacy, -1) => dc_intl::tr("Not Eligible").to_owned(),
+        (System::Legacy, _) => dc_intl::msg!("plugin.experiments.treatment", bucket = bucket),
     }
 }
 
@@ -179,7 +179,7 @@ pub(crate) fn guild_summary(buckets: &[i64]) -> String {
     }
     counts
         .iter()
-        .map(|(bucket, count)| format!("{count} guilds in bucket {bucket}"))
+        .map(|(bucket, count)| dc_intl::msg!("plugin.experiments.guilds-in-bucket", count = count, bucket = bucket))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -240,7 +240,7 @@ mod tests {
         assert!(overrides_from(&json!({"a": "x"})).is_empty());
         assert_eq!(
             guild_summary(&[1, -1, 1]),
-            "1 guilds in bucket -1, 2 guilds in bucket 1"
+            "1 guild in bucket -1, 2 guilds in bucket 1"
         );
         assert_eq!(short_label(System::Legacy, 0), "Control");
         assert_eq!(short_label(System::Apex, 3), "Variant 3");

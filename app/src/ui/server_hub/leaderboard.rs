@@ -1,6 +1,7 @@
 //! The leaderboard widget (`LEADERBOARD` of module 220744, stylesheets 219047, 870087, 189043, 515746, 848966 and
 //! 460614): the podium, the ranking, the current user's own row and the widget in full.
 
+use dc_state::local_time::ToLocal as _;
 use super::super::modal::{self, Tone};
 use super::super::tooltip::{Body, Side, Tip};
 use super::super::{Root, color, full_profile, icon, motion, settings, threads, timestamps};
@@ -236,7 +237,7 @@ fn badge(week_start: i64, now: i64) -> (i64, bool, String) {
 }
 
 fn local(millis: i64) -> Option<DateTime<Local>> {
-    DateTime::<Utc>::from_timestamp_millis(millis).map(|time| time.with_timezone(&Local))
+    DateTime::<Utc>::from_timestamp_millis(millis).map(|time| time.to_local())
 }
 
 /// `endDate`: in the calendar's words while it is less than two days away.
@@ -514,7 +515,7 @@ impl Root {
         in_modal: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let now = Local::now();
+        let now = dc_state::local_time::local_now();
         let (end, ended, label) = badge(board.week_start, now.timestamp_millis());
         let when = local(end).map_or_else(String::new, |end| end_words(end, now));
         let (name, question) = stat_copy(board.stat);
@@ -1197,7 +1198,7 @@ impl Root {
             );
         let content = match board.computed_at.and_then(local) {
             Some(computed) => {
-                let when = timestamps::calendar_time(computed, Local::now(), false).to_lowercase();
+                let when = timestamps::calendar_time(computed, dc_state::local_time::local_now(), false).to_lowercase();
                 self.with_tip(
                     place.id(if in_modal { "updated-modal" } else { "updated" }),
                     Tip::body(
@@ -1534,6 +1535,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }

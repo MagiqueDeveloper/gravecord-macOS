@@ -18,7 +18,7 @@ use super::{
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use dc_state::scheduled_events::ScheduledEvent;
 use dc_state::{
     ChannelKind, Id, permissions,
@@ -242,7 +242,7 @@ pub(super) fn now() -> NaiveDateTime {
     {
         return fixed;
     }
-    Local::now().naive_local()
+    dc_state::local_time::local_now().naive_local()
 }
 
 /// A text field: the field style of the official forms, 16px text on a 20px line (the description's is 21).
@@ -489,10 +489,10 @@ impl Root {
     }
 
     fn new_create_form(&mut self, cx: &mut Context<Self>) -> Create {
-        let location = field_editor("Add a location, link, or something.", 20., false, 100, cx);
-        let topic = field_editor("What's your event?", 20., false, 100, cx);
+        let location = field_editor(dc_intl::tr("Add a location, link, or something."), 20., false, 100, cx);
+        let topic = field_editor(dc_intl::tr("What's your event?"), 20., false, 100, cx);
         let description = field_editor(
-            "Tell people a little more about your event. Markdown, new lines, and links are supported.",
+            dc_intl::tr("Tell people a little more about your event. Markdown, new lines, and links are supported."),
             21.,
             true,
             1000,
@@ -846,7 +846,7 @@ impl Root {
             create.error = Some(
                 body["body"]["message"]
                     .as_str()
-                    .unwrap_or("Something went wrong. Please try again.")
+                    .unwrap_or(dc_intl::tr("Something went wrong. Please try again."))
                     .to_owned(),
             );
         }
@@ -907,7 +907,7 @@ impl Root {
             create.error = Some(
                 body["body"]["message"]
                     .as_str()
-                    .unwrap_or("Something went wrong. Please try again.")
+                    .unwrap_or(dc_intl::tr("Something went wrong. Please try again."))
                     .to_owned(),
             );
         }
@@ -1021,7 +1021,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let _ = now;
-        let items: Vec<AnyElement> = ["Location", "Event Info", "Review"]
+        let items: Vec<AnyElement> = [dc_intl::tr("Location"), dc_intl::tr("Event Info"), dc_intl::t("8aJzT4")]
             .into_iter()
             .enumerate()
             .map(|(index, label)| {
@@ -1088,7 +1088,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-default"))
-                        .child("Back")
+                        .child(dc_intl::tr("Back"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.event_goto(step - 1, window, cx);
                         })),
@@ -1101,7 +1101,7 @@ impl Root {
                     .gap(px(8.))
                     .child(footer_button(
                         "event-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         false,
                         false,
                         |this, _, _| {
@@ -1114,9 +1114,9 @@ impl Root {
                     .child(footer_button(
                         "event-next",
                         match (last, editing) {
-                            (true, true) => "Save Event",
-                            (true, false) => "Create Event",
-                            _ => "Next",
+                            (true, true) => dc_intl::tr("Save Event"),
+                            (true, false) => dc_intl::t("60lJ0C"),
+                            _ => dc_intl::t("PDTjLN"),
                         },
                         true,
                         !enabled,
@@ -1149,12 +1149,12 @@ impl Root {
                 if self.stores.guild(guild).is_some_and(|known| {
                     known.channels.iter().any(|c| c.kind == ChannelKind::Voice)
                 }) {
-                    "You do not have the required server or channel permission."
+                    dc_intl::tr("You do not have the required server or channel permission.")
                 } else {
-                    "There are no available channels."
+                    dc_intl::tr("There are no available channels.")
                 }
             } else {
-                "Hang out with voice, video, screenshare, and Go Live."
+                dc_intl::tr("Hang out with voice, video, screenshare, and Go Live.")
             };
         let option = |entity: u64,
                       id: &'static str,
@@ -1217,8 +1217,8 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .child(step_heading(
-                "Where is your event?",
-                "So no one gets lost on where to go.",
+                dc_intl::tr("Where is your event?"),
+                dc_intl::tr("So no one gets lost on where to go."),
             ))
             .child(
                 div()
@@ -1231,7 +1231,7 @@ impl Root {
                         ENTITY_VOICE,
                         "event-entity-voice",
                         "channel_type_voice",
-                        "Voice Channel",
+                        dc_intl::t("BVZqJl"),
                         voice_note,
                         channels.is_empty(),
                     ))
@@ -1239,14 +1239,14 @@ impl Root {
                         ENTITY_EXTERNAL,
                         "event-entity-external",
                         "event_location",
-                        "Somewhere Else",
-                        "Text channel, external link, or in-person location.",
+                        dc_intl::tr("Somewhere Else"),
+                        dc_intl::tr("Text channel, external link, or in-person location."),
                         false,
                     )),
             )
             .when(create.external(), |this| {
                 this.child(
-                    div().child(field_label("Enter a location", true)).child(
+                    div().child(field_label(dc_intl::tr("Enter a location"), true)).child(
                         field_box("event-location", location_focused)
                             .px(px(11.))
                             .cursor_text()
@@ -1262,7 +1262,7 @@ impl Root {
                 )
             })
             .when(create.entity == ENTITY_VOICE, |this| {
-                this.child(div().child(field_label("Select a channel", true)).child(
+                this.child(div().child(field_label(dc_intl::tr("Select a channel"), true)).child(
                     self.event_select_field(
                         "event-channel",
                         Field::Channel,
@@ -1355,14 +1355,14 @@ impl Root {
         let (key, label, time, editor) = if end {
             (
                 "event-end-time",
-                "End Time",
+                dc_intl::tr("End Time"),
                 create.end.unwrap_or(create.start).time(),
                 &create.end_time,
             )
         } else {
             (
                 "event-start-time",
-                "Start Time",
+                dc_intl::tr("Start Time"),
                 create.start.time(),
                 &create.start_time,
             )
@@ -1434,9 +1434,9 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--text-link"))
             .child(if remove_end {
-                "Remove end date and time"
+                dc_intl::tr("Remove end date and time")
             } else {
-                "Add end date and time"
+                dc_intl::tr("Add end date and time")
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(create) = this.event_create_mut() {
@@ -1456,12 +1456,12 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .child(step_heading(
-                "What's your event about?",
-                "Fill out the details of your event.",
+                dc_intl::tr("What's your event about?"),
+                dc_intl::tr("Fill out the details of your event."),
             ))
             .child(
                 div()
-                    .child(field_label("Event Topic", true))
+                    .child(field_label(dc_intl::tr("Event Topic"), true))
                     .child(
                         field_box("event-topic", topic_focused)
                             .px(px(11.))
@@ -1488,7 +1488,7 @@ impl Root {
                             .gap(px(16.))
                             .child(self.event_date_field(
                                 "event-start-date",
-                                "Start Date",
+                                dc_intl::tr("Start Date"),
                                 Field::StartDate,
                                 create.start.date(),
                                 create.open == Some(Field::StartDate),
@@ -1503,7 +1503,7 @@ impl Root {
                                 .gap(px(16.))
                                 .child(self.event_date_field(
                                     "event-end-date",
-                                    "End Date",
+                                    dc_intl::tr("End Date"),
                                     Field::EndDate,
                                     end.date(),
                                     create.open == Some(Field::EndDate),
@@ -1515,7 +1515,7 @@ impl Root {
                     .when(!create.external(), |this| this.child(end_button))
                     .child(
                         div()
-                            .child(field_label("Event Frequency", true))
+                            .child(field_label(dc_intl::tr("Event Frequency"), true))
                             .child(self.event_select_field(
                                 "event-frequency",
                                 Field::Frequency,
@@ -1534,7 +1534,7 @@ impl Root {
             )
             .child(
                 div()
-                    .child(field_label("Description", false))
+                    .child(field_label(dc_intl::tr("Description"), false))
                     .child(
                         div()
                             .id("event-description")
@@ -1577,14 +1577,14 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Cover Image"),
+                            .child(dc_intl::tr("Cover Image")),
                     )
                     .child(
                         div()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-subtle"))
-                            .child("We recommend an image that\u{2019}s at least 800px wide and 320px tall."),
+                            .child(dc_intl::tr("We recommend an image that\u{2019}s at least 800px wide and 320px tall.")),
                     )
                     .child(
                         div()
@@ -1615,7 +1615,7 @@ impl Root {
                                 )
                             })
                             .child(if create.image.is_some() {
-                                small_primary("event-image-remove", "Remove Image")
+                                small_primary("event-image-remove", dc_intl::tr("Remove Image"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(create) = this.event_create_mut() {
                                             create.image = None;
@@ -1623,7 +1623,7 @@ impl Root {
                                         cx.notify();
                                     }))
                             } else {
-                                small_primary("event-image-upload", "Upload Cover Image")
+                                small_primary("event-image-upload", dc_intl::tr("Upload Cover Image"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.event_pick_image(cx);
                                     }))
@@ -1661,20 +1661,25 @@ impl Root {
         };
         let subtitle: AnyElement = if create.external() {
             div()
-                .child("This event will auto start when it's time.")
+                .child(dc_intl::tr("This event will auto start when it's time."))
                 .into_any_element()
         } else {
+            let (before, channel, after) = crate::ui::message_text::split_message(
+                "f55NX0",
+                &[("channelName", place.as_str().into())],
+                "$b",
+            );
             div()
                 .flex()
                 .justify_center()
-                .child("When it's time, visit ")
+                .child(before)
                 .child(
                     div()
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child(place.clone()),
+                        .child(channel),
                 )
-                .child(" to start the event!")
+                .child(after)
                 .into_any_element()
         };
         let card = div()
@@ -1802,7 +1807,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
-                            .child(place),
+                            .child(crate::emoji_font::name(place)),
                     ),
             );
         div()
@@ -1822,7 +1827,7 @@ impl Root {
                             .line_height(px(32.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Here's a preview of your event."),
+                            .child(dc_intl::tr("Here's a preview of your event.")),
                     )
                     .child(
                         div()
@@ -2003,6 +2008,7 @@ impl Root {
                     .child(div().absolute().left(bounds.left()).top(top).child(popover)),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }

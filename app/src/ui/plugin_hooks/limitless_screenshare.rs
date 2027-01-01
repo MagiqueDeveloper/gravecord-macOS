@@ -106,9 +106,9 @@ pub(in crate::ui) fn limitless_fpss() -> Option<Vec<u32>> {
 pub(in crate::ui) fn limitless_tile_slider(resolution: bool) -> Option<(&'static str, String)> {
     on().then(|| {
         if resolution {
-            ("limitless-resolution", "Resolution".to_owned())
+            ("limitless-resolution", dc_intl::tr("Resolution").to_owned())
         } else {
-            ("limitless-fps", "Frame Rate".to_owned())
+            ("limitless-fps", dc_intl::tr("Frame Rate").to_owned())
         }
     })
 }
@@ -405,7 +405,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-default"))
-                                .child(preset.label.clone()),
+                                .child(if source { dc_intl::tr("Source").to_owned() } else { preset.label.clone() }),
                         )
                         .child(
                             div()
@@ -515,9 +515,9 @@ impl Root {
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
                         .child(if resolution {
-                            "Resolution presets"
+                            dc_intl::tr("Resolution presets")
                         } else {
-                            "Frame rate presets"
+                            dc_intl::tr("Frame rate presets")
                         }),
                 )
                 .child(chips.child(adder))

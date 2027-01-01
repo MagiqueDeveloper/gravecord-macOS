@@ -122,7 +122,7 @@ impl Root {
                     .text_size(px(12.))
                     .font_weight(FontWeight(800.))
                     .text_color(color("--white"))
-                    .child(format!("{combo}x PARTY")),
+                    .child(dc_intl::msg!("plugin.party-mode.x-party", combo = combo)),
             );
         }
         for p in pieces {

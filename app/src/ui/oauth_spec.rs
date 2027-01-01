@@ -4,18 +4,6 @@
 //! The picker, social-layer and redirect messages are generated with the rest and used as those parts are built.
 #![allow(dead_code)]
 
-/// A message part: an ICU message as the bundle stores it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum P {
-    Text(&'static str),
-    Var(&'static str),
-    Number(&'static str),
-    Date(&'static str),
-    Bold(&'static [P]),
-    /// The words, and the name of the variable that holds the URL.
-    Link(&'static [P], &'static str),
-}
-
 /// `k$`: the scopes the modal lists, in its order.
 pub(super) const ORDER: &[&str] = &[
     "bot",
@@ -234,333 +222,66 @@ pub(super) const SIMPLE: &[(&str, &str)] = &[
     ),
 ];
 
-/// Message `uT1CPa`.
-pub(super) const CONNECT_TO: &[P] = &[P::Text("Connect your Discord account to")];
-
-/// Message `jFbDnJ`.
-pub(super) const WANTS_ACCESS: &[P] = &[P::Text("wants to access your Discord account")];
-
-/// Message `X+Fdpo`.
-pub(super) const CONNECT_TO_DISCORD: &[P] = &[P::Text("Connect to Discord")];
-
-/// Message `1Hz+Sl`.
-pub(super) const ALLOW_DEVELOPER: &[P] = &[
-    P::Text("This will allow the developer of "),
-    P::Var("application"),
-    P::Text(" to:"),
-];
-
-/// Message `PZpY9c`.
-pub(super) const ALLOW_TRUSTED: &[P] = &[
-    P::Text("This will allow "),
-    P::Var("application"),
-    P::Text(" to:"),
-];
-
-/// Message `Ls2XRq`.
-pub(super) const SEND_DMS: &[P] = &[P::Text("Send you direct messages")];
-
-/// Message `OX8EMU`.
-pub(super) const NOT_ALLOWED: &[P] = &[P::Text("Not allowed")];
-
-/// Message `0lpCFG`.
-pub(super) const ALLOWED: &[P] = &[P::Text("Allowed")];
-
-/// Message `j2d6Km`.
-pub(super) const ERROR: &[P] = &[P::Text("Error")];
-
-/// Message `cpT0Cq`.
-pub(super) const CLOSE: &[P] = &[P::Text("Close")];
-
-/// Message `13/7kX`.
-pub(super) const BACK: &[P] = &[P::Text("Back")];
-
-/// Message `ETE/oC`.
-pub(super) const CANCEL: &[P] = &[P::Text("Cancel")];
-
-/// Message `3PatSz`.
-pub(super) const CONTINUE: &[P] = &[P::Text("Continue")];
-
-/// Message `y+/PE9`.
-pub(super) const AUTHORIZE: &[P] = &[P::Text("Authorize")];
-
-/// Message `BwwiSM`.
-pub(super) const MISSED_FIELDS: &[P] = &[P::Text("You missed some fields")];
-
-/// Message `N22i9F`.
-pub(super) const KEEP_SCROLLING: &[P] = &[P::Text("Keep Scrolling...")];
-
-/// Message `ZTNur7`.
-pub(super) const LOADING: &[P] = &[P::Text("Loading")];
-
-/// Message `1DXFFd`.
-pub(super) const ADD_TO_SERVER: &[P] = &[P::Text("Add to server:")];
-
-/// Message `t9Jm9o`.
-pub(super) const NEEDS_MANAGE_SERVER: &[P] = &[
-    P::Text("This requires you to have "),
-    P::Bold(&[P::Text("Manage Server")]),
-    P::Text(" permission in the server."),
-];
-
-/// Message `oM4E1A`.
-pub(super) const SELECT_SERVER: &[P] = &[P::Text("Select a server")];
-
-/// Message `8qKd+J`.
-pub(super) const ADD_WEBHOOK: &[P] = &[P::Text("Add a webhook to:")];
-
-/// Message `kQXMfN`.
-pub(super) const WEBHOOK_HELP: &[P] = &[P::Text(
-    "This allows the app to send messages to a channel on Discord.",
-)];
-
-/// Message `Re/64R`.
-pub(super) const SELECT_CHANNEL: &[P] = &[P::Text("Select a channel")];
-
-/// Message `sOaT2j`.
-pub(super) const GRANT_PERMISSIONS: &[P] = &[
-    P::Text("Confirm that you want to grant "),
-    P::Bold(&[P::Var("applicationName")]),
-    P::Text(" the following permissions on "),
-    P::Bold(&[P::Var("guildName")]),
-    P::Text(":"),
-];
-
-/// Message `fsOkF4`.
-pub(super) const CANNOT_GRANT: &[P] = &[
-    P::Bold(&[P::Var("applicationName")]),
-    P::Text(" has also asked for the following permissions, but you can't grant them:"),
-];
-
-/// Message `5k5OKD`.
-pub(super) const REDIRECT: &[P] = &[
-    P::Text("Once you authorize, you will be redirected "),
-    P::Bold(&[P::Text("outside of Discord")]),
-    P::Text(" to: "),
-    P::Bold(&[P::Var("origin")]),
-];
-
-/// Message `8qui3M`.
-pub(super) const MANAGES: &[P] = &[P::Text(
-    "The developer manages the game and server and may carry over moderation actions between them.",
-)];
-
-/// Message `+1bjc8`.
-pub(super) const ACTIVE_SINCE: &[P] = &[P::Text("Active since "), P::Date("date")];
-
-/// Message `UHGHSP`.
-pub(super) const USED_IN: &[P] = &[
-    P::Text("Used in "),
-    P::Number("guildCount"),
-    P::Text(" servers"),
-];
-
-/// Message `o0GMBD`.
-pub(super) const CAN_READ_SEND: &[P] = &[
-    P::Text("This application "),
-    P::Bold(&[P::Text("can")]),
-    P::Text(" read and send messages as you."),
-];
-
-/// Message `Soy7jJ`.
-pub(super) const CAN_READ: &[P] = &[
-    P::Text("This application "),
-    P::Bold(&[P::Text("can")]),
-    P::Text(" read your messages but "),
-    P::Bold(&[P::Text("can not")]),
-    P::Text(" send messages as you."),
-];
-
-/// Message `TeL+Ct`.
-pub(super) const CANNOT_READ: &[P] = &[
-    P::Text("This application "),
-    P::Bold(&[P::Text("cannot")]),
-    P::Text(" read your messages or send messages as you."),
-];
-
-/// Message `6wPmjo`.
-pub(super) const IP_LOCATION: &[P] = &[P::Text(
-    "Developer may see your IP address while you use this application.",
-)];
-
-/// Message `/uOMKZ`.
-pub(super) const ADVERTISEMENTS: &[P] = &[P::Text(
-    "Developer may show ads while you use this application.",
-)];
-
-/// Message `yVfotv`.
-pub(super) const PRIVACY_BOTH_PARENT: &[P] = &[
-    P::Var("application"),
-    P::Text("'s "),
-    P::Link(&[P::Text("privacy policy")], "privacyPolicyURL"),
-    P::Text(" and "),
-    P::Link(&[P::Text("terms of service")], "termsOfServiceURL"),
-    P::Text(" apply to all games. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `rxlyKL`.
-pub(super) const PRIVACY_BOTH: &[P] = &[
-    P::Text("The developer of "),
-    P::Var("application"),
-    P::Text("'s "),
-    P::Link(&[P::Text("privacy policy")], "privacyPolicyURL"),
-    P::Text(" and "),
-    P::Link(&[P::Text("terms of service")], "termsOfServiceURL"),
-    P::Text(" apply to this application. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `pYVSah`.
-pub(super) const PRIVACY_POLICY_PARENT: &[P] = &[
-    P::Var("application"),
-    P::Text("'s "),
-    P::Link(&[P::Text("privacy policy")], "privacyPolicyURL"),
-    P::Text(" and terms of service apply to all games. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `TBvmM2`.
-pub(super) const PRIVACY_POLICY: &[P] = &[
-    P::Text("The developer of "),
-    P::Var("application"),
-    P::Text("'s "),
-    P::Link(&[P::Text("privacy policy")], "privacyPolicyURL"),
-    P::Text(" and terms of service apply to this application. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `nBLOp5`.
-pub(super) const PRIVACY_TERMS_PARENT: &[P] = &[
-    P::Var("application"),
-    P::Text("'s privacy policy and "),
-    P::Link(&[P::Text("terms of service")], "termsOfServiceURL"),
-    P::Text(" apply to all games. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `q0T/Q1`.
-pub(super) const PRIVACY_TERMS: &[P] = &[
-    P::Text("The developer of "),
-    P::Var("application"),
-    P::Text("'s privacy policy and "),
-    P::Link(&[P::Text("terms of service")], "termsOfServiceURL"),
-    P::Text(" apply to this application. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `8LemYv`.
-pub(super) const PRIVACY_NONE_PARENT: &[P] = &[
-    P::Var("application"),
-    P::Text("'s privacy policy and terms of service apply to all games. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `3Ywek3`.
-pub(super) const PRIVACY_NONE: &[P] = &[
-    P::Text("The developer of "),
-    P::Var("application"),
-    P::Text("'s privacy policy and terms of service apply to this application. Discord's "),
-    P::Link(&[P::Text("Privacy Policy")], "discordPrivacyPolicyURL"),
-    P::Text(" applies to data it receives."),
-];
-
-/// Message `OSvmfH`.
-pub(super) const MEMBERS_VOICE: &[P] = &[P::Text(
-    "Read member info (nickname, avatar, roles, etc...) for servers you belong to",
-)];
-
-/// Message `o6M1aS`.
-pub(super) const MEMBERS: &[P] = &[P::Text(
-    "Read your member info (nickname, avatar, roles, etc...) for servers you belong to",
-)];
-
-/// Message `GxjwZM`.
-pub(super) const SOCIAL_APP: &[P] = &[
-    P::Text("This connection applies to all games played with your "),
-    P::Var("applicationName"),
-    P::Text(" account. "),
-    P::Var("applicationName"),
-    P::Text("'s social experiences provide features powered by Discord. "),
-    P::Link(&[P::Text("Learn more")], "learnMoreURL"),
-];
-
-/// Message `DfBeUq`.
-pub(super) const SOCIAL_GAME: &[P] = &[
-    P::Text("This game’s social experience is powered by Discord. "),
-    P::Link(&[P::Text("Learn more")], "learnMoreURL"),
-];
-
-/// Message `z9peav`.
-pub(super) const SOCIAL_FRIENDS_APP: &[P] = &[
-    P::Text("Add your Discord friends in the games (You can have up to "),
-    P::Var("maxFriends"),
-    P::Text(" friends)"),
-];
-
-/// Message `WNKzo9`.
-pub(super) const SOCIAL_FRIENDS_GAME: &[P] = &[
-    P::Text("Add your Discord friends in the game (You can have up to "),
-    P::Var("maxFriends"),
-    P::Text(" friends)"),
-];
-
-/// Message `daY6xj`.
-pub(super) const SOCIAL_MESSAGE_APP: &[P] = &[P::Text("Message Discord users from the games")];
-
-/// Message `j7peBh`.
-pub(super) const SOCIAL_MESSAGE_GAME: &[P] = &[P::Text("Message Discord users from the game")];
-
-/// Message `/bdaNN`.
-pub(super) const SOCIAL_ACTIVITY_APP: &[P] = &[P::Text("Share your game activity with Discord")];
-
-/// Message `feD3+i`.
-pub(super) const SOCIAL_ACTIVITY_GAME: &[P] = &[P::Text("Share your game activity with Discord")];
-
-/// Message `mSqazC`.
-pub(super) const SOCIAL_PROMO_APP: &[P] = &[P::Text(
-    "Receive personalized content and promotions if your Discord settings allow it",
-)];
-
-/// Message `YFFVM1`.
-pub(super) const SOCIAL_PROMO_GAME: &[P] = &[P::Text(
-    "Receive personalized content and promotions if your Discord settings allow it",
-)];
-
-/// Message `Pl1dTW`.
-pub(super) const SOCIAL_MANAGE_FRIENDS: &[P] = &[P::Text(
-    "Manage your Discord friends list and blocked users",
-)];
-
-/// Message `mPRcyT`.
-pub(super) const SOCIAL_FRIENDS_STATUS: &[P] =
-    &[P::Text("Access your Friends list and their online status")];
-
-/// Message `F7J4NE`.
-pub(super) const SOCIAL_UPDATE_ACTIVITY: &[P] =
-    &[P::Text("Update your activity status on Discord")];
-
-/// Message `syJLx9`.
-pub(super) const SOCIAL_GAME_INVITES: &[P] = &[P::Text("Send and receive game invites")];
-
-/// Message `hc/+yg`.
-pub(super) const SOCIAL_MEMBERSHIP: &[P] =
-    &[P::Text("Access your server and channel membership details")];
-
-/// Message `2wxXX9`.
-pub(super) const SOCIAL_MESSAGES: &[P] = &[P::Text("Send and receive messages from Discord")];
-
-/// Message `1zioRF`.
-pub(super) const IDENTITIES_WRITE: &[P] = &[P::Text(
-    "Update your profile on Discord with your application activity",
-)];
-
-/// Message `mqn873`.
-pub(super) const ERROR_GENERIC: &[P] = &[P::Text("Oops, something went wrong...")];
+// The messages of the modal, by their catalog keys.
+pub(super) const CONNECT_TO: &str = "uT1CPa";
+pub(super) const WANTS_ACCESS: &str = "jFbDnJ";
+pub(super) const CONNECT_TO_DISCORD: &str = "X+Fdpo";
+pub(super) const ALLOW_DEVELOPER: &str = "1Hz+Sl";
+pub(super) const ALLOW_TRUSTED: &str = "PZpY9c";
+pub(super) const SEND_DMS: &str = "Ls2XRq";
+pub(super) const NOT_ALLOWED: &str = "OX8EMU";
+pub(super) const ALLOWED: &str = "0lpCFG";
+pub(super) const ERROR: &str = "j2d6Km";
+pub(super) const CLOSE: &str = "cpT0Cq";
+pub(super) const BACK: &str = "13/7kX";
+pub(super) const CANCEL: &str = "ETE/oC";
+pub(super) const CONTINUE: &str = "3PatSz";
+pub(super) const AUTHORIZE: &str = "y+/PE9";
+pub(super) const MISSED_FIELDS: &str = "BwwiSM";
+pub(super) const KEEP_SCROLLING: &str = "N22i9F";
+pub(super) const LOADING: &str = "ZTNur7";
+pub(super) const ADD_TO_SERVER: &str = "1DXFFd";
+pub(super) const NEEDS_MANAGE_SERVER: &str = "t9Jm9o";
+pub(super) const SELECT_SERVER: &str = "oM4E1A";
+pub(super) const ADD_WEBHOOK: &str = "8qKd+J";
+pub(super) const WEBHOOK_HELP: &str = "kQXMfN";
+pub(super) const SELECT_CHANNEL: &str = "Re/64R";
+pub(super) const GRANT_PERMISSIONS: &str = "sOaT2j";
+pub(super) const CANNOT_GRANT: &str = "fsOkF4";
+pub(super) const REDIRECT: &str = "5k5OKD";
+pub(super) const MANAGES: &str = "8qui3M";
+pub(super) const ACTIVE_SINCE: &str = "+1bjc8";
+pub(super) const USED_IN: &str = "UHGHSP";
+pub(super) const CAN_READ_SEND: &str = "o0GMBD";
+pub(super) const CAN_READ: &str = "Soy7jJ";
+pub(super) const CANNOT_READ: &str = "TeL+Ct";
+pub(super) const IP_LOCATION: &str = "6wPmjo";
+pub(super) const ADVERTISEMENTS: &str = "/uOMKZ";
+pub(super) const PRIVACY_BOTH_PARENT: &str = "yVfotv";
+pub(super) const PRIVACY_BOTH: &str = "rxlyKL";
+pub(super) const PRIVACY_POLICY_PARENT: &str = "pYVSah";
+pub(super) const PRIVACY_POLICY: &str = "TBvmM2";
+pub(super) const PRIVACY_TERMS_PARENT: &str = "nBLOp5";
+pub(super) const PRIVACY_TERMS: &str = "q0T/Q1";
+pub(super) const PRIVACY_NONE_PARENT: &str = "8LemYv";
+pub(super) const PRIVACY_NONE: &str = "3Ywek3";
+pub(super) const MEMBERS_VOICE: &str = "OSvmfH";
+pub(super) const MEMBERS: &str = "o6M1aS";
+pub(super) const SOCIAL_APP: &str = "GxjwZM";
+pub(super) const SOCIAL_GAME: &str = "DfBeUq";
+pub(super) const SOCIAL_FRIENDS_APP: &str = "z9peav";
+pub(super) const SOCIAL_FRIENDS_GAME: &str = "WNKzo9";
+pub(super) const SOCIAL_MESSAGE_APP: &str = "daY6xj";
+pub(super) const SOCIAL_MESSAGE_GAME: &str = "j7peBh";
+pub(super) const SOCIAL_ACTIVITY_APP: &str = "/bdaNN";
+pub(super) const SOCIAL_ACTIVITY_GAME: &str = "feD3+i";
+pub(super) const SOCIAL_PROMO_APP: &str = "mSqazC";
+pub(super) const SOCIAL_PROMO_GAME: &str = "YFFVM1";
+pub(super) const SOCIAL_MANAGE_FRIENDS: &str = "Pl1dTW";
+pub(super) const SOCIAL_FRIENDS_STATUS: &str = "mPRcyT";
+pub(super) const SOCIAL_UPDATE_ACTIVITY: &str = "F7J4NE";
+pub(super) const SOCIAL_GAME_INVITES: &str = "syJLx9";
+pub(super) const SOCIAL_MEMBERSHIP: &str = "hc/+yg";
+pub(super) const SOCIAL_MESSAGES: &str = "2wxXX9";
+pub(super) const IDENTITIES_WRITE: &str = "1zioRF";
+pub(super) const ERROR_GENERIC: &str = "mqn873";

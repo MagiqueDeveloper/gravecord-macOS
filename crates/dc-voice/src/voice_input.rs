@@ -23,7 +23,7 @@ impl Microphone {
         let host = cpal::default_host();
         let gate = Arc::new(Gate::default());
         gate.ready.store(true, Ordering::Release);
-        let (stream, ring) = open_input(&host, &gate)?;
+        let (stream, ring, _) = open_input(&host, &gate)?;
         let mut processor = Processor::new();
         processor.reset();
         Ok(Self {

@@ -20,8 +20,8 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::ui::{color, editor_style, modal};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, HighlightStyle, InteractiveText, IntoElement,
-    SharedString, StyledText, Subscription, Window, deferred, div, prelude::*, px, rgba,
+    AnyElement, Context, Entity, FontWeight, IntoElement, Subscription, Window, deferred, div,
+    prelude::*, px, rgba,
 };
 use serde_json::{Value, json};
 
@@ -279,7 +279,7 @@ fn landing(kind: &str) -> Landing {
             redirect: None,
             error: (
                 dc_intl::tr("Oops, something went wrong..."),
-                "We were unable to link your PlayStation Network account. Please try again or contact support if the issue persists.",
+                dc_intl::tr("We were unable to link your PlayStation Network account. Please try again or contact support if the issue persists."),
             ),
         },
     }
@@ -598,8 +598,7 @@ impl Root {
                 answer["errors"]["domain"]["_errors"][0]["message"]
                     .as_str()
                     .or(answer["message"].as_str())
-                    .unwrap_or("An unknown error occurred.")
-                    .to_owned(),
+                    .map_or_else(|| format!("{}.", dc_intl::t("v/OAcs")), str::to_owned),
             );
         }
         cx.notify();
@@ -913,7 +912,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child(name.to_uppercase()),
+                        .child(dc_intl::uppercase(name)),
                 )
                 .child(
                     div()
@@ -936,8 +935,8 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(16.))
-                .child(text("1. Sign in to your domain name provider".to_owned()))
-                .child(text("2. Create a new DNS record:".to_owned()))
+                .child(text(format!("1. {}", dc_intl::t("yOxxA+"))))
+                .child(text(format!("2. {}", dc_intl::t("cSURbq"))))
                 .child(
                     div()
                         .flex()
@@ -1036,26 +1035,14 @@ impl Root {
         article: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shown = format!("{before}Learn more.");
-        let start = before.len();
-        let end = start + "Learn more".len();
-        let styled = StyledText::new(shown).with_highlights([(
-            start..end,
-            HighlightStyle {
-                color: Some(color("--text-link").into()),
-                ..HighlightStyle::default()
-            },
-        )]);
-        let root = cx.weak_entity();
-        let range = start..end;
-        InteractiveText::new(SharedString::from("connect-learn-more"), styled)
-            .on_click(vec![range], move |_, _, cx| {
-                let _ = root.update(cx, |this, cx| {
-                    this.settings_open_url(&format!("{HELP}{article}"), cx);
-                    cx.notify();
-                });
-            })
-            .into_any_element()
+        self.text_with_link(
+            "connect-learn-more",
+            before,
+            "Learn more",
+            ".",
+            cx,
+            move |this, cx| this.settings_open_url(&format!("{HELP}{article}"), cx),
+        )
     }
 
     /// The full-width footer button of a slide (`footerButton_N-Y7ZJ`: `align-self: stretch`).
@@ -1737,6 +1724,7 @@ impl Root {
                 ),
         )
         .with_priority(4)
+        .stacked()
         .into_any_element()
     }
 }

@@ -41,6 +41,10 @@ thread_local! {
     static HOLDER: RefCell<Holder> = RefCell::new(Holder::default());
 }
 
+pub(super) fn is_open() -> bool {
+    HOLDER.with_borrow(|holder| holder.modal.is_some())
+}
+
 pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
 }
@@ -131,27 +135,27 @@ pub(in crate::ui) fn editors() -> Vec<Entity<Editor>> {
 }
 
 pub(in crate::ui) fn gif_collections_add_sub_label() -> &'static str {
-    "Add to Collection"
+    dc_intl::tr("Add to Collection")
 }
 
 pub(in crate::ui) fn gif_collections_copy_link_label() -> &'static str {
-    "Copy Image Link"
+    dc_intl::tr("Copy Image Link")
 }
 
 pub(in crate::ui) fn gif_collections_copied_toast() -> String {
-    "Copied image link.".to_owned()
+    dc_intl::tr("Copied image link.").to_owned()
 }
 
 pub(in crate::ui) fn gif_collections_collection_labels(
     confirming_delete: bool,
 ) -> (&'static str, &'static str, &'static str) {
     (
-        "Rename Collection",
-        "Collection Information",
+        dc_intl::tr("Rename Collection"),
+        dc_intl::tr("Collection Information"),
         if confirming_delete {
-            "Confirm Delete Collection"
+            dc_intl::tr("Confirm Delete Collection")
         } else {
-            "Delete Collection"
+            dc_intl::tr("Delete Collection")
         },
     )
 }
@@ -159,16 +163,16 @@ pub(in crate::ui) fn gif_collections_collection_labels(
 pub(in crate::ui) fn gif_collections_item_labels()
 -> (&'static str, &'static str, &'static str, &'static str) {
     (
-        "GIF Information",
-        "Copy Image Link",
-        "Move To Collection",
-        "Remove from Collection",
+        dc_intl::tr("GIF Information"),
+        dc_intl::tr("Copy Image Link"),
+        dc_intl::tr("Move To Collection"),
+        dc_intl::tr("Remove from Collection"),
     )
 }
 
 pub(in crate::ui) fn gif_collections_sub_entries(gif_url: Option<&str>) -> Vec<(String, bool)> {
     let prefix = collection_prefix();
-    let mut out = vec![("Create Collection...".to_owned(), false)];
+    let mut out = vec![(dc_intl::tr("Create Collection...").to_owned(), false)];
     for col in sorted_collections(sort_type(), &sort_order(), &prefix) {
         let display = strip_prefix(&col.name, &prefix);
         let has = gif_url.is_some_and(|u| col.gifs.iter().any(|g| g.url == u));
@@ -228,7 +232,7 @@ impl Root {
             ed
         });
         ed.update(cx, |ed, _| {
-            ed.set_placeholder("Collection name...".to_owned())
+            ed.set_placeholder(dc_intl::tr("Collection name...").to_owned())
         });
         let entry = GifEntry {
             id: make_item_id(&item_prefix(), 1),
@@ -260,7 +264,7 @@ impl Root {
         });
         ed.update(cx, |ed, _| {
             ed.set_text(&initial);
-            ed.set_placeholder("New collection name...".to_owned());
+            ed.set_placeholder(dc_intl::tr("New collection name...").to_owned());
         });
         HOLDER.with(|h| {
             let mut h = h.borrow_mut();
@@ -336,14 +340,14 @@ impl Root {
             added_at: 0,
         };
         match add_to_collection(collection_name, entry, &item_prefix(), prevent_duplicates()) {
-            AddResult::Added => self.show_success_toast("Added GIF to collection.".to_owned(), cx),
+            AddResult::Added => self.show_success_toast(dc_intl::tr("Added GIF to collection.").to_owned(), cx),
             AddResult::Duplicate => self.put_app_toast(
-                "That GIF is already in this collection.".to_owned(),
+                dc_intl::tr("That GIF is already in this collection.").to_owned(),
                 false,
                 cx,
             ),
             AddResult::MissingCollection => {
-                self.put_app_toast("Collection not found.".to_owned(), false, cx)
+                self.put_app_toast(dc_intl::tr("Collection not found.").to_owned(), false, cx)
             }
         }
         cx.notify();
@@ -430,11 +434,11 @@ impl Root {
             {
                 gifs.view = super::super::gifs::GifView::Categories;
             }
-            self.show_success_toast("Collection deleted.".to_owned(), cx);
+            self.show_success_toast(dc_intl::tr("Collection deleted.").to_owned(), cx);
         } else {
             HOLDER.with(|h| h.borrow_mut().confirm_delete = Some(name.to_owned()));
             self.put_app_toast(
-                "Click Delete again to confirm removing this collection.".to_owned(),
+                dc_intl::tr("Click Delete again to confirm removing this collection.").to_owned(),
                 false,
                 cx,
             );
@@ -448,7 +452,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if remove_gif(gif_id).is_some() {
-            self.show_success_toast("Removed GIF from collection.".to_owned(), cx);
+            self.show_success_toast(dc_intl::tr("Removed GIF from collection.").to_owned(), cx);
             cx.notify();
         }
     }
@@ -478,14 +482,14 @@ impl Root {
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(format!("GIF Collections ({count})")),
+                            .child(dc_intl::msg!("plugin.gif-collections.gif-collections", count = count)),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(6.))
                             .child(
-                                action_chip("gc-sort-name", "Name", st == 1, false).on_click(
+                                action_chip("gc-sort-name", dc_intl::tr("Name"), st == 1, false).on_click(
                                     cx.listener(|_, _, _, cx| {
                                         crate::plugins::update(|s| {
                                             s.set_value(ID, "collectionsSortType", &Value::from(1));
@@ -495,7 +499,7 @@ impl Root {
                                 ),
                             )
                             .child(
-                                action_chip("gc-sort-created", "Created", st == 2, false).on_click(
+                                action_chip("gc-sort-created", dc_intl::tr("Created"), st == 2, false).on_click(
                                     cx.listener(|_, _, _, cx| {
                                         crate::plugins::update(|s| {
                                             s.set_value(ID, "collectionsSortType", &Value::from(2));
@@ -505,7 +509,7 @@ impl Root {
                                 ),
                             )
                             .child(
-                                action_chip("gc-sort-updated", "Updated", st == 3, false).on_click(
+                                action_chip("gc-sort-updated", dc_intl::tr("Updated"), st == 3, false).on_click(
                                     cx.listener(|_, _, _, cx| {
                                         crate::plugins::update(|s| {
                                             s.set_value(ID, "collectionsSortType", &Value::from(3));
@@ -517,7 +521,7 @@ impl Root {
                             .child(
                                 action_chip(
                                     "gc-sort-order",
-                                    if so == "desc" { "Desc" } else { "Asc" },
+                                    if so == "desc" { dc_intl::tr("Desc") } else { dc_intl::tr("Asc") },
                                     so == "desc",
                                     false,
                                 )
@@ -547,12 +551,12 @@ impl Root {
                     .flex_wrap()
                     .gap(px(8.))
                     .child(
-                        action_chip("gc-import-btn", "Import GIFs JSON", false, false).on_click(
+                        action_chip("gc-import-btn", dc_intl::tr("Import GIFs JSON"), false, false).on_click(
                             cx.listener(|_, _, window, cx| {
                                 let ed = cx.new(|cx| Editor::new(editor_style(), cx));
                                 ed.update(cx, |ed, _| {
                                     ed.set_placeholder(
-                                        "Paste exported GifCollections JSON...".to_owned(),
+                                        dc_intl::tr("Paste exported GifCollections JSON...").to_owned(),
                                     );
                                 });
                                 window.focus(&gpui::Focusable::focus_handle(ed.read(cx), cx), cx);
@@ -566,12 +570,12 @@ impl Root {
                         ),
                     )
                     .child(
-                        action_chip("gc-export-btn", "Export JSON to Clipboard", false, false)
+                        action_chip("gc-export-btn", dc_intl::tr("Export JSON to Clipboard"), false, false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let raw = export_json();
                                 cx.write_to_clipboard(ClipboardItem::new_string(raw));
                                 this.show_success_toast(
-                                    "Exported GIF collections to clipboard.".to_owned(),
+                                    dc_intl::tr("Exported GIF collections to clipboard.").to_owned(),
                                     cx,
                                 );
                             })),
@@ -580,9 +584,9 @@ impl Root {
                         action_chip(
                             "gc-reset-btn",
                             if confirming_reset {
-                                "Confirm Reset All?"
+                                dc_intl::tr("Confirm Reset All?")
                             } else {
-                                "Reset Collections"
+                                dc_intl::tr("Reset Collections")
                             },
                             confirming_reset,
                             false,
@@ -602,7 +606,7 @@ impl Root {
                                 }
                                 HOLDER.with(|h| h.borrow_mut().confirm_reset = false);
                                 this.show_success_toast(
-                                    "Cleared all GIF collections.".to_owned(),
+                                    dc_intl::tr("Cleared all GIF collections.").to_owned(),
                                     cx,
                                 );
                             } else {
@@ -654,7 +658,7 @@ impl Root {
                 let footer = plugin_modal::footer(vec![
                     plugin_modal::secondary_button(
                         "gc-create-cancel",
-                        "Cancel",
+                        dc_intl::tr("Cancel"),
                         cx.listener(|_, _, _, cx| {
                             close_modal();
                             cx.notify();
@@ -662,13 +666,13 @@ impl Root {
                     ),
                     plugin_modal::primary_button(
                         "gc-create-save",
-                        "Create",
+                        dc_intl::tr("Create"),
                         cx.listener(move |this, _, _, cx| {
                             let name = ed_click.read(cx).text().trim().to_owned();
                             match create_collection(&name, &prefix, Some(entry_click.clone())) {
                                 Ok(_) => {
                                     close_modal();
-                                    this.show_success_toast("Collection created.".to_owned(), cx);
+                                    this.show_success_toast(dc_intl::tr("Collection created.").to_owned(), cx);
                                 }
                                 Err(err) => this.put_app_toast(err, false, cx),
                             }
@@ -678,8 +682,8 @@ impl Root {
                 ])
                 .into_any_element();
                 (
-                    "Create Collection",
-                    "Create a new GIF collection and save this GIF inside it.",
+                    dc_intl::tr("Create Collection"),
+                    dc_intl::tr("Create a new GIF collection and save this GIF inside it."),
                     body,
                     footer,
                 )
@@ -706,7 +710,7 @@ impl Root {
                 let footer = plugin_modal::footer(vec![
                     plugin_modal::secondary_button(
                         "gc-rename-cancel",
-                        "Cancel",
+                        dc_intl::tr("Cancel"),
                         cx.listener(|_, _, _, cx| {
                             close_modal();
                             cx.notify();
@@ -714,7 +718,7 @@ impl Root {
                     ),
                     plugin_modal::primary_button(
                         "gc-rename-save",
-                        "Rename",
+                        dc_intl::tr("Rename"),
                         cx.listener(move |this, _, _, cx| {
                             let new_name = ed_click.read(cx).text().trim().to_owned();
                             match rename_collection(&old_click, &new_name, &prefix) {
@@ -729,7 +733,7 @@ impl Root {
                                         gifs.view =
                                             super::super::gifs::GifView::Collection(full_new);
                                     }
-                                    this.show_success_toast("Collection renamed.".to_owned(), cx);
+                                    this.show_success_toast(dc_intl::tr("Collection renamed.").to_owned(), cx);
                                 }
                                 Err(err) => this.put_app_toast(err, false, cx),
                             }
@@ -739,8 +743,8 @@ impl Root {
                 ])
                 .into_any_element();
                 (
-                    "Rename Collection",
-                    "Enter a new name (up to 24 characters).",
+                    dc_intl::tr("Rename Collection"),
+                    dc_intl::tr("Enter a new name (up to 24 characters)."),
                     body,
                     footer,
                 )
@@ -761,7 +765,7 @@ impl Root {
                         div()
                             .text_size(px(13.))
                             .text_color(color("--text-muted"))
-                            .child("No other collections exist yet."),
+                            .child(dc_intl::tr("No other collections exist yet.")),
                     );
                 } else {
                     for (idx, col) in choices.into_iter().enumerate() {
@@ -783,7 +787,7 @@ impl Root {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if move_gif(&gid, &target_col) {
                                         close_modal();
-                                        this.show_success_toast("Moved GIF.".to_owned(), cx);
+                                        this.show_success_toast(dc_intl::tr("Moved GIF.").to_owned(), cx);
                                     }
                                     cx.notify();
                                 })),
@@ -792,7 +796,7 @@ impl Root {
                 }
                 let footer = plugin_modal::footer(vec![plugin_modal::secondary_button(
                     "gc-move-close",
-                    "Close",
+                    dc_intl::tr("Close"),
                     cx.listener(|_, _, _, cx| {
                         close_modal();
                         cx.notify();
@@ -800,8 +804,8 @@ impl Root {
                 )])
                 .into_any_element();
                 (
-                    "Move To Collection",
-                    "Select a target collection.",
+                    dc_intl::tr("Move To Collection"),
+                    dc_intl::tr("Select a target collection."),
                     rows.into_any_element(),
                     footer,
                 )
@@ -814,20 +818,20 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(info_row("Name", display))
-                    .child(info_row("GIFs", col.gifs.len().to_string()))
+                    .child(info_row(dc_intl::tr("Name"), display))
+                    .child(info_row(dc_intl::t("6gUTsS"), col.gifs.len().to_string()))
                     .child(info_row(
-                        "Created At (epoch ms)",
+                        dc_intl::tr("Created At (epoch ms)"),
                         col.created_at.to_string(),
                     ))
                     .child(info_row(
-                        "Last Updated (epoch ms)",
+                        dc_intl::tr("Last Updated (epoch ms)"),
                         col.last_updated.to_string(),
                     ))
                     .into_any_element();
                 let footer = plugin_modal::footer(vec![plugin_modal::secondary_button(
                     "gc-info-close",
-                    "Close",
+                    dc_intl::tr("Close"),
                     cx.listener(|_, _, _, cx| {
                         close_modal();
                         cx.notify();
@@ -835,8 +839,8 @@ impl Root {
                 )])
                 .into_any_element();
                 (
-                    "Collection Information",
-                    "Stored metadata for this GIF collection.",
+                    dc_intl::tr("Collection Information"),
+                    dc_intl::tr("Stored metadata for this GIF collection."),
                     body,
                     footer,
                 )
@@ -850,21 +854,21 @@ impl Root {
                     .gap(px(6.))
                     .child(info_row("URL", gif.url))
                     .child(info_row(
-                        "Dimensions",
+                        dc_intl::tr("Dimensions"),
                         format!("{} x {}", gif.width, gif.height),
                     ))
-                    .child(info_row("Added At (epoch ms)", gif.added_at.to_string()))
+                    .child(info_row(dc_intl::tr("Added At (epoch ms)"), gif.added_at.to_string()))
                     .into_any_element();
                 let footer = plugin_modal::footer(vec![plugin_modal::secondary_button(
                     "gc-gifinfo-close",
-                    "Close",
+                    dc_intl::tr("Close"),
                     cx.listener(|_, _, _, cx| {
                         close_modal();
                         cx.notify();
                     }),
                 )])
                 .into_any_element();
-                ("GIF Information", "Stored GIF properties.", body, footer)
+                (dc_intl::tr("GIF Information"), dc_intl::tr("Stored GIF properties."), body, footer)
             }
             ModalKind::ImportJson => {
                 let ed = input?;
@@ -887,7 +891,7 @@ impl Root {
                 let footer = plugin_modal::footer(vec![
                     plugin_modal::secondary_button(
                         "gc-import-cancel",
-                        "Cancel",
+                        dc_intl::tr("Cancel"),
                         cx.listener(|_, _, _, cx| {
                             close_modal();
                             cx.notify();
@@ -895,14 +899,14 @@ impl Root {
                     ),
                     plugin_modal::primary_button(
                         "gc-import-run",
-                        "Import",
+                        dc_intl::t("90bIv9"),
                         cx.listener(move |this, _, _, cx| {
                             let raw = ed_click.read(cx).text().to_owned();
                             match import_json(&raw, &collection_prefix(), &item_prefix()) {
                                 Ok(n) => {
                                     close_modal();
                                     this.show_success_toast(
-                                        format!("Imported {n} collections."),
+                                        dc_intl::msg!("plugin.gif-collections.imported-collections", n = n),
                                         cx,
                                     );
                                 }
@@ -914,8 +918,8 @@ impl Root {
                 ])
                 .into_any_element();
                 (
-                    "Import GIF Collections",
-                    "Paste JSON exported from Equicord or gravecord.",
+                    dc_intl::tr("Import GIF Collections"),
+                    dc_intl::tr("Paste JSON exported from Equicord or Gravecord."),
                     body,
                     footer,
                 )

@@ -1529,7 +1529,10 @@ fn run(
             }
             let held = state.held.load(Ordering::Acquire);
             if let Some((handle, identity)) = capture.window() {
-                exclusive.set_game(super::last_look::is_game(handle, identity));
+                // A recording is always of a game.
+                exclusive.set_game(
+                    policy.recording || super::last_look::is_game(handle, identity),
+                );
                 if !policy.recording && !held {
                     keep_shown.poll(now, handle, identity);
                 }
@@ -1694,6 +1697,7 @@ fn run(
                             black_ms,
                             samples,
                             kind = last_class.label(),
+                            monitor = exclusive.last_look(),
                             "WGC window picture stayed black; probing fallback"
                         );
                     } else {
@@ -2508,6 +2512,7 @@ fn run(
             (settings.width, settings.height),
             encoder_ref.backend(),
             settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire)),
+            state.delivered.load(Ordering::Acquire),
         );
 
         if epoch != state.frame_epoch() {
@@ -2673,6 +2678,8 @@ struct ShareStats {
     bytes: usize,
     convert: Duration,
     encode: Duration,
+    /// Source pictures on the share's grid at the last report (`State::delivered`).
+    delivered: u64,
     /// Kept across reports.
     keyframes: KeyframeWatch,
 }
@@ -2763,6 +2770,7 @@ impl ShareStats {
             bytes: 0,
             convert: Duration::ZERO,
             encode: Duration::ZERO,
+            delivered: 0,
             keyframes: KeyframeWatch::default(),
         }
     }
@@ -2780,7 +2788,14 @@ impl ShareStats {
         self.keyframes.output(keyframe, now);
     }
 
-    fn report(&mut self, source: (u32, u32), sent: (u32, u32), backend: Backend, target: u32) {
+    fn report(
+        &mut self,
+        source: (u32, u32),
+        sent: (u32, u32),
+        backend: Backend,
+        target: u32,
+        delivered: u64,
+    ) {
         let elapsed = self.since.elapsed();
         if elapsed < Self::EVERY || self.frames == 0 {
             return;
@@ -2809,6 +2824,10 @@ impl ShareStats {
             sent = %format!("{}x{}", sent.0, sent.1),
             backend = ?backend,
             fps = %format!("{:.1}", f64::from(self.frames) / seconds),
+            source_fps = %format!(
+                "{:.1}",
+                delivered.saturating_sub(self.delivered) as f64 / seconds
+            ),
             target_kbps = target / 1000,
             encoded_kbps = (self.bytes as f64 * 8. / seconds / 1000.) as u64,
             convert_ms = %format!("{:.2}", per_frame(self.convert)),
@@ -2818,6 +2837,7 @@ impl ShareStats {
         let keyframes = std::mem::take(&mut self.keyframes);
         *self = Self::new();
         self.keyframes = keyframes;
+        self.delivered = delivered;
     }
 }
 
@@ -4430,6 +4450,7 @@ mod tests {
                     bottom: 120,
                 },
                 exclusive: true,
+                covered: false,
             });
             simulate_gate(handle, Err(Blocked::NotForeground));
             let source = Source {

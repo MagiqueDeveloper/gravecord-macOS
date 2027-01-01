@@ -380,7 +380,7 @@ impl Root {
                             .text_size(px(16.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(format!("Keyword Entry {}", at + 1)),
+                            .child(dc_intl::msg!("plugin.keyword-notify.keyword-entry", at = at + 1)),
                     ),
             );
             if !folded {
@@ -409,7 +409,7 @@ impl Root {
                     )
                     .child(switch_row(
                         format!("keyword-case-{at}"),
-                        "Ignore Case",
+                        dc_intl::tr("Ignore Case"),
                         "",
                         entry.ignore_case,
                         cx,
@@ -423,8 +423,8 @@ impl Root {
                     ))
                     .child(switch_row(
                         format!("keyword-bots-{at}"),
-                        "Ignore Bots",
-                        "Ignore messages from bots",
+                        dc_intl::tr("Ignore Bots"),
+                        dc_intl::tr("Ignore messages from bots"),
                         entry.ignore_bots,
                         cx,
                         move |on| {
@@ -444,7 +444,7 @@ impl Root {
         section
             .child(div().child(action_button(
                 "keyword-add-entry",
-                "Add Keyword Entry",
+                dc_intl::tr("Add Keyword Entry"),
                 cx,
                 || {
                     edit_entries(|entries| {
@@ -466,7 +466,7 @@ impl Root {
         ids: &[String],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = if white { "Whitelist" } else { "Blacklist" };
+        let name = if white { dc_intl::tr("Whitelist") } else { dc_intl::tr("Blacklist") };
         let mut list = div().flex().flex_col().gap(px(5.)).child(
             div()
                 .flex()
@@ -486,7 +486,7 @@ impl Root {
                     } else {
                         "keyword-add-black"
                     },
-                    "Add ID",
+                    dc_intl::tr("Add ID"),
                     cx,
                     move || {
                         edit_entries(|entries| {
@@ -724,9 +724,9 @@ fn priority_select(at: usize, priority: List, cx: &mut Context<Root>) -> AnyElem
                     .text_size(px(16.))
                     .text_color(color("--text-default"))
                     .child(if list == List::Whitelist {
-                        "Whitelist"
+                        dc_intl::tr("Whitelist")
                     } else {
-                        "Blacklist"
+                        dc_intl::tr("Blacklist")
                     }),
             )
     };
@@ -739,20 +739,20 @@ fn priority_select(at: usize, priority: List, cx: &mut Context<Root>) -> AnyElem
                 .text_size(px(16.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
-                .child("List priority (Advanced)"),
+                .child(dc_intl::tr("List priority (Advanced)")),
         )
         .child(
             div()
                 .text_size(px(14.))
                 .text_color(color("--text-subtle"))
-                .child("Which list to prioritize in case a message triggers both lists"),
+                .child(dc_intl::tr("Which list to prioritize in case a message triggers both lists")),
         )
         .child(
             div()
                 .text_size(px(14.))
                 .text_color(color("--text-subtle"))
                 .child(
-                    "If you are not sure, in most common scenarios it is usually set to Blacklist",
+                    dc_intl::tr("If you are not sure, in most common scenarios it is usually set to Blacklist"),
                 ),
         )
         .child(option(List::Whitelist, cx))

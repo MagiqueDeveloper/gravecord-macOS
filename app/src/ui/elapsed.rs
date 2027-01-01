@@ -31,6 +31,17 @@ pub(super) fn text(start_ms: u64, now_ms: u64) -> String {
     }
 }
 
+/// `fU` of module 853390, the time of an activity in a message's card: `mm:ss`, or `hh:mm:ss` from an hour on.
+pub(super) fn padded_text(start_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(start_ms) / 1000;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
 /// A snowflake's creation time (`extractTimestamp`), in unix milliseconds.
 pub(super) fn snowflake_ms(id: u64) -> u64 {
     (id >> 22) + 1_420_070_400_000
@@ -69,6 +80,19 @@ impl Root {
     /// The timer of a call that started at `start_ms` (unix milliseconds), in `--text-feedback-positive` as every
     /// caller of module 693879 draws it.
     pub(super) fn elapsed_timer(&self, start_ms: u64, cx: &mut Context<Self>) -> Div {
+        let now = self.wake_with_timer(start_ms, cx);
+        div()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .font_family(MONO)
+            .text_color(color("--text-feedback-positive"))
+            .whitespace_nowrap()
+            .child(text(start_ms, now))
+    }
+
+    /// Draws the view being drawn again at the next whole second of a timer that started at `start_ms`. Returns the
+    /// time to draw it with.
+    pub(super) fn wake_with_timer(&self, start_ms: u64, cx: &mut Context<Self>) -> u64 {
         let now = now_ms();
         super::regions::note_drawn();
         // The next whole second of this timer.
@@ -92,13 +116,7 @@ impl Root {
             })
             .detach();
         }
-        div()
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .font_family(MONO)
-            .text_color(color("--text-feedback-positive"))
-            .whitespace_nowrap()
-            .child(text(start_ms, now))
+        now
     }
 }
 
@@ -114,6 +132,10 @@ mod tests {
         assert_eq!(text(0, 3_599_000), "59:59");
         assert_eq!(text(0, 3_600_000), "1:00:00");
         assert_eq!(text(0, 90_061_000), "25:01:01");
+        assert_eq!(padded_text(0, 59_999), "00:59");
+        assert_eq!(padded_text(0, 754_000), "12:34");
+        assert_eq!(padded_text(0, 3_661_000), "01:01:01");
+        assert_eq!(padded_text(5_000, 0), "00:00");
         assert_eq!(text(5_000, 1_000), "0:00");
     }
 

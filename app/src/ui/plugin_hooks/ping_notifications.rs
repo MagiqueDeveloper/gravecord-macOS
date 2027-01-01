@@ -62,7 +62,7 @@ pub(super) fn format_ping_body(
         if let Some(id_str) = inner.strip_prefix("@&")
             && let Ok(role_id) = id_str.parse::<Id>()
         {
-            let name = role_name(role_id).unwrap_or_else(|| "unknown-role".to_owned());
+            let name = role_name(role_id).unwrap_or_else(|| dc_intl::tr("unknown-role").to_owned());
             out.push('@');
             out.push_str(&name);
             rest = &tail[close + 1..];
@@ -71,7 +71,7 @@ pub(super) fn format_ping_body(
         if let Some(id_str) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@'))
             && let Ok(user_id) = id_str.parse::<Id>()
         {
-            let name = user_name(user_id).unwrap_or_else(|| "unknown-user".to_owned());
+            let name = user_name(user_id).unwrap_or_else(|| dc_intl::tr("unknown-user").to_owned());
             out.push('@');
             out.push_str(&name);
             rest = &tail[close + 1..];
@@ -80,7 +80,7 @@ pub(super) fn format_ping_body(
         if let Some(id_str) = inner.strip_prefix('#')
             && let Ok(ch_id) = id_str.parse::<Id>()
         {
-            let name = channel_name(ch_id).unwrap_or_else(|| "unknown-channel".to_owned());
+            let name = channel_name(ch_id).unwrap_or_else(|| dc_intl::tr("unknown-channel").to_owned());
             out.push('#');
             out.push_str(&name);
             rest = &tail[close + 1..];
@@ -91,7 +91,7 @@ pub(super) fn format_ping_body(
     }
     out.push_str(rest);
     if out.trim().is_empty() {
-        "Sent a message".to_owned()
+        dc_intl::tr("Sent a message").to_owned()
     } else {
         out
     }
@@ -175,11 +175,11 @@ impl Root {
         let is_friend = self.stores.relationships.get(&author_id) == Some(&1);
 
         let reason = if is_dm && settings.dms {
-            Some("DM")
+            Some(dc_intl::tr("DM"))
         } else if is_mention && settings.mentions {
-            Some("Mention")
+            Some(dc_intl::t("word.mention"))
         } else if !is_dm && is_friend && settings.friends {
-            Some("Friend")
+            Some(dc_intl::tr("Friend"))
         } else {
             None
         };
@@ -200,7 +200,7 @@ impl Root {
                     .filter(|s| !s.is_empty())
                     .or_else(|| Some(u.username.clone()))
             })
-            .unwrap_or_else(|| "Someone".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Someone").to_owned());
 
         let title = if let Some(guild) = guild {
             let ch_name = guild
@@ -216,7 +216,7 @@ impl Root {
                         .map(|t| t.name.as_str())
                 })
                 .unwrap_or("channel");
-            format!("{author_name} in #{} ({})", ch_name, guild.name)
+            dc_intl::msg!("plugin.ping-notifications.in", author_name = author_name, ch_name = ch_name, name = guild.name)
         } else {
             format!("{author_name} ({kind_label})")
         };

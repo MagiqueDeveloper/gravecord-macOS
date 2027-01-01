@@ -631,6 +631,105 @@ fn an_activitys_page_leaves_the_app_its_shortcuts_and_fades_at_its_edges() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The mouse's back and forward buttons over an activity come to the app. The page hears nothing of them and stays where
+/// it is in its own history, though it has a step to go back to.
+#[test]
+#[ignore = "needs WebView2; run on the hidden desktop"]
+fn an_activitys_page_leaves_the_app_the_back_and_forward_buttons() {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    };
+    use windows::core::BOOL;
+    unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the list of the call below.
+        unsafe { (*(found.0 as *mut Vec<HWND>)).push(window) };
+        true.into()
+    }
+    log_steps();
+    let dir = std::env::temp_dir().join(format!("gravecord-webhost-back-{}", std::process::id()));
+    let owner = Owner::new();
+    let place = dc_webhost::Area::logical((0., 0., 320., 180.), 1.);
+    let host = WebHost::new_with_youtube(
+        &owner,
+        dir.clone(),
+        dc_webhost::Placement::whole(place),
+        dc_webhost::YoutubeEmbedPolicy::default(),
+        |_| false,
+    )
+    .expect("the surface");
+    let within = Duration::from_secs(30);
+    wait_for(&host, within, |event| *event == HostEvent::Ready).expect("ready");
+    // The first click adds a step to the page's history. Every click says which step it is on.
+    host.open(
+        "data:text/html,<body style='margin:0;background:white'><script>\
+         const say=(what,button)=>parent.postMessage({what,button,step:history.state},'*');\
+         for(const kind of ['pointerdown','pointerup','mousedown','mouseup','auxclick','click'])\
+         addEventListener(kind,e=>{if(kind=='click'&&!history.state)history.pushState(1,'');\
+         if(kind=='click'||e.button>2)say(kind,e.button)},true);\
+         onpopstate=()=>say('popstate',null)</script>",
+    );
+    wait_for(&host, within, |event| *event == HostEvent::Loaded).expect("loaded");
+    let popup = HWND(host.shown().window as *mut _);
+    let mut views: Vec<HWND> = Vec::new();
+    // SAFETY: fills the list above.
+    unsafe {
+        let _ = EnumChildWindows(Some(popup), Some(collect), LPARAM(&raw mut views as isize));
+    }
+    let post_to = |view: HWND, message: u32, buttons: usize| {
+        // SAFETY: posts a press to a window of this test's own page.
+        unsafe {
+            let _ = PostMessageW(Some(view), message, WPARAM(buttons), LPARAM(160 | 90 << 16));
+        }
+    };
+    let clicked = |event: &HostEvent| {
+        matches!(event, HostEvent::Message { data, .. } if data["what"] == "click")
+    };
+    // Of the view's windows one takes the pointer's messages: the one whose click the page hears.
+    let view = views
+        .iter()
+        .copied()
+        .cycle()
+        .take(views.len() * 5)
+        .find(|view| {
+            post_to(*view, WM_LBUTTONDOWN, 1);
+            post_to(*view, WM_LBUTTONUP, 0);
+            wait_for(&host, Duration::from_secs(1), clicked).is_some()
+        })
+        .expect("the page hears no click");
+    note(&format!("the pointer's window is {view:?} of {views:?}"));
+    let post = |message: u32, buttons: usize| post_to(view, message, buttons);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let note_all = |event: &HostEvent| {
+        seen.borrow_mut().push(event.clone());
+        false
+    };
+    // Each button with its bit held, in the high word which button it is.
+    for (button, held) in [(1usize, 0x20usize), (2, 0x40)] {
+        post(WM_XBUTTONDOWN, button << 16 | held);
+        post(WM_XBUTTONUP, button << 16);
+        // Going back takes the page a moment.
+        wait_for(&host, Duration::from_secs(2), note_all);
+    }
+    assert_eq!(
+        seen.into_inner(),
+        [
+            HostEvent::History { back: true },
+            HostEvent::History { back: false }
+        ]
+    );
+    post(WM_LBUTTONDOWN, 1);
+    post(WM_LBUTTONUP, 0);
+    let last = wait_for(&host, within, clicked).expect("the last click");
+    let HostEvent::Message { data, .. } = last else {
+        unreachable!()
+    };
+    assert_eq!(data["step"], 1, "the page went back by itself");
+    drop(host);
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// YouTube's player answers the messages of `youtube_player` and does what they say. Its sound is off twice: by the
 /// address and by the view.
 #[test]

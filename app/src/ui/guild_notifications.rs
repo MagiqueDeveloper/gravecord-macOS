@@ -150,16 +150,16 @@ impl Root {
                     .pt(px(12.))
                     .child(toggle(
                         "guild-mute",
-                        format!("Mute {name}").into(),
+                        dc_intl::msg!("J+7D9E", name = name).into(),
                         Some(
-                            "Muting a server prevents unread indicators and notifications from appearing unless you are mentioned.",
+                            dc_intl::tr("Muting a server prevents unread indicators and notifications from appearing unless you are mentioned."),
                         ),
                         muted,
                         false,
                         Box::new(move |this| this.patch_guild_setting(guild, "muted", json!(!muted))),
                     ))
                     .child(divider(20., 30.))
-                    .child(label("Server Notification Settings".into()).mb(px(8.)))
+                    .child(label(dc_intl::tr("Server Notification Settings").into()).mb(px(8.)))
                     .child(
                         div()
                             .pt(px(8.))
@@ -167,24 +167,22 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(16.))
-                            .child(level(ALL_MESSAGES, div().child("All Messages").into_any_element()))
+                            .child(level(ALL_MESSAGES, div().child(dc_intl::tr("All Messages")).into_any_element()))
                             .child(level(
                                 ONLY_MENTIONS,
                                 div()
-                                    .flex()
-                                    .child("Only\u{a0}")
-                                    .child(div().font_weight(FontWeight(600.)).child("@mentions"))
+                                    .child(super::message_text::bold_message("L2hmYy", &[]))
                                     .into_any_element(),
                             ))
-                            .child(level(NO_MESSAGES, div().child("Nothing").into_any_element())),
+                            .child(level(NO_MESSAGES, div().child(dc_intl::tr("Nothing")).into_any_element())),
                     )
                     // `eh`: only for someone who can ban, kick, time out members or manage the server (`nc` of module
                     // 974103).
                     .when(moderator, |body| {
                         body.child(divider(30., 20.))
-                            .child(label("Community Activity Alerts".into()).mb(px(4.)))
+                            .child(label(dc_intl::tr("Community Activity Alerts").into()).mb(px(4.)))
                         .child(description(
-                            "Receive notifications for DM or join activity that exceeds usual numbers for your server.",
+                            dc_intl::tr("Receive notifications for DM or join activity that exceeds usual numbers for your server."),
                         ))
                         .child(
                             div()
@@ -198,9 +196,9 @@ impl Root {
                                     let on = !self.raid_alerts_off.contains(&(guild, 0));
                                     div().pb(px(8.)).child(toggle(
                                         "guild-raid-nag",
-                                        "In-app alerts".into(),
+                                        dc_intl::tr("In-app alerts").into(),
                                         Some(
-                                            "A global bar that appears across the top of Discord when you are using it, regardless of what channel or server you're in at the time.",
+                                            dc_intl::tr("A global bar that appears across the top of Discord when you are using it, regardless of what channel or server you're in at the time."),
                                         ),
                                         on,
                                         false,
@@ -215,8 +213,8 @@ impl Root {
                                     let on = !self.raid_alerts_off.contains(&(guild, 1));
                                     div().pb(px(8.)).child(toggle(
                                         "guild-raid-push",
-                                        "Push notifications".into(),
-                                        Some("Sends to mobile or desktop devices when you are not using Discord."),
+                                        dc_intl::tr("Push notifications").into(),
+                                        Some(dc_intl::tr("Sends to mobile or desktop devices when you are not using Discord.")),
                                         on,
                                         false,
                                         Box::new(move |this| {
@@ -238,7 +236,7 @@ impl Root {
                                 let on = settings.suppress_everyone;
                                 toggle(
                                     "guild-suppress-everyone",
-                                    "Suppress @everyone and @here".into(),
+                                    dc_intl::t("OWiWAp").into(),
                                     None,
                                     on,
                                     false,
@@ -252,7 +250,7 @@ impl Root {
                                 let on = settings.suppress_roles;
                                 toggle(
                                     "guild-suppress-roles",
-                                    "Suppress All Role @mentions".into(),
+                                    dc_intl::tr("Suppress All Role @mentions").into(),
                                     None,
                                     on,
                                     false,
@@ -264,9 +262,9 @@ impl Root {
                                 let suppressed = muted || settings.notify_highlights == HIGHLIGHTS_DISABLED;
                                 toggle(
                                     "guild-suppress-highlights",
-                                    "Suppress Highlights".into(),
+                                    dc_intl::tr("Suppress Highlights").into(),
                                     Some(
-                                        "Highlights provide occasional updates when your friends are chatting in busy servers, and more.",
+                                        dc_intl::tr("Highlights provide occasional updates when your friends are chatting in busy servers, and more."),
                                     ),
                                     suppressed,
                                     muted,
@@ -281,7 +279,7 @@ impl Root {
                                 let on = settings.mute_scheduled_events;
                                 toggle(
                                     "guild-mute-events",
-                                    "Mute New Events".into(),
+                                    dc_intl::tr("Mute New Events").into(),
                                     None,
                                     on,
                                     false,
@@ -295,7 +293,7 @@ impl Root {
                                 let on = !muted && settings.mobile_push;
                                 toggle(
                                     "guild-mobile-push",
-                                    "Mobile Push Notifications".into(),
+                                    dc_intl::t("h1DL66").into(),
                                     None,
                                     on,
                                     muted,
@@ -309,12 +307,12 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "guild-notifications-modal",
-                title: "Notification Settings".into(),
+                title: dc_intl::tr("Notification Settings").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![modal::button(
                     "guild-notifications-done",
-                    "Done",
+                    dc_intl::tr("Done"),
                     modal::Tone::Primary,
                     |this, _, _| this.guild_notifications = None,
                 )],

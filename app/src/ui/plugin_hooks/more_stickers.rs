@@ -113,9 +113,9 @@ impl Root {
             "https://store.line.me/stickershop/product/29577/en or Pack ID",
             cx,
         );
-        let title_editor = single_line_editor(&CUSTOM_TITLE_EDITOR, "Custom Pack Title", cx);
+        let title_editor = single_line_editor(&CUSTOM_TITLE_EDITOR, dc_intl::tr("Custom Pack Title"), cx);
         let urls_editor =
-            single_line_editor(&CUSTOM_URLS_EDITOR, "Image URLs separated by commas", cx);
+            single_line_editor(&CUSTOM_URLS_EDITOR, dc_intl::tr("Image URLs separated by commas"), cx);
         let packs = list_packs();
         let status = STATUS_MSG.with(|s| s.borrow().clone());
 
@@ -128,7 +128,7 @@ impl Root {
                     .text_size(px(12.))
                     .font_weight(FontWeight(700.))
                     .text_color(color("--text-strong"))
-                    .child("Sticker Packs"),
+                    .child(dc_intl::tr("Sticker Packs")),
             )
             .child(
                 div()
@@ -149,7 +149,7 @@ impl Root {
                             .child(line_editor.clone()),
                     )
                     .child(
-                        action_chip("more-stickers-add-line", "Add LINE Pack", true, false)
+                        action_chip("more-stickers-add-line", dc_intl::tr("Add LINE Pack"), true, false)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let raw = line_editor.read(cx).text().to_owned();
                                 if let Some(pack_id) = parse_line_pack_id(&raw) {
@@ -160,7 +160,7 @@ impl Root {
                                     });
                                     STATUS_MSG.with(|s| {
                                         *s.borrow_mut() =
-                                            Some(format!("Fetching LINE pack {pack_id}..."));
+                                            Some(dc_intl::msg!("plugin.more-stickers.fetching-line-pack", pack_id = pack_id));
                                     });
                                     let _ = this
                                         .requests
@@ -168,7 +168,7 @@ impl Root {
                                 } else {
                                     STATUS_MSG.with(|s| {
                                         *s.borrow_mut() = Some(
-                                            "Enter a valid LINE Store sticker URL or ID.".into(),
+                                            dc_intl::tr("Enter a valid LINE Store sticker URL or ID.").into(),
                                         );
                                     });
                                 }
@@ -208,7 +208,7 @@ impl Root {
                             .child(urls_editor.clone()),
                     )
                     .child(
-                        action_chip("more-stickers-add-custom", "Add Custom Pack", false, false)
+                        action_chip("more-stickers-add-custom", dc_intl::tr("Add Custom Pack"), false, false)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 let title = title_editor.read(cx).text().to_owned();
                                 let urls = urls_editor.read(cx).text().to_owned();
@@ -218,12 +218,12 @@ impl Root {
                                     title_editor.update(cx, |ed, _| ed.set_text(""));
                                     urls_editor.update(cx, |ed, _| ed.set_text(""));
                                     STATUS_MSG.with(|s| {
-                                        *s.borrow_mut() = Some(format!("Added pack \"{name}\"."));
+                                        *s.borrow_mut() = Some(dc_intl::msg!("plugin.more-stickers.added-pack", name = name));
                                     });
                                 } else {
                                     STATUS_MSG.with(|s| {
                                         *s.borrow_mut() = Some(
-                                            "Provide a title and at least one http(s) URL.".into(),
+                                            dc_intl::tr("Provide a title and at least one http(s) URL.").into(),
                                         );
                                     });
                                 }
@@ -255,17 +255,12 @@ impl Root {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(color("--text-default"))
-                            .child(format!(
-                                "{} — {} stickers (by {})",
-                                pack.title,
-                                pack.stickers.len(),
-                                pack.author
-                            )),
+                            .child(dc_intl::msg!("plugin.more-stickers.stickers-by", title = pack.title, stickers = pack.stickers.len(), author = pack.author)),
                     )
                     .child(
                         action_chip(
                             SharedString::from(format!("more-stickers-del-{i}")),
-                            "Delete",
+                            dc_intl::t("oyYWHE"),
                             false,
                             false,
                         )
@@ -298,7 +293,7 @@ impl Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let search_editor = single_line_editor(&SEARCH_EDITOR, "Search Stickers+", cx);
+        let search_editor = single_line_editor(&SEARCH_EDITOR, dc_intl::tr("Search Stickers+"), cx);
         let query = search_editor.read(cx).text().trim().to_ascii_lowercase();
         let packs = list_packs();
         let selected_id = SELECTED_PACK_ID.with(|cell| {
@@ -465,8 +460,8 @@ impl Root {
                                     .gap(px(6.))
                                     .text_size(px(13.))
                                     .text_color(color("--text-muted"))
-                                    .child("No sticker packs added yet.")
-                                    .child("Open MoreStickers plugin settings to add LINE or custom packs.")
+                                    .child(dc_intl::tr("No sticker packs added yet."))
+                                    .child(dc_intl::tr("Open MoreStickers plugin settings to add LINE or custom packs."))
                             })
                             .when(!packs.is_empty(), |d| d.child(grid)),
                     ),
@@ -546,11 +541,11 @@ impl Root {
                 let title = pack.title.clone();
                 save_pack(pack);
                 STATUS_MSG
-                    .with(|s| *s.borrow_mut() = Some(format!("Imported LINE pack \"{title}\".")));
+                    .with(|s| *s.borrow_mut() = Some(dc_intl::msg!("plugin.more-stickers.imported-line-pack", title = title)));
             } else {
                 let err = body["error"]
                     .as_str()
-                    .unwrap_or("Could not parse LINE sticker pack.");
+                    .unwrap_or(dc_intl::tr("Could not parse LINE sticker pack."));
                 STATUS_MSG.with(|s| *s.borrow_mut() = Some(err.to_owned()));
             }
             cx.notify();

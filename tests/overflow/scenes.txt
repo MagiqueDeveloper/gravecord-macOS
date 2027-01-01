@@ -8,50 +8,53 @@
 settings [account|data-privacy|messaging-permissions|content-social|authorized-apps|devices|connections|notifications|family-center]
 settings [nitro|server-boost|subscriptions|gift-inventory|billing|voice-video|appearance|accessibility|system|language-time]
 settings [registered-games|activity-privacy|clips|game-overlay|connected-apps|developer|gravecord|plugins|themes|updates|report-a-bug|backup-restore]
-settings-account-down | settings account; wait 400; scroll 800 400 -700
-settings-account-end | settings account; wait 400; scroll 800 400 -3000
-settings-data-privacy-down | settings data-privacy; wait 400; scroll 800 400 -600
-settings-data-privacy-end | settings data-privacy; wait 400; scroll 800 400 -4000
-settings-messaging-end | settings messaging-permissions; wait 400; scroll 800 400 -4000
-settings-notifications-down | settings notifications; wait 400; scroll 800 400 -600
-settings-notifications-more | settings notifications; wait 400; scroll 800 400 -1200
-settings-notifications-end | settings notifications; wait 400; scroll 800 400 -5000
-settings-nitro-down | settings nitro; wait 600; scroll 800 400 -600
-settings-nitro-more | settings nitro; wait 600; scroll 800 400 -1200
-settings-nitro-end | settings nitro; wait 600; scroll 800 400 -5000
-settings-boost-down | settings server-boost; wait 600; scroll 800 400 -600
-settings-boost-end | settings server-boost; wait 600; scroll 800 400 -5000
-settings-subscriptions-end | settings subscriptions; wait 400; scroll 800 400 -5000
-settings-gift-end | settings gift-inventory; wait 400; scroll 800 400 -5000
-settings-billing-end | settings billing; wait 400; scroll 800 400 -5000
-settings-voice-1 | settings voice-video; wait 400; scroll 800 400 -500
-settings-voice-2 | settings voice-video; wait 400; scroll 800 400 -1000
-settings-voice-3 | settings voice-video; wait 400; scroll 800 400 -1500
-settings-voice-4 | settings voice-video; wait 400; scroll 800 400 -2100
-settings-voice-end | settings voice-video; wait 400; scroll 800 400 -9000
-settings-appearance-1 | settings appearance; wait 400; scroll 800 400 -500
-settings-appearance-2 | settings appearance; wait 400; scroll 800 400 -1000
-settings-appearance-3 | settings appearance; wait 400; scroll 800 400 -1500
-settings-appearance-end | settings appearance; wait 400; scroll 800 400 -9000
-settings-accessibility-1 | settings accessibility; wait 400; scroll 800 400 -500
-settings-accessibility-2 | settings accessibility; wait 400; scroll 800 400 -1000
-settings-accessibility-end | settings accessibility; wait 400; scroll 800 400 -9000
-settings-system-end | settings system; wait 400; scroll 800 400 -9000
-settings-language-end | settings language-time; wait 400; scroll 800 400 -9000
-settings-games-end | settings registered-games; wait 400; scroll 800 400 -9000
-settings-activity-privacy-end | settings activity-privacy; wait 400; scroll 800 400 -9000
-settings-clips-1 | settings clips; wait 400; scroll 800 400 -500
-settings-clips-end | settings clips; wait 400; scroll 800 400 -9000
-settings-overlay-end | settings game-overlay; wait 400; scroll 800 400 -9000
-settings-developer-end | settings developer; wait 400; scroll 800 400 -9000
-settings-gravecord-1 | settings gravecord; wait 400; scroll 800 400 -500
-settings-gravecord-2 | settings gravecord; wait 400; scroll 800 400 -1000
-settings-gravecord-end | settings gravecord; wait 400; scroll 800 400 -9000
-settings-themes-end | settings themes; wait 400; scroll 800 400 -9000
-settings-plugins-1 | settings plugins; wait 400; scroll 800 400 -600
-settings-plugins-2 | settings plugins; wait 400; scroll 800 400 -1200
-settings-plugins-3 | settings plugins; wait 400; scroll 800 400 -2400
-settings-plugins-end | settings plugins; wait 400; scroll 800 400 -99000
+settings-account-down | settings account; wait 400; scroll 800 400 700
+settings-account-end | settings account; wait 400; scroll 800 400 3000
+settings-data-privacy-down | settings data-privacy; wait 400; scroll 800 400 600
+settings-data-privacy-end | settings data-privacy; wait 400; scroll 800 400 4000
+settings-messaging-end | settings messaging-permissions; wait 400; scroll 800 400 4000
+settings-notifications-down | settings notifications; wait 400; scroll 800 400 600
+settings-notifications-more | settings notifications; wait 400; scroll 800 400 1200
+settings-notifications-end | settings notifications; wait 400; scroll 800 400 5000
+settings-nitro-down | settings nitro; wait 600; scroll 800 400 600
+settings-nitro-more | settings nitro; wait 600; scroll 800 400 1200
+settings-nitro-end | settings nitro; wait 600; scroll 800 400 5000
+settings-boost-down | settings server-boost; wait 600; scroll 800 400 600
+settings-boost-end | settings server-boost; wait 600; scroll 800 400 5000
+settings-subscriptions-end | settings subscriptions; wait 400; scroll 800 400 5000
+settings-gift-end | settings gift-inventory; wait 400; scroll 800 400 5000
+settings-billing-end | settings billing; wait 400; scroll 800 400 5000
+settings-voice-1 | settings voice-video; wait 400; scroll 800 400 500
+settings-voice-2 | settings voice-video; wait 400; scroll 800 400 1000
+settings-voice-3 | settings voice-video; wait 400; scroll 800 400 1500
+settings-voice-4 | settings voice-video; wait 400; scroll 800 400 2100
+settings-voice-end | settings voice-video; wait 400; scroll 800 400 9000
+settings-appearance-1 | settings appearance; wait 400; scroll 800 400 500
+settings-appearance-2 | settings appearance; wait 400; scroll 800 400 1000
+settings-appearance-3 | settings appearance; wait 400; scroll 800 400 1500
+settings-appearance-end | settings appearance; wait 400; scroll 800 400 9000
+settings-accessibility-1 | settings accessibility; wait 400; scroll 800 400 500
+settings-accessibility-2 | settings accessibility; wait 400; scroll 800 400 1000
+settings-accessibility-end | settings accessibility; wait 400; scroll 800 400 9000
+settings-system-end | settings system; wait 400; scroll 800 400 9000
+settings-language-end | settings language-time; wait 400; scroll 800 400 9000
+settings-games-end | settings registered-games; wait 400; scroll 800 400 9000
+settings-activity-privacy-end | settings activity-privacy; wait 400; scroll 800 400 9000
+settings-clips-1 | settings clips; wait 400; scroll 800 400 500
+settings-clips-end | settings clips; wait 400; scroll 800 400 9000
+settings-clips-nitro | premium 2; wait 100; settings clips
+settings-clips-nitro-down | premium 2; wait 100; settings clips; wait 400; scroll 800 400 600
+settings-clips-nitro-end | premium 2; wait 100; settings clips; wait 400; scroll 800 400 9000
+settings-overlay-end | settings game-overlay; wait 400; scroll 800 400 9000
+settings-developer-end | settings developer; wait 400; scroll 800 400 9000
+settings-gravecord-1 | settings gravecord; wait 400; scroll 800 400 500
+settings-gravecord-2 | settings gravecord; wait 400; scroll 800 400 1000
+settings-gravecord-end | settings gravecord; wait 400; scroll 800 400 9000
+settings-themes-end | settings themes; wait 400; scroll 800 400 9000
+settings-plugins-1 | settings plugins; wait 400; scroll 800 400 600
+settings-plugins-2 | settings plugins; wait 400; scroll 800 400 1200
+settings-plugins-3 | settings plugins; wait 400; scroll 800 400 2400
+settings-plugins-end | settings plugins; wait 400; scroll 800 400 99000
 
 = settings-dialogs | window size 1280 720 | premium none
 mfa [enable|remove|sms-remove|codes-password|codes-key|codes-key-resent|activated|activated-seen|keys|keys2|key-start|key-wait|key-error|key-name|key-rename|key-delete|panel|panel-sms]
@@ -71,7 +74,7 @@ typing-settings | typing-settings open
 typing-settings-slot | typing-settings open; typing-settings slot 1
 typing-settings-list | typing-settings open; typing-settings list animation open
 typing-settings-text | typing-settings open; typing-settings list text open
-camera-test | settings voice-video; camera-test synthetic; scroll 800 400 -900
+camera-test | settings voice-video; camera-test synthetic; scroll 800 400 900
 voice-silence-dialog
 partner-reward [locked|claimed|error]
 add-connection [open]
@@ -121,11 +124,11 @@ emoji-studio
 
 = nitro | window size 1280 720 | premium none
 go-nitro | go nitro
-go-nitro-down | go nitro; wait 600; scroll 800 400 -700
-go-nitro-more | go nitro; wait 600; scroll 800 400 -1500
-go-nitro-end | go nitro; wait 600; scroll 800 400 -9000
+go-nitro-down | go nitro; wait 600; scroll 800 400 700
+go-nitro-more | go nitro; wait 600; scroll 800 400 1500
+go-nitro-end | go nitro; wait 600; scroll 800 400 9000
 go-nitro-subscriber | premium 2; go nitro
-go-nitro-subscriber-down | premium 2; go nitro; wait 600; scroll 800 400 -800
+go-nitro-subscriber-down | premium 2; go nitro; wait 600; scroll 800 400 800
 phase3ah [trial-upsell|affinity|guide-bar]
 nitro-upsell [sticker|trial|upload|length|emoji|burst|theme|reverse-trial|trial-ending|sticker-inline|burst-modal|length-modal|burst-32605]
 nitro-confirm [activated|updated|wow-activated|wow-updated|basic|credits|guild|pending]
@@ -156,8 +159,8 @@ boost-apply-success | boost-apply 2; boost-apply success
 
 = shop | window size 1280 720
 go-shop | go shop
-go-shop-down | go shop; wait 800; scroll 800 400 -800
-go-shop-more | go shop; wait 800; scroll 800 400 -2400
+go-shop-down | go shop; wait 800; scroll 800 400 800
+go-shop-more | go shop; wait 800; scroll 800 400 2400
 shop-checkout-review [open|closed|paypal]
 shop-collections [promos|vault]
 shop-gift-cta [friend|self|generic|connected|error]
@@ -184,11 +187,11 @@ friends-popout [all|pending]
 home-active-now [game|xbox|stream|spotify|spotify-party|voice|watch-fixture|empty] | friends online; active-now $
 go-library | go library
 go-discover | go discover
-go-discover-down | go discover; wait 600; scroll 800 400 -800
+go-discover-down | go discover; wait 600; scroll 800 400 800
 go-apps | go apps
-go-apps-down | go apps; wait 600; scroll 800 400 -800
+go-apps-down | go apps; wait 600; scroll 800 400 800
 go-quests | go quests
-go-quests-down | go quests; wait 600; scroll 800 400 -800
+go-quests-down | go quests; wait 600; scroll 800 400 800
 mr-requests | mr add 3 2; mr open
 mr-spam | mr add 3 2; mr open spam
 mr-view | mr add 3 2; mr open; mr view 1
@@ -275,7 +278,7 @@ text-context | text-context some selected words
 link-context | link-context https://example.com
 image-context
 activity-overflow [perms|plain]
-member-action [nickname|remove-timeout|kick|ban|ban-delete-open|ban-delete-7d]
+member-action [nickname|timeout|remove-timeout|kick|ban|ban-delete-open|ban-delete-7d]
 open-dialog [create-channel|add-server-customize|add-server-join]
 events | click 139 110
 invite | click 351 57
@@ -347,6 +350,9 @@ avatar-stack
 nickname | nickname open
 keyboard-dnd [open]
 composer-ai | composer-ai staff; click 411 682
+schedule-menu | click 411 682; wait 200; click 485 596
+schedule-custom | click 411 682; wait 200; click 485 596; wait 200; click 620 685
+schedule-bar | click 411 682; wait 200; click 485 596; wait 200; click 640 520
 voice-invite-suggestions [open]
 
 = messages | window size 1280 720; go guild 1568692564637524109 1568692565136375900 | go guild 1568692564637524109 1568692565136375900; wait 300
@@ -369,18 +375,21 @@ gift-embeds | gift-embed 400
 = server-settings | window size 1280 720 | go guild 1568692564637524109 1568692565136375900; wait 200
 server-settings [profile|tag|guildtheme|engagement|boostperks|emoji|stickers|soundboard|officialmessages|roles|invites|access|integrations|appdirectory|linkedgameorganization]
 server-settings [safetysetup|auditlog|bans|automod|community|onboarding|insights|welcome|landing|rolesubscriptions|guildproducts|promo|template]
-server-profile-down | server-settings profile; wait 400; scroll 800 400 -700
-server-engagement-down | server-settings engagement; wait 400; scroll 800 400 -500
-server-engagement-end | server-settings engagement; wait 400; scroll 800 400 -5000
-server-boost-end | server-settings boostperks; wait 400; scroll 800 400 -5000
-server-access-end | server-settings access; wait 400; scroll 800 400 -5000
-server-safety-end | server-settings safetysetup; wait 400; scroll 800 400 -5000
-server-automod-end | server-settings automod; wait 400; scroll 800 400 -5000
-server-community-end | server-settings community; wait 400; scroll 800 400 -5000
-server-landing-end | server-settings landing; wait 400; scroll 800 400 -5000
+server-profile-down | server-settings profile; wait 400; scroll 800 400 700
+server-engagement-down | server-settings engagement; wait 400; scroll 800 400 500
+server-engagement-end | server-settings engagement; wait 400; scroll 800 400 5000
+server-boost-end | server-settings boostperks; wait 400; scroll 800 400 5000
+server-access-end | server-settings access; wait 400; scroll 800 400 5000
+server-safety-end | server-settings safetysetup; wait 400; scroll 800 400 5000
+server-automod-end | server-settings automod; wait 400; scroll 800 400 5000
+server-automod-rule | server-settings automod; wait 600; click 1031 285
+server-automod-rule-down | server-settings automod; wait 600; click 1031 285; wait 300; scroll 800 400 400
+server-automod-timeout | server-settings automod; wait 600; click 1031 285; wait 300; scroll 800 400 400; wait 500; click 1020 263
+server-community-end | server-settings community; wait 400; scroll 800 400 5000
+server-landing-end | server-settings landing; wait 400; scroll 800 400 5000
 channel-settings [overview|permissions|invites|integrations]
-channel-overview-end | channel-settings overview; wait 400; scroll 800 400 -5000
-channel-permissions-end | channel-settings permissions; wait 400; scroll 800 400 -5000
+channel-overview-end | channel-settings overview; wait 400; scroll 800 400 5000
+channel-permissions-end | channel-settings permissions; wait 400; scroll 800 400 5000
 monetization-eligibility
 monetization-terms [open|demonetized|error]
 monetization-team [teams|earn|earn-ineligible|earn-appeal|earn-pending|empty|terms]

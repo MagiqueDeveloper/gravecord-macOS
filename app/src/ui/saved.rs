@@ -533,7 +533,7 @@ impl Root {
             .saved_state(channel, message)
             .flatten()
             .and_then(|due| chrono::DateTime::parse_from_rfc3339(&due).ok());
-        let now = Local::now();
+        let now = dc_state::local_time::local_now();
         let label = |text: String| {
             div()
                 .min_h(px(32.))

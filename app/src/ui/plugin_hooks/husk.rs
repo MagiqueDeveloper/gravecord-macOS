@@ -96,7 +96,7 @@ impl Root {
             &cfg.emoji_id,
             &guild_emojis,
         ) else {
-            self.put_app_toast("No valid Husk emoji configured.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No valid Husk emoji configured.").to_owned(), false, cx);
             return;
         };
         let token = reaction_path_token(&name, id);

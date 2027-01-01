@@ -179,7 +179,7 @@ pub(in crate::ui) fn save_filters(default_path: &Path) -> Vec<(String, String)> 
     {
         Some(ext) => vec![
             (ext.to_owned(), format!("*.{ext}")),
-            ("All".to_owned(), "*.*".to_owned()),
+            (dc_intl::t("E407b7").to_owned(), "*.*".to_owned()),
         ],
         None => Vec::new(),
     }

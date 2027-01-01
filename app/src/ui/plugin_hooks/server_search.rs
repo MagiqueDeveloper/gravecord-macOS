@@ -38,7 +38,7 @@ impl Root {
         Some(
             self.with_tip(
                 "server-search",
-                Tip::rail(Body::Heading("Search".into())),
+                Tip::rail(Body::Heading(dc_intl::tr("Search").into())),
                 tile,
                 cx,
             )

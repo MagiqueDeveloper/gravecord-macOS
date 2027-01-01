@@ -752,6 +752,7 @@ fn render_sized_at(
             .child(modal),
     )
     .with_priority(priority)
+    .stacked()
     .into_any_element()
 }
 
@@ -934,9 +935,13 @@ impl Root {
                                     .truncate()
                                     .line_height(px(22.))
                                     .font_weight(FontWeight(500.))
-                                    // The name keeps its role colour, as in the chat.
+                                    // The name keeps its role colour or gradient, as in the chat.
                                     .text_color(self.guild_author_color(message.author.id, "--text-strong"))
-                                    .child(message.author.display_name().to_owned()),
+                                    .child(self.message_name_in(
+                                        self.guild,
+                                        format!("modal-name-{}", message.id),
+                                        &message.author,
+                                    )),
                             )
                             .child(
                                 div()
@@ -944,7 +949,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-muted"))
-                                    .child(header_time(message.local_time(), chrono::Local::now())),
+                                    .child(header_time(message.local_time(), dc_state::local_time::local_now())),
                             ),
                     )
                     .child(self.content(message)),
@@ -971,7 +976,7 @@ impl Root {
             Spec {
                 id: "pin-modal",
                 title: dc_intl::tr("Pin It. Pin It Good.").into(),
-                subtitle: Some(div().child(subtitle).into_any_element()),
+                subtitle: Some(div().child(crate::emoji_font::name(subtitle)).into_any_element()),
                 body: Some(self.message_preview(&message)),
                 buttons: vec![
                     button(
@@ -1018,6 +1023,91 @@ mod tests {
         assert_eq!(system_bar_mode(1, true), SystemBar::ButtonsOnly);
     }
 
+    /// The byte after the bracket that closes the one before `from`; text and comments do not count.
+    fn closing(source: &str, from: usize) -> usize {
+        let bytes = source.as_bytes();
+        let (mut at, mut depth) = (from, 1);
+        while depth > 0 {
+            match bytes[at] {
+                b'"' => {
+                    at += 1;
+                    while bytes[at] != b'"' {
+                        at += if bytes[at] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if bytes[at + 1] != b'\\' && bytes[at + 2] == b'\'' => at += 2,
+                b'\'' if bytes[at + 1] == b'\\' && bytes[at + 3] == b'\'' => at += 3,
+                b'/' if bytes[at + 1] == b'/' => {
+                    while bytes[at] != b'\n' {
+                        at += 1;
+                    }
+                }
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            at += 1;
+        }
+        at
+    }
+
+    fn sources(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|kind| kind == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// Every dialog opens above what is open already, wherever it is listed in the window: a layer over the whole
+    /// window that takes the pointer says `.stacked()`.
+    #[test]
+    fn every_dialog_opens_above_the_open_ones() {
+        // A cover while something is dragged, a panel beside the settings and the trap of a colour picker.
+        const NOT_DIALOGS: [&str; 4] = [
+            "call-cameras-dragging",
+            "incoming-drag-sheet",
+            "custom-theme-panel",
+            "server-role-colour-away",
+        ];
+        let mut files = Vec::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let call = concat!("defer", "red(");
+        let (mut dialogs, mut missing) = (0, Vec::new());
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            for (at, _) in source.match_indices(call) {
+                let start = at + call.len();
+                if source[..at].ends_with(|before: char| before.is_alphanumeric() || before == '_') {
+                    continue;
+                }
+                let end = closing(&source, start);
+                let body = &source[start..end];
+                let head: String = body.chars().take(600).collect();
+                let covers = body.contains(concat!("background-", "scrim"))
+                    || (head.contains("inset_0()") || head.contains("size_full()"))
+                        && body.contains("occlude()");
+                if !covers || NOT_DIALOGS.iter().any(|id| body.contains(id)) {
+                    continue;
+                }
+                dialogs += 1;
+                let after: String = source[end..].chars().take(120).collect();
+                if !after.contains(".stacked") {
+                    let line = source[..at].matches('\n').count() + 1;
+                    missing.push(format!("{}:{line}", file.display()));
+                }
+            }
+        }
+        assert!(dialogs > 200, "{dialogs}");
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
     #[test]
     fn tall_modal_height_clamps_between_320_and_800_with_56px_margins() {
         assert_eq!(super::tall_modal_height(380.), 320.);
@@ -1027,6 +1117,107 @@ mod tests {
 }
 
 // gpui's test context comes with the capture feature's `test-support`.
+#[cfg(all(test, feature = "capture"))]
+mod stacking_tests {
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, canvas, deferred, div, prelude::*, px};
+    use std::{cell::RefCell, rc::Rc};
+
+    /// A layer: its id, its priority and whether it holds a list with a lower priority.
+    type Layer = (&'static str, usize, bool);
+
+    /// The window lists its layers in one fixed order, whichever opened first.
+    const LISTED: [&str; 3] = ["confirm", "profile", "menu"];
+
+    struct Layers {
+        open: Vec<Layer>,
+        /// The layers of the last frame, bottom first.
+        painted: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Render for Layers {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let painted = self.painted.clone();
+            div()
+                .size_full()
+                .children(LISTED.iter().filter_map(|listed| {
+                    let (id, priority, list) = *self.open.iter().find(|(id, ..)| id == listed)?;
+                    let layer = div().id(id).absolute().size(px(50.)).when(list, |layer| {
+                        layer.child(deferred(div().id("list").size(px(10.))).with_priority(1))
+                    });
+                    Some(deferred(layer).with_priority(priority).stacked())
+                }))
+                .child(
+                    deferred(canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            *painted.borrow_mut() = window
+                                .painted_layers()
+                                .into_iter()
+                                .map(|(_, id)| id.to_string())
+                                .collect();
+                        },
+                    ))
+                    .with_priority(usize::MAX),
+                )
+        }
+    }
+
+    /// What is on screen, bottom first, once the layers of each step have been open in turn.
+    fn after(cx: &mut TestAppContext, steps: &[&[Layer]]) -> Vec<String> {
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let shown = painted.clone();
+        let (view, cx) = cx.add_window_view(|_, _| Layers {
+            open: Vec::new(),
+            painted,
+        });
+        for step in steps {
+            view.update(cx, |view, cx| {
+                view.open = step.to_vec();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        shown.take()
+    }
+
+    #[gpui::test]
+    fn a_layer_opens_above_the_ones_that_were_open(cx: &mut TestAppContext) {
+        let profile = ("profile", 1, false);
+        let confirm = ("confirm", 1, false);
+        // The same priority, listed before the profile.
+        assert_eq!(after(cx, &[&[profile], &[profile, confirm]]), ["profile", "confirm"]);
+        // It stays in front while both are open, and the one opened last is in front the other way round too.
+        assert_eq!(
+            after(cx, &[&[profile], &[profile, confirm], &[profile, confirm]]),
+            ["profile", "confirm"]
+        );
+        assert_eq!(after(cx, &[&[confirm], &[profile, confirm]]), ["confirm", "profile"]);
+        // Over a layer of a higher priority, with its own list above it, and the next one above both.
+        let high = ("profile", 90, false);
+        assert_eq!(
+            after(cx, &[&[high], &[high, ("confirm", 1, true)]]),
+            ["profile", "confirm", "list"]
+        );
+        assert_eq!(
+            after(cx, &[&[high], &[high, confirm], &[high, confirm, ("menu", 4, false)]]),
+            ["profile", "confirm", "menu"]
+        );
+    }
+
+    #[gpui::test]
+    fn a_layer_keeps_its_priority_when_nothing_covers_it(cx: &mut TestAppContext) {
+        let confirm = ("confirm", 1, false);
+        let high = ("profile", 90, false);
+        // What closes as the next one opens is not under it.
+        assert_eq!(
+            after(cx, &[&[high], &[confirm], &[confirm, ("menu", 4, false)]]),
+            ["confirm", "menu"]
+        );
+        // Two that open together keep the order of their priorities.
+        assert_eq!(after(cx, &[&[confirm, high]]), ["confirm", "profile"]);
+    }
+}
+
 #[cfg(all(test, feature = "capture"))]
 mod ring_tests {
     use super::{begin_frame, ringed};

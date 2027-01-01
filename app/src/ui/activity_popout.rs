@@ -1,7 +1,7 @@
 //! The open activity in a window of its own (`ACTIVITY_POPOUT`, module 555444), for one that runs without the call:
 //! in a text channel, or in no channel. One of the call pops out with the call (`call_popout.rs`).
 //!
-//! The window opens at 854 by 480 (`openActivityPopoutWindow` of module 596339) and shows a 48px header over the page.
+//! The window opens at 854 by 480 (`openActivityPopoutWindow` of module 596339) and shows a header over the page.
 //! The page opens in it anew, with a new ticket, and opens again in the main window when it goes back
 //! (`activity_host.rs`); "Reload Activity" (module 47294) asks before both.
 //!
@@ -9,9 +9,11 @@
 //! leaves the activity there (`handlePopoutWindowUpdate`), which here only Leave Activity does.
 //!
 //! On Windows the header is the title bar as well, with the main window's buttons at its end; without the header (the
-//! page is loading, the activity ended) an empty bar of its height is.
+//! page is loading, the activity ended) an empty bar of its height is. The official window has a title bar of its own
+//! (`withTitleBar` of module 555444) and under it a header of 48px (`--custom-activity-popout-header-height`).
 //!
-//! Not from the official client: the side of the buttons' tooltips, which the page would cover below the header.
+//! Not from the official client: the side of the buttons' tooltips, which the page would cover below the header; the
+//! header's height, that of the main window's title bar, which leaves the page the most room its 24px controls allow.
 
 use super::Root;
 use super::tooltip::{Body, Side, Tip};
@@ -25,8 +27,7 @@ use gpui::{
 };
 use std::time::Duration;
 
-/// `--custom-activity-popout-header-height`.
-const HEADER: f32 = 48.;
+const HEADER: f32 = 32.;
 /// Whether the window draws its title bar itself. Elsewhere the desktop's is there.
 const OWN_BAR: bool = cfg!(windows);
 /// What the window's buttons take of the header: three as wide as it is high, 4px apart.

@@ -130,7 +130,7 @@ fn hwnd_minimized(hwnd: usize) -> bool {
     hwnd != 0 && unsafe { IsIconic(HWND(hwnd as *mut _)) }.as_bool()
 }
 
-/// The process counters of the health line, read on a background thread (the thread count walks a system snapshot).
+/// The process counters of the health line, read on a background thread.
 #[derive(Clone, Copy, Debug, Default)]
 struct ProcessCounters {
     private_bytes: u64,
@@ -142,17 +142,15 @@ struct ProcessCounters {
 
 #[allow(unsafe_code)]
 fn process_counters() -> ProcessCounters {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::{
-        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentProcessId, GetGuiResources,
-        GetProcessHandleCount,
+        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
     };
 
-    let mut out = ProcessCounters::default();
+    let mut out = ProcessCounters {
+        threads: crate::own_threads::each(|_, _| {}) as u32,
+        ..Default::default()
+    };
     // SAFETY: queries about this process into locals sized as the calls require.
     unsafe {
         let process = GetCurrentProcess();
@@ -170,21 +168,6 @@ fn process_counters() -> ProcessCounters {
         }
         out.gdi_objects = GetGuiResources(process, GR_GDIOBJECTS);
         out.user_objects = GetGuiResources(process, GR_USEROBJECTS);
-        let own = GetCurrentProcessId();
-        if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) {
-            let mut entry = THREADENTRY32 {
-                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-                ..Default::default()
-            };
-            let mut more = Thread32First(snapshot, &mut entry).is_ok();
-            while more {
-                if entry.th32OwnerProcessID == own {
-                    out.threads += 1;
-                }
-                more = Thread32Next(snapshot, &mut entry).is_ok();
-            }
-            let _ = CloseHandle(HANDLE(snapshot.0));
-        }
     }
     out
 }

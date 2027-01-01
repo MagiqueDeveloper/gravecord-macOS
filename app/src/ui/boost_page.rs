@@ -143,7 +143,7 @@ pub(crate) fn render_boost_unavailable_pill(
         } else {
             color("--text-strong")
         })
-        .child(dc_intl::t("5nrJDO").to_uppercase());
+        .child(dc_intl::uppercase(dc_intl::t("5nrJDO")));
     root.with_tip(
         "boost-unavailable-338548",
         super::tooltip::Tip::body(
@@ -251,7 +251,7 @@ impl PowerupPerkModal {
                 guild_id,
                 sku_id,
                 title: dc_intl::tr("Server Theme").to_owned(),
-                description: "Give your server a custom gradient theme visible to all members."
+                description: dc_intl::tr("Give your server a custom gradient theme visible to all members.")
                     .to_owned(),
                 cost: 3,
                 is_active: false,
@@ -268,7 +268,7 @@ impl PowerupPerkModal {
                 guild_id,
                 sku_id,
                 title: dc_intl::tr("Server Tag").to_owned(),
-                description: "Let your members represent your server everywhere on Discord."
+                description: dc_intl::tr("Let your members represent your server everywhere on Discord.")
                     .to_owned(),
                 cost: 3,
                 is_active: false,
@@ -285,7 +285,7 @@ impl PowerupPerkModal {
                 guild_id,
                 sku_id,
                 title: dc_intl::tr("Custom Invite Link").to_owned(),
-                description: "Create a memorable custom invite link for your server.".to_owned(),
+                description: dc_intl::tr("Create a memorable custom invite link for your server.").to_owned(),
                 cost: 14,
                 is_active: false,
                 level_activated: false,
@@ -300,8 +300,8 @@ impl PowerupPerkModal {
             _ => Self {
                 guild_id,
                 sku_id: SKU_ROLE_STYLES,
-                title: "Enhanced Role Styles".to_owned(),
-                description: "Make certain roles stand out with animated, vibrant gradients."
+                title: dc_intl::tr("Enhanced Role Styles").to_owned(),
+                description: dc_intl::tr("Make certain roles stand out with animated, vibrant gradients.")
                     .to_owned(),
                 cost: 3,
                 is_active: false,
@@ -431,14 +431,14 @@ impl PowerupMultiPerkModal {
         Self {
             guild_id,
             title: dc_intl::tr("Server Tag Badge Packs").to_owned(),
-            subtitle: "Unlock themed icon packs for your server's members to wear everywhere."
+            subtitle: dc_intl::tr("Unlock themed icon packs for your server's members to wear everywhere.")
                 .to_owned(),
             can_manage,
             perks: vec![
                 MultiPerkItem {
                     sku_id: "1351706802684952641".to_owned(),
-                    title: "Fantasy Badge Pack".to_owned(),
-                    description: "Swords, shields, crowns, and arcane sigils for guild tags."
+                    title: dc_intl::tr("Fantasy Badge Pack").to_owned(),
+                    description: dc_intl::tr("Swords, shields, crowns, and arcane sigils for guild tags.")
                         .to_owned(),
                     cost: 3,
                     is_new: false,
@@ -447,8 +447,8 @@ impl PowerupMultiPerkModal {
                 },
                 MultiPerkItem {
                     sku_id: "1351706802684952642".to_owned(),
-                    title: "Cyber Badge Pack".to_owned(),
-                    description: "Neon glyphs and retro-futuristic emblems for your server tag."
+                    title: dc_intl::tr("Cyber Badge Pack").to_owned(),
+                    description: dc_intl::tr("Neon glyphs and retro-futuristic emblems for your server tag.")
                         .to_owned(),
                     cost: 3,
                     is_new: true,
@@ -457,8 +457,8 @@ impl PowerupMultiPerkModal {
                 },
                 MultiPerkItem {
                     sku_id: "1351706802684952643".to_owned(),
-                    title: "Cozy Badge Pack".to_owned(),
-                    description: "Teacups, plants, stars, and warm icons for community tags."
+                    title: dc_intl::tr("Cozy Badge Pack").to_owned(),
+                    description: dc_intl::tr("Teacups, plants, stars, and warm icons for community tags.")
                         .to_owned(),
                     cost: 3,
                     is_new: false,
@@ -467,7 +467,7 @@ impl PowerupMultiPerkModal {
                 },
             ],
             footer_info: Some(
-                "Disabling a pack removes its badges from your Server Tag picker.".to_owned(),
+                dc_intl::tr("Disabling a pack removes its badges from your Server Tag picker.").to_owned(),
             ),
             footer_action_label: Some(dc_intl::t("g5Ds69").to_owned()),
         }
@@ -837,59 +837,47 @@ const RECOGNIZED: [(&str, &str); 4] = [
 /// Marks the one "be recognized" card that shows a downloaded picture rather than a muted icon.
 const BADGE_PICTURE: &str = "@picture";
 
-/// The FAQ, in the frame's order: the question, the answer (`en-US` strings of module 232122) and, for the one
-/// answer with a Help Center link, its text and what follows it.
-type Faq = (
-    &'static str,
-    &'static str,
-    Option<(&'static str, &'static str)>,
-);
+/// The FAQ, in the frame's order: the question and the answer (`en-US` strings of module 232122; `8zlqlD` for the one
+/// answer with a Help Center link).
+type Faq = (&'static str, &'static str);
+const HELP_CENTER_ANSWER: &str = "8zlqlD";
 
 const FAQ: [Faq; 9] = [
     (
         "What is a Server Boost?",
         "Boosts allow you to support your favorite Servers, by unlocking perks for everyone in them. The more Boosts a server has, the more epic the perks that can be unlocked. See the chart above for more details.",
-        None,
     ),
     (
         "How do I Boost a server?",
-        "You can Boost this server directly on this page! If you want to Boost a different server, you can find step-by-step instructions ",
-        Some(("in our Help Center", ".")),
+        HELP_CENTER_ANSWER,
     ),
     (
         "Can I Boost a Server multiple times?",
         "Yes, you can Boost a server as many times as you want! The more Boosts the server gets, the better the perks that will be unlocked.",
-        None,
     ),
     (
         "Can I continue Boosting a server after it reaches Level 3?",
         "Absolutely! Server Boosts are a great way to support your favorite servers. When you Boost a server, you'll be recognized with a special Member List Icon, a Boosting role, and a Profile Badge.",
-        None,
     ),
     (
         "What are 'additional perks' and how are they different from Levels?",
         "Additional Perks are new features you can unlock directly with Boosts, separate from your server's Boost Level. Currently, there are two available: Enhanced Role Styles (which add gradient and holographic effects to roles) and Server Tags (4-character identifiers members can display on their profiles across Discord). Unlike traditional server levels, these perks can be unlocked individually without reaching specific level thresholds.",
-        None,
     ),
     (
         "How much do the new additional perks cost?",
         "Enhanced Role Styles and Server Tags each cost 3 Boosts. If you want both perks, you'll need 6 Boosts total (3 for each perk).",
-        None,
     ),
     (
         "Are additional perks replacing the current server level system?",
         "No, this supplements the existing level system. All current server level perks (emoji slots, file upload limits, etc.) remain exactly the same. This new system simply gives you additional ways to use your Boosts for targeted perks without affecting your server's level progression.",
-        None,
     ),
     (
         "Do additional perks use separate Boosts from my server level?",
         "Yes, Boosts used for additional perks are dedicated specifically to those perks and don't count toward your server's level progression. Similarly, Boosts allocated to your server level can't be used for additional perks. You'll need separate Boosts for each - so if you want Enhanced Role Styles, you need 3 Boosts just for that perk, plus whatever Boosts you want to maintain your current server level.",
-        None,
     ),
     (
         "Are additional perks a one-time purchase, or do they require ongoing Boosts?",
         "Each additional perk requires an ongoing allocation of its required Boosts to stay active, just like levels. If your server drops below the required number of Boosts, the perk will be disabled until the necessary Boosts are reallocated.",
-        None,
     ),
 ];
 
@@ -1048,7 +1036,7 @@ impl Root {
                         .size(px(size - 2.))
                         .rounded(px(radius - 1.)),
                 ),
-                None => chip.child(acronym.clone()),
+                None => chip.child(crate::emoji_font::name(acronym.clone())),
             }
         };
 
@@ -1119,7 +1107,7 @@ impl Root {
                                             .child(
                                                 text(20., 24., 600., "--text-strong")
                                                     .text_color(gpui::rgb(0xffffff))
-                                                    .child(name.clone()),
+                                                    .child(crate::emoji_font::name(name.clone())),
                                             )
                                             .child(
                                                 div()
@@ -1173,10 +1161,10 @@ impl Root {
                                             .items_center()
                                             .whitespace_nowrap()
                                             .child(tracked(
-                                                "BOOST THIS SERVER & UNLOCK",
+                                                dc_intl::tr("BOOST THIS SERVER & UNLOCK"),
                                                 HEADING_TRACKING,
                                             ))
-                                            .child(tracked("PERKS FOR EVERYONE", HEADING_TRACKING)),
+                                            .child(tracked(dc_intl::tr("PERKS FOR EVERYONE"), HEADING_TRACKING)),
                                     )
                                     .child(
                                         div()
@@ -1311,7 +1299,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(rgba(0xaaaab1ff))
-                            .child("Unlock these perks individually - no Boost Level required.")
+                            .child(super::message_text::split_message("S562fn", &[], "$link").0.trim_end().to_owned())
                             .child(
                                 div()
                                     .min_w_0()
@@ -1327,8 +1315,8 @@ impl Root {
                             "boost-perk-roles",
                             SKU_ROLE_STYLES,
                             "boost:roles",
-                            "Enhanced Role Styles",
-                            "Make certain roles stand out with animated, vibrant gradients.",
+                            dc_intl::tr("Enhanced Role Styles"),
+                            dc_intl::tr("Make certain roles stand out with animated, vibrant gradients."),
                             3u32,
                             Some(dc_intl::tr("NEW")),
                         ),
@@ -1337,9 +1325,9 @@ impl Root {
                             SKU_SERVER_TAG,
                             "boost:tag",
                             dc_intl::tr("Server Tag"),
-                            "Let your members represent your server everywhere on Discord.",
+                            dc_intl::tr("Let your members represent your server everywhere on Discord."),
                             3u32,
-                            Some("BETA"),
+                            Some("oW0eUd"),
                         ),
                     ]
                     .map(|(id, sku_id, art, title, body, cost, badge)| {
@@ -1410,7 +1398,7 @@ impl Root {
                                         .text_size(px(11.))
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--control-primary-text-default"))
-                                        .child(pill),
+                                        .child(dc_intl::uppercase(dc_intl::t(pill))),
                                 )
                             })
                             .child(self.boost_art(art, 250., 140.))
@@ -1480,7 +1468,7 @@ impl Root {
                                                         600.,
                                                         "--text-feedback-positive",
                                                     )
-                                                    .child(dc_intl::tr("Active")),
+                                                    .child(dc_intl::t("word.active")),
                                                 ),
                                         )
                                     })
@@ -1630,7 +1618,7 @@ impl Root {
                         .flex_col()
                         .gap(px(4.))
                         .children(FAQ.iter().enumerate().map(
-                            |(index, (question, answer, link))| {
+                            |(index, (question, answer))| {
                                 let open = faq_open == Some(index);
                                 // `.listItem_EVXXpI`: padding 12, 1px border, radius 8; the question is
                                 // `heading-sm/semibold` (muted, default while open or hovered), the chevron 18px turned
@@ -1702,25 +1690,15 @@ impl Root {
                                                 .line_height(px(18.))
                                                 .font_weight(FontWeight(500.))
                                                 .text_color(color("--text-muted"))
-                                                .child(match link {
-                                                    None => {
-                                                        gpui::StyledText::new(dc_intl::tr(answer))
-                                                    }
-                                                    Some((text, rest)) => {
-                                                        let start = answer.len();
-                                                        gpui::StyledText::new(format!(
-                                                            "{answer}{text}{rest}"
-                                                        ))
-                                                        .with_highlights([(
-                                                            start..start + text.len(),
-                                                            gpui::HighlightStyle {
-                                                                color: Some(
-                                                                    color("--text-link").into(),
-                                                                ),
-                                                                ..Default::default()
-                                                            },
-                                                        )])
-                                                    }
+                                                .child(if *answer == HELP_CENTER_ANSWER {
+                                                    super::message_text::styled_message(
+                                                        answer,
+                                                        &[],
+                                                        "$link",
+                                                        super::message_text::link_style(),
+                                                    )
+                                                } else {
+                                                    gpui::StyledText::new(dc_intl::tr(answer))
                                                 }),
                                         )
                                     })
@@ -1821,6 +1799,7 @@ impl Root {
                     .child(close),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1969,7 +1948,7 @@ impl Root {
                                                     .child(
                                                         div()
                                                             .text_color(color("--text-default"))
-                                                            .child(dc_intl::tr(count)),
+                                                            .child(super::message_text::filled(count)),
                                                     ),
                                             ),
                                     )
@@ -1987,7 +1966,7 @@ impl Root {
                                                     .child(icon(art, 20., "--text-muted"))
                                                     .child(
                                                         text(16., 20., 500., "--text-default")
-                                                            .child(dc_intl::tr(line)),
+                                                            .child(super::message_text::filled(line)),
                                                     )
                                             }))
                                             .child(
@@ -2155,7 +2134,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(600.))
                             .text_color(gpui::rgb(0xffffff))
-                            .child("RECOMMENDED"),
+                            .child(dc_intl::uppercase(dc_intl::t("dZeX1z"))),
                     ),
             )
             .into_any_element()
@@ -2439,6 +2418,7 @@ impl Root {
                         .child(confirm_card),
                 )
                 .with_priority(97)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -2679,6 +2659,7 @@ impl Root {
                         .child(card),
                 )
                 .with_priority(97)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -3257,6 +3238,7 @@ impl Root {
                     .child(split_card),
             )
             .with_priority(97)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -3298,6 +3280,7 @@ impl Root {
         let tier = modal.tier.clamp(1, 3);
         let tier_idx = (tier - 1) as usize;
         let (tier_title, _, perks) = TIERS[tier_idx];
+        let tier_title = dc_intl::tr(tier_title);
         let boost_count = powerup_level_boost_count(tier);
         let subtitle = powerup_level_subtitle(tier);
         let is_active = modal.is_active;
@@ -3347,7 +3330,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-default"))
-                                .child(dc_intl::tr(label)),
+                                .child(super::message_text::filled(label)),
                         )
                 }));
             let level_confirm = div()
@@ -3528,6 +3511,7 @@ impl Root {
                         .child(level_confirm),
                 )
                 .with_priority(97)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -3557,7 +3541,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(dc_intl::tr(label)),
+                            .child(super::message_text::filled(label)),
                     )
             }));
 
@@ -3798,7 +3782,7 @@ impl Root {
                             .text_color(color("--text-link"))
                             .cursor_pointer()
                             .hover(|s| s.underline())
-                            .child("View Badge Packs")
+                            .child(dc_intl::tr("View Badge Packs"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let can_manage = this
                                     .powerup_level_modal
@@ -3834,6 +3818,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(98)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -3899,7 +3884,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--status-positive"))
-                                    .child(dc_intl::tr("Active")),
+                                    .child(dc_intl::t("word.active")),
                             ),
                     )
                     .when(can_manage, |row| {
@@ -3942,7 +3927,7 @@ impl Root {
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-feedback-critical"))
-                    .child("Removing")
+                    .child(dc_intl::tr("Removing"))
                     .into_any_element(),
                 MultiPerkStatus::Inactive => div()
                     .w_full()
@@ -4203,6 +4188,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(98)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -4416,7 +4402,7 @@ pub(crate) fn powerup_coachmark_copy(kind: &PowerupCoachmarkKind) -> (String, St
             let title = if *is_game_server {
                 pc_copy("9L0pAN")
             } else {
-                let name = perk_name.as_deref().unwrap_or("Perk");
+                let name = perk_name.as_deref().unwrap_or(dc_intl::tr("Perk"));
                 dc_intl::format("gG8bI8", &[("perkName", Arg::Str(Cow::Borrowed(name)))])
             };
             let body = if *days_until_expiry == 0 {
@@ -4759,9 +4745,9 @@ impl Root {
                                                         .text_size(px(12.))
                                                         .text_color(color("--white"))
                                                         .child(if playing {
-                                                            "Playing · Server Boosting"
+                                                            dc_intl::tr("Playing · Server Boosting")
                                                         } else {
-                                                            "Paused · Server Boosting"
+                                                            dc_intl::tr("Paused · Server Boosting")
                                                         }),
                                                 )
                                                 .child(
@@ -4882,6 +4868,7 @@ impl Root {
                     ),
             )
             .with_priority(98)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -4978,7 +4965,7 @@ mod tests {
         assert_eq!(open, Some(2));
         assert_eq!(toggled_faq(open, 4), Some(4));
         assert_eq!(toggled_faq(Some(4), 4), None);
-        assert!(FAQ.iter().all(|(_, answer, _)| !answer.is_empty()));
+        assert!(FAQ.iter().all(|(_, answer)| !answer.is_empty()));
     }
 
     #[test]

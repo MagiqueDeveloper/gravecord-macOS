@@ -418,6 +418,17 @@ pub fn unpack_rgba(packed: u32) -> [f32; 4] {
     ]
 }
 
+/// `top` painted over `under`, both `0xRRGGBBAA`.
+pub fn over(top: u32, under: u32) -> u32 {
+    let ([tr, tg, tb, ta], [ur, ug, ub, ua]) = (unpack_rgba(top), unpack_rgba(under));
+    let alpha = ta + ua * (1. - ta);
+    if alpha <= 0. {
+        return 0;
+    }
+    let mix = |t: f32, u: f32| (t * ta + u * ua * (1. - ta)) / alpha;
+    pack_rgba(mix(tr, ur), mix(tg, ug), mix(tb, ub), alpha)
+}
+
 fn parse_alpha(s: &str) -> Option<f32> {
     let (v, pct) = eval_numeric(s)?;
     Some((if pct { v / 100.0 } else { v }).clamp(0.0, 1.0))

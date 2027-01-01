@@ -52,22 +52,13 @@ pub(super) fn with_role(members: &[Member], guild: Id, role: Id) -> Vec<&Member>
 
 fn sort_name(member: &Member) -> &str {
     member
-        .nick
-        .as_deref()
+        .shown_nick()
         .unwrap_or_else(|| member.user.display_name())
 }
 
-/// `Intl.NumberFormat(locale).format(count)` for English: thousands grouped by commas.
+/// `Intl.NumberFormat(locale).format(count)`.
 pub(super) fn group_digits(count: u64) -> String {
-    let digits = count.to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
+    dc_intl::count(count)
 }
 
 /// The header's second span: `\u{a0}\u{2014} {count}` (module 282006), nothing without a count.
@@ -78,7 +69,7 @@ pub(super) fn count_label(count: Option<u64>) -> Option<String> {
 /// The line under the rows when the role has more members than the store knows (`9oMmZC`: "+{count} more").
 pub(super) fn more_label(count: Option<u64>, listed: usize) -> Option<String> {
     let count = count?;
-    (count > listed as u64).then(|| format!("+{} more", count - listed as u64))
+    (count > listed as u64).then(|| dc_intl::msg!("9oMmZC", count = count - listed as u64))
 }
 
 /// `--shadow-high`, as the profile popout paints it.
@@ -215,8 +206,8 @@ impl Root {
             .get(user.id, Some(guild))
             .map_or("offline", |presence| presence.status.as_str());
         let name = member
-            .nick
-            .clone()
+            .shown_nick()
+            .map(str::to_owned)
             .unwrap_or_else(|| user.display_name().to_owned());
         let tint = self
             .stores
@@ -256,7 +247,7 @@ impl Root {
                     .font_weight(FontWeight(500.))
                     .line_height(px(20.))
                     .text_color(tint)
-                    .child(SharedString::from(name)),
+                    .child(crate::emoji_font::name(SharedString::from(name))),
             );
         div()
             .flex_none()
@@ -409,6 +400,7 @@ impl Root {
                     )),
             )
             .with_priority(4)
+            .stacked_as("role-popout")
             .into_any_element(),
         )
     }

@@ -100,7 +100,7 @@ pub(in crate::ui) fn violation_text(
     guild_name: Option<&str>,
     description: &str,
 ) -> (String, Vec<Range<usize>>) {
-    let guild = Arg::Str(Cow::Borrowed(guild_name.unwrap_or("Server")));
+    let guild = Arg::Str(Cow::Borrowed(guild_name.unwrap_or(dc_intl::t("5qyruI"))));
     let described = Arg::Str(Cow::Borrowed(description));
     let runs = match origin {
         ViolationOrigin::OwnedGuild => dc_intl::format_runs(
@@ -159,7 +159,7 @@ impl AgeVerificationMethod {
             ),
             Self::IdVerification => age_copy(
                 "ZdmRwW",
-                "Scan your ID and take a selfie to confirm it's you. Both are deleted right after confirmation and never linked to your account.",
+                "Scan your ID and take a selfie to confirm it’s you. Both are deleted right after confirmation and never linked to your account.",
             ),
             Self::GoogleWallet => age_copy(
                 "dah4bF",
@@ -746,7 +746,7 @@ impl Root {
                             Box::new(|this, cx| {
                                 this.open_violation_appeal(
                                     "coppa-manual-review".to_owned(),
-                                    "minimum age requirement".to_owned(),
+                                    dc_intl::tr("minimum age requirement").to_owned(),
                                     "https://support.discord.com/hc/articles/18210965981847"
                                         .to_owned(),
                                     true,
@@ -1146,7 +1146,7 @@ impl Root {
                                 .text_color(color("--text-feedback-info"))
                                 .child(age_copy(
                                     "ar3a3q",
-                                    "The information you provide is only used to confirm your age group, then it's deleted.",
+                                    "The information you provide is only used to confirm your age group, then it’s deleted.",
                                 )),
                         ),
                 )
@@ -1295,7 +1295,7 @@ impl Root {
                                                     .line_height(px(30.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(color("--text-strong"))
-                                                    .child("Account Standing"),
+                                                    .child(dc_intl::tr("Account Standing")),
                                             )
                                             .child(
                                                 div()
@@ -1327,6 +1327,7 @@ impl Root {
                     .children(age_verify_overlay),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }

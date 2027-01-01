@@ -26,7 +26,7 @@ pub(in crate::ui) fn reply_timestamp(
     replied: DateTime<Local>,
     reply: DateTime<Local>,
 ) -> Option<String> {
-    crate::plugin_on!("ReplyTimestamp").then(|| stamp(replied, reply, Local::now()))
+    crate::plugin_on!("ReplyTimestamp").then(|| stamp(replied, reply, dc_state::local_time::local_now()))
 }
 
 #[cfg(test)]

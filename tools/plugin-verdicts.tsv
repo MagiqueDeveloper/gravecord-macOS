@@ -2,6 +2,7 @@
 # (ports only), what the user gets and how gravecord gives it / where it is native / why nothing applies.
 # Read by tools/gen-plugins-md.py; a plugin moves to the PORTED table of the generator once it is built.
 AlwaysExpandRoles	native	-	Profile popouts and modals (profile_other.rs, full_profile.rs) already display all member role chips without a collapse toggle or chevron.
+BetterTimeMention	port	2	Durations (@24m, @2 hours) and zoned times (@UTC 02:45, @Europe/Berlin 15:00) as rows of the time picker the official client opens after @time. The composer has no such picker yet, only the plain @time row, and nothing here knows the offsets of a zone such as Europe/Berlin; it can follow once the picker is there.
 BlockKrisp	n/a	-	Stops the Krisp noise module from loading (privacy); gravecord has no Krisp module at all, the "Krisp" choice in voice settings is local DPDFNet, so there is nothing to block.
 ConsoleJanitor	n/a	-	Silences Discord's console loggers and the Spotify logger that leaks a token into the devtools console; gravecord has no devtools console or JS loggers.
 ConsoleShortcuts	n/a	-	Adds short aliases on window for the devtools console (webpack finders and stores); a dev tool for the mod, gravecord has no JS window or console.

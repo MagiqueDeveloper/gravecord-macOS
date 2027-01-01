@@ -33,10 +33,10 @@ pub(in crate::ui) fn menu_label(
     }
     if message.flags & SUPPRESS_EMBEDS != 0 {
         crate::plugins::note(ID);
-        Some("Unsuppress Embeds")
+        Some(dc_intl::tr("Unsuppress Embeds"))
     } else if !message.embeds.is_empty() {
         crate::plugins::note(ID);
-        Some("Suppress Embeds")
+        Some(dc_intl::tr("Suppress Embeds"))
     } else {
         None
     }

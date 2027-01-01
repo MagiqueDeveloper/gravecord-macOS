@@ -72,6 +72,17 @@ thread_local! {
     static PENDING_EDIT: RefCell<Option<(Id, Id)>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    CONFIRM.with_borrow(Option::is_some) || CLONE.with_borrow(Option::is_some)
+}
+
+/// Closes the question over the dialog, else the dialog.
+pub(super) fn close() {
+    if CONFIRM.take().is_none() {
+        CLONE.take();
+    }
+}
+
 /// What an emoji's picture may take to download.
 const MAX_EMOJI_DOWNLOAD: usize = 8 * 1024 * 1024;
 
@@ -164,7 +175,7 @@ fn sticker_slots(guild: &dc_state::Guild) -> usize {
 fn name_error(name: &str) -> Option<&'static str> {
     let length = name.chars().count();
     (!(2..=30).contains(&length)).then_some(
-        "Name must be between 2 and 30 characters and only contain alphanumeric characters",
+        dc_intl::tr("Name must be between 2 and 30 characters and only contain alphanumeric characters"),
     )
 }
 
@@ -208,7 +219,7 @@ impl Root {
         };
         frecent.then(|| {
             Entry::Row(
-                Row::new(Act::PluginRemoveFromRecents, "Remove From Recents")
+                Row::new(Act::PluginRemoveFromRecents, dc_intl::tr("Remove From Recents"))
                     .icon("plugin_history"),
             )
         })
@@ -249,13 +260,13 @@ impl Root {
                     push_group(&mut items, sticker_link_rows());
                 }
                 let mut manage = vec![Entry::Row(
-                    Row::new(Act::PluginCloneSticker, "Clone Sticker").icon("plugin_plus"),
+                    Row::new(Act::PluginCloneSticker, dc_intl::tr("Clone Sticker")).icon("plugin_plus"),
                 )];
                 if sticker.is_guild()
                     && let Some(guild) = self.em_can_manage(sticker.guild_id)
                 {
                     let _ = guild;
-                    manage.extend(manage_rows("Sticker"));
+                    manage.extend(manage_rows(true));
                 }
                 push_group(&mut items, manage);
             }
@@ -282,7 +293,7 @@ impl Root {
                             .map(|guild| guild.id);
                         let mut group = vec![clone_emoji_row()];
                         if self.em_can_manage(guild).is_some() {
-                            group.extend(manage_rows("Emoji"));
+                            group.extend(manage_rows(false));
                         }
                         push_group(&mut items, group);
                     }
@@ -336,7 +347,7 @@ impl Root {
                 let id = emoji_of_url(url)?;
                 Some((
                     id,
-                    self.em_known_name(id).unwrap_or_else(|| "Emoji".to_owned()),
+                    self.em_known_name(id).unwrap_or_else(|| dc_intl::t("XBkDoA").to_owned()),
                 ))
             }
             Target::ForumTag(tag) => {
@@ -411,7 +422,7 @@ impl Root {
                     this.open_emoji_studio_bytes(None, file, bytes, cx);
                 }
                 Err(error) => {
-                    this.em_critical_toast(format!("Failed to open Emoji Modal: {error}"), cx);
+                    this.em_critical_toast(dc_intl::msg!("plugin.expression-manager.failed-to-open-emoji-modal", error = error), cx);
                 }
             });
         })
@@ -464,7 +475,7 @@ impl Root {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(sticker_url(
                         sticker, format, 512,
                     )));
-                    self.show_success_toast("Link copied!".to_owned(), cx);
+                    self.show_success_toast(dc_intl::tr("Link copied!").to_owned(), cx);
                 }
             }
             Act::PluginOpenStickerLink => {
@@ -592,7 +603,7 @@ impl Root {
             .map(|(_, _, format)| *format)
     }
 
-    fn em_open_clone(&mut self, sticker: Id, format: u64, cx: &mut Context<Self>) {
+    pub(super) fn em_open_clone(&mut self, sticker: Id, format: u64, cx: &mut Context<Self>) {
         let known = self.stores.stickers.sticker(sticker).cloned();
         let name = known
             .as_ref()
@@ -704,28 +715,34 @@ impl Root {
                     .parse::<Id>()
                     .ok()
                     .and_then(|guild| self.stores.guild(guild))
-                    .map_or_else(|| "your server".to_owned(), |guild| guild.name.clone());
-                self.show_success_toast(format!("Successfully cloned {name} to {place}!"), cx);
+                    .map_or_else(|| dc_intl::tr("your server").to_owned(), |guild| guild.name.clone());
+                self.show_success_toast(dc_intl::msg!("plugin.expression-manager.cloned", name = name, place = place), cx);
             } else {
                 let message = body["message"]
                     .as_str()
-                    .unwrap_or("Something went wrong (check console!)")
+                    .unwrap_or(dc_intl::tr("Something went wrong (check console!)"))
                     .to_owned();
-                self.em_critical_toast(format!("Failed to clone: {message}"), cx);
+                self.em_critical_toast(dc_intl::msg!("plugin.expression-manager.failed-to-clone", message = message), cx);
             }
             cx.notify();
             return true;
         }
         if let Some(rest) = key.strip_prefix(DELETE_KEY) {
-            let what = if rest.starts_with("sticker") {
-                "Sticker"
-            } else {
-                "Emoji"
-            };
+            let sticker = rest.starts_with("sticker");
             if body["ok"] == true {
-                self.show_success_toast(format!("{what} deleted successfully."), cx);
+                let text = if sticker {
+                    dc_intl::tr("Sticker deleted successfully.")
+                } else {
+                    dc_intl::tr("Emoji deleted successfully.")
+                };
+                self.show_success_toast(text.to_owned(), cx);
             } else {
-                self.em_critical_toast(format!("Failed to delete {what}"), cx);
+                let text = if sticker {
+                    dc_intl::tr("Failed to delete Sticker")
+                } else {
+                    dc_intl::tr("Failed to delete Emoji")
+                };
+                self.em_critical_toast(text.to_owned(), cx);
             }
             return true;
         }
@@ -832,20 +849,22 @@ impl Root {
         if let Some(confirm) = CONFIRM.with(|open| open.borrow().clone()) {
             let (title, subtitle, confirm_text) = match &confirm {
                 Confirm::Delete { sticker, name, .. } => (
-                    format!("Delete {name}"),
-                    format!(
-                        "Are you sure you want to delete this {}?",
-                        if *sticker { "sticker" } else { "emoji" }
-                    ),
-                    "Delete",
+                    dc_intl::msg!("plugin.expression-manager.delete", name = name),
+                    if *sticker {
+                        dc_intl::tr("Are you sure you want to delete this sticker?")
+                    } else {
+                        dc_intl::tr("Are you sure you want to delete this emoji?")
+                    },
+                    dc_intl::t("oyYWHE"),
                 ),
                 Confirm::Recents { sticker, .. } => (
-                    "Remove From Recents".to_owned(),
-                    format!(
-                        "This will reset all usage history for this {} and cannot be undone. Are you sure?",
-                        if *sticker { "sticker" } else { "emoji" }
-                    ),
-                    "Do it",
+                    dc_intl::tr("Remove From Recents").to_owned(),
+                    if *sticker {
+                        dc_intl::t("plugin.expression-manager.reset-sticker")
+                    } else {
+                        dc_intl::t("plugin.expression-manager.reset-emoji")
+                    },
+                    dc_intl::tr("Do it"),
                 ),
             };
             let chosen = confirm.clone();
@@ -857,7 +876,7 @@ impl Root {
                 buttons: vec![
                     modal::button(
                         "em-confirm-cancel",
-                        "Cancel",
+                        dc_intl::tr("Cancel"),
                         modal::Tone::Secondary,
                         |_, _, cx| {
                             CONFIRM.with(|open| open.borrow_mut().take());
@@ -921,7 +940,7 @@ impl Root {
                         .whitespace_nowrap()
                         .text_size(px(font))
                         .text_color(color("--text-default"))
-                        .child(acronym)
+                        .child(crate::emoji_font::name(acronym))
                         .into_any_element(),
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.em_clone_into(id, cx)));
@@ -947,7 +966,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Custom Name"),
+                    .child(dc_intl::tr("Custom Name")),
             )
             .child(
                 div()
@@ -986,7 +1005,7 @@ impl Root {
             .into_any_element();
         let spec = modal::Spec {
             id: "em-clone",
-            title: format!("Clone {typed}").into(),
+            title: dc_intl::msg!("plugin.expression-manager.clone", name = typed).into(),
             subtitle: None,
             body: Some(body),
             buttons: Vec::new(),
@@ -1001,15 +1020,15 @@ impl Root {
 
 /// Clone Emoji (`buildCloneItem`).
 fn clone_emoji_row() -> Entry {
-    Entry::Row(Row::new(Act::PluginCloneEmoji, "Clone Emoji").icon("plugin_plus"))
+    Entry::Row(Row::new(Act::PluginCloneEmoji, dc_intl::tr("Clone Emoji")).icon("plugin_plus"))
 }
 
 /// Copy Sticker Link and Open Sticker Link (`buildStickerLinkItems`).
 fn sticker_link_rows() -> Vec<Entry> {
     vec![
-        Entry::Row(Row::new(Act::PluginCopyStickerLink, "Copy Sticker Link").icon("plugin_link")),
+        Entry::Row(Row::new(Act::PluginCopyStickerLink, dc_intl::tr("Copy Sticker Link")).icon("plugin_link")),
         Entry::Row(
-            Row::new(Act::PluginOpenStickerLink, "Open Sticker Link")
+            Row::new(Act::PluginOpenStickerLink, dc_intl::tr("Open Sticker Link"))
                 .icon("plugin_link")
                 .trailing("plugin_top_right_arrow"),
         ),
@@ -1017,13 +1036,17 @@ fn sticker_link_rows() -> Vec<Entry> {
 }
 
 /// Edit and Delete (`buildManageExpressionItems`).
-fn manage_rows(kind: &str) -> Vec<Entry> {
-    let mut delete =
-        Row::new(Act::PluginDeleteExpression, format!("Delete {kind}")).icon("plugin_trash");
+fn manage_rows(sticker: bool) -> Vec<Entry> {
+    let (edit, delete) = if sticker {
+        (dc_intl::tr("Edit Sticker"), dc_intl::tr("Delete Sticker"))
+    } else {
+        (dc_intl::tr("Edit Emoji"), dc_intl::tr("Delete Emoji"))
+    };
+    let mut delete = Row::new(Act::PluginDeleteExpression, delete).icon("plugin_trash");
     delete.danger = true;
     vec![
         Entry::Row(
-            Row::new(Act::PluginEditExpression, format!("Edit {kind}")).icon("menu_edit_message"),
+            Row::new(Act::PluginEditExpression, edit).icon("menu_edit_message"),
         ),
         Entry::Row(delete),
     ]

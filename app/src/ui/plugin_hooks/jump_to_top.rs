@@ -60,7 +60,7 @@ impl Root {
             self.header_stop(
                 self.with_tip(
                     "jump-to-top",
-                    Tip::text("Jump to Top", Side::Bottom),
+                    Tip::text(dc_intl::tr("Jump to Top"), Side::Bottom),
                     button,
                     cx,
                 ),

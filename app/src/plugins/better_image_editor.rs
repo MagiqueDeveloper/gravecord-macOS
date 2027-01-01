@@ -111,20 +111,21 @@ pub struct LibraryData {
 }
 
 pub fn cropped_label(kind: &str) -> String {
-    let name = match kind {
-        "AVATAR" => "avatars",
-        "BANNER" => "banners",
-        "GUILD_ICON" => "server icons",
-        "GUILD_BANNER" => "server banners",
-        "SCHEDULED_EVENT_IMAGE" => "event covers",
-        "HOME_HEADER" => "home headers",
-        "AVATAR_DECORATION" => "decorations",
-        "GROUP_ICON" => "group icons",
+    let label = match kind {
+        "AVATAR" => "Cropped avatars",
+        "BANNER" => "Cropped banners",
+        "GUILD_ICON" => "Cropped server icons",
+        "GUILD_BANNER" => "Cropped server banners",
+        "SCHEDULED_EVENT_IMAGE" => "Cropped event covers",
+        "HOME_HEADER" => "Cropped home headers",
+        "AVATAR_DECORATION" => "Cropped decorations",
+        "GROUP_ICON" => "Cropped group icons",
         other => {
-            return format!("Cropped {}", other.to_ascii_lowercase().replace('_', " "));
+            let name = other.to_ascii_lowercase().replace('_', " ");
+            return dc_intl::msg!("plugin.better-image-editor.cropped", name = name);
         }
     };
-    format!("Cropped {name}")
+    dc_intl::tr(label).to_owned()
 }
 
 pub fn default_root_dir() -> Option<PathBuf> {
@@ -509,9 +510,9 @@ pub fn import_all_json(
     limit: usize,
 ) -> Result<usize, String> {
     let bundle: ExportBundle = serde_json::from_str(raw_json)
-        .map_err(|_| "that file is not a picture library".to_owned())?;
+        .map_err(|_| dc_intl::tr("that file is not a picture library").to_owned())?;
     if bundle.format != "BetterImageEditor" {
-        return Err("that file is not a picture library".to_owned());
+        return Err(dc_intl::tr("that file is not a picture library").to_owned());
     }
 
     let sig_by_id: HashMap<String, String> = bundle

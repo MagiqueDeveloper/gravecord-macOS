@@ -8,7 +8,7 @@
 use super::super::tooltip::{Body, Side, Tip};
 use super::super::{Root, color, presence, regions, settings::prefs, timestamps};
 use crate::plugins::State;
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Local};
 use dc_state::{Id, User};
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled};
 use std::time::Duration;
@@ -30,9 +30,9 @@ impl Settings {
         }
         Some(Self {
             label: match state.value(ID, "label").as_str() {
-                Some("Last seen") => "Last seen",
-                Some("Online") => "Online",
-                _ => "Active",
+                Some("Last seen") => dc_intl::tr("Last seen"),
+                Some("Online") => dc_intl::tr("Online"),
+                _ => dc_intl::t("word.active"),
             },
             exact: state.value(ID, "timeFormat").as_str() == Some("exact"),
         })
@@ -44,16 +44,27 @@ impl Settings {
         if self.exact {
             let time = prefs::clock(&at);
             return if at.date_naive() == now.date_naive() {
-                format!("{label} at {time}")
+                dc_intl::msg!("plugin.last-online.at", label = label, time = time)
             } else {
-                format!("{label} {} at {time}", at.format("%b %-d"))
+                dc_intl::msg!(
+                    "plugin.last-online.day-at",
+                    label = label,
+                    day = super::super::timestamps::date_words(at.date_naive(), "MMMd"),
+                    time = time
+                )
             };
         }
         match (now - at).num_minutes() {
-            ..1 => format!("{label} just now"),
-            minutes @ 1..60 => format!("{label} {minutes}m ago"),
-            minutes @ 60..1440 => format!("{label} {}h ago", minutes / 60),
-            minutes => format!("{label} {}d ago", minutes / 1440),
+            ..1 => dc_intl::msg!("plugin.last-online.just-now", label = label),
+            minutes @ 1..60 => {
+                dc_intl::msg!("plugin.last-online.minutes", label = label, count = minutes)
+            }
+            minutes @ 60..1440 => {
+                dc_intl::msg!("plugin.last-online.hours", label = label, count = minutes / 60)
+            }
+            minutes => {
+                dc_intl::msg!("plugin.last-online.days", label = label, count = minutes / 1440)
+            }
         }
     }
 }
@@ -106,7 +117,7 @@ impl Root {
             return None;
         }
         let settings = crate::plugins::with(Settings::read)?;
-        Some((settings, Local.timestamp_millis_opt(at).single()?))
+        Some((settings, dc_state::local_time::local_ms(at)?))
     }
 
     /// `line`, the row's own activity line, or without one when the person was last seen online.
@@ -127,7 +138,7 @@ impl Root {
         }
         let row = presence::activity_row(true, 16.)
             .text_color(color(tint))
-            .child(presence::truncated(settings.text(at, Local::now())));
+            .child(presence::truncated(settings.text(at, dc_state::local_time::local_now())));
         let tip = Tip::body(Body::Text(timestamps::full_time(at).into()), Side::Top)
             .after(timestamps::DELAY_MS);
         Some(
@@ -164,6 +175,7 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone as _;
     use serde_json::json;
 
     #[test]

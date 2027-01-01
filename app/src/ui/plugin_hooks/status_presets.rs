@@ -68,7 +68,7 @@ impl Root {
             .map_or((String::new(), 0), |emoji| (emoji.name.clone(), emoji.id));
         crate::plugins::note(ID);
         if keep_preset(&text, clear_after_ms, &emoji_name, emoji_id).is_some() {
-            self.show_success_toast("Saved status preset".to_owned(), cx);
+            self.show_success_toast(dc_intl::tr("Saved status preset").to_owned(), cx);
         }
         cx.notify();
     }
@@ -121,9 +121,9 @@ impl Root {
             .as_ref()
             .and_then(|custom| self.preset_emoji(custom.emoji_id, &custom.emoji_name, cx));
         let label = if set.is_some() {
-            "Edit Custom Status"
+            dc_intl::tr("Edit Custom Status")
         } else {
-            "Set Custom Status"
+            dc_intl::tr("Set Custom Status")
         };
         (label, emoji.unwrap_or_else(|| div().into_any_element()))
     }
@@ -214,7 +214,7 @@ impl Root {
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .text_color(color("--text-muted"))
-                    .child("No saved presets yet. Open Edit Custom Status and press Keep.")
+                    .child(dc_intl::tr("No saved presets yet. Open Edit Custom Status and press Keep."))
                     .into_any_element(),
             );
         }
@@ -296,7 +296,7 @@ impl Root {
                             .text_size(px(12.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Apply")
+                            .child(dc_intl::t("A8t4Nf"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.apply_status_preset(preset_apply.clone(), cx);
                             })),
@@ -314,7 +314,7 @@ impl Root {
                             .border_color(color("--control-secondary-border-default"))
                             .text_size(px(12.))
                             .text_color(color("--text-feedback-critical"))
-                            .child("Delete")
+                            .child(dc_intl::t("oyYWHE"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 remove_preset(&remove_id);
                                 cx.notify();
@@ -333,14 +333,14 @@ impl Root {
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Saved Status Presets"),
+                    .child(dc_intl::tr("Saved Status Presets")),
             )
             .when(rows.is_empty(), |col| {
                 col.child(
                     div()
                         .text_size(px(13.))
                         .text_color(color("--text-muted"))
-                        .child("No saved status presets yet. Use Keep inside Edit Custom Status."),
+                        .child(dc_intl::tr("No saved status presets yet. Use Keep inside Edit Custom Status.")),
                 )
             })
             .children(rows)

@@ -418,7 +418,7 @@ pub(crate) fn channels_text(channels: u32) -> String {
         2 => "Stereo".to_owned(),
         6 => "5.1 Surround".to_owned(),
         8 => "7.1 Surround".to_owned(),
-        other => format!("{other} channels"),
+        other => dc_intl::format("2KzH89", &[("num", dc_intl::Arg::Num(other as f64))]),
     }
 }
 

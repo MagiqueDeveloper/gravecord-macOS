@@ -20,7 +20,8 @@
 //!   changes size.
 //!
 //! A click in a page that takes the pointer gives it the keyboard too, as its iframe gets it. The app's shortcuts come
-//! back from there ([`HostEvent::Shortcut`]) and act in the main window; every other key is the page's.
+//! back from there ([`HostEvent::Shortcut`]) and act in the main window; every other key is the page's. The mouse's back
+//! and forward buttons come back too ([`HostEvent::History`]), and the page does not move in its own history.
 //!
 //! Popped out (the call it runs in, or the activity alone, `activity_popout.rs`) the page is a child of that window
 //! ([`Place::Outside`]). A surface cannot change its owner, so on the way there and back the page opens again with a
@@ -296,18 +297,21 @@ pub(super) fn activity_stage_box(width: f32, height: f32, strip: bool, fills: bo
 }
 
 impl Root {
-    /// The name of the activity this session has open.
+    /// The name of the activity this session has open, "Activity" while it is not known.
     pub(super) fn running_activity_name(&self) -> Option<String> {
         let running = self.activities.running.as_ref()?;
         Some(if running.name.is_empty() {
-            self.activities
-                .names
-                .get(&running.application_id)
-                .cloned()
+            self.activity_name(&running.application_id)
                 .unwrap_or_else(|| dc_intl::tr("Activity").to_owned())
         } else {
             running.name.clone()
         })
+    }
+
+    /// The open activity's application and its name.
+    fn running_application(&self) -> Option<(String, String)> {
+        let running = self.activities.running.as_ref()?;
+        Some((running.application_id.clone(), self.running_activity_name()?))
     }
 
     /// Whether the activity this session has open runs in `channel` and is the selected participant of its call.
@@ -374,11 +378,7 @@ impl Root {
         }
         let running = self.activities.running.as_ref()?;
         let app = running.application_id.clone();
-        let name = if running.name.is_empty() {
-            self.activities.names.get(&app).cloned().unwrap_or_default()
-        } else {
-            running.name.clone()
-        };
+        let name = self.running_activity_name().unwrap_or_default();
         let picture = self.images.get(&format!("shelf-icon:{app}")).cloned();
         let elapsed = elapsed_text(running.started.elapsed().as_secs());
         let invite_app = app.clone();
@@ -414,7 +414,7 @@ impl Root {
         );
         let leave = self.with_tip(
             "activity-leave-tip",
-            Tip::text("Leave Activity", Side::Top),
+            Tip::text(dc_intl::tr("Leave Activity"), Side::Top),
             div()
                 .id("activity-leave")
                 .size(px(32.))
@@ -870,21 +870,16 @@ impl Root {
     }
 
     fn activity_pip_title(&self, running: &super::activity_launch::Running) -> String {
-        let app = Some(running.name.as_str())
+        let app = Some(running.name.clone())
             .filter(|name| !name.is_empty())
-            .or_else(|| {
-                self.activities
-                    .names
-                    .get(&running.application_id)
-                    .map(String::as_str)
-            });
+            .or_else(|| self.activity_name(&running.application_id));
         let channel = self
             .stores
             .guild(running.guild)
             .and_then(|g| g.channels.iter().find(|c| c.id == running.channel))
             .map(|c| c.name.as_str());
-        match pip_activity_title(app, channel) {
-            "" => "Activity".to_owned(),
+        match pip_activity_title(app.as_deref(), channel) {
+            "" => dc_intl::tr("Activity").to_owned(),
             title => title.to_owned(),
         }
     }
@@ -1134,7 +1129,7 @@ impl Root {
 
         Some(sdk::Context {
             application_id: running.application_id.clone(),
-            application_name: running.name.clone(),
+            application_name: self.running_activity_name().unwrap_or_default(),
             party_privacy: crate::rpc::party_privacy(),
             bot_member: bot_membership(
                 guild_id,
@@ -1589,6 +1584,7 @@ impl Root {
         let mut actions: Vec<Action> = Vec::new();
         let mut failure: Option<String> = None;
         let mut shortcuts = Vec::new();
+        let mut history = Vec::new();
         for event in events {
             host.seen.push(
                 match &event {
@@ -1598,12 +1594,14 @@ impl Root {
                     HostEvent::Failed(_) => "#failed",
                     HostEvent::Escape => "#escape",
                     HostEvent::Shortcut(_) => "#shortcut",
+                    HostEvent::History { .. } => "#history",
                 }
                 .to_owned(),
             );
             match event {
                 HostEvent::Escape => {}
                 HostEvent::Shortcut(press) => shortcuts.push(press),
+                HostEvent::History { back } => history.push(back),
                 HostEvent::Failed(why) => {
                     tracing::warn!("activity page failed: {why}");
                     failure = Some(why);
@@ -1654,6 +1652,9 @@ impl Root {
         for press in shortcuts {
             self.activity_shortcut(press, cx);
         }
+        for back in history {
+            self.activity_history(back, cx);
+        }
         if let Some(why) = failure {
             self.activities.host = None;
             self.activities.host_failed(&why);
@@ -1663,9 +1664,39 @@ impl Root {
         self.activity_actions(actions, cx);
     }
 
+    /// The mouse's back or forward button over the activity's page does what it does in the main window, which comes to
+    /// the front if there was somewhere to go.
+    pub(super) fn activity_history(&mut self, back: bool, cx: &mut Context<Self>) {
+        let before = (self.history.back.len(), self.history.forward.len());
+        if back {
+            self.go_back(cx);
+        } else {
+            self.go_forward(cx);
+        }
+        if before != (self.history.back.len(), self.history.forward.len()) {
+            self.in_main_window(true, |_, _| {}, cx);
+        }
+    }
+
     /// A shortcut pressed in the activity's page acts as if it was pressed in the main window, which comes to the front
     /// for one that shows something there.
     pub(super) fn activity_shortcut(&self, press: dc_webhost::KeyPress, cx: &mut Context<Self>) {
+        self.in_main_window(
+            !super::keyboard::page_stays_in_front(&press),
+            move |window, cx| {
+                window.dispatch_keystroke(super::keyboard::page_keystroke(&press), cx);
+            },
+            cx,
+        );
+    }
+
+    /// Runs `then` in the main window, brought to the front first if `front`.
+    fn in_main_window(
+        &self,
+        front: bool,
+        then: impl FnOnce(&mut Window, &mut gpui::App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let root = cx.weak_entity();
         cx.defer(move |cx| {
             let id = super::memory_release::main_window_id();
@@ -1677,14 +1708,14 @@ impl Root {
                 return;
             };
             let _ = main.update(cx, |_, window, cx| {
-                if !super::keyboard::page_stays_in_front(&press) {
+                if front {
                     let _ = root.update(cx, |root, _| {
                         if let Some(host) = &root.activities.host {
                             host.web.bring_to_front(window);
                         }
                     });
                 }
-                window.dispatch_keystroke(super::keyboard::page_keystroke(&press), cx);
+                then(window, cx);
             });
         });
     }
@@ -1799,11 +1830,8 @@ impl Root {
                 link_id,
             } => {
                 let (app_id, app_name) = self
-                    .activities
-                    .running
-                    .as_ref()
-                    .map(|r| (r.application_id.clone(), r.name.clone()))
-                    .unwrap_or_else(|| ("0".to_owned(), "Activity".to_owned()));
+                    .running_application()
+                    .unwrap_or_else(|| ("0".to_owned(), dc_intl::tr("Activity").to_owned()));
                 let me = self.stores.current_user.as_ref().map(|u| u.id.to_string());
                 let share_url = super::forward::build_activity_share_url(
                     &app_id,
@@ -1836,11 +1864,8 @@ impl Root {
             }
             Ask::ShareContent { nonce, args } => {
                 let (app_id, app_name) = self
-                    .activities
-                    .running
-                    .as_ref()
-                    .map(|r| (r.application_id.clone(), r.name.clone()))
-                    .unwrap_or_else(|| ("0".to_owned(), "Activity".to_owned()));
+                    .running_application()
+                    .unwrap_or_else(|| ("0".to_owned(), dc_intl::tr("Activity").to_owned()));
                 let me = self.stores.current_user.as_ref().map(|u| u.id.to_string());
                 let custom_id = args["custom_id"].as_str();
                 let link_id = args["link_id"].as_str();
@@ -1914,11 +1939,8 @@ impl Root {
             }
             Ask::ShareMoment { nonce, media_url } => {
                 let (app_id, app_name) = self
-                    .activities
-                    .running
-                    .as_ref()
-                    .map(|r| (r.application_id.clone(), r.name.clone()))
-                    .unwrap_or_else(|| ("0".to_owned(), "Activity".to_owned()));
+                    .running_application()
+                    .unwrap_or_else(|| ("0".to_owned(), dc_intl::tr("Activity").to_owned()));
                 self.open_share_moment(
                     super::forward::ShareMoment {
                         application_id: app_id,
@@ -1963,11 +1985,8 @@ impl Root {
             }
             Ask::OpenInviteDialog { nonce } => {
                 let (app_id, app_name) = self
-                    .activities
-                    .running
-                    .as_ref()
-                    .map(|r| (r.application_id.clone(), r.name.clone()))
-                    .unwrap_or_else(|| ("0".to_owned(), "Activity".to_owned()));
+                    .running_application()
+                    .unwrap_or_else(|| ("0".to_owned(), dc_intl::tr("Activity").to_owned()));
                 let is_private = self
                     .stores
                     .me()
@@ -2337,19 +2356,11 @@ pub(crate) fn voice_app_surface_status_copy(
     match state {
         VoiceAppSurfaceState::RenderingElsewhere => Some((dc_intl::t("2KIDX+").to_owned(), None)),
         VoiceAppSurfaceState::NoApplication => Some((
-            if dc_intl::has_key("TQptZV") {
-                dc_intl::t("TQptZV").to_owned()
-            } else {
-                "This app couldn't be found.".to_owned()
-            },
+            dc_intl::t("TQptZV").to_owned(),
             None,
         )),
         VoiceAppSurfaceState::DoesNotSupportSurface => Some((
-            if dc_intl::has_key("13FYwI") {
-                dc_intl::t("13FYwI").to_owned()
-            } else {
-                "This app can't run in a voice channel.".to_owned()
-            },
+            dc_intl::t("13FYwI").to_owned(),
             None,
         )),
         VoiceAppSurfaceState::Error => Some((
@@ -2456,15 +2467,7 @@ impl Root {
             return None;
         }
         let app_id = running.application_id.clone();
-        let app_name = if running.name.is_empty() {
-            self.activities
-                .names
-                .get(&app_id)
-                .cloned()
-                .unwrap_or_else(|| "Activity".to_owned())
-        } else {
-            running.name.clone()
-        };
+        let app_name = self.running_activity_name().unwrap_or_default();
         let now_ms = chrono::Utc::now().timestamp_millis();
         // Module 131862: the header follows `jm(quests, applicationId, true)[0]` and reads `O9(quest, true)`.
         let store = &self.quests.store;
@@ -2699,15 +2702,7 @@ impl Root {
         {
             return None;
         }
-        let app_name = if running.name.is_empty() {
-            self.activities
-                .names
-                .get(&running.application_id)
-                .cloned()
-                .unwrap_or_else(|| "Activity".to_owned())
-        } else {
-            running.name.clone()
-        };
+        let app_name = self.running_activity_name().unwrap_or_default();
         self.activities.stage_seen = true;
         let stage_inner: AnyElement = if running.page().is_some() {
             self.activity_page_box()

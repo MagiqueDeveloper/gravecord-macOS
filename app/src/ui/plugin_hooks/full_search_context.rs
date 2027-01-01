@@ -34,7 +34,7 @@ fn add_author_id(items: &mut Vec<Item>) {
     {
         items.insert(
             at + 1,
-            Item::Entry("Copy Author ID", "menu_id", Action::CopyAuthorId, false),
+            Item::Entry(dc_intl::tr("Copy Author ID"), "menu_id", Action::CopyAuthorId, false),
         );
     }
 }

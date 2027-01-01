@@ -1123,7 +1123,7 @@ pub(crate) async fn run(
     let mut attenuating = (false, false);
     let mut input_reported: Option<bool> = None;
     let mut next_udp_ping = Instant::now();
-    let mut udp_ping_sequence = 0u32;
+    let mut udp_ping = crate::udp_ping::UdpPing::default();
     let mut udp_failures = UdpFailures::default();
     let mut discovering = false;
     let mut discovery_started = Instant::now();
@@ -1478,8 +1478,7 @@ pub(crate) async fn run(
                     }
                 }
                 if !discovering && now >= next_udp_ping && let Some(socket) = &udp {
-                    udp_ping_sequence = udp_ping_sequence.wrapping_add(1);
-                    udp_failures.send_best_effort(socket, &rtp::keepalive(udp_ping_sequence));
+                    udp_failures.send_best_effort(socket, &udp_ping.keepalive(Instant::now()));
                     next_udp_ping = now + UDP_KEEPALIVE;
                 }
                 if transport.is_some() && !discovering && udp.is_some() && now.duration_since(last_inbound_at) >= UDP_RECONNECT_INTERVAL {
@@ -2329,6 +2328,14 @@ pub(crate) async fn run(
                 if tally[0] <= 2 {
                     debug!(length, first = packet[0], second = packet[1], "voice packet received");
                 }
+                if rtp::is_keepalive(&packet[..length]) {
+                    if let Some(ms) = udp_ping.echo(&packet[..length], last_inbound_at) {
+                        receivers.set_path(udp_ping.path());
+                        ping_ms = Some(ms.round() as u64);
+                        emit(&events, Event::Ping { ms });
+                    }
+                    continue;
+                }
                 let Some(crypto) = &transport else { continue };
                 if rtp::is_rtcp(&packet[..length]) {
                     let now = Instant::now();
@@ -2553,8 +2560,10 @@ pub(crate) async fn run(
                             Some(VoiceOp::HeartbeatAck) => {
                                 if signal::acknowledges(awaiting_ack, 0, data["t"].as_u64()) {
                                     let ms = heartbeat_sent.elapsed().as_secs_f64() * 1000.;
-                                    ping_ms = Some(ms.round() as u64);
-                                    emit(&events, Event::Ping { ms });
+                                    if !udp_ping.answers(Instant::now()) {
+                                        ping_ms = Some(ms.round() as u64);
+                                        emit(&events, Event::Ping { ms });
+                                    }
                                     if expedited.take().is_some() {
                                         debug!("expedited voice heartbeat succeeded");
                                     }

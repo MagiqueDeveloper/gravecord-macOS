@@ -160,18 +160,15 @@ impl Poll {
         let span = expiry - now;
         let days = span.num_days();
         if days > 1 {
-            return Some(format!("{days}d left"));
+            return Some(dc_intl::format("w4GEvw", &[("days", dc_intl::Arg::Num(days as f64))]));
         }
         let hours = span.num_hours();
         if hours > 1 {
-            return Some(format!("{hours}h left"));
+            return Some(dc_intl::format("BWqf0c", &[("hours", dc_intl::Arg::Num(hours as f64))]));
         }
         let minutes = span.num_minutes();
-        Some(if minutes == 0 {
-            "< 1m left".to_owned()
-        } else {
-            format!("{minutes}m left")
-        })
+        let key = if minutes == 0 { "3SLXAz" } else { "7Z+aIf" };
+        Some(dc_intl::format(key, &[("minutes", dc_intl::Arg::Num(minutes as f64))]))
     }
 
     /// A vote arrived (`addReaction`) or went (`removeReaction`) for an answer. A change this account made itself
@@ -213,15 +210,17 @@ impl Poll {
     pub fn voters_tooltip(names: &[String], votes: u64) -> String {
         let shown = &names[..names.len().min(3)];
         let others = votes.saturating_sub(shown.len() as u64);
-        let more = |n: u64| format!("{n} {}", if n == 1 { "other" } else { "others" });
+        let more = |n: u64| dc_intl::Arg::Num(n as f64);
         match (shown, others) {
             ([], _) => String::new(),
             ([a], 0) => a.clone(),
-            ([a], n) => format!("{a} and {}", more(n)),
-            ([a, b], 0) => format!("{a} and {b}"),
-            ([a, b], n) => format!("{a}, {b}, and {}", more(n)),
-            ([a, b, c], 0) => format!("{a}, {b}, and {c}"),
-            ([a, b, c], n) => format!("{a}, {b}, {c}, and {}", more(n)),
+            ([a], n) => dc_intl::format("SV/iZn", &[("a", a.into()), ("n", more(n))]),
+            ([a, b], 0) => dc_intl::format("O5+f5c", &[("a", a.into()), ("b", b.into())]),
+            ([a, b], n) => dc_intl::format("YBnZK0", &[("a", a.into()), ("b", b.into()), ("n", more(n))]),
+            ([a, b, c], 0) => dc_intl::format("0UzBM3", &[("a", a.into()), ("b", b.into()), ("c", c.into())]),
+            ([a, b, c], n) => {
+                dc_intl::format("ThXp+N", &[("a", a.into()), ("b", b.into()), ("c", c.into()), ("n", more(n))])
+            }
             _ => unreachable!("at most three names are shown"),
         }
     }

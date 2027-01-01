@@ -252,6 +252,143 @@ fn spotify_invite_colors(palette: &[[u8; 3]], surface: [u8; 3]) -> [[u8; 3]; 2] 
     [first, second].map(|rgb| crate::palette::inventory_overlay_color(rgb, 1.))
 }
 
+/// [`spotify_invite_colors`] as the card's gradient takes them.
+pub(super) fn embed_card_colors(palette: &[[u8; 3]]) -> [gpui::Rgba; 2] {
+    let surface = color("--background-surface-high");
+    let surface = [surface.r, surface.g, surface.b].map(|v| (v * 255.).round() as u8);
+    spotify_invite_colors(palette, surface).map(|[r, g, b]| rgba(u32::from_be_bytes([r, g, b, 255])))
+}
+
+/// The card of module 572211 (stylesheet 201281) with its header line; the content and the buttons go under it.
+pub(super) fn embed_card(
+    id: String,
+    [from, to]: [gpui::Rgba; 2],
+    header: String,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(343.))
+        .max_w_full()
+        .rounded(px(12.))
+        .bg(linear_gradient(
+            45.,
+            linear_color_stop(from, 0.),
+            linear_color_stop(to, 1.),
+        ))
+        .overflow_hidden()
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .text_color(color("--app-message-embed-secondary-text"))
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(600.))
+        .child(div().truncate().child(header))
+}
+
+/// `.image_LlTAVD`: 64px box, dark behind the picture, with a faint line inside its edge.
+pub(super) fn embed_art(picture: AnyElement) -> gpui::Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(64.))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .bg(rgba(0x000000a3))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(picture)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgba(0x00000033)),
+        )
+}
+
+pub(super) fn embed_title(text: String) -> gpui::Div {
+    div()
+        .truncate()
+        .text_size(px(16.))
+        .line_height(px(20.))
+        .font_weight(FontWeight(600.))
+        .text_color(color("--white"))
+        .child(text)
+}
+
+/// The column beside the picture: the title and the lines under it.
+pub(super) fn info_column() -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .text_size(px(12.))
+        .line_height(px(16.))
+}
+
+/// The card's `overlay-primary` button, as wide as the card.
+pub(super) fn embed_button(
+    id: String,
+    label: AnyElement,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(40.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(color("--control-overlay-primary-border-default"))
+        .bg(color("--control-overlay-primary-background-default"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(16.))
+        .line_height(px(20.))
+        .font_weight(FontWeight(500.))
+        .text_color(color("--control-overlay-primary-text-default"))
+        .child(label)
+        .when(!enabled, |d| d.opacity(0.5).cursor_not_allowed())
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| {
+                    s.bg(color("--control-overlay-primary-background-hover"))
+                        .border_color(color("--control-overlay-primary-border-hover"))
+                        .text_color(color("--control-overlay-primary-text-hover"))
+                })
+                .active(|s| {
+                    s.bg(color("--control-overlay-primary-background-active"))
+                        .border_color(color("--control-overlay-primary-border-active"))
+                        .text_color(color("--control-overlay-primary-text-active"))
+                })
+        })
+}
+
+/// The button and, under it, why it does nothing.
+pub(super) fn embed_actions(
+    button: gpui::Stateful<gpui::Div>,
+    reason: Option<String>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(button)
+        .children(reason.map(|reason| {
+            div()
+                .text_center()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(500.))
+                .child(reason)
+        }))
+}
+
 /// The faces in front of the party text: up to eight, or seven and a "+N" for the rest.
 fn party_faces(size: usize) -> (usize, usize) {
     if size > 8 { (7, size - 7) } else { (size, 0) }
@@ -563,74 +700,13 @@ impl Root {
                             None
                         }
                     });
-                let palette = cover
-                    .as_ref()
-                    .map_or(&[][..], |(_, colors)| colors.as_slice());
-                let surface = color("--background-surface-high");
-                let surface = [surface.r, surface.g, surface.b].map(|v| (v * 255.).round() as u8);
-                let [from, to] = spotify_invite_colors(palette, surface)
-                    .map(|[r, g, b]| rgba(u32::from_be_bytes([r, g, b, 255])));
+                let [from, to] = embed_card_colors(
+                    cover
+                        .as_ref()
+                        .map_or(&[][..], |(_, colors)| colors.as_slice()),
+                );
                 let secondary = color("--app-message-embed-secondary-text");
-                let body = div()
-                    .id(format!("act-spotify-{card_id}"))
-                    .w(px(343.))
-                    .max_w_full()
-                    .rounded(px(12.))
-                    .bg(linear_gradient(
-                        45.,
-                        linear_color_stop(from, 0.),
-                        linear_color_stop(to, 1.),
-                    ))
-                    .overflow_hidden()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .text_color(secondary)
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight(600.))
-                    .child(div().truncate().child(header));
-                // `.image_LlTAVD`: 64px box, dark behind the picture, with a faint line inside its edge.
-                let art_box = |picture: AnyElement| {
-                    div()
-                        .relative()
-                        .flex_none()
-                        .size(px(64.))
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .bg(rgba(0x000000a3))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(picture)
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(12.))
-                                .border_1()
-                                .border_color(rgba(0x00000033)),
-                        )
-                };
-                let title_text = |text: String| {
-                    div()
-                        .truncate()
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
-                        .child(text)
-                };
-                let details = || {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                };
+                let body = embed_card(format!("act-spotify-{card_id}"), [from, to], header);
                 if *expired {
                     return body
                         .child(
@@ -638,11 +714,11 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .gap(px(12.))
-                                .child(art_box(
+                                .child(embed_art(
                                     icon("active_now_spotify", 54., "--white").into_any_element(),
                                 ))
                                 .child(
-                                    details().child(title_text(track.clone())).child(
+                                    info_column().child(embed_title(track.clone())).child(
                                         div()
                                             .min_w_0()
                                             .mt(px(2.))
@@ -657,7 +733,7 @@ impl Root {
                 let art = activity
                     .and_then(|act| super::live_activity::asset_url(act, "large_image"))
                     .map(|_| {
-                        art_box(match cover {
+                        embed_art(match cover {
                             Some((pic, _)) => gpui::img(pic)
                                 .size(px(64.))
                                 .rounded(px(12.))
@@ -718,9 +794,9 @@ impl Root {
                     })
                     .children(art)
                     .child(
-                        details()
+                        info_column()
                             .child(
-                                title_text(spotify_invite_title(track, artist))
+                                embed_title(spotify_invite_title(track, artist))
                                     .when(clickable, |d| d.group_hover(group, |s| s.underline())),
                             )
                             .child(
@@ -753,64 +829,25 @@ impl Root {
                 let reason = controls
                     .filter(|c| c.not_playable)
                     .map(|_| dc_intl::format("SqJBnN", &[("name", "Spotify".into())]));
-                let join = div()
-                    .id(format!("act-spotify-join-{card_id}"))
-                    .w_full()
-                    .h(px(40.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color("--control-overlay-primary-border-default"))
-                    .bg(color("--control-overlay-primary-background-default"))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(16.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--control-overlay-primary-text-default"))
-                    .child(label)
-                    .when(disabled, |d| d.opacity(0.5).cursor_not_allowed())
-                    .when(!disabled, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| {
-                                s.bg(color("--control-overlay-primary-background-hover"))
-                                    .border_color(color("--control-overlay-primary-border-hover"))
-                                    .text_color(color("--control-overlay-primary-text-hover"))
-                            })
-                            .active(|s| {
-                                s.bg(color("--control-overlay-primary-background-active"))
-                                    .border_color(color("--control-overlay-primary-border-active"))
-                                    .text_color(color("--control-overlay-primary-text-active"))
-                            })
-                            .when_some(target, |d, (uid, act)| {
-                                let act = act.clone();
-                                d.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.spotify_clicked(
-                                        uid,
-                                        &act,
-                                        true,
-                                        super::live_activity::Surface::Popout,
-                                        cx,
-                                    );
-                                }))
-                            })
-                    });
+                let join = embed_button(
+                    format!("act-spotify-join-{card_id}"),
+                    label.into_any_element(),
+                    !disabled,
+                )
+                .when_some(target.filter(|_| !disabled), |d, (uid, act)| {
+                    let act = act.clone();
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.spotify_clicked(
+                            uid,
+                            &act,
+                            true,
+                            super::live_activity::Surface::Popout,
+                            cx,
+                        );
+                    }))
+                });
                 body.child(info)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(join)
-                            .children(reason.map(|reason| {
-                                div()
-                                    .text_center()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .font_weight(FontWeight(500.))
-                                    .child(reason)
-                            })),
-                    )
+                    .child(embed_actions(join, reason))
                     .into_any_element()
             }
             ActivityInviteVariant::StreamRequest {
@@ -882,7 +919,7 @@ impl Root {
                                             .text_size(px(11.))
                                             .font_weight(FontWeight(700.))
                                             .text_color(color("--text-muted"))
-                                            .child(dc_intl::t("nAyuPp").to_uppercase()),
+                                            .child(dc_intl::uppercase(dc_intl::t("nAyuPp"))),
                                     )
                                     .child(
                                         div()
@@ -1066,7 +1103,7 @@ impl Root {
                                             .text_size(px(11.))
                                             .font_weight(FontWeight(700.))
                                             .text_color(color("--text-muted"))
-                                            .child(header.to_uppercase()),
+                                            .child(dc_intl::uppercase(&header)),
                                     )
                                     .child(
                                         div()
@@ -1220,6 +1257,7 @@ impl Root {
                     ),
             )
             .with_priority(95)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1413,7 +1451,7 @@ impl Root {
         let query = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
             ed.set_scrolling_single_line();
-            ed.set_placeholder(dc_intl::t("5h0QOP").to_owned());
+            ed.set_placeholder_key("5h0QOP");
             ed
         });
         self.activity_invite_modal = Some(ActivityInviteModalState {
@@ -1545,6 +1583,7 @@ impl Root {
                         .child(dialog),
                 )
                 .with_priority(95)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -1983,6 +2022,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(95)
+            .stacked()
             .into_any_element(),
         )
     }

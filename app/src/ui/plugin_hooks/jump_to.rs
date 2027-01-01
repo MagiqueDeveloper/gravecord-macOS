@@ -36,11 +36,11 @@ impl Root {
         items.push(Entry::Separator);
         items.push(Entry::Row(Row::new(
             Act::PluginJumpToFirst,
-            "Jump To First Message",
+            dc_intl::tr("Jump To First Message"),
         )));
         items.push(Entry::Row(Row::new(
             Act::PluginJumpToLast,
-            "Jump To Last Message",
+            dc_intl::tr("Jump To Last Message"),
         )));
         items
     }

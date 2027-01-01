@@ -67,44 +67,24 @@ pub(super) enum Silence {
 impl Silence {
     /// The notice's title and body. `keys` is the save keybind.
     pub(super) fn text(&self, keys: &str) -> (String, String) {
-        let nothing = "No clip saved".to_owned();
+        let nothing = dc_intl::tr("No clip saved").to_owned();
+        let with = |key: &str, name: &str| dc_intl::msg!(key, name = name, keys = keys);
         match self {
-            Silence::NoFolder => (nothing, "Choose where clips are saved in Settings, Clips.".to_owned()),
-            Silence::OnlyStreams => (
-                nothing,
-                "You are not streaming. Turn on \"Record clips without streaming\" in Settings, Clips to clip any game."
-                    .to_owned(),
-            ),
+            Silence::NoFolder => (nothing, dc_intl::t("clips.no-folder").to_owned()),
+            Silence::OnlyStreams => (nothing, dc_intl::t("clips.only-streams").to_owned()),
             #[cfg(target_os = "macos")]
             Silence::NoGame => (
                 nothing,
                 "No game detected. Open your game, then choose “Add it!” in Settings → Registered Games.".to_owned(),
             ),
             #[cfg(not(target_os = "macos"))]
-            Silence::NoGame => (
-                nothing,
-                format!("There is no game in front. Press {keys} while you are in the game."),
-            ),
-            Silence::NowRecordingUnknown(name) => (
-                format!("Recording {name} from now on"),
-                format!(
-                    "It is not on the game list, so nothing was recorded until now. Press {keys} again to save a clip. Click here to always record it."
-                ),
-            ),
-            Silence::NowRecording(name) => (
-                format!("Recording {name} from now on"),
-                format!("The recording had not started yet. Press {keys} again to save a clip."),
-            ),
-            Silence::NoPicture(name) => (
-                nothing,
-                format!("No picture of {name} arrives. Set the game to borderless or windowed and try again."),
-            ),
-            Silence::JustStarted => (
-                nothing,
-                "The recording has only just started. Try again in a few seconds.".to_owned(),
-            ),
-            Silence::Failed(why) => (nothing, format!("The recording could not start: {why}")),
-            Silence::TooManySaves => (nothing, "The clips before it are still being saved.".to_owned()),
+            Silence::NoGame => (nothing, with("clips.no-game", "")),
+            Silence::NowRecordingUnknown(name) => (with("clips.now-recording", name), with("clips.now-unknown", name)),
+            Silence::NowRecording(name) => (with("clips.now-recording", name), with("clips.now-started", name)),
+            Silence::NoPicture(name) => (nothing, with("clips.no-picture", name)),
+            Silence::JustStarted => (nothing, dc_intl::t("clips.just-started").to_owned()),
+            Silence::Failed(why) => (nothing, dc_intl::msg!("clips.not-started", why = dc_intl::tr(why))),
+            Silence::TooManySaves => (nothing, dc_intl::t("clips.busy").to_owned()),
         }
     }
 }
@@ -454,8 +434,8 @@ fn run_save(
 /// Quiet toast shown when an auto clip finishes saving.
 fn auto_clip_toast(kind: dc_clips::SignalKind) -> &'static str {
     match kind {
-        dc_clips::SignalKind::Shouting => "Auto Clip saved (Shouting)",
-        dc_clips::SignalKind::Laughter => "Auto Clip saved (LOL)",
+        dc_clips::SignalKind::Shouting => dc_intl::tr("Auto Clip saved (Shouting)"),
+        dc_clips::SignalKind::Laughter => dc_intl::tr("Auto Clip saved (LOL)"),
     }
 }
 
@@ -665,7 +645,7 @@ impl Root {
                         .note(format!("clip mic unavailable: {error}"));
                     if !crate::storage::is_capture_run() {
                         self.show_app_toast(
-                            "Could not open microphone; clips will continue without your voice",
+                            dc_intl::t("clips.mic-failed"),
                             cx,
                         );
                     }
@@ -717,7 +697,7 @@ impl Root {
                         .note(format!("clip mic could not start: {error}"));
                     if !crate::storage::is_capture_run() {
                         self.show_app_toast(
-                            "Could not open microphone; clips will continue without your voice",
+                            dc_intl::t("clips.mic-failed"),
                             cx,
                         );
                     }
@@ -1500,7 +1480,7 @@ impl Root {
                 .report_auto_error("No clips storage location is configured".to_owned())
                 && !crate::storage::is_capture_run()
             {
-                self.show_app_toast("Auto Clip failed: choose a clips storage folder", cx);
+                self.show_app_toast(dc_intl::tr("Auto Clip failed: choose a clips storage folder"), cx);
             }
             cx.notify();
             return;
@@ -1618,7 +1598,7 @@ impl Root {
                 } else {
                     self.clips_after_save(cx);
                     if !crate::storage::is_capture_run() {
-                        self.show_success_toast("Clip saved".to_owned(), cx);
+                        self.show_success_toast(dc_intl::tr("Clip saved").to_owned(), cx);
                     }
                 }
             }
@@ -1652,7 +1632,7 @@ impl Root {
                     if self.clips.engine.report_auto_error(message)
                         && !crate::storage::is_capture_run()
                     {
-                        self.show_app_toast("Unable to save auto clip", cx);
+                        self.show_app_toast(dc_intl::tr("Unable to save auto clip"), cx);
                     }
                 } else {
                     crate::sounds::play_with("clip_error", SAVE_SOUND_VOLUME, Output::Default);
@@ -1661,7 +1641,7 @@ impl Root {
                         .engine
                         .note("notification \"Unable to save clip\" (not drawn: no capture of it)");
                     if !crate::storage::is_capture_run() {
-                        self.show_app_toast("Unable to save clip", cx);
+                        self.show_app_toast(dc_intl::tr("Unable to save clip"), cx);
                         self.overlay_clip_notice("1ZbZuh", cx);
                     }
                     self.clips.engine.last_error = Some(message);

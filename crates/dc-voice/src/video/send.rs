@@ -538,12 +538,14 @@ impl History {
         self.repair_rtt = rtt;
     }
 
+    /// Receivers ask again every round trip: one counted exactly, or longer, would turn down every second request.
     fn retry_spacing(&self) -> Duration {
-        RESEND_SPACING.saturating_add(self.repair_rtt.unwrap_or(Duration::ZERO))
+        RESEND_SPACING.max(self.repair_rtt.unwrap_or(Duration::ZERO) * 9 / 10)
     }
 
     fn max_age(&self) -> Duration {
-        self.retry_spacing()
+        RESEND_SPACING
+            .saturating_add(self.repair_rtt.unwrap_or(Duration::ZERO))
             .saturating_mul(3)
             .clamp(HISTORY_AGE, MAX_HISTORY_AGE)
     }
@@ -1174,27 +1176,16 @@ mod tests {
                 .is_none()
         );
 
-        let at_rtt = start + rtt;
-        assert!(!history.request(&[42], at_rtt));
-        assert!(
-            history
-                .repair(11, crate::rtp::H264_RTX_PAYLOAD_TYPE, &mut repair_sequence, at_rtt)
-                .is_none(),
-            "cooldown is base + rtt so a retry at rtt alone is still suppressed"
-        );
-
-        let at_cooldown = start + RESEND_SPACING + rtt;
-        assert!(!history.request(&[42], at_cooldown));
-        assert!(
-            history
-                .repair(
-                    11,
-                    crate::rtp::H264_RTX_PAYLOAD_TYPE,
-                    &mut repair_sequence,
-                    at_cooldown
-                )
-                .is_some()
-        );
+        // A receiver that asks every round trip is answered every time.
+        for trip in 1..4 {
+            let now = start + rtt * trip;
+            assert!(!history.request(&[42], now));
+            assert!(
+                history
+                    .repair(11, crate::rtp::H264_RTX_PAYLOAD_TYPE, &mut repair_sequence, now)
+                    .is_some()
+            );
+        }
     }
 
     #[test]

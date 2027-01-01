@@ -265,7 +265,7 @@ impl Root {
         if clicks > 1 {
             if locked {
                 self.put_app_toast(
-                    "You cannot join the user's Voice Channel".to_owned(),
+                    dc_intl::tr("You cannot join the user's Voice Channel").to_owned(),
                     false,
                     cx,
                 );

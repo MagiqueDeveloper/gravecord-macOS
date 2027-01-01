@@ -1196,7 +1196,7 @@ impl Root {
                 ))
             })
             .when(self.stores.has_friends(), |header| {
-                header.child(tab("friends-all", dc_intl::tr("All"), FriendsTab::All))
+                header.child(tab("friends-all", dc_intl::t("PfjFjR"), FriendsTab::All))
             })
             .children(implicit_tab)
             .when(self.has_pending(), |this| {
@@ -1283,7 +1283,7 @@ impl Root {
                                 div().pl(px(8.)).child(
                                     self.with_tip(
                                         "export-contacts",
-                                        Tip::text("Export Contacts", Side::Bottom),
+                                        Tip::text(dc_intl::tr("Export Contacts"), Side::Bottom),
                                         div()
                                             .id("export-contacts")
                                             .group("export-contacts")
@@ -1607,7 +1607,7 @@ impl Root {
                 FriendsTab::Online => Some(dc_intl::t("v7HbiQ")),
                 FriendsTab::Pending => Some(dc_intl::t("aCYQ+P")),
                 FriendsTab::All => Some(dc_intl::t("Y4vMY8")),
-                FriendsTab::Implicit => Some("No implicit relationships found."),
+                FriendsTab::Implicit => Some(dc_intl::tr("No implicit relationships found.")),
                 FriendsTab::Add => None,
             };
             if let Some(note) = note {
@@ -1894,6 +1894,7 @@ impl Root {
                     ),
             )
             .with_priority(1)
+            .stacked_as("friend-menu")
             .into_any_element(),
         )
     }

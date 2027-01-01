@@ -762,8 +762,7 @@ impl Root {
                 .line_height(px(22.))
                 .font_weight(FontWeight(500.))
                 .text_color(self.guild_author_color(message.author.id, "--text-strong"))
-                .hover(|style| style.underline())
-                .child(self.guild_display_name(&message.author)),
+                .child(self.author_name(format!("search-name-{}", message.id), &message.author, false)),
             cx,
         );
         let prev_media_width = self.media_width_override.replace(Some(RESULT_CONTENT_WIDTH));
@@ -827,7 +826,7 @@ impl Root {
                             .text_color(color("--text-muted"))
                             .child(super::header_time(
                                 message.local_time(),
-                                chrono::Local::now(),
+                                dc_state::local_time::local_now(),
                             )),
                     ),
             )
@@ -888,7 +887,7 @@ impl Root {
                         div()
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-default"))
-                            .child(name.to_owned()),
+                            .child(crate::emoji_font::name(name.to_owned())),
                     )
                     .child(
                         div()
@@ -1227,7 +1226,7 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
                             .when(opens, |name| name.hover(|style| style.underline()))
-                            .child(parent.name),
+                            .child(crate::emoji_font::name(parent.name)),
                     )
                     .when(opens, |parent| {
                         parent.on_click(cx.listener(move |this, _, _, cx| {

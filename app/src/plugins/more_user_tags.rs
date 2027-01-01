@@ -236,12 +236,13 @@ pub(crate) fn resolve_tag(settings: &Settings, query: &TagQuery<'_>) -> Option<S
             continue;
         }
         if kind.matches(is_webhook, is_owner, perms) {
-            let label = if cfg.text.is_empty() {
-                kind.default_display()
+            // A text nobody changed is the default's, which follows the language.
+            let label = if cfg.text.is_empty() || cfg.text == kind.default_display() {
+                dc_intl::tr(kind.default_display())
             } else {
                 cfg.text.as_str()
             };
-            return Some(label.to_uppercase());
+            return Some(dc_intl::uppercase(label));
         }
     }
     None

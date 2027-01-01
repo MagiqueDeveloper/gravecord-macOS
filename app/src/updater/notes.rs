@@ -48,8 +48,8 @@ pub fn notes_for_display(
         State::NotAvailable => None,
     };
     let (expected, heading) = match waiting {
-        Some(ref next) if next != running => (next, format!("New in {next}")),
-        _ => (running, "New in this version".to_owned()),
+        Some(ref next) if next != running => (next, dc_intl::msg!("gravecord.new-in", version = next)),
+        _ => (running, dc_intl::t("gravecord.new-here").to_owned()),
     };
     if &notes.version != expected {
         return None;

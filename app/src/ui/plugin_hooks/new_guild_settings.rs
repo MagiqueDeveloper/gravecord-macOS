@@ -171,7 +171,7 @@ impl Root {
             at,
             Entry::Row(Row::new(
                 Act::PluginApplyNewGuildSettings,
-                "Apply NewGuildSettings",
+                dc_intl::tr("Apply NewGuildSettings"),
             )),
         );
         items

@@ -224,21 +224,21 @@ pub(crate) fn append(history: &mut Vec<LogEntry>, entry: LogEntry) {
 /// `getEventDescription`; `app` is the activity's name.
 pub(crate) fn describe(kind: EventKind, app: &str) -> String {
     match kind {
-        EventKind::Join => "Joined the channel",
-        EventKind::Leave => "Left the channel",
-        EventKind::MovedAway => "Moved to another channel",
-        EventKind::MovedHere => "Moved from another channel",
-        EventKind::ServerMute(true) => "Server muted",
-        EventKind::ServerMute(false) => "Server unmuted",
-        EventKind::ServerDeafen(true) => "Server deafened",
-        EventKind::ServerDeafen(false) => "Server undeafened",
-        EventKind::Video(true) => "Turned on camera",
-        EventKind::Video(false) => "Turned off camera",
-        EventKind::Stream(true) => "Started screensharing",
-        EventKind::Stream(false) => "Stopped screensharing",
-        EventKind::Soundboard => "Played a soundboard sound",
-        EventKind::Activity(true) => return format!("Started {app}"),
-        EventKind::Activity(false) => return format!("Stopped {app}"),
+        EventKind::Join => dc_intl::tr("Joined the channel"),
+        EventKind::Leave => dc_intl::tr("Left the channel"),
+        EventKind::MovedAway => dc_intl::tr("Moved to another channel"),
+        EventKind::MovedHere => dc_intl::tr("Moved from another channel"),
+        EventKind::ServerMute(true) => dc_intl::tr("Server muted"),
+        EventKind::ServerMute(false) => dc_intl::tr("Server unmuted"),
+        EventKind::ServerDeafen(true) => dc_intl::tr("Server deafened"),
+        EventKind::ServerDeafen(false) => dc_intl::tr("Server undeafened"),
+        EventKind::Video(true) => dc_intl::tr("Turned on camera"),
+        EventKind::Video(false) => dc_intl::tr("Turned off camera"),
+        EventKind::Stream(true) => dc_intl::tr("Started screensharing"),
+        EventKind::Stream(false) => dc_intl::tr("Stopped screensharing"),
+        EventKind::Soundboard => dc_intl::tr("Played a soundboard sound"),
+        EventKind::Activity(true) => return dc_intl::msg!("plugin.voice-channel-log.started", app = app),
+        EventKind::Activity(false) => return dc_intl::msg!("plugin.voice-channel-log.stopped", app = app),
     }
     .to_owned()
 }
@@ -250,9 +250,9 @@ pub(crate) fn elapsed(since_ms: Option<i64>, event_ms: i64) -> Option<String> {
         .filter(|elapsed| *elapsed >= 0)?
         / 60_000;
     Some(match (minutes / 60, minutes % 60) {
-        (0, 0) => "start of call".to_owned(),
-        (0, minutes) => format!("{minutes}m into the call"),
-        (hours, minutes) => format!("{hours}h {minutes}m into the call"),
+        (0, 0) => dc_intl::tr("start of call").to_owned(),
+        (0, minutes) => dc_intl::msg!("plugin.voice-channel-log.m-into-the-call", minutes = minutes),
+        (hours, minutes) => dc_intl::msg!("plugin.voice-channel-log.h-m-into-the-call", hours = hours, minutes = minutes),
     })
 }
 

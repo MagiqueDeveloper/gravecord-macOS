@@ -224,7 +224,7 @@ impl Root {
                     let ch = g.channels.iter().find(|c| c.id == link.channel_id)?;
                     Some(format!("#{} · {}", ch.name, g.name))
                 })
-                .unwrap_or_else(|| "Direct Message".to_owned());
+                .unwrap_or_else(|| dc_intl::tr("Direct Message").to_owned());
             let jump_guild = link.guild_id;
             let jump_ch = link.channel_id;
             let jump_msg = link.message_id;
@@ -265,7 +265,7 @@ impl Root {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child(target.author.display_name().to_owned()),
+                                    .child(crate::emoji_font::name(target.author.display_name().to_owned())),
                             )
                             .child(
                                 div()
@@ -290,7 +290,7 @@ impl Root {
                             .text_size(px(11.))
                             .text_color(color("--text-link"))
                             .hover(|s| s.underline())
-                            .child(format!("Jump to {ch_label}"))
+                            .child(dc_intl::msg!("plugin.message-link-embeds.jump-to", ch_label = ch_label))
                             .on_click(self.on_row(cx, move |this, _, _, cx| {
                                 this.jump_to_message_in(jump_guild, jump_ch, jump_msg, true, None);
                                 cx.notify();
@@ -309,11 +309,11 @@ impl Root {
             .items_center()
             .gap(px(10.))
             .child(
-                action_chip("mle-clear-cache", "Clear Message Cache", false, false).on_click(
+                action_chip("mle-clear-cache", dc_intl::tr("Clear Message Cache"), false, false).on_click(
                     cx.listener(|this, _, _, cx| {
                         clear_cache();
                         this.show_success_toast(
-                            "Cleared cached message link previews.".to_owned(),
+                            dc_intl::tr("Cleared cached message link previews.").to_owned(),
                             cx,
                         );
                         cx.notify();
@@ -324,7 +324,7 @@ impl Root {
                 div()
                     .text_size(px(12.))
                     .text_color(color("--text-muted"))
-                    .child(format!("{count} cached message(s)")),
+                    .child(dc_intl::msg!("plugin.message-link-embeds.cached-message-s", count = count)),
             )
             .into_any_element()
     }

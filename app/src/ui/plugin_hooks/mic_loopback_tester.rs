@@ -45,9 +45,9 @@ impl Root {
             "--text-feedback-critical"
         };
         let tip = if active {
-            "Disable Mic Loopback"
+            dc_intl::tr("Disable Mic Loopback")
         } else {
-            "Enable Mic Loopback"
+            dc_intl::tr("Enable Mic Loopback")
         };
         let btn = div()
             .id("mic-loopback-tester-btn")

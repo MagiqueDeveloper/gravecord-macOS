@@ -521,13 +521,13 @@ impl Root {
         });
         let mut options = Vec::with_capacity(5);
         if self.shop.filters.has_relevance() {
-            options.push(("Relevance", Sort::Relevance));
+            options.push((dc_intl::tr("Relevance"), Sort::Relevance));
         }
         options.extend([
-            ("Recently Added", Sort::Recent),
-            ("Price: Low to High", Sort::PriceLow),
-            ("Price: High to Low", Sort::PriceHigh),
-            ("Popular", Sort::Popular),
+            (dc_intl::tr("Recently Added"), Sort::Recent),
+            (dc_intl::tr("Price: Low to High"), Sort::PriceLow),
+            (dc_intl::tr("Price: High to Low"), Sort::PriceHigh),
+            (dc_intl::t("Y68e5p"), Sort::Popular),
         ]);
         let select = self.shop_select(
             "shop-browse-sort",

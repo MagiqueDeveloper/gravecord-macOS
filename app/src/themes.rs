@@ -7,7 +7,7 @@
 use dc_themes::settings::ThemeCustomisation;
 use dc_themes::{
     FontFaceSpec, GradientSpec, PanelLabel, PanelLabelSlot, ResolvedTheme, ThemeBackground,
-    ThemeDiagnostics, ThemeLayout, ThemeMeta, ThemeRadii, ThemeSurfaces, compile_stylesheets,
+    ThemeDiagnostics, ThemeLayout, ThemeMeta, ThemeRadii, ThemeSurfaces, compile_themes,
     extract_imports, parse_meta,
 };
 use dc_tokens::Theme;
@@ -257,7 +257,9 @@ struct BackdropCache {
     generation: u64,
     base_theme: Theme,
     source: BackdropSource,
+    /// The picture on show: the wallpaper's own, or while it plays the last frame of `animation`, which is transient.
     image: Option<Arc<RenderImage>>,
+    animation: Option<Arc<AnimatedPicture>>,
 }
 
 #[derive(PartialEq)]
@@ -292,6 +294,8 @@ pub struct Backdrop {
     pub image: Arc<RenderImage>,
     pub opacity: f32,
     pub shading: Option<u32>,
+    /// What plays in place of `image`, when its file has more than one frame.
+    pub animation: Option<Arc<AnimatedPicture>>,
 }
 
 struct ThemeRuntime {
@@ -452,6 +456,7 @@ fn sync_flags_locked(rt: &ThemeRuntime) {
     ACTIVE.store(active, Ordering::Relaxed);
     if !active {
         HAS_BACKDROP.store(false, Ordering::Relaxed);
+        crate::ui::emoji_sets::set_theme(&Arc::default());
     }
 }
 
@@ -498,6 +503,32 @@ pub fn config_snapshot() -> ThemesConfig {
     let mut rt = lock_rt();
     ensure_loaded_locked(&mut rt);
     rt.config.clone()
+}
+
+/// What is in use of the themes, for the memory report.
+#[derive(Default)]
+pub(crate) struct InUse {
+    pub themes: usize,
+    /// Bytes of Quick CSS.
+    pub quick_css: usize,
+    /// Bytes of the decoded wallpaper, when there is one.
+    pub wallpaper: Option<usize>,
+}
+
+pub(crate) fn in_use() -> InUse {
+    let rt = lock_rt();
+    let config = &rt.config;
+    if !config.enabled {
+        return InUse::default();
+    }
+    InUse {
+        themes: config.enabled_files.len() + config.online_urls.len(),
+        quick_css: if config.quick_css_enabled { config.quick_css.len() } else { 0 },
+        wallpaper: rt
+            .backdrop_cache
+            .as_ref()
+            .map(|cache| cache.image.as_ref().map_or(0, |image| crate::mem_size::render_bytes(image))),
+    }
 }
 
 pub fn local_themes_snapshot() -> Vec<LocalTheme> {
@@ -668,7 +699,7 @@ pub fn read_import(path: &Path) -> anyhow::Result<(String, String)> {
     let meta = std::fs::metadata(path)?;
     anyhow::ensure!(
         meta.is_file() && meta.len() <= 8 * 1024 * 1024,
-        "Choose a CSS file up to 8 MB."
+        dc_intl::tr("Choose a CSS file up to 8 MB.")
     );
     let css = std::fs::read_to_string(path)?;
     Ok((slug.to_owned(), css))
@@ -680,7 +711,7 @@ fn validate_css(css: &str) -> anyhow::Result<()> {
         !source.starts_with('<')
             && !source.contains('\0')
             && (source.contains("@import") || (source.contains('{') && source.contains('}'))),
-        "No CSS rules or imports found."
+        dc_intl::tr("No CSS rules or imports found.")
     );
     Ok(())
 }
@@ -692,7 +723,7 @@ pub fn install_local_theme(slug: &str, css: &str, replace: bool) -> anyhow::Resu
     let path = dir.join(&filename);
     anyhow::ensure!(
         replace || !path.try_exists()?,
-        "This file already exists. Manage it in Installed."
+        dc_intl::tr("This file already exists. Manage it in Installed.")
     );
     if replace {
         write_atomic(&path, css.as_bytes())?;
@@ -978,7 +1009,7 @@ fn store_data_url(rt: &mut ThemeRuntime, url: &str, path: &Path, kind: &FetchKin
     if !stored {
         rt.failed_urls.insert(
             url.to_owned(),
-            "Embedded asset invalid or too large".to_owned(),
+            dc_intl::tr("Embedded asset invalid or too large").to_owned(),
         );
     }
 }
@@ -1093,6 +1124,8 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
     }
 
     let mut sources: Vec<String> = Vec::new();
+    // Where in `sources` each theme ends.
+    let mut theme_ends: Vec<usize> = Vec::new();
     let mut walk = ImportWalk::default();
     let mut pending: Vec<PendingFetch> = Vec::new();
     let mut value_sheets: Vec<String> = Vec::new();
@@ -1113,6 +1146,7 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
                         &mut pending,
                         &rt.failed_urls,
                     );
+                    theme_ends.push(sources.len());
                 }
             }
         }
@@ -1134,6 +1168,7 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
                     &mut pending,
                     &rt.failed_urls,
                 );
+                theme_ends.push(sources.len());
             } else if !rt.failed_urls.contains_key(url) && walk.reserve_fetch() {
                 pending.push(PendingFetch {
                     kind: FetchKind::Css,
@@ -1145,6 +1180,7 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
         // 3. The values stored for the enabled themes' settings and variables: after every theme, as BetterDiscord
         // puts `bd-theme-settings` after `bd-themes`, and before QuickCSS, as its `customcss` comes last.
         sources.append(&mut value_sheets);
+        theme_ends.push(sources.len());
 
         // 4. QuickCSS (always last so it overrides any enabled theme!)
         if rt.config.quick_css_enabled && !rt.config.quick_css.trim().is_empty() {
@@ -1161,7 +1197,11 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
     }
 
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
-    let resolved = Arc::new(compile_stylesheets(&refs, base_theme));
+    theme_ends.push(refs.len());
+    let mut start = 0;
+    let themes: Vec<&[&str]> = theme_ends.iter().map(|&end| &refs[std::mem::replace(&mut start, end)..end]).collect();
+    let resolved = Arc::new(compile_themes(&themes, base_theme));
+    crate::ui::emoji_sets::set_theme(&resolved.emoji);
 
     // Queue missing `@font-face` files (Phase 4) and wallpaper images (Phase 5)
     let mut font_paths = Vec::with_capacity(resolved.font_faces.len());
@@ -1492,6 +1532,15 @@ pub fn active_channel_header_height(base_theme: Theme) -> Option<f32> {
     ensure_compiled_locked(&mut rt, base_theme).channel_header_height
 }
 
+/// The member list's width the active CSS themes set with `--custom-member-list-width`.
+pub fn active_member_list_width(base_theme: Theme) -> Option<f32> {
+    if !is_active() {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).member_list_width
+}
+
 /// The space the active CSS themes keep round the settings window with `--custom-viewport-padding`.
 pub fn active_viewport_padding(base_theme: Theme) -> Option<f32> {
     if !is_active() {
@@ -1719,7 +1768,7 @@ pub fn take_unregistered_font_bytes(base_theme: Theme) -> (Vec<Vec<u8>>, Option<
                     out.push(bytes);
                 } else {
                     rt.failed_urls
-                        .insert(at.face.url.clone(), "Cached font decode failed".to_owned());
+                        .insert(at.face.url.clone(), dc_intl::tr("Cached font decode failed").to_owned());
                     let _ = std::fs::remove_file(path);
                 }
             }
@@ -1831,7 +1880,7 @@ fn handle_fetched_bytes_locked(rt: &mut ThemeRuntime, key: &str, bytes: Option<&
     let Some(data) = bytes.filter(|b| !b.is_empty()) else {
         rt.failed_urls.insert(
             url.to_owned(),
-            err.unwrap_or("Failed to fetch theme asset").to_owned(),
+            err.unwrap_or_else(|| dc_intl::tr("Failed to fetch theme asset")).to_owned(),
         );
         if matches!(kind, FetchKind::Css) {
             css_fetch_failed_locked(rt);
@@ -1850,7 +1899,7 @@ fn handle_fetched_bytes_locked(rt: &mut ThemeRuntime, key: &str, bytes: Option<&
                 rt.set_fetched(true);
             } else {
                 rt.failed_urls
-                    .insert(url.to_owned(), "CSS file invalid or too large".to_owned());
+                    .insert(url.to_owned(), dc_intl::tr("CSS file invalid or too large").to_owned());
                 css_fetch_failed_locked(rt);
             }
         }
@@ -1865,11 +1914,11 @@ fn handle_fetched_bytes_locked(rt: &mut ThemeRuntime, key: &str, bytes: Option<&
                     rt.set_fetched(true);
                 } else {
                     rt.failed_urls
-                        .insert(url.to_owned(), "Font decode failed".to_owned());
+                        .insert(url.to_owned(), dc_intl::tr("Font decode failed").to_owned());
                 }
             } else {
                 rt.failed_urls
-                    .insert(url.to_owned(), "Font file too large".to_owned());
+                    .insert(url.to_owned(), dc_intl::tr("Font file too large").to_owned());
             }
         }
         FetchKind::Background => {
@@ -1882,7 +1931,7 @@ fn handle_fetched_bytes_locked(rt: &mut ThemeRuntime, key: &str, bytes: Option<&
                 rt.set_fetched(true);
             } else {
                 rt.failed_urls
-                    .insert(url.to_owned(), "Background image too large".to_owned());
+                    .insert(url.to_owned(), dc_intl::tr("Background image too large").to_owned());
             }
         }
     }
@@ -1902,14 +1951,15 @@ pub fn backdrop_image(base_theme: Theme) -> Option<Backdrop> {
         return None;
     }
     let generation = rt.compiled.as_ref().map_or(0, |c| c.generation);
-    let shown = |image: &Arc<RenderImage>| Backdrop {
+    let shown = |image: &Arc<RenderImage>, animation: &Option<Arc<AnimatedPicture>>| Backdrop {
         image: image.clone(),
         opacity: bg.opacity,
         shading: bg.shading,
+        animation: animation.clone(),
     };
     if let Some(cache) = &mut rt.backdrop_cache {
         if cache.generation == generation && cache.base_theme == base_theme {
-            return cache.image.as_ref().map(shown);
+            return cache.image.as_ref().map(|image| shown(image, &cache.animation));
         }
         // Once per compile: a picture drawn before is kept when this compile draws the same one.
         if let Some(image) = &cache.image
@@ -1917,14 +1967,22 @@ pub fn backdrop_image(base_theme: Theme) -> Option<Backdrop> {
         {
             cache.generation = generation;
             cache.base_theme = base_theme;
-            return Some(shown(image));
+            return Some(shown(image, &cache.animation));
         }
     }
 
+    let mut animation = None;
     let image = if let Some(ref url) = bg.image_url {
         cached_bg_path(url)
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| build_wallpaper_render_image(&bytes, bg.blur_px))
+            .and_then(|path| Some((std::fs::read(&path).ok()?, path)))
+            .and_then(|(bytes, path)| {
+                let image = build_wallpaper_render_image(&bytes, bg.blur_px)?;
+                // Blurring every frame costs too much: a blurred wallpaper stays still.
+                if !blurs(bg.blur_px) {
+                    animation = AnimatedPicture::read(&bytes, path, &image).map(Arc::new);
+                }
+                Some(image)
+            })
     } else {
         bg.gradient.as_ref().and_then(build_gradient_render_image::<256>)
     };
@@ -1934,8 +1992,66 @@ pub fn backdrop_image(base_theme: Theme) -> Option<Backdrop> {
         base_theme,
         source,
         image: image.clone(),
+        animation: animation.clone(),
     });
-    image.as_ref().map(shown)
+    image.as_ref().map(|image| shown(image, &animation))
+}
+
+/// Puts a frame of `animation` (BGRA) on show as the wallpaper. Returns the picture it takes the place of and its own:
+/// one image from frame to frame, so its pixels go over the old ones. `None` when the wallpaper is another by now.
+pub(crate) fn show_backdrop_frame(
+    animation: &Arc<AnimatedPicture>,
+    frame: image::RgbaImage,
+) -> Option<(Arc<RenderImage>, Arc<RenderImage>)> {
+    let mut rt = lock_rt();
+    let cache = rt.backdrop_cache.as_mut()?;
+    if !cache.animation.as_ref().is_some_and(|on_show| Arc::ptr_eq(on_show, animation)) {
+        return None;
+    }
+    let old = cache.image.take()?;
+    let frame = vec![image::Frame::new(frame)];
+    let new = Arc::new(if old.is_transient() {
+        old.succeed(frame)
+    } else {
+        RenderImage::new(frame).transient()
+    });
+    cache.image = Some(new.clone());
+    Some((old, new))
+}
+
+/// Lets go of the frame on show: the next [`backdrop_image`] is the still picture again.
+pub(crate) fn still_backdrop() {
+    lock_rt().backdrop_cache = None;
+}
+
+/// The most pixels a frame of an animated wallpaper may have; a larger one stays still. While it plays, its decoder
+/// holds a frame of the file's own size or two, 15 MB each at this size.
+const MAX_ANIMATED_PIXELS: u64 = 2560 * 1440;
+
+/// A wallpaper file with more than one frame, for its player (`ui::wallpaper`).
+#[derive(Debug)]
+pub struct AnimatedPicture {
+    pub file: PathBuf,
+    /// The size of the still picture, which the frames are scaled to.
+    pub size: (u32, u32),
+}
+
+impl AnimatedPicture {
+    fn read(bytes: &[u8], file: PathBuf, still: &RenderImage) -> Option<Self> {
+        if crate::ui::gif_tiles::frame_count(bytes)? < 2 {
+            return None;
+        }
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()?;
+        let size = still.size(0);
+        (u64::from(width) * u64::from(height) <= MAX_ANIMATED_PIXELS).then_some(Self {
+            file,
+            size: (size.width.0 as u32, size.height.0 as u32),
+        })
+    }
 }
 
 /// Only explicit HTTPS raster backgrounds enter the existing public
@@ -2005,6 +2121,10 @@ fn home_image(bytes: &[u8], contain: bool) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(tile)])))
 }
 
+fn blurs(blur_px: f32) -> bool {
+    blur_px > 0.5
+}
+
 fn build_wallpaper_render_image(bytes: &[u8], blur_px: f32) -> Option<Arc<RenderImage>> {
     let img = image::load_from_memory(bytes).ok()?;
     // Keep GPU/RAM footprint lean: cap wallpaper to 1920x1080
@@ -2014,7 +2134,7 @@ fn build_wallpaper_render_image(bytes: &[u8], blur_px: f32) -> Option<Arc<Render
         img
     };
     let mut rgba = img.to_rgba8();
-    if blur_px > 0.5 {
+    if blurs(blur_px) {
         // Scale down slightly before Gaussian blur for crisp, instant real-time blur!
         let small_w = (rgba.width() / 2).max(16);
         let small_h = (rgba.height() / 2).max(16);
@@ -2505,6 +2625,7 @@ impl Drop for TestQuickCssGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dc_themes::compile_stylesheets;
 
     /// Deletes a file a test wrote when the test ends, passed or failed.
     struct RemoveOnDrop(PathBuf);

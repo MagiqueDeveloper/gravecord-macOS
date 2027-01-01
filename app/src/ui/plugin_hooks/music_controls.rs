@@ -8,7 +8,7 @@ use super::action_chip;
 use crate::net::Request;
 use crate::plugins::music_controls::{
     SyncedLyric, TidalSnapshot, active_lyric_index, clear_lyrics_cache, format_duration_ms,
-    get_cached_lyrics, lyrics_cache_count, next_spotify_repeat, parse_tidal_update,
+    get_cached_lyrics, lyrics_are_read, lyrics_cache_count, next_spotify_repeat, parse_tidal_update,
     should_restart_on_previous, spotify_open_url, store_cached_lyrics, store_translated_lyrics,
 };
 use crate::spotify::{Command, Operation};
@@ -97,11 +97,11 @@ pub(in crate::ui) fn translate_to_language() -> String {
 
 pub(in crate::ui) fn lyrics_conversion() -> String {
     if !on() {
-        return "None".to_owned();
+        return dc_intl::tr("None").to_owned();
     }
     let val = text("lyricsConversion");
     if val.is_empty() {
-        "None".to_owned()
+        dc_intl::tr("None").to_owned()
     } else {
         val
     }
@@ -267,22 +267,22 @@ impl Root {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Lyrics Cache"),
+                                    .child(dc_intl::tr("Lyrics Cache")),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
-                                    .child(format!("{cached} cached track(s)")),
+                                    .child(dc_intl::msg!("plugin.music-controls.cached-track-s", cached = cached)),
                             ),
                     )
                     .child(
-                        action_chip("music-controls-purge-cache", "Purge Cache", false, false)
+                        action_chip("music-controls-purge-cache", dc_intl::tr("Purge Cache"), false, false)
                             .on_click(cx.listener(|_, _, _, cx| {
                                 clear_lyrics_cache();
                                 FAILED_LYRICS.with(|f| f.borrow_mut().clear());
                                 STATUS_NOTE.with(|s| {
-                                    *s.borrow_mut() = Some("Lyrics cache purged.".into());
+                                    *s.borrow_mut() = Some(dc_intl::tr("Lyrics cache purged.").into());
                                 });
                                 cx.notify();
                             })),
@@ -301,16 +301,16 @@ impl Root {
                             .text_size(px(12.))
                             .font_weight(FontWeight(700.))
                             .text_color(color("--text-strong"))
-                            .child("Tidal Integration (TidaLuna)"),
+                            .child(dc_intl::tr("Tidal Integration (TidaLuna)")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(color("--text-muted"))
-                            .child("Install TidaLuna, then in TidaLuna settings -> Plugin stores install @vmohammad/api and enable Show Tidal Player."),
+                            .child(dc_intl::tr("Install TidaLuna, then in TidaLuna settings -> Plugin stores install @vmohammad/api and enable Show Tidal Player.")),
                     )
                     .child(
-                        action_chip("music-controls-tidaluna-link", "Open TidaLuna Guide", false, false)
+                        action_chip("music-controls-tidaluna-link", dc_intl::tr("Open TidaLuna Guide"), false, false)
                             .on_click(|_, _, cx| {
                                 cx.open_url("https://github.com/Inrixia/TidaLuna#installation");
                             }),
@@ -371,7 +371,8 @@ impl Root {
                 return;
             }
         }
-        if FAILED_LYRICS.with(|f| f.borrow().contains(track_key)) {
+        // Until the kept lyrics are read nobody knows whether these are among them.
+        if !lyrics_are_read() || FAILED_LYRICS.with(|f| f.borrow().contains(track_key)) {
             return;
         }
         let req_key = format!("{LYRICS_PREFIX}{track_key}");
@@ -483,7 +484,7 @@ impl Root {
                 .artists
                 .first()
                 .map(|(_, name)| name.as_str())
-                .unwrap_or("Unknown Artist");
+                .unwrap_or(dc_intl::tr("Unknown Artist"));
             if spotify_lyrics {
                 self.ensure_lyrics_for(&format!("sp:{}", track.id), primary_artist, &track.name);
             }
@@ -539,7 +540,7 @@ impl Root {
                         .map(|u| u.display_name().to_owned())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| sync.user_id.to_string());
-                    format!("Synced to {host}")
+                    dc_intl::msg!("plugin.music-controls.synced-to", host = host)
                 });
 
                 panels.push(self.render_player_card(

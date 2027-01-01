@@ -230,7 +230,7 @@ fn recolor(json: &str, accent: [u8; 3]) -> String {
 
 /// The emoji's picture: the first frame of a server emoji, or a standard one's SVG drawn 128px wide, as the files
 /// place it.
-fn emoji_picture(bytes: &[u8]) -> Option<RgbaImage> {
+pub(super) fn emoji_picture(bytes: &[u8]) -> Option<RgbaImage> {
     if let Some(picture) = crate::clipboard_image::decode(bytes) {
         return Some(picture);
     }

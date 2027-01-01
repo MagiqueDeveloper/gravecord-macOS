@@ -368,7 +368,7 @@ impl Root {
             if POLL_ACTIVE.with(|c| c.get()) {
                 POLL_ACTIVE.with(|c| c.set(false));
                 self.clear_rich_presence_activities();
-                set_status(None, "Disabled", None);
+                set_status(None, dc_intl::t("yJyctb"), None);
             }
             return;
         }
@@ -626,7 +626,7 @@ impl Root {
         }
 
         if !dispatched {
-            set_status(None, "No RichPresence service enabled", None);
+            set_status(None, dc_intl::tr("No RichPresence service enabled"), None);
             self.clear_rich_presence_activities();
         }
         cx.notify();
@@ -695,13 +695,13 @@ impl Root {
         if body["ok"].as_bool() != Some(true) {
             let err = body["error"]
                 .as_str()
-                .unwrap_or("RichPresence endpoint error")
+                .unwrap_or(dc_intl::tr("RichPresence endpoint error"))
                 .to_owned();
             tracing::warn!(
                 "RichPresence request failed: service={key} status={}",
                 body["status"].as_u64().unwrap_or(0)
             );
-            set_status(Some(key), "Idle", Some(err));
+            set_status(Some(key), dc_intl::tr("Idle"), Some(err));
             self.show_rich_presence(key, None);
             cx.notify();
             return true;
@@ -780,7 +780,7 @@ impl Root {
         if let Some(act) = activity {
             let summary = format!(
                 "{} — {}",
-                act["name"].as_str().unwrap_or("Activity"),
+                act["name"].as_str().unwrap_or(dc_intl::tr("Activity")),
                 act["details"].as_str().unwrap_or("")
             );
             set_status(Some(key), summary, None);
@@ -824,17 +824,17 @@ impl Root {
         }
 
         let hint = match tab {
-            0 => "Configure abs_enabled, abs_serverUrl, abs_username, and abs_password below.",
+            0 => dc_intl::tr("Configure abs_enabled, abs_serverUrl, abs_username, and abs_password below."),
             1 => {
                 "Enable tosu_enabled while osu! + tosu runs locally (default ws://127.0.0.1:24050/ws)."
             }
-            2 => "Configure sfm_enabled and sfm_username (Stats.fm profile username) below.",
+            2 => dc_intl::tr("Configure sfm_enabled and sfm_username (Stats.fm profile username) below."),
             3 => {
-                "Configure jf_enabled, jf_serverUrl, jf_apiKey, and jf_userId below; add jf_omdbApiKey for OMDb poster art."
+                dc_intl::tr("Configure jf_enabled, jf_serverUrl, jf_apiKey, and jf_userId below; add jf_omdbApiKey for OMDb poster art.")
             }
-            4 => "Configure px_enabled, px_serverUrl, px_token, and px_username below.",
-            5 => "Configure nd_enabled, nd_serverUrl, nd_username, and nd_password below.",
-            _ => "Enable gr_enabled to display the live Gensokyo Radio Touhou broadcast.",
+            4 => dc_intl::tr("Configure px_enabled, px_serverUrl, px_token, and px_username below."),
+            5 => dc_intl::tr("Configure nd_enabled, nd_serverUrl, nd_username, and nd_password below."),
+            _ => dc_intl::tr("Enable gr_enabled to display the live Gensokyo Radio Touhou broadcast."),
         };
 
         div()
@@ -863,9 +863,9 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
                                     .child(if status.summary.is_empty() {
-                                        "RichPresence Hub Ready".to_owned()
+                                        dc_intl::tr("RichPresence Hub Ready").to_owned()
                                     } else {
-                                        format!("Status: {}", status.summary)
+                                        dc_intl::msg!("plugin.rich-presence.status", summary = status.summary)
                                     }),
                             )
                             .when_some(status.last_error, |col, err| {
@@ -878,7 +878,7 @@ impl Root {
                             }),
                     )
                     .child(
-                        action_chip("rp-refresh-now", "Poll Now", false, false).on_click(
+                        action_chip("rp-refresh-now", dc_intl::tr("Poll Now"), false, false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.rich_presence_poll_now(cx);
                             }),

@@ -135,7 +135,7 @@ impl Root {
         let field = cx.new(|cx| {
             let mut editor = Editor::search(super::editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder("Search for a game...".to_owned());
+            editor.set_placeholder_message("Search for a game...");
             editor
         });
         let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
@@ -301,7 +301,7 @@ impl Root {
         let name = game
             .map(|game| game.name.clone())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "Unknown game".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Unknown game").to_owned());
         let cover = game
             .and_then(|game| game.cover.as_ref())
             .and_then(|url| self.images.get(&format!("game-cover:{url}")).cloned());
@@ -407,7 +407,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child("Games"),
+                    .child(dc_intl::t("gLs17E")),
             )
             .child(
                 div()
@@ -415,7 +415,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("What games does your server play?"),
+                    .child(dc_intl::tr("What games does your server play?")),
             )
             .child(
                 div()
@@ -501,7 +501,7 @@ impl Root {
                                         .line_height(px(16.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-muted"))
-                                        .child("Your Members Play"),
+                                        .child(dc_intl::tr("Your Members Play")),
                                 )
                                 .child(self.game_grid(&top, false, cx)),
                         )

@@ -211,13 +211,13 @@ enum Item {
 impl Item {
     fn label(self) -> &'static str {
         match self {
-            Self::Calendar => "Add to Calendar",
-            Self::Start => "Start Event",
-            Self::Edit => "Edit Event",
-            Self::End => "End Event",
-            Self::Cancel => "Cancel Event",
-            Self::CopyLink => "Copy Event Link",
-            Self::Report => "Report Event",
+            Self::Calendar => dc_intl::tr("Add to Calendar"),
+            Self::Start => dc_intl::tr("Start Event"),
+            Self::Edit => dc_intl::tr("Edit Event"),
+            Self::End => dc_intl::tr("End Event"),
+            Self::Cancel => dc_intl::tr("Cancel Event"),
+            Self::CopyLink => dc_intl::tr("Copy Event Link"),
+            Self::Report => dc_intl::tr("Report Event"),
         }
     }
 }
@@ -463,10 +463,10 @@ impl Root {
             None => (menu_left + 160., menu_top + 9.),
         };
         let items = [
-            ("Add to Google Calendar", 0),
-            ("Download ICS file", 1),
-            ("Add to Yahoo", 2),
-            ("Add to Outlook", 3),
+            (dc_intl::tr("Add to Google Calendar"), 0),
+            (dc_intl::tr("Download ICS file"), 1),
+            (dc_intl::tr("Add to Yahoo"), 2),
+            (dc_intl::tr("Add to Outlook"), 3),
         ];
         // The submenu is placed in window coordinates: its holder sits at the window's origin, as the menu's own
         // layer does.
@@ -595,7 +595,7 @@ impl Root {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(event_link(guild, event)));
-        self.show_success_toast("Link Copied!".to_owned(), cx);
+        self.show_success_toast(dc_intl::t("L/PwZf").to_owned(), cx);
         self.close_event_menu(cx);
     }
 
@@ -611,18 +611,18 @@ impl Root {
             Confirm::Cancel(event) => modal::render_small(
                 Spec {
                     id: "event-cancel-confirm",
-                    title: "Cancel Event?".into(),
+                    title: dc_intl::tr("Cancel Event?").into(),
                     subtitle: Some(
                         div()
-                            .child("Are you sure you want to cancel this event?")
+                            .child(dc_intl::tr("Are you sure you want to cancel this event?"))
                             .into_any_element(),
                     ),
                     body: None,
                     buttons: vec![
-                        modal::button("event-cancel-never", "Never Mind", Tone::Secondary, close),
+                        modal::button("event-cancel-never", dc_intl::tr("Never Mind"), Tone::Secondary, close),
                         modal::button(
                             "event-cancel-yes",
-                            "Cancel Event",
+                            dc_intl::tr("Cancel Event"),
                             Tone::Critical,
                             move |this, _, cx| this.cancel_event(event, cx),
                         ),
@@ -634,18 +634,18 @@ impl Root {
             Confirm::End(event) => modal::render_small(
                 Spec {
                     id: "event-end-confirm",
-                    title: "End Event".into(),
+                    title: dc_intl::tr("End Event").into(),
                     subtitle: Some(
                         div()
-                            .child("Are you sure you want to end the event?")
+                            .child(dc_intl::tr("Are you sure you want to end the event?"))
                             .into_any_element(),
                     ),
                     body: None,
                     buttons: vec![
-                        modal::button("event-end-never", "Cancel", Tone::Secondary, close),
+                        modal::button("event-end-never", dc_intl::t("ETE/oC"), Tone::Secondary, close),
                         modal::button(
                             "event-end-yes",
-                            "Yes, end the event",
+                            dc_intl::tr("Yes, end the event"),
                             Tone::Critical,
                             move |this, _, cx| this.set_event_status(event, STATUS_COMPLETED, cx),
                         ),
@@ -660,10 +660,15 @@ impl Root {
                     .scheduled_events
                     .get_guild_scheduled_event(event)?;
                 let privacy = if found.privacy_level == 1 {
-                    "Public"
+                    dc_intl::t("zEOOOx")
                 } else {
-                    "Private"
+                    dc_intl::t("BTLTAs")
                 };
+                let (before, level, after) = crate::ui::message_text::split_message(
+                    "UMajol",
+                    &[("privacyLevel", privacy.into())],
+                    "$b",
+                );
                 modal::render(
                     Spec {
                         id: "event-start-confirm",
@@ -671,15 +676,15 @@ impl Root {
                         subtitle: Some(
                             div()
                                 .flex()
-                                .child("You are about to start this ")
-                                .child(div().font_weight(FontWeight(700.)).child(privacy))
-                                .child(" event")
+                                .child(before)
+                                .child(div().font_weight(FontWeight(700.)).child(level))
+                                .child(after)
                                 .into_any_element(),
                         ),
                         body: None,
                         buttons: vec![modal::button(
                             "event-start-yes",
-                            "Start Event",
+                            dc_intl::tr("Start Event"),
                             Tone::Active,
                             move |this, _, cx| {
                                 this.set_event_status(event, STATUS_ACTIVE, cx);

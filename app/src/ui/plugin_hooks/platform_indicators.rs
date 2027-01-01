@@ -32,7 +32,7 @@ fn on_at(state: &State, place: Place) -> bool {
 /// `platformMap`, else the name capitalised.
 pub(super) fn tooltip(platform: &str) -> String {
     match platform {
-        "embedded" => "Embedded (Console or Game)".to_owned(),
+        "embedded" => dc_intl::tr("Embedded (Console or Game)").to_owned(),
         "vr" => "VR".to_owned(),
         _ => {
             let mut chars = platform.chars();

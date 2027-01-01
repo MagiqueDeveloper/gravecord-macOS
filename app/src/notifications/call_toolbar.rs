@@ -100,21 +100,21 @@ impl Toolbar {
         }
         let specs = [
             if state.camera {
-                (glyph!("video"), "Turn Off Camera", true)
+                (glyph!("video"), dc_intl::tr("Turn Off Camera"), true)
             } else {
-                (glyph!("video_slash"), "Turn On Camera", true)
+                (glyph!("video_slash"), dc_intl::tr("Turn On Camera"), true)
             },
             if state.muted {
-                (glyph!("microphone_slash"), "Unmute", !state.mute_locked)
+                (glyph!("microphone_slash"), dc_intl::t("6QK4H+"), !state.mute_locked)
             } else {
-                (glyph!("microphone"), "Mute", true)
+                (glyph!("microphone"), dc_intl::t("w4m945"), true)
             },
             if state.deafened {
-                (glyph!("headphones_slash"), "Undeafen", !state.deaf_locked)
+                (glyph!("headphones_slash"), dc_intl::tr("Undeafen"), !state.deaf_locked)
             } else {
-                (glyph!("headphones"), "Deafen", true)
+                (glyph!("headphones"), dc_intl::tr("Deafen"), true)
             },
-            (glyph!("phone_hang_up"), "Disconnect", true),
+            (glyph!("phone_hang_up"), dc_intl::tr("Disconnect"), true),
         ];
         let size = unsafe { GetSystemMetrics(SM_CXICON) }.max(1) as u32;
         let mut icons = Vec::with_capacity(4);

@@ -80,33 +80,25 @@ const GUIDE_SAVE_FAILED: &str = "Failed to save Server Guide";
 const GUIDE_INVALID: &str =
     "You must have a welcome message and valid channels for any To Do tasks.";
 
-/// `V` in module 997211: message before, emphasised, after; who said it; and the picture.
-const TESTIMONIALS: [(&str, &str, &str, &str, &str); 4] = [
+/// `V` in module 997211: the message, who said it, and their picture.
+const TESTIMONIALS: [(&str, &str, &str); 4] = [
     (
-        "Onboarding let newbies tailor their own unique experience on the server based on how they wanted to engage. It ",
-        "strengthened our retention over 10%",
-        " since enabling!",
+        "FUUXXk",
         "Howl, Harry Potter admin",
         "https://cdn.discordapp.com/avatars/302407541994946561/bb3fd59e6c2ea0a86a2bdabf5dff7856.webp?size=80",
     ),
     (
-        "After Design Buddies replaced our role reaction gating with Onboarding, we saw a 134% increase in retention and significantly ",
-        "more new members chatting.",
-        "",
+        "JAXvDe",
         "Grace, Design Buddies founder",
         "https://cdn.discordapp.com/avatars/433499434098229249/b6d433308debef625537e33df04023e5.webp?size=80",
     ),
     (
-        "We gained ",
-        "~15,000 members assigning themselves a ping role",
-        " in a month or so. It\u{2019}s far more effective compared to just having a self assign roles channel.",
+        "Wj9Djq",
         "cal, VALORANT admin",
         "https://cdn.discordapp.com/avatars/555460020494663691/599bfcdb0b0700b415f4c695890f272c.webp?size=80",
     ),
     (
-        "Onboarding streamlines the new user experience, ",
-        "breaking down customization barriers",
-        ", promoting inclusivity, and delivering a personalized, welcoming experience.",
+        "ALsMNZ",
         "Dr Pigeon, Dungeon Slimes admin",
         "https://cdn.discordapp.com/guilds/936317138904440892/users/125526751064489984/avatars/f35679626acac9943e102533fc170d41.webp?size=80",
     ),
@@ -171,13 +163,13 @@ fn previous_step(step: Step) -> Option<Step> {
 /// `decoration` of the section: On, Off, or how far the wizard is (`uF.ti`, which skips the landing page).
 fn decoration(enabled: bool, ever_enabled: bool, step: Step) -> Option<String> {
     if enabled {
-        return Some("ON".to_owned());
+        return Some(dc_intl::tr("ON").to_owned());
     }
     if ever_enabled {
-        return Some("OFF".to_owned());
+        return Some(dc_intl::tr("OFF").to_owned());
     }
     let index = STEPS.iter().position(|known| *known == step)?;
-    (index > 0).then(|| format!("{index} of {}", STEPS.len() - 1))
+    (index > 0).then(|| dc_intl::msg!("wmUSiy", count = index, max = STEPS.len() - 1))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -303,7 +295,7 @@ impl Prompt {
     fn starter(id: String) -> Self {
         Self {
             id,
-            title: DEFAULT_PROMPT_TITLE.to_owned(),
+            title: dc_intl::tr(DEFAULT_PROMPT_TITLE).to_owned(),
             in_onboarding: true,
             ..Self::default()
         }
@@ -338,11 +330,13 @@ pub(super) struct PromptError {
     option_errors: Vec<Option<&'static str>>,
 }
 
-const TOO_MANY_PREJOIN: &str =
-    "You cannot have more than 4 questions marked as \"Ask before member joins\"";
 const ROLE_CONFLICT: &str =
     "Roles used in single-select questions cannot be granted by other questions";
 const NEEDS_CHANNEL_OR_ROLE: &str = "At least one channel or role is required";
+
+fn too_many_prejoin() -> String {
+    dc_intl::msg!("cTb/rg", numQuestions = MAX_PREJOIN)
+}
 
 /// What the store knows that validation needs (`getRole`, `getChannel`).
 struct Known<'a> {
@@ -365,7 +359,7 @@ fn answer_error(
                     .iter()
                     .any(|role| answer.role_ids.contains(role))
                 {
-                    return Some(ROLE_CONFLICT);
+                    return Some(dc_intl::tr(ROLE_CONFLICT));
                 }
             }
         }
@@ -376,22 +370,22 @@ fn answer_error(
         .iter()
         .filter(|id| (known.channel)(id))
         .count();
-    (roles == 0 && channels == 0).then_some(NEEDS_CHANNEL_OR_ROLE)
+    (roles == 0 && channels == 0).then_some(dc_intl::tr(NEEDS_CHANNEL_OR_ROLE))
 }
 
 /// `h` of module 107795.
 fn prompt_error(known: &Known, prompts: &[Prompt], prompt: &Prompt) -> Option<PromptError> {
     let mut error = PromptError::default();
     if prompt.title.is_empty() {
-        error.title = Some("Question is required");
+        error.title = Some(dc_intl::tr("Question is required"));
     }
     if prompt.options.is_empty() {
-        error.options = Some("At least one answer is required");
+        error.options = Some(dc_intl::tr("At least one answer is required"));
     }
     if prompt.in_onboarding
         && prompts.iter().filter(|known| known.in_onboarding).count() > MAX_PREJOIN
     {
-        error.config = Some(TOO_MANY_PREJOIN.to_owned());
+        error.config = Some(too_many_prejoin());
     }
     error.option_errors = prompt
         .options
@@ -1035,19 +1029,18 @@ fn welcome_error(author: bool, message: &str) -> Option<String> {
     }
     if !author {
         return Some(if length < MIN_TEXT {
-            "Welcome messages require both an author and a message of at least 7 characters."
-                .to_owned()
+            dc_intl::msg!("Lj831L", minLength = MIN_TEXT)
         } else {
-            "Welcome messages require an author".to_owned()
+            dc_intl::tr("Welcome messages require an author").to_owned()
         });
     }
     (length < MIN_TEXT)
-        .then(|| "Welcome messages require a message of at least 7 characters.".to_owned())
+        .then(|| dc_intl::msg!("TJGHXt", minLength = MIN_TEXT))
 }
 
 /// `z` in module 251632: the title's error (the dialog shows it once anything is typed).
-fn task_title_error(title: &str) -> Option<&'static str> {
-    (title.encode_utf16().count() < MIN_TEXT).then_some("Actions must be at least 7 characters.")
+fn task_title_error(title: &str) -> Option<String> {
+    (title.encode_utf16().count() < MIN_TEXT).then(|| dc_intl::msg!("iu6AGk", minLength = MIN_TEXT))
 }
 
 /// `new nD.LG(error).getAnyErrorMessageAndField()`, joined as the dialogs join it.
@@ -1414,10 +1407,10 @@ impl OnboardingState {
     /// `ql` and `isEducationUpsellDismissed`.
     fn upsell(&self) -> Option<&'static str> {
         let name = match self.step {
-            Step::Safety => "Safety Check",
-            Step::Channels => "Default Channels",
-            Step::Questions => "Customization Questions",
-            Step::Home => "Home Settings",
+            Step::Safety => dc_intl::tr("Safety Check"),
+            Step::Channels => dc_intl::tr("Default Channels"),
+            Step::Questions => dc_intl::tr("Customization Questions"),
+            Step::Home => dc_intl::tr("Home Settings"),
             _ => return None,
         };
         (!self.upsells_dismissed.contains(name)).then_some(name)
@@ -1544,7 +1537,7 @@ impl Root {
         for url in [LANDING_ART, GUIDE_JOINER, GUIDE_MEMBER] {
             self.request_image(url.to_owned(), url.to_owned());
         }
-        for (_, _, _, _, avatar) in TESTIMONIALS {
+        for (_, _, avatar) in TESTIMONIALS {
             self.request_image(avatar.to_owned(), avatar.to_owned());
         }
         for emoji in ["\u{1F9D9}", "\u{1F3A4}", "\u{1F440}"] {
@@ -1784,7 +1777,7 @@ impl Root {
                     self.onboarding_sync_fields(cx);
                     self.onboarding_run_after(after, None, cx);
                 } else {
-                    self.onboarding_alert(SAVE_FAILED, field_error(body));
+                    self.onboarding_alert(dc_intl::tr(SAVE_FAILED), field_error(body));
                 }
             }
             Sent::Channels { channels, prompts } => {
@@ -1800,7 +1793,7 @@ impl Root {
                     }
                     self.onboarding_sync_fields(cx);
                 } else {
-                    self.onboarding_alert(SAVE_FAILED, field_error(body));
+                    self.onboarding_alert(dc_intl::tr(SAVE_FAILED), field_error(body));
                 }
                 // `ma` swallows its failure, and `f` goes on.
                 let advanced = self.onboarding().is_some_and(|state| state.advanced);
@@ -1812,13 +1805,13 @@ impl Root {
             }
             Sent::Enabled(_) => {
                 if !ok {
-                    self.onboarding_alert(SAVE_FAILED, field_error(body));
+                    self.onboarding_alert(dc_intl::tr(SAVE_FAILED), field_error(body));
                 }
                 self.onboarding_run_after(after, None, cx);
             }
             Sent::Mode(mode) => {
                 if !ok {
-                    self.onboarding_alert(SAVE_FAILED, field_error(body));
+                    self.onboarding_alert(dc_intl::tr(SAVE_FAILED), field_error(body));
                 }
                 // `CP` dispatches the mode whether or not the save worked.
                 if let Some(state) = self.onboarding_mut() {
@@ -1853,10 +1846,11 @@ impl Root {
                         state.home = state.home_saved.clone();
                     }
                     self.onboarding_alert(
-                        GUIDE_SAVE_FAILED,
+                        dc_intl::tr(GUIDE_SAVE_FAILED),
                         format!(
-                            "Check that the permissions on your To Do and Resource channels are set correctly.\n\nErrors: {}",
-                            guide_error(body)
+                            "{}\n\n{}",
+                            dc_intl::t("iG+nZx"),
+                            dc_intl::msg!("server.errors", list = guide_error(body))
                         ),
                     );
                 }
@@ -1886,10 +1880,11 @@ impl Root {
                     self.onboarding_request_pictures();
                 } else {
                     self.onboarding_alert(
-                        GUIDE_SAVE_FAILED,
+                        dc_intl::tr(GUIDE_SAVE_FAILED),
                         format!(
-                            "Check that the permissions on your To Do and Resource channels are set correctly.\n\nErrors: {}",
-                            guide_error(body)
+                            "{}\n\n{}",
+                            dc_intl::t("iG+nZx"),
+                            dc_intl::msg!("server.errors", list = guide_error(body))
                         ),
                     );
                 }
@@ -1913,10 +1908,11 @@ impl Root {
                     self.onboarding_request_pictures();
                 } else {
                     self.onboarding_alert(
-                        GUIDE_SAVE_FAILED,
+                        dc_intl::tr(GUIDE_SAVE_FAILED),
                         format!(
-                            "Check that the permissions on your To Do and Resource channels are set correctly.\n\nErrors: {}",
-                            guide_error(body)
+                            "{}\n\n{}",
+                            dc_intl::t("iG+nZx"),
+                            dc_intl::msg!("server.errors", list = guide_error(body))
                         ),
                     );
                 }
@@ -1928,7 +1924,7 @@ impl Root {
                         state.home_header = body["home_header"].as_str().map(str::to_owned);
                     }
                 } else {
-                    self.onboarding_alert(GUIDE_SAVE_FAILED, field_error(body));
+                    self.onboarding_alert(dc_intl::tr(GUIDE_SAVE_FAILED), field_error(body));
                 }
             }
         }
@@ -1999,7 +1995,7 @@ impl Root {
                     state.errors = errors;
                     state.submitting = false;
                 }
-                self.onboarding_alert(SAVE_FAILED, TOO_MANY_PREJOIN.to_owned());
+                self.onboarding_alert(dc_intl::tr(SAVE_FAILED), too_many_prejoin());
             }
             SaveList::Send(list) => {
                 if let Some(state) = self.onboarding_mut() {
@@ -2094,7 +2090,7 @@ impl Root {
         let guild = state.guild;
         let viewable = self.onboarding_viewable(guild);
         if state.home_saved.enabled && !state.home.is_valid(&viewable) {
-            self.onboarding_alert(GUIDE_SAVE_FAILED, GUIDE_INVALID.to_owned());
+            self.onboarding_alert(dc_intl::tr(GUIDE_SAVE_FAILED), dc_intl::tr(GUIDE_INVALID).to_owned());
             return;
         }
         let home = state.home.clone();
@@ -2121,7 +2117,7 @@ impl Root {
         let guild = state.guild;
         let viewable = self.onboarding_viewable(guild);
         if enabled && !state.home_saved.is_valid(&viewable) {
-            self.onboarding_alert(GUIDE_SAVE_FAILED, GUIDE_INVALID.to_owned());
+            self.onboarding_alert(dc_intl::tr(GUIDE_SAVE_FAILED), dc_intl::tr(GUIDE_INVALID).to_owned());
             return;
         }
         let mut home = state.home_saved.clone();
@@ -2232,7 +2228,7 @@ impl Root {
         for (id, title) in missing {
             let prompt = id.clone();
             let field = self.onboarding_field(
-                "Enter a question...",
+                dc_intl::tr("Enter a question..."),
                 &title,
                 100,
                 false,
@@ -2642,7 +2638,7 @@ impl Root {
         };
         let existing = answer.and_then(|id| found.options.iter().find(|option| option.id == id));
         let title = self.onboarding_field(
-            "Enter an answer...",
+            dc_intl::tr("Enter an answer..."),
             existing.map_or("", |option| option.title.as_str()),
             50,
             false,
@@ -2658,7 +2654,7 @@ impl Root {
             cx,
         );
         let description = self.onboarding_field(
-            "Enter a description... (optional)",
+            dc_intl::tr("Enter a description... (optional)"),
             existing.map_or("", |option| option.description.as_str()),
             100,
             false,
@@ -2666,7 +2662,7 @@ impl Root {
             cx,
         );
         let channel_query = self.onboarding_field(
-            "Enter channels...",
+            dc_intl::tr("Enter channels..."),
             "",
             100,
             false,
@@ -2679,7 +2675,7 @@ impl Root {
             cx,
         );
         let role_query = self.onboarding_field(
-            "Enter roles...",
+            dc_intl::tr("Enter roles..."),
             "",
             100,
             false,
@@ -2698,7 +2694,7 @@ impl Root {
             answer: answer.map(str::to_owned),
             index,
             prompt_title: if found.title.is_empty() {
-                DEFAULT_PROMPT_TITLE.to_owned()
+                dc_intl::tr(DEFAULT_PROMPT_TITLE).to_owned()
             } else {
                 found.title.clone()
             },
@@ -2762,7 +2758,7 @@ impl Root {
             role: &role,
             channel: &channel,
         };
-        let title_error = answer.title.is_empty().then_some("Title is required");
+        let title_error = answer.title.is_empty().then_some(dc_intl::tr("Title is required"));
         let roles_error = answer_error(&known, &state.prompts, prompt, &answer);
         if title_error.is_some() || roles_error.is_some() {
             if let Some(Dialog::Answer(dialog)) = self
@@ -2828,7 +2824,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let title = self.onboarding_field(
-            "Ex: Post a photo of your pet",
+            dc_intl::tr("Ex: Post a photo of your pet"),
             editing.map_or("", |task| task.title.as_str()),
             60,
             false,
@@ -2880,9 +2876,9 @@ impl Root {
                     .iter()
                     .find(|c| c.id.to_string() == *channel)?;
                 (!can_complete(known, found, action)).then_some(if action == 0 {
-                    "The selected channel does not have view channel permissions for @everyone."
+                    dc_intl::tr("The selected channel does not have view channel permissions for @everyone.")
                 } else {
-                    "The selected channel does not have send message permissions for @everyone."
+                    dc_intl::tr("The selected channel does not have send message permissions for @everyone.")
                 })
             }),
             _ => None,
@@ -3000,7 +2996,7 @@ impl Root {
     /// `gf`/`gp`'s dialog.
     fn onboarding_open_resource(&mut self, editing: Option<&Resource>, cx: &mut Context<Self>) {
         let title = self.onboarding_field(
-            "#rules might be Rules",
+            dc_intl::tr("#rules might be Rules"),
             editing.map_or("", |resource| resource.title.as_str()),
             30,
             false,
@@ -3259,10 +3255,10 @@ impl Root {
 impl OnboardingState {
     fn upsell_name_for(&self, step: Step) -> Option<&'static str> {
         match step {
-            Step::Safety => Some("Safety Check"),
-            Step::Channels => Some("Default Channels"),
-            Step::Questions => Some("Customization Questions"),
-            Step::Home => Some("Home Settings"),
+            Step::Safety => Some(dc_intl::tr("Safety Check")),
+            Step::Channels => Some(dc_intl::tr("Default Channels")),
+            Step::Questions => Some(dc_intl::tr("Customization Questions")),
+            Step::Home => Some(dc_intl::tr("Home Settings")),
             _ => None,
         }
     }
@@ -3495,7 +3491,7 @@ impl Root {
             .when(ever && step != Step::Landing, |this| {
                 this.child(
                     div().child(
-                        button("onboarding-back-top", "Back", Look::Secondary, false, false)
+                        button("onboarding-back-top", dc_intl::tr("Back"), Look::Secondary, false, false)
                             .w(px(73.9))
                             .child(icon(
                                 "ob_arrow_left",
@@ -3538,26 +3534,27 @@ impl Root {
     /// `hi`.
     fn onboarding_progress(&self, state: &OnboardingState, cx: &mut Context<Self>) -> AnyElement {
         let advanced = state.advanced;
+        let step = |number: f64, key: &str| dc_intl::format(key, &[("stepNumber", dc_intl::Arg::Num(number))]);
         let items: [(Step, String); 5] = [
-            (Step::Safety, "1. Safety Check".to_owned()),
+            (Step::Safety, step(1., "Me5Mma")),
             (
                 Step::Channels,
                 if advanced {
-                    "2. Default Channels & Pre-join Questions".to_owned()
+                    step(2., "8mGhOy")
                 } else {
-                    "2. Default Channels".to_owned()
+                    step(2., "vxpuTd")
                 },
             ),
             (
                 Step::Questions,
                 if advanced {
-                    "3. Post-join Questions".to_owned()
+                    step(3., "vb6J5g")
                 } else {
-                    "3. Customization Questions".to_owned()
+                    step(3., "ZpdQqK")
                 },
             ),
-            (Step::Home, "4. Server Guide".to_owned()),
-            (Step::Review, "5. Review".to_owned()),
+            (Step::Home, step(4., "KVOukh")),
+            (Step::Review, step(5., "oVzkiA")),
         ];
         let current = state.step;
         let mut row = div().flex().items_start().gap(px(8.));
@@ -3627,7 +3624,7 @@ impl Root {
         let disabled = upsell.is_some() || errors;
         let back = button(
             "onboarding-notice-back",
-            "Back",
+            dc_intl::tr("Back"),
             Look::Secondary,
             false,
             disabled,
@@ -3657,13 +3654,20 @@ impl Root {
             };
             button(
                 "onboarding-notice-next",
-                if configured { "Next" } else { "Skip" },
+                if configured { dc_intl::t("PDTjLN") } else { dc_intl::t("5Wxrcd") },
                 look,
                 false,
                 disabled,
             )
             .child(icon("ob_arrow_right", 16., tint))
-            .w(px(if configured { 72.8 } else { 70.1 }))
+            .map(|this| {
+                let width = px(if configured { 72.8 } else { 70.1 });
+                if dc_intl::locale() == dc_intl::DEFAULT_LOCALE {
+                    this.w(width)
+                } else {
+                    this.min_w(width)
+                }
+            })
             .when(!disabled, |this| {
                 this.on_click(cx.listener(|this, _, window, cx| {
                     this.onboarding_step_button(false, window, cx);
@@ -3674,23 +3678,23 @@ impl Root {
             let (number, title, body) = match state.step {
                 Step::Safety => (
                     1,
-                    "Let's confirm your safety setup",
-                    "Discord Raid and DM protection is active. Enable any additional Automod settings now.",
+                    dc_intl::tr("Let's confirm your safety setup"),
+                    dc_intl::tr("Discord Raid and DM protection is active. Enable any additional Automod settings now."),
                 ),
                 Step::Channels => (
                     2,
-                    "What are the channels every member should have?",
-                    "Choose as many defaults as you need. Members can pick more channels from Customization Questions. And we'll show members any new channels you make.",
+                    dc_intl::tr("What are the channels every member should have?"),
+                    dc_intl::tr("Choose as many defaults as you need. Members can pick more channels from Customization Questions. And we'll show members any new channels you make."),
                 ),
                 Step::Questions => (
                     3,
-                    "Ask questions to help members pick additional channels and roles.",
-                    "Try using questions like \"What do you want to do here?\" or \"What are your hobbies?\" to further customize each member's channel list.",
+                    dc_intl::tr("Ask questions to help members pick additional channels and roles."),
+                    dc_intl::t("TVGk1c"),
                 ),
                 _ => (
                     4,
-                    "Set up your Server Guide",
-                    "Try making sure all your Get Started items are actionable. We've added a \"Read the Rules\" task so you don't have to!",
+                    dc_intl::tr("Set up your Server Guide"),
+                    dc_intl::tr("Try making sure all your Get Started items are actionable. We've added a \"Read the Rules\" task so you don't have to!"),
                 ),
             };
             div()
@@ -3706,13 +3710,13 @@ impl Root {
                 .p(px(16.))
                 .flex()
                 .flex_col()
-                .child(text(14., 18.67, 500., "--text-default").child(format!("Step {number}")))
+                .child(text(14., 18.67, 500., "--text-default").child(dc_intl::msg!("tCQ3H8", number = number)))
                 .child(div().mt(px(8.)).child(heading_lg(title)))
                 .child(div().mt(px(16.)).child(body_sm(body)))
                 .child(
-                    div().mt(px(16.)).w(px(100.)).child(
-                        button("onboarding-upsell-got-it", "Got it!", Look::Primary, true, false)
-                            .w(px(100.))
+                    div().mt(px(16.)).flex().child(
+                        button("onboarding-upsell-got-it", dc_intl::t("TbzK3w"), Look::Primary, true, false)
+                            .min_w(px(100.))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(state) = this.onboarding_mut() {
                                     let step = state.step;
@@ -3771,7 +3775,7 @@ impl Root {
                                 .when(errors, |this| {
                                     this.child(
                                         text(14., 18., 400., "--text-feedback-warning")
-                                            .child("You have incomplete questions"),
+                                            .child(dc_intl::tr("You have incomplete questions")),
                                     )
                                 })
                                 .children(next),
@@ -3808,14 +3812,14 @@ impl Root {
                             .gap(px(8.))
                             .child(
                                 text(24., 32., 600., "--text-strong")
-                                    .child("Welcome your new members with Onboarding!"),
+                                    .child(dc_intl::tr("Welcome your new members with Onboarding!")),
                             )
                             .child(text(16., 20., 400., "--text-default").child(
-                                "Customize channels and roles for your new members. Give them the perfect starting experience.",
+                                dc_intl::tr("Customize channels and roles for your new members. Give them the perfect starting experience."),
                             )),
                     )
                     .child(
-                        button("onboarding-check-it-out", "Check it out", Look::Primary, true, false)
+                        button("onboarding-check-it-out", dc_intl::t("RzWDqY"), Look::Primary, true, false)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.onboarding_go(Step::Safety, Some(window), cx);
                             })),
@@ -3831,14 +3835,20 @@ impl Root {
     /// `x` and `j` in module 997211.
     fn onboarding_testimonials(&self, cx: &mut Context<Self>) -> AnyElement {
         let index = self.onboarding().map_or(0, |state| state.testimonial) % TESTIMONIALS.len();
-        let (before, strong, after, who, avatar) = TESTIMONIALS[index];
-        let message = format!("{before}{strong}{after}");
+        let (key, who, avatar) = TESTIMONIALS[index];
+        let mut message = String::new();
+        let mut range = 0..0;
+        for (text, tag) in dc_intl::format_runs(key, &[]) {
+            if tag.is_some() {
+                range = message.len()..message.len() + text.len();
+            }
+            message.push_str(&text);
+        }
         let highlight = HighlightStyle {
             color: Some(super::hsla("--interactive-text-default")),
             font_weight: Some(FontWeight(600.)),
             ..HighlightStyle::default()
         };
-        let range = before.len()..before.len() + strong.len();
         let picture = self.images.get(avatar).cloned();
         let turn = |this: &mut Self, step: isize, cx: &mut Context<Self>| {
             if let Some(state) = this.onboarding_mut() {
@@ -3899,7 +3909,7 @@ impl Root {
                                         }),
                                     ),
                             )
-                            .child(body_sm_medium(who)),
+                            .child(body_sm_medium(dc_intl::tr(who))),
                     ),
             )
             .child(
@@ -3971,9 +3981,9 @@ impl Root {
         };
         let row = || div().w_full().flex().items_center().gap(px(32.));
         let answers = [
-            ("\u{1F9D9}", "Discuss cool books", true),
-            ("\u{1F3A4}", "Join the weekly book club", false),
-            ("\u{1F440}", "Keep up with book news", false),
+            ("\u{1F9D9}", dc_intl::tr("Discuss cool books"), true),
+            ("\u{1F3A4}", dc_intl::tr("Join the weekly book club"), false),
+            ("\u{1F440}", dc_intl::tr("Keep up with book news"), false),
         ];
         let mut list = div().flex().flex_col().gap(px(8.));
         for (emoji, title, selected) in answers {
@@ -4017,7 +4027,7 @@ impl Root {
             );
         }
         let question = preview()
-            .child(heading_sm("What do you want to do in this server?"))
+            .child(heading_sm(dc_intl::tr("What do you want to do in this server?")))
             .child(list)
             .child(
                 div()
@@ -4025,23 +4035,7 @@ impl Root {
                     .line_height(px(16.))
                     .text_color(color("--text-default"))
                     .child(
-                        StyledText::new("You will be added to @Books and #book-chat channel")
-                            .with_highlights(vec![
-                                (
-                                    21..27,
-                                    HighlightStyle {
-                                        font_weight: Some(FontWeight(600.)),
-                                        ..HighlightStyle::default()
-                                    },
-                                ),
-                                (
-                                    32..42,
-                                    HighlightStyle {
-                                        font_weight: Some(FontWeight(600.)),
-                                        ..HighlightStyle::default()
-                                    },
-                                ),
-                            ]),
+                        super::message_text::bold_message("8XLD3r", &[]),
                     ),
             );
         let me = self
@@ -4051,7 +4045,7 @@ impl Root {
             .map(|user| user.id.to_string());
         let welcome = Welcome {
             author_ids: me.into_iter().collect(),
-            message: LANDING_WELCOME.to_owned(),
+            message: dc_intl::tr(LANDING_WELCOME).to_owned(),
         };
         let task = |title: &'static str, place: &'static str| {
             div()
@@ -4107,13 +4101,13 @@ impl Root {
         };
         let guide = preview()
             .child(self.onboarding_welcome_card(guild, &welcome))
-            .child(task("Introduce yourself", "in #introductions"))
-            .child(task("Share your favorite thing", "in #showcase"));
+            .child(task(dc_intl::tr("Introduce yourself"), dc_intl::tr("in #introductions")))
+            .child(task(dc_intl::tr("Share your favorite thing"), dc_intl::tr("in #showcase")));
         let picks = [
-            ("ob_announce", 16., "announcements", true),
-            ("ob_text", 16., "introductions", true),
-            ("ob_text", 16., "bot-spam", false),
-            ("ob_forum", 16., "book-recs", true),
+            ("ob_announce", 16., dc_intl::tr("announcements"), true),
+            ("ob_text", 16., dc_intl::tr("introductions"), true),
+            ("ob_text", 16., dc_intl::tr("bot-spam"), false),
+            ("ob_forum", 16., dc_intl::tr("book-recs"), true),
         ];
         let mut channels = preview();
         for (index, (glyph, size, name, selected)) in picks.into_iter().enumerate() {
@@ -4163,16 +4157,16 @@ impl Root {
             .flex_col()
             .gap(px(32.))
             .child(row().child(question).child(value(
-                "Help members pick additional channels and roles",
-                "Create customization questions and ask members to answer them before or after joining. Hassle-free and easy to use, for both you and your members!",
+                dc_intl::tr("Help members pick additional channels and roles"),
+                dc_intl::tr("Create customization questions and ask members to answer them before or after joining. Hassle-free and easy to use, for both you and your members!"),
             )))
             .child(row().child(value(
-                "Say hi to every member and help them engage",
-                "Create a custom welcome message and instructions for getting started. You can also show members resource pages for FAQ, Rules, and more.",
+                dc_intl::tr("Say hi to every member and help them engage"),
+                dc_intl::tr("Create a custom welcome message and instructions for getting started. You can also show members resource pages for FAQ, Rules, and more."),
             )).child(guide))
             .child(row().child(channels).child(value(
-                "Choose which channels new members start with",
-                "Give them a set of channels that's just the stuff they care about. Hide any unwanted Archives or bot-spam. Less overwhelming, more chatting!",
+                dc_intl::tr("Choose which channels new members start with"),
+                dc_intl::tr("Give them a set of channels that's just the stuff they care about. Hide any unwanted Archives or bot-spam. Less overwhelming, more chatting!"),
             )))
             .into_any_element()
     }
@@ -4245,7 +4239,7 @@ impl Root {
                             .gap(px(4.))
                             .child(
                                 text(14., 18., 600., "--text-strong")
-                                    .child(author.display_name().to_owned()),
+                                    .child(crate::emoji_font::name(author.display_name().to_owned())),
                             )
                             .when(owner, |this| {
                                 this.child(
@@ -4284,9 +4278,9 @@ impl Root {
     fn onboarding_mode_link(&self, cx: &mut Context<Self>) -> AnyElement {
         let advanced = self.onboarding().is_some_and(|state| state.saved.mode == 1);
         link(if advanced {
-            "Switch to Regular Mode"
+            dc_intl::tr("Switch to Regular Mode")
         } else {
-            "Switch to Advanced Mode"
+            dc_intl::tr("Switch to Advanced Mode")
         })
         .id("onboarding-mode-link")
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4347,9 +4341,9 @@ impl Root {
                                 cx.notify();
                             })),
                     )
-                    .child(heading_lg("Default Channels"))
+                    .child(heading_lg(dc_intl::tr("Default Channels")))
                     .child(div().mt(px(8.)).child(body_sm(
-                        "Set default channels every member will see in their channel list when they join. Members can add more channels using Customization Questions.",
+                        dc_intl::tr("Set default channels every member will see in their channel list when they join. Members can add more channels using Customization Questions."),
                     )))
                     .child(div().mt(px(8.)).child(self.onboarding_mode_link(cx)))
                     .when(!collapsed, |this| {
@@ -4358,9 +4352,9 @@ impl Root {
                     })
                     .when(advanced, |this| {
                         this.child(div().mt(px(24.)).child(rule()))
-                            .child(div().mt(px(40.)).child(heading_lg("Pre-join Questions")))
+                            .child(div().mt(px(40.)).child(heading_lg(dc_intl::tr("Pre-join Questions"))))
                             .child(body_sm(
-                                "Set questions to ask every member on join. Answers will be used to assign roles and channels.",
+                                dc_intl::tr("Set questions to ask every member on join. Answers will be used to assign roles and channels."),
                             ))
                             .child(
                                 div()
@@ -4423,7 +4417,7 @@ impl Root {
                                     ))
                                     .child(
                                         text(16., 20., 500., "--text-default")
-                                            .child(channel.name.clone()),
+                                            .child(crate::emoji_font::name(channel.name.clone())),
                                     ),
                             )
                             .children(channel.topic.clone().filter(|topic| !topic.is_empty()).map(
@@ -4435,7 +4429,7 @@ impl Root {
                     .child(if open {
                         button(
                             SharedString::from(format!("onboarding-recommended-add-{id}")),
-                            "Add",
+                            dc_intl::tr("Add"),
                             Look::Primary,
                             false,
                             false,
@@ -4446,7 +4440,7 @@ impl Root {
                     } else {
                         button(
                             SharedString::from(format!("onboarding-recommended-unlock-{id}")),
-                            "Unlock",
+                            dc_intl::t("zA9d1J"),
                             Look::Secondary,
                             false,
                             false,
@@ -4468,7 +4462,7 @@ impl Root {
                 .mt(px(24.))
                 .flex()
                 .flex_col()
-                .child(text(16., 20., 500., "--text-strong").child("Recommended"))
+                .child(text(16., 20., 500., "--text-strong").child(dc_intl::tr("Recommended")))
                 .child(
                     div()
                         .mt(px(4.))
@@ -4477,7 +4471,7 @@ impl Root {
                         .justify_between()
                         .child(
                             text(12., 16., 400., "--text-muted")
-                                .child("These are the channels your members read most."),
+                                .child(dc_intl::tr("These are the channels your members read most.")),
                         )
                         .child(
                             div()
@@ -4487,7 +4481,7 @@ impl Root {
                                 .items_center()
                                 .gap(px(4.))
                                 .child(icon("ob_check", 12., "--text-brand"))
-                                .child(text(12., 16., 500., "--text-brand").child("Dismiss all"))
+                                .child(text(12., 16., 500., "--text-brand").child(dc_intl::tr("Dismiss all")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(state) = this.onboarding_mut() {
                                         state.recommended_dismissed = true;
@@ -4530,7 +4524,7 @@ impl Root {
                     .line_height(px(18.67))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-muted"))
-                    .child("Uncategorized")
+                    .child(dc_intl::tr("Uncategorized"))
                     .into_any_element(),
                 Some(category) => {
                     let id = category.id;
@@ -4548,7 +4542,7 @@ impl Root {
                         .child(
                             text(14., 18.67, 500., "--text-muted")
                                 .truncate()
-                                .child(category.name.clone()),
+                                .child(crate::emoji_font::name(category.name.clone())),
                         )
                         .child(checkbox(checked, false))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4567,18 +4561,18 @@ impl Root {
                 let open = can_default(known, channel);
                 let checked = followed || state.channels.contains(&id.to_string());
                 let tip = if followed {
-                    Some("You must unfollow this category to add or remove specific channels.")
+                    Some(dc_intl::tr("You must unfollow this category to add or remove specific channels."))
                 } else if !everyone_can(known, channel, VIEW) {
-                    Some("@everyone must have View permission for this channel.")
+                    Some(dc_intl::tr("@everyone must have View permission for this channel."))
                 } else if group
                     .category
                     .is_some_and(|category| Some(category.id) == rules)
                     || Some(id) == rules
                 {
-                    Some("We don't recommend adding the rules channel as a Default Channel")
+                    Some(dc_intl::tr("We don't recommend adding the rules channel as a Default Channel"))
                 } else if is_vocal(channel) {
                     Some(
-                        "Voice Channels you don't select will still be available in the Voice Channel section of the channel list.",
+                        dc_intl::tr("Voice Channels you don't select will still be available in the Voice Channel section of the channel list."),
                     )
                 } else {
                     None
@@ -4628,12 +4622,12 @@ impl Root {
                                             },
                                         )
                                         .truncate()
-                                        .child(channel.name.clone()),
+                                        .child(crate::emoji_font::name(channel.name.clone())),
                                     ),
                             )
                             .when(popular, |this| {
                                 this.child(text(12., 16., 400., "--text-muted").child("\u{B7}"))
-                                    .child(text(12., 16., 500., "--text-brand").child("Popular"))
+                                    .child(text(12., 16., 500., "--text-brand").child(dc_intl::tr("Popular")))
                             }),
                     )
                     .child(if open {
@@ -4641,7 +4635,7 @@ impl Root {
                     } else {
                         button(
                             SharedString::from(format!("onboarding-unlock-{id}")),
-                            "Unlock",
+                            dc_intl::t("zA9d1J"),
                             Look::Secondary,
                             false,
                             false,
@@ -4725,7 +4719,7 @@ impl Root {
                         .items_center()
                         .gap(px(2.))
                         .child(icon("automod_chevron_down", 12., "--text-muted"))
-                        .child(text(12., 16., 600., "--text-muted").child(channel.name.clone())),
+                        .child(text(12., 16., 600., "--text-muted").child(crate::emoji_font::name(channel.name.clone()))),
                 );
             } else {
                 list = list.child(
@@ -4746,7 +4740,7 @@ impl Root {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .child(channel.name.clone()),
+                                .child(crate::emoji_font::name(channel.name.clone())),
                         )
                         .when(is_chattable(known, channel), |this| {
                             this.child(
@@ -4782,31 +4776,27 @@ impl Root {
                             .gap(px(8.))
                             .child(
                                 text(12., 16., 600., "--text-brand")
-                                    .child(format!("{shown_chat} chattable")),
+                                    .child(dc_intl::msg!("kvroKO", count = shown_chat)),
                             )
                             .child(
                                 text(12., 16., 600., "--text-muted")
-                                    .child(format!("{shown_all} total")),
+                                    .child(dc_intl::msg!("0MjxJ5", count = shown_all)),
                             ),
                     )
                     .when(advanced, |this| {
                         this.child(note(
                             text(12., 16., 400., "--text-muted")
-                                .child("Total is calculated by the number of Default Channels + minimum possible channels assigned through Required Questions")
+                                .child(dc_intl::tr("Total is calculated by the number of Default Channels + minimum possible channels assigned through Required Questions"))
                                 .into_any_element(),
                         ))
                         .child(note(
                             text(12., 16., 400., "--text-muted")
-                                .child(StyledText::new(format!(
-                                    "Minimum {extra} channels assigned through required Pre-join Questions."
-                                )).with_highlights(vec![(
-                                    format!("Minimum {extra} channels assigned through required ").len()
-                                        ..format!("Minimum {extra} channels assigned through required Pre-join Questions").len(),
-                                    HighlightStyle {
-                                        color: Some(super::hsla("--text-link")),
-                                        ..HighlightStyle::default()
-                                    },
-                                )]))
+                                .child(super::message_text::styled_message(
+                                    "8Geut3",
+                                    &[("count", dc_intl::Arg::shown(&extra))],
+                                    "prejoinHook",
+                                    super::message_text::link_style(),
+                                ))
                                 .into_any_element(),
                         ))
                     }),
@@ -4834,7 +4824,7 @@ impl Root {
                     .child(
                         text(16., 20., 400., "--text-muted")
                             .text_center()
-                            .child("Add some channels that all users will see!"),
+                            .child(dc_intl::tr("Add some channels that all users will see!")),
                     )
                     .into_any_element()
             } else {
@@ -4854,12 +4844,12 @@ impl Root {
             .flex()
             .flex_col()
             .child(heading_lg(if advanced {
-                "Post-join Questions"
+                dc_intl::tr("Post-join Questions")
             } else {
-                "Questions"
+                dc_intl::tr("Questions")
             }))
             .child(div().mt(px(8.)).child(body_sm(
-                "Create questions to help members pick additional channels and roles. Their channel list will be customized based on their answers.",
+                dc_intl::tr("Create questions to help members pick additional channels and roles. Their channel list will be customized based on their answers."),
             )))
             .child(
                 div()
@@ -4868,14 +4858,14 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        link("See examples")
+                        link(dc_intl::tr("See examples"))
                             .id("onboarding-examples")
                             .on_click(cx.listener(|_, _, _, cx| cx.open_url(EXAMPLES))),
                     )
                     .child(link_dot())
                     .child(
                         // `dm(t)` and then `X$`: the save happens, the preview does not exist yet.
-                        link("Preview")
+                        link(dc_intl::tr("Preview"))
                             .id("onboarding-preview-link")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.onboarding_save_prompts(false, After::Nothing, cx);
@@ -4913,7 +4903,7 @@ impl Root {
         let open = state.coverage_open;
         let rules = self.onboarding_rules_channel(guild);
         let count = if missing.is_empty() {
-            "No".to_owned()
+            dc_intl::tr("No").to_owned()
         } else {
             missing.len().to_string()
         };
@@ -4941,8 +4931,9 @@ impl Root {
                             .when(percent <= 85., |this| {
                                 this.child(icon("ob_warning", 16., "--status-warning"))
                             })
-                            .child(text(12., 16., 500., "--text-muted").child(format!(
-                                "{count} public channels are missing from Questions and Default Channels."
+                            .child(text(12., 16., 500., "--text-muted").child(dc_intl::msg!(
+                                "nMVKCX",
+                                numChannelsMissing = count
                             ))),
                     )
                     .child(
@@ -5009,7 +5000,7 @@ impl Root {
                             .child(icon(channel_glyph(known, channel, rules), 12., "--interactive-text-active"))
                             .child(
                                 text(12., 16., 400., "--interactive-text-active")
-                                    .child(channel.name.clone()),
+                                    .child(crate::emoji_font::name(channel.name.clone())),
                             ),
                     );
                 }
@@ -5020,7 +5011,7 @@ impl Root {
                         .bg(solid("--background-base-lower"))
                         .flex()
                         .flex_col()
-                        .child(text(12., 16., 600., "--text-muted").child("CHANNELS NOT ASSIGNED"))
+                        .child(text(12., 16., 600., "--text-muted").child(dc_intl::tr("CHANNELS NOT ASSIGNED")))
                         .child(pills)
                         .child(
                             div()
@@ -5030,14 +5021,12 @@ impl Root {
                                 .gap(px(8.))
                                 .when(needed > 0, |this| {
                                     this.child(icon("ob_warning", 16., "--text-muted")).child(
-                                        text(12., 16., 400., "--text-muted").child(format!(
-                                            "Add at least {needed} more channels to Questions or Default Channels, or members will have a hard time finding them."
-                                        )),
+                                        text(12., 16., 400., "--text-muted").child(dc_intl::msg!("sX8890", numChannels = needed)),
                                     )
                                 })
                                 .when(needed == 0, |this| {
                                     this.child(
-                                        text(12., 16., 400., "--text-muted").child("No channels here"),
+                                        text(12., 16., 400., "--text-muted").child(dc_intl::tr("No channels here")),
                                     )
                                 }),
                         ),
@@ -5079,7 +5068,7 @@ impl Root {
                         .mr(px(8.))
                         .child(icon("ob_plus_circle", 20., "--text-brand")),
                 )
-                .child(text(16., 20., 500., "--text-brand").child("Add a Question"))
+                .child(text(16., 20., 500., "--text-brand").child(dc_intl::tr("Add a Question")))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = this.onboarding_mut().map_or(String::new(), |state| {
                         state.sequence += 1;
@@ -5099,9 +5088,9 @@ impl Root {
                     div()
                         .flex()
                         .flex_col()
-                        .child(heading_sm("Pre-join Questions"))
+                        .child(heading_sm(dc_intl::tr("Pre-join Questions")))
                         .child(div().mt(px(8.)).child(body_sm(
-                            "Members will be asked these questions before they join your server. Use them to assign channels and important roles. Pre-join Questions will also be available on the Channels & Roles page.",
+                            dc_intl::tr("Members will be asked these questions before they join your server. Use them to assign channels and important roles. Pre-join Questions will also be available on the Channels & Roles page."),
                         ))),
                 );
             }
@@ -5131,9 +5120,9 @@ impl Root {
         if !prejoin_only {
             separator = separator
                 .child(div().mt(px(20.)).child(rule()))
-                .child(div().mt(px(20.)).child(heading_sm("Post-join Questions")))
+                .child(div().mt(px(20.)).child(heading_sm(dc_intl::tr("Post-join Questions"))))
                 .child(div().mt(px(8.)).child(body_sm(
-                    "Members will be asked these questions after they join your server, on the Channels & Roles page. Use them to\nassign roles that members can pick later, like vanity roles.",
+                    dc_intl::tr("Members will be asked these questions after they join your server, on the Channels & Roles page. Use them to\nassign roles that members can pick later, like vanity roles."),
                 )));
         }
         list = list.child(separator);
@@ -5163,8 +5152,8 @@ impl Root {
             Some(list) => self.onboarding_edit_prompts(|prompts| *prompts = list, true, cx),
             None => {
                 self.onboarding_alert(
-                    "Cannot move this Question",
-                    "You cannot have more than 4 pre-join Questions".to_owned(),
+                    dc_intl::tr("Cannot move this Question"),
+                    dc_intl::msg!("pkbZ+U", numQuestions = MAX_PREJOIN),
                 );
                 cx.notify();
             }
@@ -5192,7 +5181,7 @@ impl Root {
             let id = id.clone();
             self.with_tip(
                 format!("onboarding-delete-{id}"),
-                Tip::text("Delete this question", Side::Top),
+                Tip::text(dc_intl::tr("Delete this question"), Side::Top),
                 div()
                     .id(SharedString::from(format!("onboarding-delete-{id}")))
                     .size(px(32.))
@@ -5268,7 +5257,7 @@ impl Root {
             .on_drop(cx.listener(move |this, drag: &PromptDrag, _, cx| {
                 this.onboarding_prompt_dropped(drag.0, drag_index, cx);
             }));
-        let label = format!("Question {}", index + 1);
+        let label = dc_intl::msg!("yjS3zs", index = index + 1);
         if collapsed {
             return base
                 .flex()
@@ -5289,15 +5278,9 @@ impl Root {
             )
         });
         let answers_label = if prompt.options.len() >= DROPDOWN_AT {
-            format!(
-                "Available Answers \u{2014} {} of {MAX_OPTIONS} shown in a dropdown list",
-                prompt.options.len()
-            )
+            dc_intl::msg!("AbvhZD", count = prompt.options.len(), total = MAX_OPTIONS)
         } else {
-            format!(
-                "Available Answers \u{2014} {} of {MAX_OPTIONS}",
-                prompt.options.len()
-            )
+            dc_intl::msg!("b7VxYX", count = prompt.options.len(), total = MAX_OPTIONS)
         };
         let mut options = div().flex().flex_wrap().gap(px(8.));
         for (position, answer) in prompt.options.iter().enumerate() {
@@ -5330,12 +5313,11 @@ impl Root {
                     .saturating_sub(ids.len())
             });
             match count {
-                0 => "Required".to_owned(),
-                1 => "Required + Assigns at least 1 channel".to_owned(),
-                count => format!("Required + Assigns at least {count} channels"),
+                0 => dc_intl::tr("Required").to_owned(),
+                count => dc_intl::format("0re8T6", &[("count", dc_intl::Arg::Num(count as f64))]),
             }
         } else {
-            "Required".to_owned()
+            dc_intl::tr("Required").to_owned()
         };
         let multi_id = id.clone();
         let required_id = id.clone();
@@ -5396,7 +5378,7 @@ impl Root {
                                     .child(checkbox(!prompt.single_select, false))
                                     .child(
                                         text(16., 20., 400., "--text-strong")
-                                            .child("Allow multiple answers"),
+                                            .child(dc_intl::tr("Allow multiple answers")),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.onboarding_edit_prompt(
@@ -5443,10 +5425,10 @@ impl Root {
     fn onboarding_title_examples(&self, prompt: &str, cx: &mut Context<Self>) -> AnyElement {
         let mut row = div().mt(px(4.)).flex().flex_wrap();
         for (index, example) in [
-            "What off-topic channels do you want?",
-            "What do you want notifications for?",
-            "What kind of events are you interested in?",
-            "What\u{2019}s your favorite book genre?",
+            dc_intl::tr("What off-topic channels do you want?"),
+            dc_intl::tr("What do you want notifications for?"),
+            dc_intl::tr("What kind of events are you interested in?"),
+            dc_intl::tr("What\u{2019}s your favorite book genre?"),
         ]
         .into_iter()
         .enumerate()
@@ -5484,7 +5466,7 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .child(text(12., 16., 400., "--text-muted").child("Here are some examples:"))
+            .child(text(12., 16., 400., "--text-muted").child(dc_intl::tr("Here are some examples:")))
             .child(row)
             .into_any_element()
     }
@@ -5580,7 +5562,7 @@ impl Root {
             .when(bad_emoji, |this| {
                 this.child(
                     text(12., 16., 500., "--text-feedback-critical")
-                        .child("This emoji no longer exists. Select a new one."),
+                        .child(dc_intl::tr("This emoji no longer exists. Select a new one.")),
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -5635,7 +5617,7 @@ impl Root {
                 24.,
                 "--interactive-text-default",
             )))
-            .child(text(16., 20., 500., "--text-strong").child("Add an Answer"))
+            .child(text(16., 20., 500., "--text-strong").child(dc_intl::tr("Add an Answer")))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if warn {
                     if let Some(state) = this.onboarding_mut() {
@@ -5779,22 +5761,17 @@ impl Root {
                     .pr(px(32.))
                     .flex()
                     .flex_col()
-                    .child(heading_lg("Welcome Sign"))
+                    .child(heading_lg(dc_intl::tr("Welcome Sign")))
                     .child(div().mt(px(8.)).child(body_sm_medium(
-                        "Tell new members what's special about your community and why you're excited to see them!",
+                        dc_intl::tr("Tell new members what's special about your community and why you're excited to see them!"),
                     )))
                     .child(div().mt(px(24.)).child(self.onboarding_welcome_section(guild, cx)))
                     .child(separator())
-                    .child(heading_lg("New Member To Do's"))
+                    .child(heading_lg(dc_intl::tr("New Member To Do's")))
                     .child(
                         div().mt(px(8.)).text_size(px(14.)).line_height(px(18.)).font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(StyledText::new(
-                                "Optionally add up to 5 tasks for your new members to do. Get them to talk and engage in your channels.",
-                            ).with_highlights(vec![(
-                                69..102,
-                                HighlightStyle { font_weight: Some(FontWeight(600.)), ..HighlightStyle::default() },
-                            )])),
+                            .child(super::message_text::bold_message("/lWYYS", &[])),
                     )
                     .child(
                         div()
@@ -5802,7 +5779,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child(body_sm_medium("Don't Do This: Too General"))
+                            .child(body_sm_medium(dc_intl::tr("Don't Do This: Too General")))
                             .child(
                                 div()
                                     .py(px(8.))
@@ -5828,16 +5805,16 @@ impl Root {
                                     )
                                     .child(
                                         div()
-                                            .child(text(16., 20., 600., "--text-strong").child("chat with the community"))
-                                            .child(text(12., 16., 500., "--text-muted").child("in #general")),
+                                            .child(text(16., 20., 600., "--text-strong").child(dc_intl::tr("chat with the community")))
+                                            .child(text(12., 16., 500., "--text-muted").child(dc_intl::tr("in #general"))),
                                     ),
                             ),
                     )
                     .child(div().mt(px(32.)).child(self.onboarding_tasks(guild, cx)))
                     .child(separator())
-                    .child(heading_lg("Resource Pages"))
+                    .child(heading_lg(dc_intl::tr("Resource Pages")))
                     .child(div().mt(px(8.)).child(body_sm_medium(
-                        "Turn read-only channels into fancy resource pages in your Server Guide. They will no longer appear on the channel list unless you enable All Channels. Resources come with some perks:",
+                        dc_intl::tr("Turn read-only channels into fancy resource pages in your Server Guide. They will no longer appear on the channel list unless you enable All Channels. Resources come with some perks:"),
                     )))
                     .child(
                         div()
@@ -5847,9 +5824,9 @@ impl Root {
                             .flex_col()
                             .children(
                                 [
-                                    "Members start at the top of pages instead of the bottom of a message thread",
-                                    "Chat bars and avatars are removed so it looks cleaner",
-                                    "All the content, embeds, media, and formatting will stay the same",
+                                    dc_intl::tr("Members start at the top of pages instead of the bottom of a message thread"),
+                                    dc_intl::tr("Chat bars and avatars are removed so it looks cleaner"),
+                                    dc_intl::tr("All the content, embeds, media, and formatting will stay the same"),
                                 ]
                                 .into_iter()
                                 .map(|line| {
@@ -5881,7 +5858,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(body_sm_medium("Example"))
+                    .child(body_sm_medium(dc_intl::tr("Example")))
                     .child(
                         div()
                             .mt(px(10.))
@@ -5899,8 +5876,8 @@ impl Root {
                             .bg(solid("--background-base-lowest"))
                             .flex()
                             .gap(px(4.))
-                            .child(tab("onboarding-tab-joiner", "Joiner", !member, false, cx))
-                            .child(tab("onboarding-tab-member", "Member", member, true, cx)),
+                            .child(tab("onboarding-tab-joiner", dc_intl::tr("Joiner"), !member, false, cx))
+                            .child(tab("onboarding-tab-member", dc_intl::tr("Member"), member, true, cx)),
                     ),
             )
             .into_any_element()
@@ -5916,7 +5893,7 @@ impl Root {
                 .child(
                     button(
                         "onboarding-setup-welcome",
-                        "Set Up Welcome Sign",
+                        dc_intl::tr("Set Up Welcome Sign"),
                         Look::Primary,
                         false,
                         false,
@@ -5985,9 +5962,9 @@ impl Root {
                 emoji.id.is_some() && self.onboarding_emoji_image(emoji).is_none()
             });
             let error = if !task_channel(known, channel) {
-                Some("Assigned channel is missing permissions for @everyone")
+                Some(dc_intl::tr("Assigned channel is missing permissions for @everyone"))
             } else if bad_emoji {
-                Some("This emoji no longer exists. Select a new one.")
+                Some(dc_intl::tr("This emoji no longer exists. Select a new one."))
             } else {
                 None
             };
@@ -6074,13 +6051,13 @@ impl Root {
                                     )
                                     .child(
                                         text(12., 16., 500., "--text-default")
-                                            .child(format!("in #{}", channel.name)),
+                                            .child(crate::emoji_font::name(dc_intl::msg!("Ngk8Nr", channelName = channel.name))),
                                     ),
                             )
                             .child(
                                 self.with_tip(
                                     format!("onboarding-task-edit-{index}"),
-                                    Tip::text("Edit", Side::Top),
+                                    Tip::text(dc_intl::t("bt75uw"), Side::Top),
                                     icon_button(
                                         SharedString::from(format!("onboarding-task-edit-{index}")),
                                         "ob_pencil",
@@ -6138,11 +6115,11 @@ impl Root {
                                 .text_color(color("--interactive-text-default")),
                         ),
                 )
-                .child(text(16., 20., 600., "--text-strong").child("Read the rules")),
+                .child(text(16., 20., 600., "--text-strong").child(dc_intl::tr("Read the rules"))),
         );
         if count < MAX_TASKS {
             list = list.child(
-                Self::onboarding_add_row("onboarding-add-task", "Add a task").on_click(
+                Self::onboarding_add_row("onboarding-add-task", dc_intl::tr("Add a task")).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.onboarding_open_task(None, window, cx);
                     }),
@@ -6219,12 +6196,12 @@ impl Root {
                         .child(
                             text(14., 18., 400., "--text-default")
                                 .flex_1()
-                                .child(channel.name.clone()),
+                                .child(crate::emoji_font::name(channel.name.clone())),
                         )
                         .child(
                             button(
                                 SharedString::from(format!("onboarding-suggested-{id}")),
-                                "Add",
+                                dc_intl::tr("Add"),
                                 Look::Primary,
                                 false,
                                 false,
@@ -6250,7 +6227,7 @@ impl Root {
                 }
             }
             column = column
-                .child(heading_sm("Recommended"))
+                .child(heading_sm(dc_intl::tr("Recommended")))
                 .child(
                     div()
                         .flex()
@@ -6258,7 +6235,7 @@ impl Root {
                         .justify_between()
                         .child(
                             text(12., 16., 500., "--text-muted")
-                                .child("We picked a few channels that are read-only"),
+                                .child(dc_intl::tr("We picked a few channels that are read-only")),
                         )
                         .child(
                             div()
@@ -6268,7 +6245,7 @@ impl Root {
                                 .items_center()
                                 .gap(px(4.))
                                 .child(icon("ob_check", 16., "--text-brand"))
-                                .child(text(12., 16., 600., "--text-brand").child("Dismiss All"))
+                                .child(text(12., 16., 600., "--text-brand").child(dc_intl::tr("Dismiss All")))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(state) = this.onboarding_mut() {
                                         state.dismissed_suggestions.extend(ids.iter().cloned());
@@ -6287,7 +6264,7 @@ impl Root {
                 .find(|channel| channel.id.to_string() == resource.channel_id);
             let Some(channel) = channel else { continue };
             let error = (!resource_channel(known, channel))
-                .then_some("Assigned channel must be readonly for @everyone");
+                .then_some(dc_intl::tr("Assigned channel must be readonly for @everyone"));
             let picture =
                 Self::resource_icon_url(resource).and_then(|url| self.images.get(&url).cloned());
             let edit = resource.clone();
@@ -6358,7 +6335,7 @@ impl Root {
                             .child(
                                 self.with_tip(
                                     format!("onboarding-resource-edit-{index}"),
-                                    Tip::text("Edit", Side::Top),
+                                    Tip::text(dc_intl::t("bt75uw"), Side::Top),
                                     icon_button(
                                         SharedString::from(format!(
                                             "onboarding-resource-edit-{index}"
@@ -6392,7 +6369,7 @@ impl Root {
         }
         if resources.len() < MAX_RESOURCES {
             column = column.child(
-                Self::onboarding_add_row("onboarding-add-resource", "Add a resource")
+                Self::onboarding_add_row("onboarding-add-resource", dc_intl::tr("Add a resource"))
                     .mt(px(0.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.onboarding_open_resource(None, cx);
@@ -6417,7 +6394,7 @@ impl Root {
                 .cloned()
         });
         let description = text(14., 18., 400., "--text-default")
-            .child("The recommended minimum size is 1920x480 and recommended aspect ratio is 4:1.");
+            .child(dc_intl::tr("The recommended minimum size is 1920x480 and recommended aspect ratio is 4:1."));
         let boost = |this: &mut Self, cx: &mut Context<Self>| {
             this.open_perks(super::server_boost::Perks::Banner, cx);
         };
@@ -6430,7 +6407,7 @@ impl Root {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .child(heading_lg("Server Guide Banner"))
+                    .child(heading_lg(dc_intl::tr("Server Guide Banner")))
                     .child(
                         div()
                             .id("onboarding-banner-level")
@@ -6445,7 +6422,7 @@ impl Root {
                             .gap(px(3.))
                             .child(icon("ob_boost_level", 14., "--interactive-text-default"))
                             .child(
-                                text(14., 18., 500., "--interactive-text-default").child("LVL 2"),
+                                text(14., 18., 500., "--interactive-text-default").child(dc_intl::tr("LVL 2")),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| boost(this, cx))),
                     ),
@@ -6460,7 +6437,7 @@ impl Root {
                     .child(if unlocked {
                         button(
                             "onboarding-banner-upload",
-                            "Upload Background",
+                            dc_intl::tr("Upload Background"),
                             Look::Primary,
                             true,
                             false,
@@ -6495,7 +6472,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(gpui::black())
-                                    .child("Unlock with Boosting"),
+                                    .child(dc_intl::tr("Unlock with Boosting")),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| boost(this, cx)))
                     }),
@@ -6550,25 +6527,15 @@ impl Root {
         let from_questions = required_reach(known, &ids, &state.saved.prompts, false)
             .len()
             .saturating_sub(channel_count);
-        let plural = |count: usize, one: &str, many: &str| {
-            if count == 1 {
-                format!("{count} {one}")
-            } else {
-                format!("{count} {many}")
-            }
-        };
         let channels_started = channel_count > 0 || advanced;
         let channels_text = if advanced {
-            format!(
-                "You have {} and at least {} assigned by questions.",
-                plural(channel_count, "Default Channel", "Default Channels"),
-                plural(from_questions, "channel", "channels"),
+            dc_intl::msg!(
+                "nHwnLK",
+                numDefaultChannels = channel_count,
+                numFromQuestions = from_questions
             )
         } else {
-            format!(
-                "You have {}",
-                plural(channel_count, "Default Channel", "Default Channels")
-            )
+            dc_intl::msg!("HxEwSv", numDefaultChannels = channel_count)
         };
         let (covered, missing) = coverage(known, &ids, &state.saved.prompts);
         let total = covered.len() + missing.len();
@@ -6591,23 +6558,23 @@ impl Root {
         } else {
             Status::None
         };
-        let count_text = format!("{} of {total}", covered.len());
-        let question_rest =
-            " public channels are assignable through Questions and Default Channels.";
         let question_text = text(12., 16., 400., "--text-default")
-            .child(
-                StyledText::new(format!("{count_text}{question_rest}")).with_highlights(vec![(
-                    0..count_text.len(),
-                    HighlightStyle {
-                        color: Some(if percent > 85. {
-                            super::hsla("--text-strong")
-                        } else {
-                            super::hsla("--status-warning")
-                        }),
-                        ..HighlightStyle::default()
-                    },
-                )]),
-            )
+            .child(super::message_text::styled_message(
+                "iuNisr",
+                &[
+                    ("numChannels", dc_intl::Arg::Num(covered.len() as f64)),
+                    ("numTotalChannels", dc_intl::Arg::shown(&total)),
+                ],
+                "channelsHook",
+                HighlightStyle {
+                    color: Some(if percent > 85. {
+                        super::hsla("--text-strong")
+                    } else {
+                        super::hsla("--status-warning")
+                    }),
+                    ..HighlightStyle::default()
+                },
+            ))
             .into_any_element();
         let viewable = self.onboarding_viewable(guild);
         let settings = &state.home;
@@ -6623,11 +6590,11 @@ impl Root {
             Status::Good
         };
         let guide_text = if !guide_valid {
-            GUIDE_INVALID
+            dc_intl::tr(GUIDE_INVALID)
         } else if !guide_started {
-            "Set up your Server Guide to help new members get started."
+            dc_intl::tr("Set up your Server Guide to help new members get started.")
         } else {
-            "Your Welcome Message, Banner, To Do tasks, and Resources are all set up"
+            dc_intl::tr("Your Welcome Message, Banner, To Do tasks, and Resources are all set up")
         };
         let guide_tint = if guide_started && !guide_valid {
             "--text-feedback-critical"
@@ -6660,9 +6627,9 @@ impl Root {
                 self.onboarding_review_row(
                     "channels",
                     if advanced {
-                        "Default Channels & Pre-join Questions"
+                        dc_intl::tr("Default Channels & Pre-join Questions")
                     } else {
-                        "Default Channels"
+                        dc_intl::tr("Default Channels")
                     },
                     text(12., 16., 400., "--text-default")
                         .child(channels_text)
@@ -6685,9 +6652,9 @@ impl Root {
             .child(self.onboarding_review_row(
                 "questions",
                 if advanced {
-                    "Post-join Questions"
+                    dc_intl::tr("Post-join Questions")
                 } else {
-                    "Questions"
+                    dc_intl::tr("Questions")
                 },
                 question_text,
                 "ob_friends",
@@ -6701,7 +6668,7 @@ impl Root {
             .child(
                 self.onboarding_review_row(
                     "guide",
-                    "Server Guide",
+                    dc_intl::tr("Server Guide"),
                     text(12., 16., 400., guide_tint)
                         .child(guide_text)
                         .into_any_element(),
@@ -6716,18 +6683,18 @@ impl Root {
         if completed {
             let enabled = state.saved.enabled;
             let label = if enabled {
-                "Onboarding is Enabled"
+                dc_intl::tr("Onboarding is Enabled")
             } else {
-                "Onboarding is Disabled"
+                dc_intl::tr("Onboarding is Disabled")
             };
             return div()
                 .flex()
                 .flex_col()
-                .child(heading_lg("Onboarding"))
+                .child(heading_lg(dc_intl::tr("Onboarding")))
                 .child(
                     div().mt(px(8.)).w(px(670.)).child(
                         text(16., 20., 400., "--text-default").child(
-                            "Give your members a simple starting experience with custom channels, roles, and first steps.",
+                            dc_intl::tr("Give your members a simple starting experience with custom channels, roles, and first steps."),
                         ),
                     ),
                 )
@@ -6738,13 +6705,13 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            link("See examples")
+                            link(dc_intl::tr("See examples"))
                                 .id("onboarding-examples-edit")
                                 .on_click(cx.listener(|_, _, _, cx| cx.open_url(EXAMPLES))),
                         )
                         .child(link_dot())
                         // `r`: the full server preview does not exist yet.
-                        .child(link("Preview").id("onboarding-preview-edit"))
+                        .child(link(dc_intl::tr("Preview")).id("onboarding-preview-edit"))
                         .child(link_dot())
                         .child(self.onboarding_mode_link(cx)),
                 )
@@ -6756,12 +6723,12 @@ impl Root {
                         .bg(solid("--background-base-lower"))
                         .flex()
                         .flex_col()
-                        .child(heading_sm("Recent Updates"))
+                        .child(heading_sm(dc_intl::tr("Recent Updates")))
                         .child(div().mt(px(8.)).child(body_sm_medium(
-                            "\u{2022} You can now upload custom images for New Member To Dos and Resource Pages.",
+                            format!("\u{2022} {}", dc_intl::t("z9k21H")),
                         )))
                         .child(body_sm_medium(
-                            "\u{2022} Added a custom description option for Resource pages",
+                            format!("\u{2022} {}", dc_intl::t("t1Lele")),
                         )),
                 )
                 .child(
@@ -6791,7 +6758,7 @@ impl Root {
                                         .child(text(16., 20., 500., "--text-strong").child(label))
                                         .child(
                                             text(14., 18., 400., "--text-subtle")
-                                                .child("Changes will not take effect until you save."),
+                                                .child(dc_intl::tr("Changes will not take effect until you save.")),
                                         ),
                                 )
                                 .child(super::create_channel::switch(enabled))
@@ -6828,9 +6795,9 @@ impl Root {
                                     .flex_col()
                                     .gap(px(2.))
                                     // `gY` tests `length >= 0` here, so this build is always ready.
-                                    .child(heading_sm("You're ready to enable"))
+                                    .child(heading_sm(dc_intl::tr("You're ready to enable")))
                                     .child(text(12., 16., 400., "--text-default").child(
-                                        "Push the big blue button to turn on your new member experience!",
+                                        dc_intl::tr("Push the big blue button to turn on your new member experience!"),
                                     )),
                             )
                             .child(
@@ -6842,7 +6809,7 @@ impl Root {
                                     .child(
                                         button(
                                             "onboarding-review-preview",
-                                            "Preview",
+                                            dc_intl::tr("Preview"),
                                             Look::Secondary,
                                             false,
                                             false,
@@ -6852,7 +6819,7 @@ impl Root {
                                     .child(
                                         button(
                                             "onboarding-enable",
-                                            "Enable Onboarding",
+                                            dc_intl::tr("Enable Onboarding"),
                                             Look::Primary,
                                             false,
                                             false,
@@ -6874,7 +6841,7 @@ impl Root {
                         .gap(px(8.))
                         .child(icon("ob_warning", 12., "--text-muted"))
                         .child(text(14., 18., 500., "--text-muted").child(
-                            "Once enabled, getting a role will not bypass a member through verification and Rules. To manually verify members, you can right click a user and select Verify Member, or use the Members tab.",
+                            dc_intl::tr("Once enabled, getting a role will not bypass a member through verification and Rules. To manually verify members, you can right click a user and select Verify Member, or use the Members tab."),
                         )),
                 )
             })
@@ -6897,9 +6864,9 @@ impl Root {
     ) -> AnyElement {
         let badge = match status {
             Status::None => None,
-            Status::Good => Some(("ob_check", "--status-positive", "Good")),
-            Status::Warning => Some(("ob_warning", "--text-feedback-warning", "Warning")),
-            Status::Required => Some(("ob_warning", "--text-feedback-critical", "Required")),
+            Status::Good => Some(("ob_check", "--status-positive", dc_intl::tr("Good"))),
+            Status::Warning => Some(("ob_warning", "--text-feedback-warning", dc_intl::t("yTa+di"))),
+            Status::Required => Some(("ob_warning", "--text-feedback-critical", dc_intl::tr("Required"))),
         };
         let open = cx.listener(
             move |this: &mut Self,
@@ -6972,7 +6939,7 @@ impl Root {
                     .child(if started {
                         button(
                             SharedString::from(format!("onboarding-edit-{id}")),
-                            "Edit",
+                            dc_intl::t("bt75uw"),
                             Look::Secondary,
                             false,
                             false,
@@ -6982,7 +6949,7 @@ impl Root {
                     } else {
                         button(
                             SharedString::from(format!("onboarding-setup-{id}")),
-                            "Set up",
+                            dc_intl::tr("Set up"),
                             Look::Secondary,
                             false,
                             false,
@@ -7042,15 +7009,15 @@ impl Root {
                 let advanced = *advanced;
                 let (title, body, label) = if advanced {
                     (
-                        "Advanced Server Setup",
-                        "Have an advanced server setup? Enable this mode to meet requirements via Default Channels and Questions combined.",
-                        "Enable",
+                        dc_intl::tr("Advanced Server Setup"),
+                        dc_intl::tr("Have an advanced server setup? Enable this mode to meet requirements via Default Channels and Questions combined."),
+                        dc_intl::tr("Enable"),
                     )
                 } else {
                     (
-                        "Disable Advanced Server Setup",
-                        "Return to the regular requirements where at least one Default Channel must be chattable.",
-                        "Disable",
+                        dc_intl::tr("Disable Advanced Server Setup"),
+                        dc_intl::tr("Return to the regular requirements where at least one Default Channel must be chattable."),
+                        dc_intl::t("R9GHya"),
                     )
                 };
                 modal::Spec {
@@ -7059,7 +7026,7 @@ impl Root {
                     subtitle: Some(div().child(body).into_any_element()),
                     body: None,
                     buttons: vec![
-                        modal::button("onboarding-mode-cancel", "Cancel", Tone::Secondary, close),
+                        modal::button("onboarding-mode-cancel", dc_intl::t("ETE/oC"), Tone::Secondary, close),
                         modal::button(
                             "onboarding-mode-confirm",
                             label,
@@ -7082,7 +7049,7 @@ impl Root {
                 body: None,
                 buttons: vec![modal::button(
                     "onboarding-alert-ok",
-                    "Okay",
+                    dc_intl::tr("Okay"),
                     Tone::Primary,
                     close,
                 )],
@@ -7092,18 +7059,18 @@ impl Root {
                 let (prompt, index) = (prompt.clone(), *index);
                 modal::Spec {
                     id: "onboarding-dropdown-note",
-                    title: "Changing answers to a dropdown".into(),
+                    title: dc_intl::tr("Changing answers to a dropdown").into(),
                     subtitle: Some(
                         div()
-                            .child("When adding 13 or more answers to a question, we show them to members as dropdown options without descriptions.")
+                            .child(dc_intl::msg!("kPQKai", thresholdCount = 13))
                             .into_any_element(),
                     ),
                     body: None,
                     buttons: vec![
-                        modal::button("onboarding-dropdown-cancel", "Cancel", Tone::Secondary, close),
+                        modal::button("onboarding-dropdown-cancel", dc_intl::t("ETE/oC"), Tone::Secondary, close),
                         modal::button(
                             "onboarding-dropdown-ok",
-                            "Okay",
+                            dc_intl::tr("Okay"),
                             Tone::Primary,
                             move |this, window, cx| {
                                 if let Some(state) = this.onboarding_mut() {
@@ -7249,6 +7216,7 @@ impl Root {
                 .child(panel.posed(pose)),
         )
         .with_priority(1)
+        .stacked()
         .into_any_element()
     }
 
@@ -7307,7 +7275,7 @@ impl Root {
                     .child(
                         button(
                             SharedString::from(format!("{id}-cancel")),
-                            "Cancel",
+                            dc_intl::t("ETE/oC"),
                             Look::Secondary,
                             true,
                             false,
@@ -7324,7 +7292,7 @@ impl Root {
                     .child(
                         button(
                             SharedString::from(format!("{id}-save")),
-                            "Save",
+                            dc_intl::t("R3BPH+"),
                             Look::Primary,
                             true,
                             !save_enabled,
@@ -7348,7 +7316,7 @@ impl Root {
         div()
             .id(id)
             .cursor_pointer()
-            .child(text(16., 20., 500., "--text-feedback-critical").child("Remove"))
+            .child(text(16., 20., 500., "--text-feedback-critical").child(dc_intl::t("N86XcP")))
             .on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
             .into_any_element()
     }
@@ -7496,7 +7464,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(Self::onboarding_form_title("1. Add an answer", true, true))
+                    .child(Self::onboarding_form_title(dc_intl::tr("1. Add an answer"), true, true))
                     .child(self.onboarding_input(
                         &dialog.title.editor,
                         dialog.title_error.is_some(),
@@ -7515,7 +7483,7 @@ impl Root {
                     .flex_col()
                     .gap(px(8.))
                     .child(Self::onboarding_form_title(
-                        "2. Assign channels and/or roles",
+                        dc_intl::tr("2. Assign channels and/or roles"),
                         false,
                         true,
                     ))
@@ -7525,7 +7493,7 @@ impl Root {
                         &dialog.channel_query,
                         &dialog.channels,
                         false,
-                        "@everyone must have View permission for channels used in answers",
+                        dc_intl::tr("@everyone must have View permission for channels used in answers"),
                         cx,
                     ))
                     .child(search(
@@ -7534,7 +7502,7 @@ impl Root {
                         &dialog.role_query,
                         &dialog.roles,
                         true,
-                        "Members will receive all channels granted by these roles",
+                        dc_intl::tr("Members will receive all channels granted by these roles"),
                         cx,
                     ))
                     .children(dialog.roles_error.map(|message| {
@@ -7546,11 +7514,11 @@ impl Root {
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::onboarding_form_title("3. Pick an emoji", false, true))
+                    .child(Self::onboarding_form_title(dc_intl::tr("3. Pick an emoji"), false, true))
                     .child(
                         div().mt(px(4.)).child(
                             text(14., 18., 400., "--text-subtle")
-                                .child("Optional, but why not add some fun?"),
+                                .child(dc_intl::tr("Optional, but why not add some fun?")),
                         ),
                     )
                     .child(
@@ -7637,7 +7605,7 @@ impl Root {
         );
         self.onboarding_dialog(
             "onboarding-answer-dialog",
-            format!("Question {}", dialog.index + 1).into(),
+            dc_intl::msg!("yjS3zs", index = dialog.index + 1).into(),
             Some(dialog.prompt_title.clone().into()),
             true,
             body,
@@ -7685,7 +7653,7 @@ impl Root {
                         .into_any_element(),
                     None => text(16., 20., 400., "--input-placeholder-text-default")
                         .pt(px(1.))
-                        .child("Select...")
+                        .child(dc_intl::tr("Select..."))
                         .into_any_element(),
                 })
                 .child(if open {
@@ -7737,9 +7705,9 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(Self::onboarding_form_title("Message Author", true, false))
+                    .child(Self::onboarding_form_title(dc_intl::tr("Message Author"), true, false))
                     .child(body_sm(
-                        "Members with permissions to manage the guild and roles.",
+                        dc_intl::tr("Members with permissions to manage the guild and roles."),
                     ))
                     .child(self.onboarding_select(
                         "onboarding-welcome-author",
@@ -7754,28 +7722,19 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(Self::onboarding_form_title("Welcome Message", false, false))
+                    .child(Self::onboarding_form_title(dc_intl::tr("Welcome Message"), false, false))
                     .child(
                         div()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
                             .child(
-                                StyledText::new(
-                                    "TIP: Use [@username] to mention the member by name.",
-                                )
-                                .with_highlights(vec![(
-                                    0..4,
-                                    HighlightStyle {
-                                        font_weight: Some(FontWeight(600.)),
-                                        ..HighlightStyle::default()
-                                    },
-                                )]),
+                                super::message_text::bold_message("6biC4R", &[]),
                             ),
                     )
                     .child(self.onboarding_text_area(
                         &dialog.message.editor,
-                        WELCOME_PLACEHOLDER,
+                        dc_intl::tr(WELCOME_PLACEHOLDER),
                         89.,
                         cx,
                     ))
@@ -7797,7 +7756,7 @@ impl Root {
         );
         self.onboarding_dialog(
             "onboarding-welcome-dialog",
-            "Set up welcome sign".into(),
+            dc_intl::tr("Set up welcome sign").into(),
             None,
             false,
             body,
@@ -7886,9 +7845,9 @@ impl Root {
             task_title_error(&title)
         };
         let chat_label = match found.map(|channel| channel.kind) {
-            Some(ChannelKind::Other(16)) => "Member posts or responds in the media channel",
-            Some(ChannelKind::Other(15)) => "Member posts or responds in the forum",
-            _ => "Member sends a message in the channel",
+            Some(ChannelKind::Other(16)) => dc_intl::tr("Member posts or responds in the media channel"),
+            Some(ChannelKind::Other(15)) => dc_intl::t("x5Di7M"),
+            _ => dc_intl::tr("Member sends a message in the channel"),
         };
         let radio = |id: &'static str, label: &'static str, value: u64, cx: &mut Context<Self>| {
             let allowed = found
@@ -7981,7 +7940,7 @@ impl Root {
                     .flex_col()
                     .gap(px(8.))
                     .child(Self::onboarding_form_title(
-                        "What should the new member do?",
+                        dc_intl::tr("What should the new member do?"),
                         true,
                         false,
                     ))
@@ -7991,7 +7950,7 @@ impl Root {
                         40.,
                         cx,
                     ))
-                    .children(title_error.map(|message| {
+                    .children(title_error.clone().map(|message| {
                         text(12., 16., 400., "--text-feedback-critical").child(message)
                     })),
             )
@@ -8002,14 +7961,14 @@ impl Root {
                     .flex_col()
                     .gap(px(8.))
                     .child(Self::onboarding_form_title(
-                        "Where should they do it?",
+                        dc_intl::tr("Where should they do it?"),
                         true,
                         false,
                     ))
                     .child(self.onboarding_select("onboarding-task-channel", value, open, cx))
                     .child(
                         text(12., 16., 500., "--text-muted")
-                            .child("Channels must be viewable by @everyone"),
+                            .child(dc_intl::tr("Channels must be viewable by @everyone")),
                     ),
             )
             .child(separator())
@@ -8018,9 +7977,9 @@ impl Root {
                     .flex()
                     .justify_between()
                     .child(
-                        div().child(heading_sm("Upload a custom thumbnail")).child(
+                        div().child(heading_sm(dc_intl::tr("Upload a custom thumbnail"))).child(
                             text(12., 16., 500., "--text-muted")
-                                .child("72x72 minimum. 1:1 aspect ratio. PNG, JPG"),
+                                .child(dc_intl::tr("72x72 minimum. 1:1 aspect ratio. PNG, JPG")),
                         ),
                     )
                     .child(div().pr(px(8.)).child(thumb)),
@@ -8032,7 +7991,7 @@ impl Root {
                     .flex_col()
                     .gap(px(8.))
                     .child(Self::onboarding_form_title(
-                        "This task is complete when:",
+                        dc_intl::tr("This task is complete when:"),
                         true,
                         false,
                     ))
@@ -8045,7 +8004,7 @@ impl Root {
                             .gap(px(16.))
                             .child(radio(
                                 "onboarding-task-view",
-                                "Member visits the channel",
+                                dc_intl::tr("Member visits the channel"),
                                 0,
                                 cx,
                             ))
@@ -8078,7 +8037,7 @@ impl Root {
         );
         self.onboarding_dialog(
             "onboarding-task-dialog",
-            "Edit task".into(),
+            dc_intl::tr("Edit task").into(),
             None,
             false,
             body,
@@ -8134,14 +8093,14 @@ impl Root {
                     .flex_col()
                     .gap(px(8.))
                     .child(Self::onboarding_form_title(
-                        "1. Choose a resource channel",
+                        dc_intl::tr("1. Choose a resource channel"),
                         true,
                         false,
                     ))
                     .child(self.onboarding_select("onboarding-resource-channel", value, open, cx))
                     .child(
                         text(12., 16., 500., "--text-muted")
-                            .child("You can only select channels that are readonly for @everyone."),
+                            .child(dc_intl::tr("You can only select channels that are readonly for @everyone.")),
                     ),
             )
             .child(separator())
@@ -8151,7 +8110,7 @@ impl Root {
                     .flex_col()
                     .gap(px(8.))
                     .child(Self::onboarding_form_title(
-                        "2. Give this resource a name",
+                        dc_intl::tr("2. Give this resource a name"),
                         true,
                         false,
                     ))
@@ -8164,13 +8123,13 @@ impl Root {
                     .flex_col()
                     .gap(px(8.))
                     .child(Self::onboarding_form_title(
-                        "3. Give this resource a description",
+                        dc_intl::tr("3. Give this resource a description"),
                         false,
                         false,
                     ))
                     .child(self.onboarding_text_area(
                         &dialog.description.editor,
-                        "Ex: Rules for the server",
+                        dc_intl::tr("Ex: Rules for the server"),
                         89.,
                         cx,
                     )),
@@ -8183,10 +8142,10 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
-                            .child(heading_sm("4. Upload a custom thumbnail"))
+                            .child(heading_sm(dc_intl::tr("4. Upload a custom thumbnail")))
                             .child(
                                 text(12., 16., 500., "--text-muted")
-                                    .child("72x72 minimum. 1:1 aspect ratio. PNG, JPG"),
+                                    .child(dc_intl::tr("72x72 minimum. 1:1 aspect ratio. PNG, JPG")),
                             ),
                     )
                     .child(
@@ -8247,7 +8206,7 @@ impl Root {
         );
         self.onboarding_dialog(
             "onboarding-resource-dialog",
-            "Edit resource".into(),
+            dc_intl::tr("Edit resource").into(),
             None,
             true,
             body,
@@ -8264,11 +8223,7 @@ impl Root {
             }
         };
         if !dialog.reviewing {
-            let line = |emoji: &'static str,
-                        before: &'static str,
-                        strong: &'static str,
-                        after: &'static str| {
-                let content = format!("{before}{strong}{after}");
+            let line = |emoji: &'static str, message: &'static str| {
                 div()
                     .flex()
                     .gap(px(12.))
@@ -8280,51 +8235,38 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-muted"))
-                            .child(StyledText::new(content).with_highlights(vec![(
-                                before.len()..before.len() + strong.len(),
+                            .child(super::message_text::styled_message(
+                                message,
+                                &[],
+                                "emphasisHook",
                                 HighlightStyle {
                                     color: Some(super::hsla("--text-strong")),
                                     font_weight: Some(FontWeight(500.)),
                                     ..HighlightStyle::default()
                                 },
-                            )])),
+                            )),
                     )
             };
             return modal::render(
                 modal::Spec {
                     id: "onboarding-unlock-note",
-                    title: "Allow @everyone".into(),
+                    title: dc_intl::tr("Allow @everyone").into(),
                     subtitle: None,
                     body: Some(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(16.))
-                            .child(line(
-                                "\u{1F440}",
-                                "Default Channels need ",
-                                "View Channel permission for @everyone.",
-                                " Members can't be opted into channels they don't have access to.",
-                            ))
-                            .child(line(
-                                "\u{1F929}",
-                                "Letting your members view top channels will ",
-                                "help them understand your community.",
-                                "",
-                            ))
-                            .child(line(
-                                "\u{1F4DA}",
-                                "Don't worry, new members still need to ",
-                                "agree to the rules",
-                                " before chatting in your server.",
-                            ))
+                            .child(line("\u{1F440}", "8JzOBn"))
+                            .child(line("\u{1F929}", "UcGDkt"))
+                            .child(line("\u{1F4DA}", "kALJ5q"))
                             .into_any_element(),
                     ),
                     buttons: vec![
-                        modal::button("onboarding-unlock-cancel", "Cancel", Tone::Secondary, close),
+                        modal::button("onboarding-unlock-cancel", dc_intl::t("ETE/oC"), Tone::Secondary, close),
                         modal::button(
                             "onboarding-unlock-review",
-                            "Review Permissions",
+                            dc_intl::tr("Review Permissions"),
                             Tone::Primary,
                             |this, _, _| {
                                 if let Some(Dialog::Unlock(dialog)) = this
@@ -8368,7 +8310,7 @@ impl Root {
                             .gap(px(8.))
                             .child(icon(glyph, 16., "--icon-muted"))
                             .child(
-                                text(16., 20., 500., "--text-default").child(channel.name.clone()),
+                                text(16., 20., 500., "--text-default").child(crate::emoji_font::name(channel.name.clone())),
                             ),
                     )
                     .child(checkbox(dialog.selected.contains(&id), false))
@@ -8391,10 +8333,10 @@ impl Root {
         modal::render(
             modal::Spec {
                 id: "onboarding-unlock-review-dialog",
-                title: "Update Channel Permissions".into(),
+                title: dc_intl::tr("Update Channel Permissions").into(),
                 subtitle: Some(
                     div()
-                        .child("Select channels to allow everyone to either view this channel and/or connect to voice")
+                        .child(dc_intl::tr("Select channels to allow everyone to either view this channel and/or connect to voice"))
                         .into_any_element(),
                 ),
                 body: Some(
@@ -8407,11 +8349,7 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(text(12., 16., 600., "--text-muted").child(if count == 1 {
-                                    "1 Private Channel".to_owned()
-                                } else {
-                                    format!("{count} Private Channels")
-                                }))
+                                .child(text(12., 16., 600., "--text-muted").child(dc_intl::msg!("rrYCq2", count = count)))
                                 .child(
                                     div()
                                         .id("onboarding-unlock-all")
@@ -8420,7 +8358,7 @@ impl Root {
                                         .items_center()
                                         .gap(px(8.))
                                         .child(checkbox(all_selected, false))
-                                        .child(text(14., 18., 400., "--text-default").child("Select All"))
+                                        .child(text(14., 18., 400., "--text-default").child(dc_intl::tr("Select All")))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(Dialog::Unlock(dialog)) = this
                                                 .onboarding_mut()
@@ -8440,16 +8378,16 @@ impl Root {
                         .child(
                             div().mt(px(8.)).child(
                                 text(12., 16., 400., "--text-muted")
-                                    .child("@everyone role will be granted View Channel and Connect permissions."),
+                                    .child(dc_intl::t("OP/pKr")),
                             ),
                         )
                         .into_any_element(),
                 ),
                 buttons: vec![
-                    modal::button("onboarding-unlock-back", "Cancel", Tone::Secondary, close),
+                    modal::button("onboarding-unlock-back", dc_intl::t("ETE/oC"), Tone::Secondary, close),
                     modal::button(
                         "onboarding-unlock-update",
-                        "Update Permissions",
+                        dc_intl::tr("Update Permissions"),
                         if any { Tone::Primary } else { Tone::PrimaryDisabled },
                         |this, _, cx| this.onboarding_unlock_selected(cx),
                     ),
@@ -8697,7 +8635,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Channels"),
+                        .child(dc_intl::tr("Channels")),
                 )
             });
         for (channel, nested) in rows {
@@ -8774,7 +8712,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Roles"),
+                        .child(dc_intl::tr("Roles")),
                 )
             });
         for (id, name) in roles {
@@ -8922,7 +8860,7 @@ impl Root {
             .child(
                 item(
                     "onboarding-thumb-emoji",
-                    "Choose Emoji",
+                    dc_intl::tr("Choose Emoji"),
                     "menu_add_reaction",
                     "--text-default",
                 )
@@ -8948,7 +8886,7 @@ impl Root {
             .child(
                 item(
                     "onboarding-thumb-upload",
-                    "Upload Icon",
+                    dc_intl::tr("Upload Icon"),
                     "ob_upload",
                     "--text-default",
                 )
@@ -8966,7 +8904,7 @@ impl Root {
                 this.child(
                     item(
                         "onboarding-thumb-clear",
-                        "Remove Image",
+                        dc_intl::tr("Remove Image"),
                         "ob_trash",
                         "--text-feedback-critical",
                     )

@@ -57,11 +57,11 @@ const FEEDBACK_MAX: usize = 300;
 fn options(detected: bool) -> [&'static str; 2] {
     [
         if detected {
-            "Wrong Game Is Shown"
+            dc_intl::tr("Wrong Game Is Shown")
         } else {
-            "Game Not Detected"
+            dc_intl::tr("Game Not Detected")
         },
-        "Other Feedback",
+        dc_intl::tr("Other Feedback"),
     ]
 }
 
@@ -100,14 +100,11 @@ impl Root {
     ) {
         let query = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
-            editor.set_placeholder(
-                if detected.is_some() {
-                    "Search correct game"
-                } else {
-                    "Search game"
-                }
-                .to_owned(),
-            );
+            editor.set_placeholder_message(if detected.is_some() {
+                "Search correct game"
+            } else {
+                "Search game"
+            });
             editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
             editor
@@ -117,7 +114,7 @@ impl Root {
             // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
             style.line_height = 21.;
             let mut editor = Editor::new(style, cx);
-            editor.set_placeholder("Describe issues".to_owned());
+            editor.set_placeholder_message("Describe issues");
             editor.set_enter_inserts_newline(true);
             editor.set_max_height(px(4. * 21.));
             editor.set_keeps_text(true);
@@ -310,11 +307,11 @@ impl Root {
                         }))
                 });
                 (
-                    "What went wrong?",
+                    dc_intl::tr("What went wrong?"),
                     div()
                         .flex()
                         .flex_col()
-                        .child(muted("Please select your issue"))
+                        .child(muted(dc_intl::tr("Please select your issue")))
                         // `radioGroup_QYgmpy` sits 8px below the 16px gap; the group pads 8 above and 4 below, and spaces options 16.
                         .child(
                             div()
@@ -525,18 +522,18 @@ impl Root {
                 let submit_ready = !query_text.trim().is_empty();
                 (
                     if detected.is_some() {
-                        "Wrong Game Is Shown"
+                        dc_intl::tr("Wrong Game Is Shown")
                     } else {
-                        "Game Not Detected"
+                        dc_intl::tr("Game Not Detected")
                     },
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(16.))
                         .child(muted(if detected.is_some() {
-                            "Let us know which game this is supposed to be"
+                            dc_intl::tr("Let us know which game this is supposed to be")
                         } else {
-                            "Let us know which game you're currently playing"
+                            dc_intl::tr("Let us know which game you're currently playing")
                         }))
                         .children(detected_frame.map(|frame| {
                             div()
@@ -550,7 +547,7 @@ impl Root {
                         .into_any_element(),
                     vec![modal::button(
                         "report-issue-submit",
-                        "Submit",
+                        dc_intl::tr("Submit"),
                         if submit_ready {
                             Tone::Primary
                         } else {
@@ -563,13 +560,13 @@ impl Root {
             Step::OtherFeedback => {
                 let submit_ready = !feedback_text.trim().is_empty();
                 (
-                    "Other Feedback",
+                    dc_intl::tr("Other Feedback"),
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(16.))
                         .child(muted(
-                            "Please describe any issues you're seeing, or how we can improve game information or game activity.",
+                            dc_intl::tr("Please describe any issues you're seeing, or how we can improve game information or game activity."),
                         ))
                         // `wrapper_UcGqzv` around `textArea_uI0xjn` (`rows` 4 of module 103557, no override: 4 * 21 + 24 + 2 = 110).
                         .child(
@@ -586,7 +583,7 @@ impl Root {
                         .into_any_element(),
                     vec![modal::button(
                         "report-issue-submit",
-                        "Submit",
+                        dc_intl::tr("Submit"),
                         if submit_ready {
                             Tone::Primary
                         } else {

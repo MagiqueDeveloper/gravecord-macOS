@@ -65,6 +65,14 @@ pub(super) fn failure_reason_text(reason: u64, app_name: &str) -> Option<String>
 }
 
 /// A user message type that is a command's reply (`isCommandType`: chat input and context menu commands).
+/// What the toast of a refused edit says: the server's reason, when it gave one.
+fn edit_failed_text(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) => dc_intl::msg!("composer.edit-failed-why", reason = reason),
+        None => dc_intl::t("composer.edit-failed").to_owned(),
+    }
+}
+
 fn is_command_kind(kind: u64) -> bool {
     kind == 20 || kind == 23
 }
@@ -261,7 +269,7 @@ impl Root {
                 Some(error) => (
                     error
                         .clone()
-                        .unwrap_or_else(|| "This interaction failed".to_owned()),
+                        .unwrap_or_else(|| dc_intl::tr("This interaction failed").to_owned()),
                     false,
                     true,
                 ),
@@ -274,9 +282,9 @@ impl Root {
                         .and_then(|(nonce, _)| self.stores.interactions.get(nonce))
                         .is_some_and(|known| known.state == dc_state::interactions::State::Created);
                     if created {
-                        (format!("{} is thinking...", local.app_name), true, false)
+                        (dc_intl::msg!("7ePV4t", applicationName = local.app_name), true, false)
                     } else {
-                        ("Sending command...".to_owned(), true, false)
+                        (dc_intl::tr("Sending command...").to_owned(), true, false)
                     }
                 }
             },
@@ -288,10 +296,10 @@ impl Root {
                 }
                 let sent_at = (message.id >> 22) as i64 + DISCORD_EPOCH_MS;
                 if chrono::Utc::now().timestamp_millis() > sent_at + REPLY_TIMEOUT_MS {
-                    ("The application did not respond".to_owned(), false, true)
+                    (dc_intl::tr("The application did not respond").to_owned(), false, true)
                 } else {
                     (
-                        format!("{} is thinking...", message.author.display_name()),
+                        dc_intl::msg!("7ePV4t", applicationName = message.author.display_name()),
                         true,
                         false,
                     )
@@ -449,14 +457,14 @@ impl Root {
                                     16.,
                                     "--text-muted",
                                 )))
-                                .child("Only you can see this \u{2022} ")
+                                .child(super::message_text::split_message("vgUjKR", &[], "$link").0)
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("automod-dismiss-{id}")))
                                         .cursor_pointer()
                                         .text_color(color("--text-link"))
                                         .hover(|style| style.underline())
-                                        .child("Dismiss message")
+                                        .child(super::message_text::split_message("vgUjKR", &[], "$link").1)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dismiss_automod_blocked(channel, id, cx);
                                         })),
@@ -488,6 +496,7 @@ impl Root {
     }
 
     /// The answer of an edit (`editMessage` of module 138399), under `message-edit:{channel}:{message}`: a refusal
+    /// is said in a toast (the official client only announces it to screen readers), except that one
     /// with one of AutoMod's codes dispatches `MESSAGE_EDIT_FAILED_AUTOMOD` with `PD`'s reason (module 753738), and
     /// `MESSAGE_END_EDIT {response}` drops the notice of an edit the server took.
     pub(super) fn edit_answered(&mut self, rest: &str, body: &Value, cx: &mut Context<Self>) {
@@ -516,7 +525,11 @@ impl Root {
                 let reason =
                     crate::send_policy::automod_notice(&failure, self.automod_place(channel), true);
                 self.stores.automod_edit_failed(channel, message, reason);
+            } else {
+                self.put_critical_toast(edit_failed_text(failure.message.as_deref()), cx);
             }
+        } else if status == 0 {
+            self.put_critical_toast(edit_failed_text(None), cx);
         }
         if status != 0 {
             self.stores.automod_edit_ended(response);

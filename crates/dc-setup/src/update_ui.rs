@@ -9,6 +9,7 @@ use crate::install;
 use crate::mark;
 use crate::paths::{self, Options};
 use crate::payload;
+use crate::words::{Failure, fill, tr};
 use crate::{winsys, wording};
 use dc_release::update_mark::{Mood, Motion};
 use std::cell::Cell;
@@ -102,10 +103,12 @@ struct Shared {
     version: Mutex<Option<String>>,
     /// The version installed before.
     previous: Mutex<Option<String>>,
-    failed: Mutex<Option<String>>,
+    failed: Mutex<Option<Failure>>,
     busy: AtomicBool,
     /// Everything is in place and the new version is being started.
     starting: AtomicBool,
+    /// The app's splash has just filled the mark with the download: it stays full instead of starting over.
+    full: bool,
     close_hint: AtomicBool,
     exit_code: AtomicU32,
     lock: Mutex<Option<winsys::SetupLock>>,
@@ -122,6 +125,7 @@ impl Default for Shared {
             failed: Mutex::new(None),
             busy: AtomicBool::new(true),
             starting: AtomicBool::new(false),
+            full: false,
             close_hint: AtomicBool::new(false),
             exit_code: AtomicU32::new(0),
             lock: Mutex::new(None),
@@ -160,6 +164,7 @@ impl Shared {
             return Mood::Failed;
         }
         match self.permille.load(Ordering::Relaxed) {
+            permille if self.full && (permille == INDETERMINATE || permille < 1000) => Mood::Working(1.),
             INDETERMINATE => Mood::Searching,
             permille if permille >= 1000 => {
                 if self.busy.load(Ordering::Relaxed) && !self.starting.load(Ordering::Relaxed) {
@@ -224,14 +229,33 @@ impl SplashApp {
         }
         let mut out = vec![(Button::Retry, self.rect(24, 248, 276, 282))];
         if self.can_launch_existing() {
-            out.push((Button::LaunchOld, self.rect(24, 290, 146, 322)));
-            out.push((Button::Copy, self.rect(154, 290, 218, 322)));
-            out.push((Button::Close, self.rect(224, 290, 276, 322)));
+            let [open, copy, close] = self.small_buttons();
+            out.push((Button::LaunchOld, open));
+            out.push((Button::Copy, copy));
+            out.push((Button::Close, close));
         } else {
             out.push((Button::Copy, self.rect(24, 290, 146, 322)));
             out.push((Button::Close, self.rect(154, 290, 276, 322)));
         }
         out
+    }
+
+    /// Open, Copy and Close beside each other: at their places when the words fit, else as wide as their words ask.
+    fn small_buttons(&self) -> [RECT; 3] {
+        let places = [(24, 146), (154, 218), (224, 276)].map(|(left, right)| self.rect(left, 290, right, 322));
+        let words = [&["Open gravecord"][..], &["Copy", "Copied", "Failed"], &["Close"]].map(|texts| {
+            unsafe {
+                let screen = GetDC(None);
+                let widest = texts
+                    .iter()
+                    .map(|text| draw::text_width(screen, self.fonts.strong, tr(text)))
+                    .max()
+                    .unwrap_or_default();
+                ReleaseDC(None, screen);
+                widest
+            }
+        });
+        share_row(places, words, self.px(8))
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Button> {
@@ -291,10 +315,10 @@ impl SplashApp {
                     post(hwnd, WM_FINISHED);
                 }
                 Err(error) => {
-                    let message = format!("{error:#}");
-                    crate::log_failure(&message);
+                    let failure = Failure::of(&error);
+                    crate::log_failure(&failure.english);
                     if let Ok(mut slot) = shared.failed.lock() {
-                        *slot = Some(message);
+                        *slot = Some(failure);
                     }
                     shared.busy.store(false, Ordering::Release);
                     shared.exit_code.store(1, Ordering::Relaxed);
@@ -342,7 +366,8 @@ impl SplashApp {
                     .lock()
                     .ok()
                     .and_then(|f| f.clone())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .english;
                 let ver = self
                     .shared
                     .version
@@ -390,7 +415,7 @@ impl SplashApp {
             let _ = DeleteObject(pen.into());
 
             if let Some(error) = self.shared.failed.lock().ok().and_then(|f| f.clone()) {
-                self.paint_failed(hdc, &colors, &error);
+                self.paint_failed(hdc, &colors, &error.shown);
             } else {
                 self.paint_progress(hdc, &colors);
             }
@@ -440,12 +465,12 @@ impl SplashApp {
             .map(|s| s.clone())
             .unwrap_or_default();
         let detail = if self.shared.close_hint.load(Ordering::Relaxed) {
-            "Finishing update \u{2014} please wait\u{2026}".to_owned()
+            tr("Finishing update \u{2014} please wait\u{2026}").to_owned()
         } else {
             self.shared
                 .detail
                 .lock()
-                .map(|d| d.clone())
+                .map(|d| tr(&d).to_owned())
                 .unwrap_or_default()
         };
         let version = self.shared.version.lock().ok().and_then(|v| v.clone());
@@ -459,12 +484,12 @@ impl SplashApp {
                 self.fonts.heading,
                 colors.white,
                 self.rect(20, 224, WIDTH - 20, 248),
-                &status,
+                tr(&status),
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
 
             let sub = if permille != INDETERMINATE {
-                format!("{detail} \u{2022} {}%", permille.min(1000) / 10)
+                format!("{detail} \u{2022} {}", fill("{}%", &[&(permille.min(1000) / 10).to_string()]))
             } else {
                 detail
             };
@@ -503,7 +528,7 @@ impl SplashApp {
                 self.fonts.strong,
                 colors.white,
                 self.rect(20, 94, WIDTH - 20, 120),
-                "Update could not finish",
+                tr("Update could not finish"),
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             let box_rect = self.rect(24, 130, WIDTH - 24, 232);
@@ -522,16 +547,16 @@ impl SplashApp {
                 error,
             );
             let copy_label = match self.copied {
-                Some(true) => "Copied",
-                Some(false) => "Failed",
-                None => "Copy",
+                Some(true) => tr("Copied"),
+                Some(false) => tr("Failed"),
+                None => tr("Copy"),
             };
             for (button, rect) in self.buttons() {
                 let (label, primary) = match button {
-                    Button::Retry => ("Retry update", true),
-                    Button::LaunchOld => ("Open gravecord", false),
+                    Button::Retry => (tr("Retry update"), true),
+                    Button::LaunchOld => (tr("Open gravecord"), false),
                     Button::Copy => (copy_label, false),
-                    Button::Close => ("Close", false),
+                    Button::Close => (tr("Close"), false),
                 };
                 draw::button(
                     hdc,
@@ -548,6 +573,26 @@ impl SplashApp {
             }
         }
     }
+}
+
+/// `places` when each of the `words` fits its place with 4 pixels left and right (half of `gap` each), else the same
+/// row cut anew: every button gets its words and an even share of what is left.
+fn share_row(places: [RECT; 3], words: [i32; 3], gap: i32) -> [RECT; 3] {
+    let fits = places.iter().zip(words).all(|(place, width)| width + gap <= place.right - place.left);
+    if fits {
+        return places;
+    }
+    let (left, right) = (places[0].left, places[2].right);
+    let room = (right - left - 2 * gap - words.iter().sum::<i32>()).max(0);
+    let mut at = left;
+    let mut index = 0;
+    places.map(|place| {
+        let end = if index == 2 { right } else { at + words[index] + room / 3 };
+        let rect = RECT { left: at, right: end, ..place };
+        at = end + gap;
+        index += 1;
+        rect
+    })
 }
 
 fn env_is(name: &str, value: &str) -> bool {
@@ -584,13 +629,7 @@ fn run_install_steps(
     let plan = install::Plan::silent(dir.to_path_buf(), old.as_ref(), desktop.as_deref(), options);
     let app_exe = plan.dir.join("gravecord.exe");
 
-    let close = |permille: u32| {
-        shared.set_stage(
-            hwnd,
-            permille,
-            "Installing update\u{2026}",
-            "Closing gravecord\u{2026}",
-        );
+    let close = || {
         anyhow::ensure!(
             winsys::close_or_end(&app_exe, Duration::from_secs(10)),
             "gravecord is still running. Close it and click Retry update."
@@ -601,7 +640,7 @@ fn run_install_steps(
     // launch there is only its splash, which goes at once.
     let app_in_use = env_is("GRAVECORD_SETUP_APP_IN_USE", "1");
     if !app_in_use {
-        close(INDETERMINATE)?;
+        close()?;
     }
 
     let mut last_pct = u32::MAX;
@@ -621,7 +660,13 @@ fn run_install_steps(
     };
     let prepared = install::prepare(&archive, &stub, &plan, &mut progress)?;
     if app_in_use {
-        close(890)?;
+        shared.set_stage(
+            hwnd,
+            890,
+            "Installing update\u{2026}",
+            "Closing gravecord\u{2026}",
+        );
+        close()?;
     }
     prepared.finish(&mut progress)?;
 
@@ -816,7 +861,7 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
     let start_inactive = env_is("GRAVECORD_SETUP_INACTIVE", "1");
 
     winsys::com_init();
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared { full: env_is("GRAVECORD_SETUP_DOWNLOADED", "1"), ..Default::default() });
     let hwnd_slot = Arc::new(std::sync::atomic::AtomicIsize::new(0));
     let wake_slot = hwnd_slot.clone();
     let Some(lock) = winsys::SetupLock::try_claim(&dir, move || {
@@ -841,7 +886,7 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
         options,
         shared: shared.clone(),
         started: Instant::now(),
-        motion: Cell::default(),
+        motion: Cell::new(Motion::default().settled(shared.mood(), 0.)),
         drawn_at: Cell::new(0.),
         still: None,
         hover: None,
@@ -875,10 +920,11 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
         let _ = RegisterClassW(&class_info);
         let style = WS_POPUP;
         let app_ptr = Box::into_raw(app);
+        let title: Vec<u16> = tr("gravecord Updater").encode_utf16().chain([0]).collect();
         let hwnd = match CreateWindowExW(
             WS_EX_APPWINDOW,
             class,
-            w!("gravecord Updater"),
+            PCWSTR(title.as_ptr()),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -962,7 +1008,7 @@ pub fn screenshot(
     }
     if let Some(err) = error {
         if let Ok(mut slot) = shared.failed.lock() {
-            *slot = Some(err);
+            *slot = Some(Failure::new(&err));
         }
         shared.busy.store(false, Ordering::Relaxed);
     } else if let Some(permille) = progress {
@@ -1050,8 +1096,76 @@ mod tests {
         assert_eq!(shared.mood(), Mood::Working(1.));
         shared.starting.store(true, Ordering::Relaxed);
         assert_eq!(shared.mood(), Mood::Done);
-        *shared.failed.lock().unwrap() = Some("no".to_owned());
+        *shared.failed.lock().unwrap() = Some(Failure::new("no"));
         assert_eq!(shared.mood(), Mood::Failed);
+    }
+
+    #[test]
+    fn after_a_download_the_mark_stays_full() {
+        let shared = Shared { full: true, ..Default::default() };
+        for permille in [INDETERMINATE, 0, 400, 1000] {
+            shared.permille.store(permille, Ordering::Relaxed);
+            assert_eq!(shared.mood(), Mood::Working(1.));
+        }
+        assert_eq!(Motion::default().settled(shared.mood(), 0.).level(), 1.);
+        shared.starting.store(true, Ordering::Relaxed);
+        assert_eq!(shared.mood(), Mood::Done);
+    }
+
+    #[test]
+    fn the_buttons_of_a_failed_update_hold_their_words_in_every_language() {
+        for dpi in [96, 144] {
+            let scale = Scale(dpi);
+            let fonts = Fonts::new(scale);
+            let places = [(24, 146), (154, 218), (224, 276)].map(|(left, right)| scale.rect(left, 290, right, 322));
+            let groups = [&["Open gravecord"][..], &["Copy", "Copied", "Failed"], &["Close"]];
+            // SAFETY: the screen's device context is only measured with and given back.
+            let screen = unsafe { GetDC(None) };
+            let width = |font, text: &str| unsafe { draw::text_width(screen, font, text) };
+            for language in 0..crate::words::versions("Copy").len() {
+                let words = groups.map(|texts| {
+                    texts
+                        .iter()
+                        .map(|text| width(fonts.strong, crate::words::versions(text)[language]))
+                        .max()
+                        .unwrap()
+                });
+                let row = share_row(places, words, scale.px(8));
+                assert!(row[0].left == places[0].left && row[2].right == places[2].right, "{language}");
+                for (rect, wide) in row.iter().zip(words) {
+                    assert!(rect.right - rect.left >= wide + scale.px(4), "language {language}: {row:?} for {words:?}");
+                }
+                assert!(row[0].right < row[1].left && row[1].right < row[2].left, "{language}");
+                if language == 0 {
+                    assert_eq!(row, places, "English keeps its places");
+                }
+            }
+            for (font, room, texts) in [
+                (fonts.strong, WIDTH - 40, &["Update could not finish"][..]),
+                (fonts.strong, 240, &["Retry update"]),
+                (fonts.heading, WIDTH - 40, &["Installing update\u{2026}", "Starting gravecord\u{2026}"]),
+                (
+                    fonts.detail,
+                    WIDTH - 40,
+                    &[
+                        "Checking update package\u{2026}",
+                        "Closing gravecord\u{2026}",
+                        "Launching new version\u{2026}",
+                        "Copying files",
+                        "Creating shortcuts",
+                        "Finishing",
+                        "Finishing update \u{2014} please wait\u{2026}",
+                    ],
+                ),
+            ] {
+                for text in texts.iter().flat_map(|text| crate::words::versions(text)) {
+                    // Most details have the percentage behind them.
+                    let text = if font == fonts.detail { format!("{text} \u{2022} 100\u{a0}%") } else { text.to_owned() };
+                    assert!(width(font, &text) <= scale.px(room), "{dpi} dpi: {text:?} is {} wide", width(font, &text));
+                }
+            }
+            unsafe { ReleaseDC(None, screen) };
+        }
     }
 
     #[test]

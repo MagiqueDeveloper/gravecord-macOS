@@ -9,6 +9,7 @@
 
 use crate::net::Request;
 use crate::storage;
+use super::model::Node;
 use crate::ui::Root;
 use gpui::Context;
 use serde_json::{Value, json};
@@ -29,6 +30,37 @@ pub(in crate::ui) const EMAIL_CATEGORIES: [&str; 5] = [
     "tips",
     "recommendations_and_events",
 ];
+
+/// gravecord's own rows under Enable Taskbar Flashing: notifications from the accounts beside the open one, and a switch
+/// for each account (`other_accounts`). The generated pages stay as captured; they are drawn after the row they follow.
+const FOLLOWED: &str = "task_bar_flashing";
+pub(in crate::ui) const OTHER_ACCOUNTS: &str = "gravecord_account_notifications";
+pub(in crate::ui) const OTHER_ACCOUNT_LIST: &str = "gravecord_account_notifications_list";
+static OTHER_ACCOUNT_ROWS: [Node; 2] = [
+    Node::Switch {
+        key: OTHER_ACCOUNTS,
+        label: "Notifications from All Accounts",
+        badge: false,
+        description: &[(
+            "Also get notifications from your other accounts on this device. Each one stays connected in the background.",
+            false,
+        )],
+        on: false,
+    },
+    Node::Custom {
+        key: OTHER_ACCOUNT_LIST,
+        height: 0.,
+    },
+];
+
+/// Rows drawn after `key` that the generated page lacks. `each`: the switch for all is on, so each account shows its own.
+pub(super) fn rows_after(key: &str, each: bool) -> &'static [Node] {
+    match key {
+        FOLLOWED if each => &OTHER_ACCOUNT_ROWS,
+        FOLLOWED => &OTHER_ACCOUNT_ROWS[..1],
+        _ => &[],
+    }
+}
 
 /// `NOTIFICATIONS_SET_TTS_TYPE` values, in the radio's order (module 158935 `vw`).
 pub(in crate::ui) const TTS_TYPES: [&str; 3] = ["ALL_CHANNELS", "SELECTED_CHANNEL", "NEVER"];
@@ -171,6 +203,9 @@ impl Root {
         if key == "focus_mode" {
             return Some(self.stores.notification_quiet_mode());
         }
+        if key == OTHER_ACCOUNTS {
+            return Some(crate::other_accounts::Switches::load().enabled);
+        }
         let name = email_category(key)?;
         Some(
             self.settings_extra
@@ -287,7 +322,7 @@ impl Root {
                 self.stores
                     .members
                     .get(guild, author)
-                    .and_then(|member| member.nick.clone())
+                    .and_then(|member| member.shown_nick().map(str::to_owned))
             });
             nick.or_else(|| {
                 dc_state::User::from_value(&message["author"])

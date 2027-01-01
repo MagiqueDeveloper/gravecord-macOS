@@ -462,7 +462,7 @@ impl Root {
                     tracing::warn!("eyedropper: {error}");
                     this.upload_error = Some(crate::ui::upload_error::UploadError::Plain {
                         title: dc_intl::t("0egKg3"),
-                        help: "This screen's colors can't be read here.".to_owned(),
+                        help: dc_intl::tr("This screen's colors can't be read here.").to_owned(),
                     });
                     cx.notify();
                 }

@@ -1179,7 +1179,7 @@ impl Root {
         let search = cx.new(|cx| {
             let mut editor = Editor::search(super::editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::tr("Find the perfect sound").to_owned());
+            editor.set_placeholder_message("Find the perfect sound");
             editor
         });
         let events = cx.subscribe(&search, |this, _, event: &EditorEvent, cx| {
@@ -2081,7 +2081,7 @@ impl Root {
         let search = cx.new(|cx| {
             let mut editor = Editor::search(super::editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::tr("Find the perfect sound").to_owned());
+            editor.set_placeholder_message("Find the perfect sound");
             editor
         });
         let events = cx.subscribe(&search, |this, _, event: &EditorEvent, cx| {
@@ -2293,7 +2293,7 @@ impl Root {
                             Some(picture) => {
                                 this.child(img(picture).size(px(32.)).rounded(px(8.)))
                             }
-                            None => this.child(acronym),
+                            None => this.child(crate::emoji_font::name(acronym)),
                         })
                         .into_any_element()
                 }

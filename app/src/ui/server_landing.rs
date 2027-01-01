@@ -147,13 +147,13 @@ fn requirements(splash: bool, description: bool, meta: &Meta) -> [(&'static str,
         .all(|reason| reason_empty(reason) || reason_ready(reason))
         && reasons.iter().filter(|reason| reason_ready(reason)).count() >= 2;
     [
-        ("Upload a cover image", splash),
-        ("Short description", description),
+        (dc_intl::tr("Upload a cover image"), splash),
+        (dc_intl::tr("Short description"), description),
         (
-            "About your server",
+            dc_intl::tr("About your server"),
             (ABOUT_MIN..=ABOUT_MAX).contains(&about),
         ),
-        ("Reasons to join", reasons_met),
+        (dc_intl::tr("Reasons to join"), reasons_met),
     ]
 }
 
@@ -212,7 +212,7 @@ impl Root {
         };
         let meta = open.discovery.meta.clone();
         let mut events: Vec<Subscription> = Vec::new();
-        let about = Self::landing_editor(DESCRIPTION_PLACEHOLDER, true, cx);
+        let about = Self::landing_editor(dc_intl::tr(DESCRIPTION_PLACEHOLDER), true, cx);
         about.update(cx, |editor, _| {
             editor.set_text(meta.about.as_str().unwrap_or_default())
         });
@@ -234,7 +234,7 @@ impl Root {
         let reasons_now: Vec<Value> = meta.reasons.as_array().cloned().unwrap_or_default();
         let mut reasons = Vec::new();
         for (index, placeholder) in REASON_PLACEHOLDERS.iter().enumerate() {
-            let editor = Self::landing_editor(placeholder, false, cx);
+            let editor = Self::landing_editor(dc_intl::tr(placeholder), false, cx);
             let text = reasons_now
                 .get(index)
                 .and_then(|reason| reason["reason"].as_str())
@@ -261,7 +261,7 @@ impl Root {
         let mut platforms = Vec::new();
         for (index, link) in current.iter().enumerate() {
             let platform = platform_of(link);
-            let editor = Self::landing_editor("ex: https://twitter.com/discord", false, cx);
+            let editor = Self::landing_editor(dc_intl::tr("ex: https://twitter.com/discord"), false, cx);
             let tail = link_tail(link, platform);
             editor.update(cx, |editor, _| {
                 editor.set_text(&tail);
@@ -553,7 +553,7 @@ impl Root {
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Server Web Page"),
+                            .child(dc_intl::tr("Server Web Page")),
                     )
                     .child(div().ml(px(8.)).child(beta_badge())),
             )
@@ -568,9 +568,10 @@ impl Root {
     }
 
     fn landing_intro(&self) -> AnyElement {
-        let before = "Help people find and join your community more easily with a landing page on ";
-        let middle = ". Your page won\u{2019}t go live until it\u{2019}s published and can be disabled at any time. ";
-        let (first, second) = ("discord.com", "Learn more");
+        let (before, first, middle) =
+            super::message_text::split_message("+ScrMf", &[], "$link");
+        let middle = format!("{middle} ");
+        let second = dc_intl::tr("Learn more");
         let text = format!("{before}{first}{middle}{second}.");
         let one = before.len()..before.len() + first.len();
         let start = one.end + middle.len();
@@ -835,7 +836,7 @@ impl Root {
                             })
                             .child(match platform {
                                 Some(at) => PLATFORMS[at].1,
-                                None => "Select a social platform",
+                                None => dc_intl::tr("Select a social platform"),
                             }),
                     )
                     .child(
@@ -939,7 +940,7 @@ impl Root {
         // The description's box takes this page's words.
         if let Some(editor) = discovery.description.clone() {
             editor.update(cx, |editor, _| {
-                editor.set_placeholder(DESCRIPTION_PLACEHOLDER.to_owned())
+                editor.set_placeholder_message(DESCRIPTION_PLACEHOLDER)
             });
         }
         let primary_name = discovery
@@ -960,9 +961,9 @@ impl Root {
             })
             .collect();
         let category = Self::landing_section(
-            "Category",
+            dc_intl::tr("Category"),
             Some(
-                "Categories help Discord users discover communities that interest them. If you\u{2019}ve already set one that you\u{2019}re happy with, there\u{2019}s no need to change it.",
+                dc_intl::tr("Categories help Discord users discover communities that interest them. If you\u{2019}ve already set one that you\u{2019}re happy with, there\u{2019}s no need to change it."),
             ),
             self.discovery_select(
                 Select::Category,
@@ -972,7 +973,7 @@ impl Root {
             ),
         );
         let subcategories = Self::landing_section(
-            "Subcategories",
+            dc_intl::tr("Subcategories"),
             None,
             self.discovery_select(Select::Subcategories, secondary, false, cx),
         );
@@ -996,8 +997,8 @@ impl Root {
                     .flex_1()
                     .min_w_0()
                     .child(Self::landing_label(
-                        "Discovery listing cover image",
-                        Some("This image will be displayed on both your Discovery Listing and Server Web Page. The recommended minimum size is 1920x1080 and recommended aspect ratio is 16:9."),
+                        dc_intl::tr("Discovery listing cover image"),
+                        Some(dc_intl::tr("This image will be displayed on both your Discovery Listing and Server Web Page. The recommended minimum size is 1920x1080 and recommended aspect ratio is 16:9.")),
                     )),
             )
             .child(
@@ -1041,19 +1042,19 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Upload Background")
+                            .child(dc_intl::tr("Upload Background"))
                             .on_click(cx.listener(|this, _, _, cx| this.discovery_pick_splash(cx))),
                     ),
             );
         let description = Self::landing_section(
-            "Server Description",
-            Some("Let people know what your server is about in one to two lines."),
+            dc_intl::tr("Server Description"),
+            Some(dc_intl::tr("Let people know what your server is about in one to two lines.")),
             self.landing_field(discovery.description.clone(), 89., 10., cx),
         );
         let reasons = Self::landing_section(
-            "Reasons to join your server",
+            dc_intl::tr("Reasons to join your server"),
             Some(
-                "What are the fun activities that happen in your community? These will display on your server\u{2019}s web page.",
+                dc_intl::tr("What are the fun activities that happen in your community? These will display on your server\u{2019}s web page."),
             ),
             div()
                 .flex()
@@ -1068,9 +1069,9 @@ impl Root {
             .as_str()
             .map_or(0, |about| about.chars().count());
         let about = Self::landing_section(
-            "About your community",
+            dc_intl::tr("About your community"),
             Some(
-                "Describe your community in more depth. What does a prospective member need to know, and why should they join?",
+                dc_intl::tr("Describe your community in more depth. What does a prospective member need to know, and why should they join?"),
             ),
             div()
                 .flex()
@@ -1090,9 +1091,9 @@ impl Root {
         );
         let count = links(&discovery.meta).len();
         let social = Self::landing_section(
-            "Social Links",
+            dc_intl::tr("Social Links"),
             Some(
-                "Display up to 9 of your official social media accounts on your page by linking them here.",
+                dc_intl::tr("Display up to 9 of your official social media accounts on your page by linking them here."),
             ),
             div()
                 .flex()
@@ -1117,15 +1118,15 @@ impl Root {
                         .text_color(color("--control-secondary-text-default"))
                         .when(count < MAX_LINKS, |this| this.cursor_pointer())
                         .when(count >= MAX_LINKS, |this| this.opacity(0.5))
-                        .child("Add another")
+                        .child(dc_intl::tr("Add another"))
                         .on_click(cx.listener(|this, _, _, cx| this.landing_add_link(cx))),
                 )
                 .into_any_element(),
         );
         let disable = published.then(|| {
             Self::landing_section(
-                "Disable landing page",
-                Some("Removes your landing page from the web. Publishing your page again will re-enable it."),
+                dc_intl::tr("Disable landing page"),
+                Some(dc_intl::tr("Removes your landing page from the web. Publishing your page again will re-enable it.")),
                 div()
                     .id("landing-disable")
                     .h(px(32.))
@@ -1142,7 +1143,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--white"))
-                    .child("Disable landing page")
+                    .child(dc_intl::tr("Disable landing page"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.landing_publish(guild, false);
                         cx.notify();
@@ -1232,7 +1233,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child("Requirements"),
+                        .child(dc_intl::tr("Requirements")),
                 )
                 .children(rows.iter().enumerate().map(|(at, (text, met))| {
                     div()
@@ -1296,7 +1297,7 @@ impl Root {
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
-                                        .child("Landing Page"),
+                                        .child(dc_intl::tr("Landing Page")),
                                 )
                                 .child(
                                     gpui::svg()
@@ -1349,7 +1350,7 @@ impl Root {
                                 .text_color(gpui::white())
                                 .when(ready, |this| this.cursor_pointer())
                                 .when(!ready, |this| this.opacity(0.5))
-                                .child("Publish Landing Page")
+                                .child(dc_intl::tr("Publish Landing Page"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if ready {
                                         this.landing_publish(guild, true);
@@ -1473,7 +1474,7 @@ pub(super) fn beta_badge() -> AnyElement {
         .line_height(px(16.))
         .font_weight(FontWeight(600.))
         .text_color(gpui::white())
-        .child("BETA")
+        .child(dc_intl::uppercase(dc_intl::t("oW0eUd")))
         .into_any_element()
 }
 

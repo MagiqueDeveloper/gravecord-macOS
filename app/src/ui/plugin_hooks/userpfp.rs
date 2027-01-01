@@ -540,6 +540,10 @@ thread_local! {
     static DIALOG: RefCell<Option<Dialog>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    DIALOG.with_borrow(Option::is_some)
+}
+
 struct Dialog {
     user: Id,
     url: Entity<Editor>,
@@ -720,7 +724,7 @@ impl Root {
         }
         items.push(Entry::Separator);
         items.push(Entry::Row(
-            Row::new(Act::PluginSetAvatar, "Set Avatar").icon("clips_pencil"),
+            Row::new(Act::PluginSetAvatar, dc_intl::tr("Set Avatar")).icon("clips_pencil"),
         ));
         items
     }
@@ -728,7 +732,7 @@ impl Root {
     pub(in crate::ui) fn userpfp_open(&mut self, user: Id, cx: &mut Context<Self>) {
         let saved = avatars(|list| list.get(user)).unwrap_or_default();
         let (shown, upload) = if saved.starts_with("data:") {
-            ("(uploaded file)".to_owned(), Some(saved))
+            (dc_intl::tr("(uploaded file)").to_owned(), Some(saved))
         } else {
             (saved, None)
         };
@@ -770,7 +774,7 @@ impl Root {
         cx.notify();
     }
 
-    fn userpfp_close(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn userpfp_close(&mut self, cx: &mut Context<Self>) {
         DIALOG.with(|dialog| dialog.borrow_mut().take());
         cx.notify();
     }
@@ -835,8 +839,8 @@ impl Root {
             "jpg" | "jpeg" => "image/jpeg",
             "gif" | "webp" => {
                 self.put_app_toast(
-                    "GIFs/WebP must be added via URL. Imgur, GitHub, Tenor, Giphy and Discord links work without extra \
-                     setup."
+                    dc_intl::tr("GIFs/WebP must be added via URL. Imgur, GitHub, Tenor, Giphy and Discord links work without extra \
+                     setup.")
                         .to_owned(),
                     false,
                     cx,
@@ -867,7 +871,7 @@ impl Root {
                 });
                 if let Some(editor) = editor {
                     editor.update(cx, |editor, cx| {
-                        editor.set_text("(uploaded file)");
+                        editor.set_text(dc_intl::tr("(uploaded file)"));
                         cx.notify();
                     });
                 }
@@ -968,7 +972,7 @@ impl Root {
             div()
                 .text_size(px(11.))
                 .text_color(color("--text-muted"))
-                .child(text.to_uppercase())
+                .child(dc_intl::uppercase(text))
         };
         let field_handle = gpui::Focusable::focus_handle(url.read(cx), cx);
         let body = div()
@@ -987,7 +991,7 @@ impl Root {
                             .flex_col()
                             .items_center()
                             .gap(px(6.))
-                            .child(label("Original"))
+                            .child(label(dc_intl::tr("Original")))
                             .child(avatar(original_image, false)),
                     )
                     .child(
@@ -1003,7 +1007,7 @@ impl Root {
                             .flex_col()
                             .items_center()
                             .gap(px(6.))
-                            .child(label("Local"))
+                            .child(label(dc_intl::tr("Local")))
                             .child(avatar(local_image, active)),
                     ),
             )
@@ -1014,7 +1018,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Enter PNG/GIF URL"),
+                    .child(dc_intl::tr("Enter PNG/GIF URL")),
             )
             .child(
                 div()
@@ -1051,7 +1055,7 @@ impl Root {
                             .bg(gpui::hsla(0.65, 0.8, 0.6, 0.1))
                     })
                     .child(
-                        "⬆ Drag an image or click to upload (for GIFs or WebP use a URL instead)",
+                        dc_intl::tr("⬆ Drag an image or click to upload (for GIFs or WebP use a URL instead)"),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.userpfp_choose(cx)))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -1065,20 +1069,20 @@ impl Root {
         if avatars(|list| list.contains(user)) {
             buttons.push(modal::button(
                 "userpfp-delete",
-                "Delete",
+                dc_intl::t("oyYWHE"),
                 modal::Tone::Critical,
                 |this, _, cx| this.userpfp_delete(cx),
             ));
         }
         buttons.push(modal::button(
             "userpfp-save",
-            "Save",
+            dc_intl::tr("Save"),
             modal::Tone::Primary,
             |this, _, cx| this.userpfp_save(cx),
         ));
         let spec = modal::Spec {
             id: "userpfp-dialog",
-            title: SharedString::from("Custom Avatar"),
+            title: SharedString::from(dc_intl::tr("Custom Avatar")),
             subtitle: None,
             body: Some(body),
             buttons,
@@ -1125,18 +1129,18 @@ impl Root {
                     .bg(color("--background-feedback-mod-info"))
                     .text_size(px(14.))
                     .text_color(color("--text-default"))
-                    .child("Using the set avatar feature is local only meaning only you see it change."),
+                    .child(dc_intl::tr("Using the set avatar feature is local only meaning only you see it change.")),
             )
             .child(
                 div()
                     .flex()
                     .gap(px(8.))
                     .child(
-                        button("userpfp-join", "Join UserPFP Server", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.follow_link(INVITE_LINK, "Join UserPFP Server", cx))),
+                        button("userpfp-join", dc_intl::tr("Join UserPFP Server"), true)
+                            .on_click(cx.listener(|this, _, _, cx| this.follow_link(INVITE_LINK, dc_intl::tr("Join UserPFP Server"), cx))),
                     )
                     .child(
-                        button("userpfp-support", "Support UserPFP here ♥", false)
+                        button("userpfp-support", dc_intl::tr("Support UserPFP here ♥"), false)
                             .on_click(cx.listener(|_, _, _, cx| cx.open_url(DONATION_URL))),
                     ),
             )
@@ -1240,5 +1244,25 @@ mod tests {
         );
         assert_eq!(disk.get(7).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn a_large_picture_of_a_person_is_the_chosen_avatar_too() {
+        crate::plugins::update_on_this_thread(|state| {
+            state.master = true;
+            state.set_enabled(ID, true);
+        });
+        let choose = |chosen| {
+            AVATARS.with(|cell| *cell.borrow_mut() = Some(AvatarStore::from_local(chosen)));
+        };
+        let value = json!({"id": "7001", "username": "ann", "avatar": "own"});
+        let user = User::from_value(&value).unwrap();
+        let shown = || [80, 300].map(|side| super::super::super::avatar_source_at(&user, side).1);
+        choose(HashMap::new());
+        assert!(shown().iter().all(|url| url.contains("/avatars/7001/own")));
+        let url = "https://example.org/a.png".to_owned();
+        choose(HashMap::from([(7001, url.clone())]));
+        assert_eq!(shown(), [url.clone(), url]);
     }
 }

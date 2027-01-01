@@ -289,7 +289,7 @@ impl Root {
                     .as_deref()
                     .and_then(super::settings::billing::medium_date)
             })
-            .unwrap_or_else(|| "the end of your billing period".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("the end of your billing period").to_owned());
         self.boost_cancel_modal = Some(BoostCancelModal::new(
             slot_id,
             guild_id,
@@ -457,7 +457,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(700.))
                             .text_color(color("--text-muted"))
-                            .child(dc_intl::t("iqhIp4").to_uppercase()),
+                            .child(dc_intl::uppercase(dc_intl::t("iqhIp4"))),
                     )
                     .child(
                         div()
@@ -716,6 +716,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

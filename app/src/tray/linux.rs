@@ -1,7 +1,8 @@
 //! The tray icon on Linux: a StatusNotifierItem (KDE's tray, GNOME's AppIndicator extension, waybar and the like)
 //! through ksni, with the official menu (`State::menu`) and the icon of the state (unread, connected, speaking, muted,
-//! deafened). Clicking it brings the window back; closing the window hides it there while "Minimize Discord to System
-//! Tray" is on and a tray shows the icon. A tray that starts later, or comes back, still gets the icon.
+//! deafened). Clicking it toggles the window between hidden to the tray and shown; closing the window hides it there
+//! while "Minimize Discord to System Tray" is on and a tray shows the icon. A tray that starts later, or comes back,
+//! still gets the icon.
 //!
 //! On Wayland hiding unmaps the xdg_toplevel (via `Window::hide_window`); on X11 it falls back to minimizing. After Serein's `tray/linux.rs` and Yapfast's
 //! `src/tray.rs` (ksni, blocking API on a thread of its own).
@@ -155,14 +156,15 @@ impl ksni::Tray for Item {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Action::Show);
+        self.send(Action::Toggle);
     }
 
     fn menu(&self) -> Vec<KsniItem<Self>> {
+        let (label, action) = first_item(self.state.hidden);
         let mut menu: Vec<KsniItem<Self>> = vec![
             StandardItem {
-                label: "Open gravecord".into(),
-                activate: Box::new(|item: &mut Self| item.send(Action::Show)),
+                label: label.into(),
+                activate: Box::new(move |item: &mut Self| item.send(action)),
                 ..Default::default()
             }
             .into(),
@@ -216,9 +218,24 @@ impl ksni::Tray for Item {
     }
 }
 
+/// The icon's first menu item: it restores the window while hidden and hides it while shown.
+fn first_item(hidden: bool) -> (&'static str, Action) {
+    if hidden {
+        (dc_intl::tr("Open gravecord"), Action::Show)
+    } else {
+        (dc_intl::tr("Hide gravecord"), Action::Hide)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_menu_item_follows_hidden_state() {
+        assert_eq!(first_item(false).1, Action::Hide);
+        assert_eq!(first_item(true).1, Action::Show);
+    }
 
     #[test]
     fn every_icon_comes_at_each_size_as_argb() {

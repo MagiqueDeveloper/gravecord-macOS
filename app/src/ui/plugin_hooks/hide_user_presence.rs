@@ -21,7 +21,7 @@ fn user_id(row: &Value) -> Option<Id> {
 pub(in crate::ui) fn id_error(row: &Value) -> Option<String> {
     let text = row.get("userId")?.as_str()?.trim();
     (!text.is_empty() && user_id(row).is_none())
-        .then(|| "Enter a numeric Discord user ID.".to_owned())
+        .then(|| dc_intl::tr("Enter a numeric Discord user ID.").to_owned())
 }
 
 fn selected_in(state: &State) -> HashSet<Id> {
@@ -79,10 +79,10 @@ fn toggle_in(state: &mut State, user: Id) {
 impl Root {
     pub(in crate::ui) fn hidden_presence_title(&self, entry: &Value, empty: bool) -> String {
         if empty {
-            return "Add a user".to_owned();
+            return dc_intl::tr("Add a user").to_owned();
         }
         let Some(id) = user_id(entry) else {
-            return "User ID".to_owned();
+            return dc_intl::tr("User ID").to_owned();
         };
         if self
             .stores
@@ -90,10 +90,10 @@ impl Root {
             .as_ref()
             .is_some_and(|me| me.id == id)
         {
-            return "Your own presence stays visible".to_owned();
+            return dc_intl::tr("Your own presence stays visible").to_owned();
         }
         self.stores.users.get(&id).map_or_else(
-            || format!("User {id}"),
+            || dc_intl::msg!("cards.user", id = id),
             |u| {
                 if u.display_name() == u.username {
                     format!("@{}", u.username)
@@ -123,10 +123,10 @@ impl Root {
             return None;
         }
         if !selection().contains(&user) {
-            return Some((user, "Hide Presence"));
+            return Some((user, dc_intl::tr("Hide Presence")));
         }
         plugins::with(|state| state.value(ID, "showPresenceButton") == Value::Bool(true))
-            .then_some((user, "Show Presence"))
+            .then_some((user, dc_intl::tr("Show Presence")))
     }
 
     pub(in crate::ui) fn with_hide_user_presence_row(

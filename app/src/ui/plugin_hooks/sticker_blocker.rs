@@ -105,7 +105,7 @@ impl Root {
                             .text_size(px(12.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-muted"))
-                            .child("Blocked Sticker"),
+                            .child(dc_intl::tr("Blocked Sticker")),
                     ),
             );
         }
@@ -115,14 +115,14 @@ impl Root {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(color("--text-default"))
-                    .child(format!("Blocked Sticker. ID: {sticker_id}, NAME: {name}")),
+                    .child(dc_intl::msg!("plugin.sticker-blocker.blocked-sticker-id-name", sticker_id = sticker_id, name = name)),
             );
         }
         if opts.show_button {
             let label = if opts.show_message || name.is_empty() {
-                "Unblock".to_owned()
+                dc_intl::tr("Unblock").to_owned()
             } else {
-                format!("Unblock {name}")
+                dc_intl::msg!("plugin.sticker-blocker.unblock", name = name)
             };
             card = card.child(
                 div()

@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SyncedLyric {
@@ -41,98 +42,273 @@ pub(crate) struct TidalSnapshot {
     pub volume: u8,
 }
 
+/// How many songs keep their lyrics: about 30 hours of music without a song twice, in a file of a few MB. Past it the
+/// ones heard longest ago go; their lyrics are fetched again when they play.
+const LYRICS_LIMIT: usize = 500;
+/// How long a change of the lyrics waits for others before the file is written.
+const GATHER: Duration = Duration::from_secs(1);
+/// How long quitting waits for the last save.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A song's lyrics as the file has them. The original keeps no time and lets none go.
+#[derive(Serialize, Deserialize)]
+struct SavedSong<L> {
+    #[serde(flatten)]
+    lyrics: L,
+    /// When the song last played, in milliseconds.
+    #[serde(default)]
+    used_ms: i64,
+}
+
+/// A song's lyrics as they are held: a copy for the file or for a frame shares them.
+#[derive(Clone)]
+struct Song {
+    lyrics: Arc<CachedLyrics>,
+    used_ms: i64,
+}
+
+/// The file's text, song by song.
+struct SavedSongs<'a>(&'a HashMap<String, Song>);
+
+impl Serialize for SavedSongs<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_map(self.0.iter().map(|(key, song)| {
+            let saved = SavedSong {
+                lyrics: &*song.lyrics,
+                used_ms: song.used_ms,
+            };
+            (key, saved)
+        }))
+    }
+}
+
+/// The lyrics, read and written by a thread of their own (`music-lyrics`), which ends when there is nothing to do.
 #[derive(Default)]
-struct Cache {
-    loaded: bool,
-    entries: HashMap<String, CachedLyrics>,
+struct Lyrics {
+    songs: HashMap<String, Song>,
+    /// The file's songs are in.
+    read: bool,
+    /// A thread reads or writes.
+    working: bool,
+    /// Counts the changes to write, and how many of them the file has.
+    changes: u64,
+    written: u64,
+    hurry: bool,
 }
 
-static LYRICS_CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-
-fn cache() -> &'static Mutex<Cache> {
-    LYRICS_CACHE.get_or_init(|| Mutex::new(Cache::default()))
+/// The lyrics with the file they are kept in.
+struct LyricsCache {
+    path: Option<PathBuf>,
+    state: Mutex<Lyrics>,
+    changed: Condvar,
 }
 
-fn cache_path() -> Option<PathBuf> {
-    crate::storage::data_dir().map(|dir| dir.join("music_controls_lyrics.json"))
+fn cache() -> &'static Arc<LyricsCache> {
+    static CACHE: OnceLock<Arc<LyricsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        LyricsCache::of(crate::storage::data_dir().map(|dir| dir.join("music_controls_lyrics.json")))
+    })
 }
 
-fn ensure_loaded(guard: &mut Cache) {
-    if guard.loaded {
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+impl LyricsCache {
+    fn of(path: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Lyrics> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state, once the file was read; until then its thread is started and there is none.
+    fn read(self: &Arc<Self>) -> Option<MutexGuard<'_, Lyrics>> {
+        let mut state = self.lock();
+        if state.read {
+            return Some(state);
+        }
+        self.work(&mut state);
+        None
+    }
+
+    /// Changes the songs and has them written, together with what else changes within a second.
+    fn change(self: &Arc<Self>, change: impl FnOnce(&mut HashMap<String, Song>)) {
+        let mut state = self.lock();
+        change(&mut state.songs);
+        trim(&mut state.songs, LYRICS_LIMIT);
+        state.changes += 1;
+        self.work(&mut state);
+    }
+
+    fn work(self: &Arc<Self>, state: &mut Lyrics) {
+        if state.working {
+            return;
+        }
+        let own = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("music-lyrics".to_owned())
+            .spawn(move || own.run());
+        state.working = spawned.is_ok();
+    }
+
+    fn run(&self) {
+        if !self.lock().read {
+            let songs = self.load();
+            let mut state = self.lock();
+            // Lyrics that came before the file was read are newer than what it has.
+            let newer = std::mem::replace(&mut state.songs, songs);
+            state.songs.extend(newer);
+            trim(&mut state.songs, LYRICS_LIMIT);
+            state.read = true;
+        }
+        let mut state = self.lock();
+        while state.changes != state.written {
+            let due = Instant::now() + GATHER;
+            while !state.hurry {
+                let left = due.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let waited = self.changed.wait_timeout(state, left);
+                state = waited.unwrap_or_else(PoisonError::into_inner).0;
+            }
+            state.hurry = false;
+            let (changes, songs) = (state.changes, state.songs.clone());
+            drop(state);
+            let saved = SavedSongs(&songs);
+            if let Some(path) = &self.path
+                && let Err(error) =
+                    crate::storage::replace_file(path, |out| Ok(serde_json::to_writer(out, &saved)?))
+            {
+                // They can be fetched again: the next change tries once more.
+                tracing::warn!(%error, "the lyrics could not be written");
+            }
+            state = self.lock();
+            state.written = changes;
+            self.changed.notify_all();
+        }
+        state.working = false;
+    }
+
+    /// The songs of the file; none when it is missing or damaged, as they can be fetched again.
+    fn load(&self) -> HashMap<String, Song> {
+        let saved: Option<HashMap<String, SavedSong<CachedLyrics>>> = self
+            .path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let song = |saved: SavedSong<CachedLyrics>| Song {
+            lyrics: Arc::new(saved.lyrics),
+            used_ms: saved.used_ms,
+        };
+        let saved = saved.unwrap_or_default().into_iter();
+        saved.map(|(key, saved)| (key, song(saved))).collect()
+    }
+
+    fn flush(&self) {
+        let mut state = self.lock();
+        let target = state.changes;
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        while state.written < target && state.working {
+            state.hurry = true;
+            self.changed.notify_all();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let waited = self.changed.wait_timeout(state, left);
+            state = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// The songs past `limit` go, those heard longest ago first.
+fn trim(songs: &mut HashMap<String, Song>, limit: usize) {
+    let over = songs.len().saturating_sub(limit);
+    if over == 0 {
         return;
     }
-    guard.loaded = true;
-    if let Some(path) = cache_path()
-        && let Ok(raw) = std::fs::read_to_string(path)
-        && let Ok(entries) = serde_json::from_str::<HashMap<String, CachedLyrics>>(&raw)
-    {
-        guard.entries = entries;
+    let mut by_time: Vec<(i64, String)> = songs.iter().map(|(key, song)| (song.used_ms, key.clone())).collect();
+    by_time.sort_unstable();
+    for (_, key) in by_time.into_iter().take(over) {
+        songs.remove(&key);
     }
 }
 
-fn persist(entries: &HashMap<String, CachedLyrics>) {
-    let Some(path) = cache_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(entries) {
-        let _ = std::fs::write(path, json);
-    }
+/// Writes lyrics that are still to be written, before the program ends.
+pub(crate) fn flush_lyrics() {
+    cache().flush();
 }
 
-pub(crate) fn get_cached_lyrics(track_key: &str) -> Option<CachedLyrics> {
-    let Ok(mut guard) = cache().lock() else {
-        return None;
-    };
-    ensure_loaded(&mut guard);
-    guard.entries.get(track_key).cloned()
+/// The file was read, so a song without lyrics here has none kept. Starts reading it.
+pub(crate) fn lyrics_are_read() -> bool {
+    cache().read().is_some()
+}
+
+pub(crate) fn get_cached_lyrics(track_key: &str) -> Option<Arc<CachedLyrics>> {
+    let mut state = cache().read()?;
+    let song = state.songs.get_mut(track_key)?;
+    // Goes to the file with the next song that is new.
+    song.used_ms = now_ms();
+    Some(song.lyrics.clone())
 }
 
 pub(crate) fn store_cached_lyrics(track_key: &str, lines: Vec<SyncedLyric>) {
-    let Ok(mut guard) = cache().lock() else {
-        return;
-    };
-    ensure_loaded(&mut guard);
-    guard.entries.insert(
-        track_key.to_owned(),
-        CachedLyrics {
+    let song = Song {
+        lyrics: Arc::new(CachedLyrics {
             lines,
             translated_lang: None,
             translated: None,
-        },
-    );
-    persist(&guard.entries);
+        }),
+        used_ms: now_ms(),
+    };
+    cache().change(|songs| {
+        songs.insert(track_key.to_owned(), song);
+    });
 }
 
 pub(crate) fn store_translated_lyrics(track_key: &str, lang: &str, translated: Vec<SyncedLyric>) {
-    let Ok(mut guard) = cache().lock() else {
-        return;
-    };
-    ensure_loaded(&mut guard);
-    if let Some(entry) = guard.entries.get_mut(track_key) {
-        entry.translated_lang = Some(lang.to_owned());
-        entry.translated = Some(translated);
-        persist(&guard.entries);
-    }
+    cache().change(|songs| {
+        if let Some(song) = songs.get_mut(track_key) {
+            song.lyrics = Arc::new(CachedLyrics {
+                lines: song.lyrics.lines.clone(),
+                translated_lang: Some(lang.to_owned()),
+                translated: Some(translated),
+            });
+        }
+    });
 }
 
 pub(crate) fn clear_lyrics_cache() {
-    let Ok(mut guard) = cache().lock() else {
-        return;
-    };
-    ensure_loaded(&mut guard);
-    guard.entries.clear();
-    persist(&guard.entries);
+    // Before the file was read there is nothing to show a button for.
+    if lyrics_are_read() {
+        cache().change(HashMap::clear);
+    }
 }
 
 pub(crate) fn lyrics_cache_count() -> usize {
-    let Ok(mut guard) = cache().lock() else {
-        return 0;
+    cache().read().map_or(0, |state| state.songs.len())
+}
+
+/// The songs held and about how many bytes their lyrics take, for the memory report; does not start reading them.
+pub(crate) fn lyrics_size() -> (usize, usize) {
+    let state = cache().lock();
+    let lines = |lines: &[SyncedLyric]| -> usize {
+        let text = |line: &SyncedLyric| line.text.as_ref().map_or(0, String::len) + size_of::<SyncedLyric>();
+        lines.iter().map(text).sum()
     };
-    ensure_loaded(&mut guard);
-    guard.entries.len()
+    let bytes = state
+        .songs
+        .values()
+        .map(|song| lines(&song.lyrics.lines) + song.lyrics.translated.as_deref().map_or(0, lines))
+        .sum();
+    (state.songs.len(), bytes)
 }
 
 /// Parses JSON returned by `https://lyrica.thororen.com/lyrics/?artist=...&song=...&timestamps=true`.
@@ -224,12 +400,12 @@ pub(crate) fn parse_tidal_update(msg: &Value, prev: &TidalSnapshot) -> Option<Ti
                 .unwrap_or_else(|| "0".to_owned());
             next.name = track["title"]
                 .as_str()
-                .unwrap_or("Unknown Title")
+                .unwrap_or(dc_intl::tr("Unknown Title"))
                 .to_owned();
             next.artist = track["artist"]["name"]
                 .as_str()
                 .or_else(|| track["artists"][0]["name"].as_str())
-                .unwrap_or("Unknown Artist")
+                .unwrap_or(dc_intl::tr("Unknown Artist"))
                 .to_owned();
             next.album = track["album"]["title"]
                 .as_str()
@@ -349,5 +525,68 @@ mod tests {
             spotify_open_url("track", "abc", false),
             "https://open.spotify.com/track/abc"
         );
+    }
+    fn song(text: &str, used_ms: i64) -> Song {
+        Song {
+            lyrics: Arc::new(CachedLyrics {
+                lines: vec![SyncedLyric {
+                    time_secs: 1.5,
+                    text: Some(text.to_owned()),
+                }],
+                translated_lang: None,
+                translated: None,
+            }),
+            used_ms,
+        }
+    }
+
+    /// A lyrics file of its own, with the songs once its thread has read them.
+    fn opened(path: &std::path::Path) -> Arc<LyricsCache> {
+        let cache = LyricsCache::of(Some(path.to_owned()));
+        let until = Instant::now() + Duration::from_secs(10);
+        while cache.read().is_none() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cache
+    }
+
+    #[test]
+    fn the_songs_heard_longest_ago_go_past_the_limit() {
+        let mut songs: HashMap<String, Song> =
+            (0..8).map(|at| (format!("sp:{at}"), song("la", 100 - at))).collect();
+        trim(&mut songs, 8);
+        assert_eq!(songs.len(), 8);
+        trim(&mut songs, 3);
+        let mut left: Vec<&String> = songs.keys().collect();
+        left.sort();
+        assert_eq!(left, ["sp:0", "sp:1", "sp:2"]);
+    }
+
+    /// The file of an earlier version is read (it has no times) and written again by the thread; a caller never does.
+    #[test]
+    fn lyrics_come_back_from_the_file_of_an_earlier_version() {
+        let dir = std::env::temp_dir().join(format!("gravecord-lyrics-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("music_controls_lyrics.json");
+        let old = r#"{"sp:1": {"lines": [{"time_secs": 2.0, "text": "one"}], "translated_lang": null, "translated": null}}"#;
+        std::fs::write(&path, old).unwrap();
+        // The first look only starts the reading.
+        let cache = LyricsCache::of(Some(path.clone()));
+        assert!(cache.read().is_none());
+        drop(cache);
+        let cache = opened(&path);
+        cache.change(|songs| {
+            songs.insert("sp:2".to_owned(), song("two", 7));
+        });
+        cache.flush();
+        let again = opened(&path);
+        let state = again.read().unwrap();
+        assert_eq!(state.songs.len(), 2);
+        assert_eq!(state.songs["sp:1"].lyrics.lines[0].text.as_deref(), Some("one"));
+        assert_eq!((state.songs["sp:1"].used_ms, state.songs["sp:2"].used_ms), (0, 7));
+        assert_eq!(state.songs["sp:2"].lyrics, song("two", 7).lyrics);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

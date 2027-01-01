@@ -781,7 +781,7 @@ impl Root {
         } else if !has_perm {
             dc_intl::t("pgUTZC")
         } else if channel_full {
-            "Channel Full"
+            dc_intl::tr("Channel Full")
         } else if nsfw_blocked {
             "Age-Restricted"
         } else {
@@ -1403,7 +1403,7 @@ impl Root {
             .stores
             .members
             .get(guild, user)
-            .and_then(|member| member.nick.clone())
+            .and_then(|member| member.shown_nick().map(str::to_owned))
             .unwrap_or_else(|| known.display_name().to_owned());
         let is_streaming_activity = self
             .voice_activities_of(user, guild)
@@ -1456,7 +1456,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-default"))
-                                .child(SharedString::from(name)),
+                                .child(crate::emoji_font::name(SharedString::from(name))),
                         )
                         .children(connected.map(|start| self.elapsed_timer(start, cx))),
                 )

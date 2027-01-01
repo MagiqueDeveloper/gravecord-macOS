@@ -1033,8 +1033,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child("Select the data that you'd like to be included in your data package below. You can learn more about each of these selections here.")
-                            .child("Note that some selections, like Messages, may delay the delivery of your package, and it may take us up to 30 days to collect your data. We will send you an email to the address you registered with when the package is ready.")
+                            .children(crate::ui::message_text::paragraphs("fSv59b", &[]))
                             .into_any_element(),
                     ),
                     body: Some(

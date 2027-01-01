@@ -145,14 +145,14 @@ impl Root {
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--text-strong"))
-                                                .child(format!("#{ch_label}")),
+                                                .child(crate::emoji_font::name(format!("#{ch_label}"))),
                                         )
                                         .child(
                                             div()
                                                 .min_w_0()
                                                 .text_size(px(12.))
                                                 .text_color(color("--text-muted"))
-                                                .child(format!("· {}", item.guild_name)),
+                                                .child(crate::emoji_font::name(format!("· {}", item.guild_name))),
                                         ),
                                 )
                                 .child(
@@ -293,7 +293,7 @@ impl Root {
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
-                                        .child(item.author.clone()),
+                                        .child(crate::emoji_font::name(item.author.clone())),
                                 )
                                 .child(
                                     div()
@@ -307,7 +307,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(19.))
                                 .text_color(color("--text-default"))
-                                .child(summary),
+                                .child(crate::emoji_font::name(summary)),
                         )
                     }))
                     .into_any_element()
@@ -411,6 +411,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

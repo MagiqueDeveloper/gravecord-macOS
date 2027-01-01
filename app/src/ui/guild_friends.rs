@@ -49,25 +49,13 @@ pub(crate) fn guild_friends_subtitle(
     guild_name: &str,
 ) -> String {
     let key = if fetching { "EtQnZi" } else { "OgMdNS" };
-    if dc_intl::has_key(key) {
-        dc_intl::format(
-            key,
-            &[
-                ("numFriends", Arg::Num(num_friends as f64)),
-                ("guildName", Arg::Str(Cow::Borrowed(guild_name))),
-            ],
-        )
-    } else if fetching {
-        if num_friends == 0 {
-            format!("Friends in {guild_name}")
-        } else {
-            format!("{num_friends}+ Friends in {guild_name}")
-        }
-    } else if num_friends == 1 {
-        format!("1 Friend in {guild_name}")
-    } else {
-        format!("{num_friends} Friends in {guild_name}")
-    }
+    dc_intl::format(
+        key,
+        &[
+            ("numFriends", Arg::Num(num_friends as f64)),
+            ("guildName", Arg::Str(Cow::Borrowed(guild_name))),
+        ],
+    )
 }
 
 /// Module 151203: sorts guild friend rows case-insensitively by `(nick ?? username)`.
@@ -100,9 +88,9 @@ impl Root {
                 let member = self.stores.members.get(guild_id, uid)?;
                 let user = self.stores.users.get(&uid)?;
                 let display = member
-                    .nick
-                    .as_deref()
+                    .shown_nick()
                     .filter(|s| !s.is_empty())
+                    .or_else(|| dc_state::aliases::name_of(uid))
                     .unwrap_or(&user.username)
                     .to_owned();
                 Some(GuildFriendRow {
@@ -127,11 +115,7 @@ impl Root {
     pub(super) fn guild_friends_modal_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.guild_friends_modal.as_ref()?;
         let fetching = state.fetch_state == GuildFriendsFetchState::Fetching;
-        let title = if dc_intl::has_key("kYxEcH") {
-            dc_intl::t("kYxEcH").to_owned()
-        } else {
-            "Friends in Server".to_owned()
-        };
+        let title = dc_intl::t("kYxEcH").to_owned();
         let subtitle = guild_friends_subtitle(fetching, state.rows.len(), &state.guild_name);
 
         let list_body: AnyElement = if fetching {
@@ -149,7 +133,7 @@ impl Root {
                 .text_center()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child(subtitle.clone())
+                .child(crate::emoji_font::name(subtitle.clone()))
                 .into_any_element()
         } else {
             div()
@@ -308,7 +292,7 @@ impl Root {
                                                 div()
                                                     .text_size(px(13.))
                                                     .text_color(color("--text-muted"))
-                                                    .child(subtitle),
+                                                    .child(crate::emoji_font::name(subtitle)),
                                             ),
                                     )
                                     .child(
@@ -332,6 +316,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

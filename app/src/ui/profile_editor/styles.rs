@@ -371,14 +371,14 @@ fn heading(title: &'static str) -> Div {
 
 fn effect_name(effect: u32) -> &'static str {
     match effect {
-        1 => dc_intl::tr("Solid"),
+        1 => dc_intl::t("8Qyahn"),
         2 => dc_intl::tr("Gradient"),
         3 => dc_intl::tr("Neon"),
         4 => dc_intl::tr("Toon"),
         5 => dc_intl::tr("Pop"),
         8 => dc_intl::tr("Gummy"),
         7 => dc_intl::tr("Prism"),
-        _ => "Glow",
+        _ => dc_intl::tr("Glow"),
     }
 }
 
@@ -731,6 +731,7 @@ impl Root {
                     .children(popout),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1104,7 +1105,7 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-subtle"))
-                            .child("Note: Display name colors and effects will not appear in servers. Styles may also look different on other devices."),
+                            .child(dc_intl::tr("Note: Display name colors and effects will not appear in servers. Styles may also look different on other devices.")),
                     )
                     .child(
                         div()

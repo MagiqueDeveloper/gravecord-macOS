@@ -296,6 +296,8 @@ fn run_clip_mic(
     let _audio_prio = dc_media::throttle::AudioPriority::acquire();
     let mut input_stream: Option<InputStream> = None;
     let mut input_ring: rtrb::Consumer<Frame> = rtrb::RingBuffer::new(RING).1;
+    let mut input_on = crate::audio::OpenedOn::default();
+    let mut follow = crate::audio::Follow::new();
     let mut devices = prefs().input_generation.load(Ordering::Acquire);
     let mut retry = RetryState::new(Instant::now());
     let mut pipeline = ClipMicPipeline::with_speaking(user_id, recorder, speaking);
@@ -303,7 +305,8 @@ fn run_clip_mic(
     while !gate.stopped.load(Ordering::Acquire) {
         let now = Instant::now();
         let chosen = prefs().input_generation.load(Ordering::Acquire);
-        if chosen != devices {
+        let moved = input_stream.is_some() && follow.input_moved(&input_on, now);
+        if chosen != devices || moved {
             devices = chosen;
             input_stream = None;
             pipeline.reset();
@@ -324,9 +327,10 @@ fn run_clip_mic(
 
         if input_stream.is_none() && retry.can_attempt(now) {
             match open_input(&host, gate) {
-                Ok((stream, ring)) => {
+                Ok((stream, ring, on)) => {
                     input_stream = Some(stream);
                     input_ring = ring;
+                    input_on = on;
                     retry.on_success();
                     debug!("clip microphone opened");
                 }

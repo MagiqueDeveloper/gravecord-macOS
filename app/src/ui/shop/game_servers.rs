@@ -65,7 +65,7 @@ impl GameServerStatus {
                 2 => Self::Offline,
                 3 => Self::Sleeping,
                 4 => Self::Starting,
-                other => Self::Unknown(format!("Status {other}")),
+                other => Self::Unknown(dc_intl::msg!("servers.status", code = other)),
             };
         }
         let raw = value.as_str().unwrap_or_default().trim();
@@ -81,8 +81,8 @@ impl GameServerStatus {
 
     pub(super) fn label(&self) -> String {
         match self {
-            Self::Online => "Online".to_owned(),
-            Self::Starting => "Starting".to_owned(),
+            Self::Online => dc_intl::t("b9w3bO").to_owned(),
+            Self::Starting => dc_intl::tr("Starting").to_owned(),
             Self::Sleeping => dc_intl::t("y0z8ZO").to_owned(),
             Self::Offline => dc_intl::t("Vv0abJ").to_owned(),
             Self::Unknown(raw) => raw.clone(),
@@ -218,7 +218,7 @@ fn extract_specs(value: &Value) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(m) = meta {
         if let Some(players) = m["max_players"].as_u64().or_else(|| m["player_cap"].as_u64()) {
-            parts.push(format!("{players} players"));
+            parts.push(dc_intl::msg!("T3isFF", nPlayers = players));
         }
         if let Some(ram) = non_empty_str(&m["ram"]).or_else(|| non_empty_str(&m["memory"])) {
             parts.push(ram.to_owned());
@@ -245,7 +245,7 @@ fn parse_plan(sku: &Value, fallback_name: Option<&str>, fallback_desc: Option<&s
         .map(str::to_owned)?;
     let name = non_empty_str(&sku["name"])
         .or(fallback_name)
-        .unwrap_or("Plan")
+        .unwrap_or(dc_intl::tr("Plan"))
         .to_owned();
     let description = non_empty_str(&sku["summary"])
         .or_else(|| non_empty_str(&sku["description"]))
@@ -404,7 +404,7 @@ pub(super) fn parse_my_servers(body: &Value) -> Vec<UserGameServer> {
             let name = non_empty_str(&entry["name"])
                 .map(str::to_owned)
                 .or_else(|| game_name.clone())
-                .unwrap_or_else(|| "Game Server".to_owned());
+                .unwrap_or_else(|| dc_intl::tr("Game Server").to_owned());
             let status = GameServerStatus::parse(
                 entry
                     .get("status")
@@ -507,12 +507,12 @@ impl Root {
             if body["ok"] == true {
                 self.shop_forget("shop:gameservers:mine");
                 self.shop_request("shop:gameservers:mine", MY_SERVERS_ROUTE.to_owned());
-                self.show_success_toast("Waking up server...".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Waking up server...").to_owned(), cx);
             } else {
                 let msg = body["body"]["message"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Unable to wake game server.")
+                    .unwrap_or(dc_intl::tr("Unable to wake game server."))
                     .to_owned();
                 self.put_app_toast(msg, false, cx);
             }
@@ -707,7 +707,7 @@ impl Root {
                                     })
                                     .child(text(14., 18., 600., "--control-primary-text-default").child(
                                         if is_waking {
-                                            "Starting...".to_owned()
+                                            format!("{}...", dc_intl::t("SgjaXI"))
                                         } else {
                                             dc_intl::t("TMzy7d").to_owned()
                                         },
@@ -740,10 +740,10 @@ impl Root {
                     .and_then(|url| self.shop_img_box(url, 320., 160.));
                 let plans_count = game.plans.len();
                 let price_line = match (&game.starting_price, plans_count) {
-                    (Some(price), n) if n > 1 => format!("From {price} | {n} plans"),
-                    (Some(price), _) => format!("From {price}"),
-                    (None, n) if n > 0 => format!("{n} plan(s) available"),
-                    (None, _) => "Dedicated hosted server plans".to_owned(),
+                    (Some(price), n) if n > 1 => dc_intl::msg!("servers.price-plans", price = price, count = n),
+                    (Some(price), _) => dc_intl::msg!("servers.price", price = price),
+                    (None, n) if n > 0 => dc_intl::msg!("servers.plans", count = n),
+                    (None, _) => dc_intl::tr("Dedicated hosted server plans").to_owned(),
                 };
                 div()
                     .id(SharedString::from(format!("gs-card-{game_id}")))
@@ -840,9 +840,9 @@ impl Root {
                 .items_center()
                 .gap(px(10.))
                 .child(text(16., 20., 600., "--text-strong").child(if state_loaded {
-                    "No Game Servers available right now."
+                    dc_intl::tr("No Game Servers available right now.")
                 } else {
-                    "Loading Game Servers..."
+                    dc_intl::tr("Loading Game Servers...")
                 }))
                 .when(state_loaded, |box_| {
                     box_.child(
@@ -860,7 +860,7 @@ impl Root {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.shop_game_servers_refresh(cx);
                             }))
-                            .child(text(14., 18., 500., "--text-strong").child("Refresh")),
+                            .child(text(14., 18., 500., "--text-strong").child(dc_intl::t("wzzjk9"))),
                     )
                 })
                 .into_any_element()
@@ -901,7 +901,7 @@ impl Root {
                                             .child(beta_badge()),
                                     )
                                     .child(text(14., 20., 400., "--text-muted").child(
-                                        "Spin up dedicated game servers hosted in Discord.",
+                                        dc_intl::tr("Spin up dedicated game servers hosted in Discord."),
                                     )),
                             )
                             .child(
@@ -919,7 +919,7 @@ impl Root {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.shop_game_servers_refresh(cx);
                                     }))
-                                    .child(text(13., 16., 500., "--text-default").child("Refresh")),
+                                    .child(text(13., 16., 500., "--text-default").child(dc_intl::t("wzzjk9"))),
                             ),
                     )
                     .when(regions_unavailable, |col| {
@@ -962,7 +962,7 @@ impl Root {
                     .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                     .child(
                         text(14., 20., 400., "--text-muted")
-                            .child("Plan details are unavailable right now."),
+                            .child(dc_intl::tr("Plan details are unavailable right now.")),
                     )
                     .into_any_element(),
             ]
@@ -1130,6 +1130,7 @@ impl Root {
                     ),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -1182,9 +1183,9 @@ mod tests {
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].name, "Minecraft");
         assert_eq!(games[0].plans.len(), 2);
-        assert_eq!(games[0].starting_price.as_deref(), Some("USD 4.99"));
+        assert_eq!(games[0].starting_price.as_deref(), Some("$4.99"));
         assert_eq!(games[0].plans[0].specs.as_deref(), Some("8 players | 4 GB RAM"));
-        assert_eq!(games[0].plans[1].price_text.as_deref(), Some("USD 9.99"));
+        assert_eq!(games[0].plans[1].price_text.as_deref(), Some("$9.99"));
 
         let multi_product_collection = json!({
             "collections": [{
@@ -1214,7 +1215,7 @@ mod tests {
         assert_eq!(expanded.len(), 2);
         assert_eq!(expanded[0].name, "Palworld");
         assert_eq!(expanded[1].name, "Terraria");
-        assert_eq!(expanded[1].starting_price.as_deref(), Some("USD 2.99"));
+        assert_eq!(expanded[1].starting_price.as_deref(), Some("$2.99"));
     }
 
     #[test]

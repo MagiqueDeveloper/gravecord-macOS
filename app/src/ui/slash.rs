@@ -219,7 +219,7 @@ pub(in crate::ui) fn built_in(
         name: name.to_owned(),
         description: description.to_owned(),
         app_id: BUILT_IN_APP.to_owned(),
-        app_name: "Built-In".to_owned(),
+        app_name: dc_intl::tr("Built-In").to_owned(),
         app_description: String::new(),
         icon: None,
         built_in: Some(which),
@@ -240,31 +240,31 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
     let mut ban_days = Opt::new(
         "delete_messages",
         INTEGER,
-        "How much of their recent message history to delete",
+        dc_intl::tr("How much of their recent message history to delete"),
         true,
     );
     ban_days.choices = vec![
-        hours("Don't Delete Any", 0),
-        hours("Previous Hour", 3600),
-        hours("Previous 6 Hours", 6 * 3600),
-        hours("Previous 12 Hours", 12 * 3600),
-        hours("Previous 24 Hours", 86400),
-        hours("Previous 3 Days", 3 * 86400),
-        hours("Previous 7 Days", 7 * 86400),
+        hours(dc_intl::tr("Don't Delete Any"), 0),
+        hours(dc_intl::tr("Previous Hour"), 3600),
+        hours(dc_intl::tr("Previous 6 Hours"), 6 * 3600),
+        hours(dc_intl::tr("Previous 12 Hours"), 12 * 3600),
+        hours(dc_intl::tr("Previous 24 Hours"), 86400),
+        hours(dc_intl::tr("Previous 3 Days"), 3 * 86400),
+        hours(dc_intl::tr("Previous 7 Days"), 7 * 86400),
     ];
     let mut duration = Opt::new(
         "duration",
         INTEGER,
-        "How long they should be timed out for",
+        dc_intl::tr("How long they should be timed out for"),
         true,
     );
     duration.choices = vec![
-        hours("60 secs", 60),
-        hours("5 mins", 300),
-        hours("10 mins", 600),
-        hours("1 hour", 3600),
-        hours("1 day", 86400),
-        hours("1 week", 604800),
+        hours(&super::message_text::filled("60 secs"), 60),
+        hours(&super::message_text::filled("5 mins"), 300),
+        hours(&super::message_text::filled("10 mins"), 600),
+        hours(dc_intl::tr("1 hour"), 3600),
+        hours(&super::message_text::filled("1 day"), 86400),
+        hours(dc_intl::tr("1 week"), 604800),
     ];
     let mut out = Vec::new();
     let mut add = |command: Cmd| out.push(command);
@@ -273,11 +273,11 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
             -12,
             "ban",
             Builtin::Ban,
-            "Ban user",
+            dc_intl::tr("Ban user"),
             vec![
-                Opt::new("user", USER, "The user to ban", true),
+                Opt::new("user", USER, dc_intl::tr("The user to ban"), true),
                 ban_days,
-                Opt::new("reason", STRING, "The reason for banning, if any", false),
+                Opt::new("reason", STRING, dc_intl::tr("The reason for banning, if any"), false),
             ],
         ));
     }
@@ -285,18 +285,18 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -16,
         "gif",
         Builtin::Gif,
-        "Search Animated GIFs on the Web",
-        vec![Opt::new("query", STRING, "Search for a GIF", true)],
+        dc_intl::tr("Search Animated GIFs on the Web"),
+        vec![Opt::new("query", STRING, dc_intl::tr("Search for a GIF"), true)],
     ));
     if ctx.in_guild && ctx.can_kick {
         add(built_in(
             -11,
             "kick",
             Builtin::Kick,
-            "Kick user",
+            dc_intl::tr("Kick user"),
             vec![
-                Opt::new("user", USER, "The user to kick", true),
-                Opt::new("reason", STRING, "The reason for kicking, if any", false),
+                Opt::new("user", USER, dc_intl::tr("The user to kick"), true),
+                Opt::new("reason", STRING, dc_intl::tr("The reason for kicking, if any"), false),
             ],
         ));
     }
@@ -305,11 +305,11 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
             -15,
             "leave",
             Builtin::Leave,
-            "Leave group",
+            dc_intl::tr("Leave group"),
             vec![Opt::new(
                 "silent",
                 BOOLEAN,
-                "Leave without notifying other members",
+                dc_intl::tr("Leave without notifying other members"),
                 false,
             )],
         ));
@@ -318,27 +318,27 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -5,
         "me",
         Builtin::Me,
-        "Displays text with emphasis.",
-        vec![message_option("Your message", true)],
+        dc_intl::tr("Displays text with emphasis."),
+        vec![message_option(dc_intl::tr("Your message"), true)],
     ));
     add(built_in(
         -14,
         "msg",
         Builtin::Msg,
-        "Message user",
+        dc_intl::tr("Message user"),
         vec![
-            Opt::new("user", USER, "The user to message", true),
-            message_option("Message to send", true),
+            Opt::new("user", USER, dc_intl::tr("The user to message"), true),
+            message_option(dc_intl::tr("Message to send"), true),
         ],
     ));
     if ctx.in_guild && ctx.can_nick {
-        let mut nick = Opt::new("new_nick", STRING, "New nickname", false);
+        let mut nick = Opt::new("new_nick", STRING, dc_intl::tr("New nickname"), false);
         nick.max_length = Some(32);
         add(built_in(
             -7,
             "nick",
             Builtin::Nick,
-            "Change nickname on this server.",
+            dc_intl::tr("Change nickname on this server."),
             vec![nick],
         ));
     }
@@ -346,34 +346,34 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -1,
         "shrug",
         Builtin::Shrug,
-        "Appends ¯\\_(ツ)_/¯ to your message.",
-        vec![message_option("Your message", false)],
+        dc_intl::tr("Appends ¯\\_(ツ)_/¯ to your message."),
+        vec![message_option(dc_intl::tr("Your message"), false)],
     ));
     add(built_in(
         -6,
         "spoiler",
         Builtin::Spoiler,
-        "Marks your message as a spoiler.",
-        vec![message_option("Your message", true)],
+        dc_intl::tr("Marks your message as a spoiler."),
+        vec![message_option(dc_intl::tr("Your message"), true)],
     ));
     add(built_in(
         -2,
         "tableflip",
         Builtin::Tableflip,
-        "Appends (╯°□°)╯︵ ┻━┻ to your message.",
-        vec![message_option("Your message", false)],
+        dc_intl::tr("Appends (╯°□°)╯︵ ┻━┻ to your message."),
+        vec![message_option(dc_intl::tr("Your message"), false)],
     ));
     if ctx.in_guild && ctx.can_thread {
-        let mut name = Opt::new("name", STRING, "Type a name for your thread", true);
+        let mut name = Opt::new("name", STRING, dc_intl::tr("Type a name for your thread"), true);
         name.max_length = Some(100);
         add(built_in(
             -10,
             "thread",
             Builtin::Thread,
-            "Start new thread",
+            dc_intl::tr("Start new thread"),
             vec![
                 name,
-                message_option("Type the first message in your thread", true),
+                message_option(dc_intl::tr("Type the first message in your thread"), true),
             ],
         ));
     }
@@ -382,14 +382,14 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
             -13,
             "timeout",
             Builtin::Timeout,
-            "Timeout user",
+            dc_intl::tr("Timeout user"),
             vec![
-                Opt::new("user", USER, "The user to timeout", true),
+                Opt::new("user", USER, dc_intl::tr("The user to timeout"), true),
                 duration,
                 Opt::new(
                     "reason",
                     STRING,
-                    "The reason for timing them out, if any",
+                    dc_intl::tr("The reason for timing them out, if any"),
                     false,
                 ),
             ],
@@ -399,8 +399,8 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -3,
         "unflip",
         Builtin::Unflip,
-        "Appends ┬─┬ ノ( ゜-゜ノ) to your message.",
-        vec![message_option("Your message", false)],
+        dc_intl::tr("Appends ┬─┬ ノ( ゜-゜ノ) to your message."),
+        vec![message_option(dc_intl::tr("Your message"), false)],
     ));
     out
 }
@@ -1183,27 +1183,27 @@ pub(super) fn text_content(which: Builtin, message: &str) -> Option<String> {
 pub(super) fn parse_value(opt: &Opt, text: &str) -> Result<(Value, String), &'static str> {
     let text = text.trim();
     if text.is_empty() && opt.required {
-        return Err("This option is required. Specify a value.");
+        return Err(dc_intl::tr("This field is required"));
     }
     match opt.kind {
         STRING => {
             if let Some(max) = opt.max_length
                 && text.chars().count() > max
             {
-                return Err("Too long");
+                return Err(dc_intl::tr("Too long"));
             }
             Ok((json!(text), text.to_owned()))
         }
         INTEGER => text
             .parse::<i64>()
             .map(|n| (json!(n), n.to_string()))
-            .map_err(|_| "Enter a whole number"),
+            .map_err(|_| dc_intl::tr("Enter a whole number")),
         NUMBER => text
             .parse::<f64>()
             .map(|n| (json!(n), n.to_string()))
-            .map_err(|_| "Enter a number"),
+            .map_err(|_| dc_intl::tr("Enter a number")),
         ATTACHMENT => Err(dc_intl::t("GRdFni")),
-        _ => Err("Choose one from the list"),
+        _ => Err(dc_intl::tr("Choose one from the list")),
     }
 }
 
@@ -2479,7 +2479,7 @@ impl Root {
                 let (value, shown) = (choice.value.clone(), choice.label.clone());
                 self.fill_option(value, shown, run, cx);
             } else {
-                self.slash.notice = Some("No match".to_owned());
+                self.slash.notice = Some(dc_intl::tr("No match").to_owned());
                 cx.notify();
             }
             return;
@@ -2787,22 +2787,22 @@ impl Root {
         let (what, extra) = rest.split_once(':').unwrap_or((rest, ""));
         match (what, ok) {
             ("kick", true) => {
-                self.show_success_toast("User was kicked from the server.".to_owned(), cx)
+                self.show_success_toast(dc_intl::msg!("9wzHDV", user = dc_intl::t("KD6OJJ")), cx)
             }
             ("kick", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to kick that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to kick that user."),
                 cx,
             ),
             ("ban", true) => {
-                self.show_success_toast("User was banned from the server.".to_owned(), cx)
+                self.show_success_toast(dc_intl::msg!("YflWdM", user = dc_intl::t("KD6OJJ")), cx)
             }
             ("ban", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to ban that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to ban that user."),
                 cx,
             ),
-            ("timeout", true) => self.show_success_toast("User timed out.".to_owned(), cx),
+            ("timeout", true) => self.show_success_toast(dc_intl::tr("User timed out.").to_owned(), cx),
             ("timeout", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to timeout that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to timeout that user."),
                 cx,
             ),
             ("thread", true) => {
@@ -2820,7 +2820,7 @@ impl Root {
                 }
             }
             ("thread", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to start that thread.",
+                dc_intl::tr("Oops! We encountered an error when trying to start that thread."),
                 cx,
             ),
             ("msg", true) => {
@@ -2839,7 +2839,7 @@ impl Root {
                 }
             }
             ("msg", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to message that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to message that user."),
                 cx,
             ),
             _ => {}
@@ -3155,7 +3155,7 @@ impl Root {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_keeps_text(true);
             editor.set_scrolling_single_line();
-            editor.set_placeholder("Search Apps & Commands".to_owned());
+            editor.set_placeholder_message("Search Apps & Commands");
             editor
         });
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
@@ -3314,7 +3314,7 @@ impl Root {
     /// A section's name: the Frequently Used section's (`+cGVV6`), else its application's.
     fn section_name(section: &str, command: &Cmd) -> String {
         if section == FREQUENT {
-            FREQUENT_NAME.to_owned()
+            dc_intl::tr(FREQUENT_NAME).to_owned()
         } else {
             command.app_name.clone()
         }
@@ -3689,7 +3689,7 @@ impl Root {
     /// (module 927659's `NewCommand` with `showImage`): its application's picture, its name and description, its
     /// application to the right. The pointer moves the highlight, as in the other lists.
     fn query_popup(&self, list: &List, cx: &mut Context<Self>) -> AnyElement {
-        let title = format!("Commands matching /{}", slash_rank::query(&list.query).text);
+        let title = dc_intl::msg!("HFRoZR", prefix = format!("/{}", slash_rank::query(&list.query).text));
         let mut children: Vec<AnyElement> = vec![
             div()
                 .debug_selector(|| "slash-title".to_owned())
@@ -4535,7 +4535,7 @@ impl Root {
                 .launcher_recent_activities(8usize.saturating_sub(self.slash.recents.len()), cx);
             if !self.slash.recents.is_empty() || !recent_activities.is_empty() {
                 // `frecentList_OfZRPz`: 48px icons 12px apart, under the section header like every collection.
-                body.push(self.launcher_header("Recents".to_owned(), None, cx));
+                body.push(self.launcher_header(dc_intl::tr("Recents").to_owned(), None, cx));
                 body.push(
                     div()
                         .mt(px(8.))
@@ -4608,10 +4608,7 @@ impl Root {
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .text_color(color("--text-muted"))
-                                        .child(format!(
-                                            "{count} command{}",
-                                            if count == 1 { "" } else { "s" }
-                                        )),
+                                        .child(dc_intl::msg!("slash.commands", count = count)),
                                 ),
                         )
                         .on_click(self.on_view(cx, move |this, _, window, cx| {
@@ -4626,7 +4623,7 @@ impl Root {
                 );
             }
             if !apps.is_empty() {
-                body.push(heading("Apps").into_any_element());
+                body.push(heading(dc_intl::t("PHjkRE")).into_any_element());
                 body.push(
                     div()
                         .flex()
@@ -4678,7 +4675,7 @@ impl Root {
                         .pt(px(24.))
                         .text_size(px(14.))
                         .text_color(color("--text-muted"))
-                        .child("No results")
+                        .child(dc_intl::tr("No results"))
                         .into_any_element(),
                 );
             }

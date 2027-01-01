@@ -191,21 +191,19 @@ fn lose_text(item: Lose, tier: PremiumType) -> &'static str {
     let classic = tier == PremiumType::Classic;
     match item {
         // `xCaYwE` / `gpqr+n`
-        Lose::Profile if classic => "An animated avatar and exclusive Nitro badge",
-        Lose::Profile => {
-            "Customizing your profile with an animated avatar, profile banner, or profile theme"
-        }
+        Lose::Profile if classic => dc_intl::t("xCaYwE"),
+        Lose::Profile => dc_intl::t("gpqr+n"),
         // `couiKJ` / `0hUHi6`
-        Lose::EmojiStickers if classic => "Access to custom emoji across all of your servers",
-        Lose::EmojiStickers => "Access to custom emoji and stickers across all of your servers",
+        Lose::EmojiStickers if classic => dc_intl::t("couiKJ"),
+        Lose::EmojiStickers => dc_intl::t("0hUHi6"),
         // `K4Hv69` / `wRxEDW`
-        Lose::Boost if classic => "Your 30% Boost discount",
-        Lose::Boost => "Your 2 free Boosts and 30% Boost discount",
+        Lose::Boost if classic => dc_intl::t("K4Hv69"),
+        Lose::Boost => dc_intl::t("wRxEDW"),
         // `wK04T1`
-        Lose::ScreenShare => "Higher screen share quality",
+        Lose::ScreenShare => dc_intl::t("wK04T1"),
         // `GsOFRJ` / `wFWO6D`
-        Lose::Uploads if tier == PremiumType::Nitro => "Bigger uploads and longer messages",
-        Lose::Uploads => "Bigger uploads",
+        Lose::Uploads if tier == PremiumType::Nitro => dc_intl::t("GsOFRJ"),
+        Lose::Uploads => dc_intl::t("wFWO6D"),
     }
 }
 
@@ -539,7 +537,7 @@ impl Root {
                             .current_period_end
                             .as_deref()
                             .and_then(medium_date)
-                            .unwrap_or_else(|| "next billing date".to_owned());
+                            .unwrap_or_else(|| dc_intl::tr("next billing date").to_owned());
                         cx.listener(move |this, _, _, cx| {
                             if canceled {
                                 this.open_nitro_resubscribe_modal(
@@ -611,9 +609,9 @@ impl Root {
                             .font_weight(FontWeight(800.))
                             .font_family(crate::ui::nitro::NITRO_FONT)
                             .child(
-                                sub.display_name()
-                                    .unwrap_or(dc_intl::tr("Nitro"))
-                                    .to_uppercase(),
+                                dc_intl::uppercase(
+                                    sub.display_name().unwrap_or(dc_intl::tr("Nitro")),
+                                ),
                             ),
                     )
                     .when_some(offer_badge, |row, badge| {
@@ -636,7 +634,7 @@ impl Root {
                                     color("--premium-tier-2-purple-for-gradients")
                                 })
                                 .child("✦")
-                                .child(badge.to_uppercase())
+                                .child(dc_intl::uppercase(&badge))
                                 .child("✦"),
                         )
                     }),
@@ -787,7 +785,7 @@ impl Root {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--control-primary-text-default"))
-                                            .child("Claim Discount")
+                                            .child(dc_intl::tr("Claim Discount"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.settings_extra.dialog = None;
                                                 this.nitro_mgmt_overlay = Some(
@@ -1004,7 +1002,7 @@ impl Root {
                     // `ey`: close, then Server Boost.
                     Lose::Boost => {
                         this.settings_extra.dialog = None;
-                        this.open_settings_section(dc_intl::tr("Server Boost"), cx);
+                        this.open_settings_section("Server Boost", cx);
                     }
                     Lose::ScreenShare => this.settings_open_url(STREAM_QUALITY, cx),
                     Lose::EmojiStickers | Lose::Uploads => {
@@ -1112,7 +1110,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--interactive-text-active"))
-                            .child(user.display_name().to_owned()),
+                            .child(crate::emoji_font::name(user.display_name().to_owned())),
                     )
                     .child(div().ml(px(6.)).child(icon(
                         "nitro_wheel",
@@ -1355,7 +1353,7 @@ impl Root {
                         .unwrap_or_default();
                     let desc = payment["description"]
                         .as_str()
-                        .unwrap_or("Discord Purchase")
+                        .unwrap_or(dc_intl::tr("Discord Purchase"))
                         .to_owned();
                     let amount = payment["amount"].as_i64().unwrap_or(0);
                     let currency = payment["currency"].as_str().unwrap_or("usd");
@@ -1466,52 +1464,27 @@ impl Root {
     }
 }
 
-/// `medium` date of the ICU message format (en-US): "Nov 12, 2026", read from an ISO 8601 timestamp.
+/// `medium` date of the ICU message format, "Nov 12, 2026" in en-US, read from an ISO 8601 timestamp.
 pub(in crate::ui) fn medium_date(iso: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let mut parts = iso.get(..10)?.split('-');
-    let year: u32 = parts.next()?.parse().ok()?;
-    let month: usize = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    Some(format!(
-        "{} {day}, {year}",
-        MONTHS.get(month.checked_sub(1)?)?
-    ))
+    let date = chrono::NaiveDate::parse_from_str(iso.get(..10)?, "%Y-%m-%d").ok()?;
+    Some(crate::ui::timestamps::date_words(date, "yMMMd"))
 }
 
 /// The sentence of `getBillingInformationString` (module 722178) by status, as (text, bold) runs: active renews
 /// ("Q18lRK"), canceled ends ("Whp/qk"), past due asks for payment info ("qEIzyi").
 fn info_segments(state: u64, date: Option<&str>, price: Option<&str>) -> Vec<(String, bool)> {
-    let date = date.unwrap_or("").to_owned();
-    let price = price.unwrap_or("").to_owned();
-    let run = |text: &str| (text.to_owned(), false);
-    if state == status::CANCELED {
-        vec![
-            run("Your subscription will end on "),
-            (date, true),
-            run("."),
-        ]
-    } else if state == status::PAST_DUE {
-        vec![
-            run("Your "),
-            (price, true),
-            run(
-                " subscription is past due. Please update your payment info or your subscription will end on ",
-            ),
-            (date, true),
-            run("."),
-        ]
-    } else {
-        vec![
-            run("Your subscriptions will automatically renew on "),
-            (date, true),
-            run(" and you'll be charged "),
-            (price, true),
-            run("."),
-        ]
-    }
+    let date = || date.unwrap_or("").into();
+    let price = || price.unwrap_or("").into();
+    let runs = match state {
+        status::CANCELED => dc_intl::format_runs("Whp/qk", &[("endDate", date())]),
+        status::PAST_DUE => {
+            dc_intl::format_runs("qEIzyi", &[("price", price()), ("endDate", date())])
+        }
+        _ => dc_intl::format_runs("Q18lRK", &[("renewalDate", date()), ("price", price())]),
+    };
+    runs.into_iter()
+        .map(|(text, tag)| (text, tag.is_some()))
+        .collect()
 }
 
 #[cfg(test)]

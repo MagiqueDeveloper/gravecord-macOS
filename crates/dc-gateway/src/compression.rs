@@ -38,6 +38,9 @@ enum Mode {
     },
 }
 
+/// Scratch buffer of an inflater that is kept for a stream of few, small messages.
+const SMALL_SCRATCH_BYTES: usize = 1 << 13;
+
 pub struct Inflater {
     mode: Mode,
     buffer: Vec<u8>,
@@ -62,6 +65,13 @@ impl Inflater {
             buffer: vec![0; SCRATCH_BYTES],
             max_message: MAX_MESSAGE,
         })
+    }
+
+    /// The same with a small scratch buffer: what a stream that is mostly quiet holds is what counts there.
+    pub fn small(compression: Compression) -> io::Result<Self> {
+        let mut inflater = Self::new(compression)?;
+        inflater.buffer = vec![0; SMALL_SCRATCH_BYTES];
+        Ok(inflater)
     }
 
     #[cfg(test)]

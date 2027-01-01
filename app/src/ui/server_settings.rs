@@ -628,7 +628,7 @@ impl Root {
             style.line_height = 21.;
             let mut editor = Editor::new(style, cx);
             editor.set_max_height(px(3. * 21.));
-            editor.set_placeholder("Tell the world a bit about this server.".to_owned());
+            editor.set_placeholder_message("Tell the world a bit about this server.");
             editor
         });
         let traits: [Entity<Editor>; 5] = std::array::from_fn(|_| plain(cx));
@@ -1135,7 +1135,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-primary-text-default"))
-                    .child("Change Server Icon")
+                    .child(dc_intl::tr("Change Server Icon"))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_server_icon(cx))),
             )
             .when(open.icon.is_some(), |this| {
@@ -1155,7 +1155,7 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--control-critical-secondary-text-default"))
-                        .child("Remove Icon")
+                        .child(dc_intl::tr("Remove Icon"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(open) = this.server_settings.as_mut() {
                                 open.icon = None;
@@ -1168,7 +1168,7 @@ impl Root {
         // Banner: "Server Icon Color" then the presets, 3 to a row (module 989433 `Ib`, `grid_EAKysR`).
         let icon_base = self.guild_banner_base(guild);
         let mut tiles: Vec<AnyElement> = Vec::new();
-        let presets = std::iter::once(("Server Icon Color", None))
+        let presets = std::iter::once((dc_intl::tr("Server Icon Color"), None))
             .chain(BANNER_PRESETS.iter().map(|(name, hex)| (*name, Some(*hex))));
         for (name, hex) in presets {
             let base = hex.and_then(hex_rgb).unwrap_or(icon_base);
@@ -1316,13 +1316,13 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(label("Private Profile"))
+                            .child(label(dc_intl::tr("Private Profile")))
                             .child(
                                 div()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-subtle"))
-                                    .child("When enabled, only server members can view profile content. Non-members won't be able to see this content unless they have an invite."),
+                                    .child(dc_intl::tr("When enabled, only server members can view profile content. Non-members won't be able to see this content unless they have an invite.")),
                             ),
                     )
                     .child(
@@ -1356,7 +1356,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Server Profile"),
+                    .child(dc_intl::tr("Server Profile")),
             )
             .child(
                 div()
@@ -1365,23 +1365,23 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child("Customize how your server appears in invite links and, if enabled, in Server Discovery and Announcement Channel messages"),
+                    .child(dc_intl::tr("Customize how your server appears in invite links and, if enabled, in Server Discovery and Announcement Channel messages")),
             )
-            .child(div().mt(px(40.)).child(Self::field_label("Name")).child(field(open.name.clone(), 40.)))
+            .child(div().mt(px(40.)).child(Self::field_label(dc_intl::t("lLFvlT"))).child(field(open.name.clone(), 40.)))
             .child(divider())
-            .child(label("Icon"))
-            .child(hint("We recommend an image of at least 512x512.").mb(px(8.)))
+            .child(label(dc_intl::tr("Icon")))
+            .child(hint(dc_intl::tr("We recommend an image of at least 512x512.")).mb(px(8.)))
             .child(icon_buttons)
             .child(divider())
-            .child(label("Banner").mb(px(8.)))
+            .child(label(dc_intl::tr("Banner")).mb(px(8.)))
             .child(grid)
             .child(divider())
-            .child(label("Traits"))
-            .child(hint("Add up to 5 traits to show off your server\u{2019}s interests and personality.").mb(px(8.)))
+            .child(label(dc_intl::tr("Traits")))
+            .child(hint(dc_intl::tr("Add up to 5 traits to show off your server\u{2019}s interests and personality.")).mb(px(8.)))
             .child(trait_rows)
             .child(divider())
-            .child(label("Description"))
-            .child(hint("How did your server get started? Why should people join?").mb(px(8.)))
+            .child(label(dc_intl::tr("Description")))
+            .child(hint(dc_intl::tr("How did your server get started? Why should people join?")).mb(px(8.)))
             .child(
                 div()
                     .id("server-settings-description")
@@ -1590,13 +1590,13 @@ impl Root {
             Page::Access => self.access_bar(open.guild, cx),
             Page::Welcome => Some(super::server_access::AccessBar {
                 message: self.welcome_bar_message().to_owned(),
-                save: Some(("Try Again", false)),
+                save: Some((dc_intl::tr("Try Again"), false)),
             }),
             Page::Landing => {
                 self.landing_bar_message()
                     .map(|message| super::server_access::AccessBar {
                         message,
-                        save: Some(("Save Changes", false)),
+                        save: Some((dc_intl::tr("Save Changes"), false)),
                     })
             }
             _ => None,
@@ -1613,15 +1613,15 @@ impl Root {
                 .is_some_and(|roles| roles.saving_pending > 0);
         let notice_message = self.access_error_text().unwrap_or_else(|| {
             access_bar.as_ref().map_or_else(
-                || "Careful \u{2014} you have unsaved changes!".to_owned(),
+                || dc_intl::tr("Careful \u{2014} you have unsaved changes!").to_owned(),
                 |bar| bar.message.clone(),
             )
         });
         let notice_save_label = access_bar.as_ref().and_then(|bar| bar.save).map_or(
             if page == Page::Onboarding {
-                "Save"
+                dc_intl::t("R3BPH+")
             } else {
-                "Save Changes"
+                dc_intl::tr("Save Changes")
             },
             |(label, _)| label,
         );
@@ -1708,7 +1708,8 @@ impl Root {
                             div()
                                 .flex_none()
                                 .id("server-settings-reset")
-                                .w(px(60.))
+                                .min_w(px(60.))
+                                .px(px(4.))
                                 .h(px(32.))
                                 .rounded(px(8.))
                                 .when(!is_saving && pose.interactive, |this| {
@@ -1727,7 +1728,7 @@ impl Root {
                                 } else {
                                     color("--text-brand")
                                 })
-                                .child("Reset")
+                                .child(dc_intl::tr("Reset"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if is_saving || !pose.interactive {
                                         return;
@@ -1997,6 +1998,7 @@ impl Root {
                     .child(div().absolute().top_0().right_0().child(window_controls())),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -2059,7 +2061,7 @@ impl Root {
         };
         let subtitle = if plugin {
             div()
-                .child("It's permanent, if that wasn't obvious.")
+                .child(dc_intl::tr("It's permanent, if that wasn't obvious."))
                 .into_any_element()
         } else {
             let mut text = String::new();
@@ -2088,7 +2090,7 @@ impl Root {
                 "delete-server-modal"
             },
             title: if plugin {
-                "Delete server?".into()
+                dc_intl::tr("Delete server?").into()
             } else {
                 dc_intl::format("us7mC1", &[("name", name.as_str().into())]).into()
             },
@@ -2104,7 +2106,7 @@ impl Root {
                 super::modal::button(
                     "delete-server-confirm",
                     if plugin {
-                        "Delete"
+                        dc_intl::t("oyYWHE")
                     } else {
                         dc_intl::t("l3hWP6")
                     },

@@ -147,7 +147,7 @@ pub(crate) fn dialog_name(path_and_query: &str) -> String {
     let path = path_and_query.split('?').next().unwrap_or_default();
     match path.rsplit('/').next().filter(|name| !name.is_empty()) {
         Some(name) => percent_decode(name),
-        None => "Unknown attachment".to_owned(),
+        None => dc_intl::tr("Unknown attachment").to_owned(),
     }
 }
 
@@ -273,7 +273,7 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
         };
         inflated += content.len();
         if inflated > MAX_INFLATED_BYTES {
-            return Err(TOO_LARGE.to_owned());
+            return Err(dc_intl::tr(TOO_LARGE).to_owned());
         }
         let size = if wanted { content.len() } else { size };
         match files.iter_mut().find(|(known, _, _)| *known == name) {
@@ -351,9 +351,9 @@ pub(crate) fn format_bytes(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
-        format!("{:.2} KB", bytes as f64 / 1024.)
+        dc_intl::msg!("size.kilobytes", size = dc_intl::fixed(bytes as f64 / 1024., 2))
     } else {
-        format!("{:.2} MB", bytes as f64 / 1024. / 1024.)
+        dc_intl::msg!("size.megabytes", size = dc_intl::fixed(bytes as f64 / 1024. / 1024., 2))
     }
 }
 

@@ -166,7 +166,7 @@ impl Root {
                 for (qid, qval) in obj {
                     let prompt = qval["QuestionText"]
                         .as_str()
-                        .unwrap_or("Question")
+                        .unwrap_or(dc_intl::tr("Question"))
                         .to_owned();
                     let qtype = qval["QuestionType"].as_str().unwrap_or("MC");
                     let selector = qval["Selector"].as_str().unwrap_or("SAVR");
@@ -587,7 +587,7 @@ impl Root {
                                         color("--text-default")
                                     })
                                     .child(if val.is_empty() {
-                                        "Enter your response...".to_owned()
+                                        dc_intl::tr("Enter your response...").to_owned()
                                     } else {
                                         val
                                     }),
@@ -664,11 +664,7 @@ impl Root {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
-                                    .child(format!(
-                                        "Step {} of {}",
-                                        modal.page_index + 1,
-                                        modal.pages.len().max(1)
-                                    )),
+                                    .child(dc_intl::msg!("fHz6eR", number = modal.page_index + 1, total = modal.pages.len().max(1))),
                             )
                             .child(
                                 div()
@@ -724,6 +720,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

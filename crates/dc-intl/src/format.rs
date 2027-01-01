@@ -19,6 +19,13 @@ pub enum Arg<'a> {
     },
 }
 
+impl Arg<'static> {
+    /// A value as it prints.
+    pub fn shown(value: &(impl std::fmt::Display + ?Sized)) -> Self {
+        Arg::Str(Cow::Owned(value.to_string()))
+    }
+}
+
 impl Arg<'_> {
     /// JavaScript's `String(value)`: what an Argument node prints and what Select and Plural compare option keys with.
     fn js_string(&self) -> Cow<'_, str> {
@@ -28,14 +35,26 @@ impl Arg<'_> {
         }
     }
 
-    /// JavaScript's `Number(value)`, as Plural and Number nodes take it.
-    fn number(&self) -> Option<f64> {
+    /// JavaScript's `Number(value)`, as Plural and Number nodes take it. A whole number that is grouped already
+    /// ([`crate::count`]) counts as that number: the German "1.234" is no 1.234.
+    fn number(&self, formatters: &Formatters) -> Option<f64> {
         match self {
             Arg::Num(number) => Some(*number),
-            Arg::Str(text) => text.trim().parse().ok(),
+            Arg::Str(text) => grouped(text, formatters).or_else(|| text.trim().parse().ok()),
             Arg::When { .. } => None,
         }
     }
+}
+
+/// The whole number `text` is in the language's grouping, for a text with a separator in it.
+fn grouped(text: &str, formatters: &Formatters) -> Option<f64> {
+    if text.len() < "1.234".len() || text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    let number: i64 = digits.parse().ok()?;
+    let number = if text.starts_with('-') { -number } else { number };
+    (formatters.decimal_text(&number.into()) == text).then_some(number as f64)
 }
 
 /// `Number.prototype.toString` for the values messages are given: integers print without a fraction.
@@ -140,7 +159,7 @@ fn bind(
                 None => missing(name),
             },
             Node::Number(name, style) => match value_of(values, name) {
-                Some(value) => match value.number() {
+                Some(value) => match value.number(formatters) {
                     // `integer` of DEFAULT_FORMAT_CONFIG (module 333519): `maximumFractionDigits: 0`.
                     Some(number) => {
                         let fraction = (style.as_deref() == Some("integer")).then_some(0);
@@ -221,7 +240,7 @@ fn plural_branch<'n>(
         return None;
     };
     let exact = format!("={}", value.js_string());
-    let number = value.number().unwrap_or(f64::NAN);
+    let number = value.number(formatters).unwrap_or(f64::NAN);
     let shifted = number - offset;
     options
         .iter()

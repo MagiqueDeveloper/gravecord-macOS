@@ -1,5 +1,6 @@
 //! Uploaded image formats, native animation state (619517/652215), and sent-attachment spoiler / sensitive-content
 //! obscuring (`ObscureWrapper`, module 302031 + `880150.css`).
+use dc_state::local_time::ToLocal as _;
 use super::{Root, Side, Tip, color, icon, menu};
 use crate::parity::Parity;
 use dc_state::{Attachment, Id, Message};
@@ -315,7 +316,7 @@ pub(super) fn spoiler_cover(id: &str, blur: bool) -> gpui::Stateful<gpui::Div> {
             .font_weight(FontWeight(600.))
             .text_color(color("--primary-200"))
             .group_hover(group, |style| style.text_color(color("--white")))
-            .child(dc_intl::t!("F+x38C").to_uppercase()),
+            .child(dc_intl::uppercase(dc_intl::t("F+x38C"))),
     )
 }
 
@@ -1188,6 +1189,9 @@ impl Root {
                         }),
                     )
             })
+            .when(!hidden && attachment.is_image(), |this| {
+                self.middle_click_media(this, attachment.url.as_str(), cx)
+            })
             .children(wrapper.and_then(|wrapper| self.attachment_obscure_overlay(wrapper, cx)));
         if !hidden
             && attachment.is_image()
@@ -1430,9 +1434,7 @@ pub(crate) fn clip_overflow_label(extra: usize) -> String {
 fn format_clip_date(raw: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%b %-d, %Y")
-                .to_string()
+            super::timestamps::date_words(dt.to_local().date_naive(), "yMMMd")
         })
         .unwrap_or_else(|_| raw.to_owned())
 }
@@ -1741,7 +1743,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.clip_participants_popout = None;

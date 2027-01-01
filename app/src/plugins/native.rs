@@ -11,6 +11,7 @@ const OTHER_NAMES: &[(&str, &[&str])] = &[
     ("FavoriteAnything", &["FavouriteAnything"]),
     ("FixYoutubeEmbeds", &["BetterYouTubeEmbeds"]),
     ("ILoveSpam", &["IloveSpam", "iLoveSpam"]),
+    ("LimitMiddleClickPaste", &["MiddleClickTweaks"]),
     ("MessageTags", &["CustomCommands"]),
     ("TenorGifSearch", &["GifProviderSwitcher"]),
 ];
@@ -33,10 +34,6 @@ const BUILT_IN: &[(&str, &str)] = &[
     (
         "ForceOwnerCrown",
         "the member list shows the owner's crown in servers of any size",
-    ),
-    (
-        "MiddleClickTweaks",
-        "a middle click never pastes and never opens a link",
     ),
     (
         "NoMaskedUrlPaste",

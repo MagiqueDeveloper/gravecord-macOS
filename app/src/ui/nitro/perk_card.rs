@@ -185,7 +185,7 @@ impl Root {
                 .line_height(px(16.))
                 .font_weight(FontWeight(600.))
                 .text_color(color("--badge-expressive-text"))
-                .child(text.to_uppercase())
+                .child(dc_intl::uppercase(&text))
         });
 
         let art = self.perk_art(&card.asset, text_width, shrink);

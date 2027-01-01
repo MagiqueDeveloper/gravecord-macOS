@@ -50,12 +50,12 @@ pub(in crate::ui) fn claim_partner_reward_request(promo_id: &str) -> Request {
 
 /// The tiers of the Gifting Badge. The name is the server's own (`t.name`, module 158935 `dQ`), not a message.
 const TIERS: [(&str, &str, &str); 6] = [
-    ("Patron", "Gifted 1x", "gift-box"),
-    ("Champion", "Gifted 2x", "gift-champion"),
-    ("Luminary", "Gifted 3x", "gift-luminary"),
-    ("Icon", "Gifted 6x", "gift-icon"),
-    ("Hero", "Gifted 10x", "gift-hero"),
-    ("Legend", "Gifted 20x", "gift-legend"),
+    ("Patron", "1", "gift-box"),
+    ("Champion", "2", "gift-champion"),
+    ("Luminary", "3", "gift-luminary"),
+    ("Icon", "6", "gift-icon"),
+    ("Hero", "10", "gift-hero"),
+    ("Legend", "20", "gift-legend"),
 ];
 
 fn text(
@@ -255,7 +255,7 @@ impl Root {
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-muted"))
-                        .child("Feeling generous? Give someone the gift of ")
+                        .child(crate::ui::message_text::split_message("HezvJ8", &[], "$link").0)
                         .child(
                             div()
                                 .id("gifts-nitro-link")
@@ -267,7 +267,7 @@ impl Root {
                                     this.open_nitro(cx);
                                 })),
                         )
-                        .child(" and make their day!"),
+                        .child(crate::ui::message_text::split_message("HezvJ8", &[], "$link").2),
                 )
                 .into_any_element();
         }
@@ -297,14 +297,14 @@ impl Root {
                             .flex_col()
                             .gap(px(2.))
                             .child(text(
-                                format!("{count}x Unredeemed {title}"),
+                                dc_intl::msg!("gifts.unredeemed", count = count, title = title),
                                 15.,
                                 20.,
                                 600.,
                                 "--text-strong",
                             ))
                             .child(text(
-                                "Ready to generate a shareable gift link",
+                                dc_intl::tr("Ready to generate a shareable gift link"),
                                 12.,
                                 16.,
                                 400.,
@@ -325,7 +325,7 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-primary-text-default"))
-                            .child("Generate Gift Link")
+                            .child(dc_intl::tr("Generate Gift Link"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut body = json!({ "sku_id": sku_req });
                                 if let Some(ref pid) = plan_req {
@@ -406,7 +406,7 @@ impl Root {
                                     .gap(px(8.))
                                     .child(text(title, 15., 20., 600., "--text-strong"))
                                     .child(text(
-                                        format!("{uses}/{max_uses} claimed"),
+                                        dc_intl::msg!("gifts.claimed", uses = uses, max = max_uses),
                                         12.,
                                         16.,
                                         500.,
@@ -445,7 +445,7 @@ impl Root {
                                             code_copy.clone(),
                                         ));
                                         this.show_success_toast(
-                                            "Gift link copied!".to_owned(),
+                                            dc_intl::tr("Gift link copied!").to_owned(),
                                             cx,
                                         );
                                     })),
@@ -535,12 +535,12 @@ impl Root {
             let promo_title = promo["outbound_title"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Partner Reward")
+                .unwrap_or(dc_intl::tr("Partner Reward"))
                 .to_owned();
             let promo_body = promo["outbound_redemption_modal_body"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Claim your Nitro partner promotion reward.")
+                .unwrap_or(dc_intl::tr("Claim your Nitro partner promotion reward."))
                 .to_owned();
             let promo_url = promo["outbound_redemption_url_format"]
                 .as_str()
@@ -589,7 +589,7 @@ impl Root {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.partner_reward_modal = Some(PartnerRewardState {
                                     promo_id: promo_id.clone(),
-                                    partner_name: "Partner Perk".to_owned(),
+                                    partner_name: dc_intl::tr("Partner Perk").to_owned(),
                                     title: title_open.clone(),
                                     body: body_open.clone(),
                                     days_until_next: 30,
@@ -620,7 +620,7 @@ impl Root {
         }
         self.partner_reward_modal = Some(PartnerRewardState {
             promo_id: "promo-monthly-1".to_owned(),
-            partner_name: "Partner Perk".to_owned(),
+            partner_name: dc_intl::tr("Partner Perk").to_owned(),
             title: "Monthly Nitro Partner Reward".to_owned(),
             body: "Claim your recurring monthly partner code as a Nitro subscriber.".to_owned(),
             days_until_next: 12,
@@ -906,6 +906,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

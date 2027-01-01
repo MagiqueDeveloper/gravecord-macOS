@@ -1052,9 +1052,9 @@ fn go_live_picking(window: bool) -> AnyElement {
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-default"))
                 .child(if window {
-                    "Choose a window in your desktop's picker."
+                    dc_intl::tr("Choose a window in your desktop's picker.")
                 } else {
-                    "Choose a screen in your desktop's picker."
+                    dc_intl::tr("Choose a screen in your desktop's picker.")
                 }),
         )
         .into_any_element()
@@ -1527,7 +1527,7 @@ impl Root {
                             state.step = Step::Chosen(Source {
                                 id,
                                 name: if window {
-                                    "Window".to_owned()
+                                    dc_intl::tr("Window").to_owned()
                                 } else {
                                     dc_intl::tr("Entire Screen").to_owned()
                                 },
@@ -2081,7 +2081,7 @@ impl Root {
         let Some((settings, resolution_used, fps_used)) =
             settings_for(&source, resolution, fps, prefs.sound)
         else {
-            self.put_app_toast("This source can't be shared.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("This source can't be shared.").to_owned(), false, cx);
             return;
         };
         Prefs {
@@ -2137,7 +2137,7 @@ impl Root {
         });
         let Some(device) = device else {
             self.put_app_toast(
-                "That capture device is no longer available.".to_owned(),
+                dc_intl::tr("That capture device is no longer available.").to_owned(),
                 false,
                 cx,
             );
@@ -2151,7 +2151,7 @@ impl Root {
             .and_then(|call| call.controls.active_camera_device());
         if same_camera_device(active_camera.as_deref(), &device.id, &devices) {
             self.put_app_toast(
-                "This device is already in use as your camera. Turn off your camera or select another device."
+                dc_intl::tr("This device is already in use as your camera. Turn off your camera or select another device.")
                     .to_owned(),
                 false,
                 cx,
@@ -2172,7 +2172,7 @@ impl Root {
             device_settings_for(&device.id, resolution, fps)
         else {
             self.put_app_toast(
-                "That resolution or frame rate isn't supported for this capture device.".to_owned(),
+                dc_intl::tr("That resolution or frame rate isn't supported for this capture device.").to_owned(),
                 false,
                 cx,
             );
@@ -2661,7 +2661,7 @@ impl Root {
                                     this.go_live_device_start(cx);
                                 } else {
                                     this.put_app_toast(
-                                        "Select a source to share first.".to_owned(),
+                                        dc_intl::tr("Select a source to share first.").to_owned(),
                                         false,
                                         cx,
                                     );
@@ -2873,6 +2873,7 @@ impl Root {
                     .child(modal.posed(pose)),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -3120,9 +3121,9 @@ impl Root {
                                         this.go_live_start_pick(window, cx);
                                     }))
                                     .child(if window {
-                                        "Change Window"
+                                        dc_intl::tr("Change Window")
                                     } else {
-                                        "Change Screen"
+                                        dc_intl::tr("Change Screen")
                                     }),
                             ),
                     ),
@@ -3176,9 +3177,9 @@ impl Root {
         let apps = LISTING.with(|listing| listing.borrow().audio_apps.clone());
         let description = match selection.mode {
             screen::AudioMode::System => {
-                "Everything playing on your computer, except gravecord. Turn off the apps you want to leave out."
+                dc_intl::tr("Everything playing on your computer, except gravecord. Turn off the apps you want to leave out.")
             }
-            screen::AudioMode::Only => "Only the apps you turn on are heard.",
+            screen::AudioMode::Only => dc_intl::tr("Only the apps you turn on are heard."),
         };
         let row = |index: usize, app: AudioApp, cx: &mut Context<Root>| {
             let AudioApp {
@@ -3274,15 +3275,15 @@ impl Root {
             index += 1;
         }
         if !before.is_empty() {
-            row_list.push(group("Heard Before"));
+            row_list.push(group(dc_intl::tr("Heard Before")));
         }
         for app in before {
             row_list.push(row(index, app, cx).into_any_element());
             index += 1;
         }
         let pills = [
-            mode_pill(screen::AudioMode::System, "All Apps", cx),
-            mode_pill(screen::AudioMode::Only, "Chosen Apps", cx),
+            mode_pill(screen::AudioMode::System, dc_intl::tr("All Apps"), cx),
+            mode_pill(screen::AudioMode::Only, dc_intl::tr("Chosen Apps"), cx),
         ];
         let empty = apps.is_empty();
         div()
@@ -3335,7 +3336,7 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-muted"))
-                        .child("The stream is muted: no sound is shared."),
+                        .child(dc_intl::tr("The stream is muted: no sound is shared.")),
                 )
             })
             .when(!muted, |this| {
@@ -3373,7 +3374,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-muted"))
-                                    .child("No apps are playing sound right now. Apps appear here once they play."),
+                                    .child(dc_intl::tr("No apps are playing sound right now. Apps appear here once they play.")),
                             )
                         })
                         .children(row_list),
@@ -3461,6 +3462,7 @@ impl Root {
                     .child(modal.posed(pose)),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -3510,7 +3512,7 @@ impl Root {
                     .text_color(color("--text-link"))
                     .hover(|style| style.underline())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.follow_link(DEVICES_HELP, "Learn More", cx);
+                        this.follow_link(DEVICES_HELP, dc_intl::t("PuB1W7"), cx);
                     }))
                     .child(dc_intl::tr("Learn More")),
             )

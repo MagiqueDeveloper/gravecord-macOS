@@ -98,7 +98,7 @@ impl Root {
                                 } else {
                                     "--channels-default"
                                 }))
-                                .child("Members"),
+                                .child(dc_intl::t("oclz3Z")),
                         )
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.open_member_view(guild, cx)),
@@ -138,7 +138,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Members"),
+                    .child(dc_intl::t("oclz3Z")),
             );
         // `content_z_gUBg container_zjGJlN` in a `thin` scroller, whose 8px gutter is part of the 14px on the right.
         let body = div()
@@ -292,16 +292,8 @@ impl Root {
         let request_id = state.request_id;
         let reason = state.reason.clone();
         let submitting = state.submitting;
-        let title = if dc_intl::has_key("mFP/qw") {
-            dc_intl::t("mFP/qw").to_owned()
-        } else {
-            "Reject Application".to_owned()
-        };
-        let reject_cta = if dc_intl::has_key("hDtbsz") {
-            dc_intl::t("hDtbsz").to_owned()
-        } else {
-            "Reject".to_owned()
-        };
+        let title = dc_intl::t("mFP/qw").to_owned();
+        let reject_cta = dc_intl::t("hDtbsz").to_owned();
         Some(
             gpui::deferred(
                 div()
@@ -364,10 +356,7 @@ impl Root {
                                                 div()
                                                     .text_size(px(13.))
                                                     .text_color(color("--text-muted"))
-                                                    .child(format!(
-                                                        "Applicant: {}",
-                                                        state.applicant_name
-                                                    )),
+                                                    .child(dc_intl::msg!("server.applicant", name = state.applicant_name)),
                                             ),
                                     )
                                     .child(
@@ -409,7 +398,7 @@ impl Root {
                                                 "--text-default"
                                             }))
                                             .child(if state.reason.is_empty() {
-                                                "Optional rejection reason (max 160 characters)"
+                                                dc_intl::tr("Optional rejection reason (max 160 characters)")
                                                     .to_owned()
                                             } else {
                                                 state.reason.clone()
@@ -487,6 +476,7 @@ impl Root {
                     ),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

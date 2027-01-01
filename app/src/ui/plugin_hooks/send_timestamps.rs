@@ -30,6 +30,14 @@ thread_local! {
     static PICKER: RefCell<Option<Picker>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    PICKER.with_borrow(Option::is_some)
+}
+
+pub(super) fn close() {
+    PICKER.take();
+}
+
 /// `new Date(value).getTime() || Date.now()`, in seconds: the typed local date and time, or now.
 pub(super) fn time_of(typed: &str, now: i64) -> i64 {
     let typed = typed.trim().replace('T', " ");
@@ -83,7 +91,7 @@ impl Root {
         Some(
             self.with_tip(
                 "send-timestamps",
-                Tip::text("Insert Timestamp", Side::Top),
+                Tip::text(dc_intl::tr("Insert Timestamp"), Side::Top),
                 button,
                 cx,
             )
@@ -91,11 +99,11 @@ impl Root {
         )
     }
 
-    fn send_timestamps_open(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn send_timestamps_open(&mut self, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
             let mut editor = Editor::new(super::super::editor_style(), cx);
             editor.set_single_line(true);
-            editor.set_placeholder("YYYY-MM-DD HH:MM".to_owned());
+            editor.set_placeholder(dc_intl::tr("YYYY-MM-DD HH:MM").to_owned());
             editor
         });
         PICKER.with(|picker| *picker.borrow_mut() = Some(Picker { input, format: 'f' }));
@@ -180,7 +188,7 @@ impl Root {
                     .text_size(px(16.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Format"),
+                    .child(dc_intl::tr("Format")),
             )
             .child(grid)
             .child(
@@ -191,7 +199,7 @@ impl Root {
                     .text_size(px(16.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Raw Markdown:")
+                    .child(dc_intl::tr("Raw Markdown:"))
                     .child(
                         div()
                             .px(px(4.))
@@ -208,22 +216,22 @@ impl Root {
         Some(modal::render(
             Spec {
                 id: "send-timestamps-picker",
-                title: "Timestamp Picker".into(),
+                title: dc_intl::tr("Timestamp Picker").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![
                     button(
                         "send-timestamps-copy",
-                        "Copy",
+                        dc_intl::tr("Copy"),
                         Tone::Secondary,
                         move |this, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            this.put_app_toast("Copied to clipboard!".to_owned(), true, cx);
+                            this.put_app_toast(dc_intl::tr("Copied to clipboard!").to_owned(), true, cx);
                         },
                     ),
                     button(
                         "send-timestamps-insert",
-                        "Insert",
+                        dc_intl::tr("Insert"),
                         Tone::Primary,
                         move |this, _, cx| {
                             let text = format!("{insert} ");

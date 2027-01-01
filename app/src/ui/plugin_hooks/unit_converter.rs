@@ -73,7 +73,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(icon("system_refresh", 14., "--text-muted"))
+                .child(icon("plugin_convert_units", 14., "--text-muted"))
                 .child(
                     div()
                         .flex_1()
@@ -90,7 +90,7 @@ impl Root {
                         .text_size(px(12.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-link"))
-                        .child("Dismiss")
+                        .child(dc_intl::tr("Dismiss"))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             dismiss(msg_id);
                             cx.notify();

@@ -14,6 +14,34 @@ use cost::done;
 #[cfg(not(feature = "capture"))]
 fn done(_name: &'static str) {}
 
+/// The part of a pass that runs now, as a step of the turn: the log names the part when a pass holds the window up.
+struct Part(Option<(&'static str, gpui::turns::StepGuard)>);
+
+impl Part {
+    fn begin(name: &'static str) -> Self {
+        Self(Some((name, gpui::turns::step(name, gpui::turns::Detail::None))))
+    }
+
+    /// The part that ran is over and the one called `name` begins.
+    fn next(&mut self, name: &'static str) {
+        self.end();
+        *self = Self::begin(name);
+    }
+
+    fn end(&mut self) {
+        if let Some((name, step)) = self.0.take() {
+            drop(step);
+            done(name);
+        }
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// How often the timer looks.
 const PERIOD: Duration = Duration::from_secs(10);
 /// The official message store (module 755364 `ChannelMessages.truncate`) shortens a channel that holds more than this
@@ -521,7 +549,7 @@ impl Root {
         let _step = gpui::turns::step("memory trim", gpui::turns::Detail::None);
         let empty = std::collections::HashSet::new();
         self.trim_memory_with(false, &empty, cx);
-        done("profiles and tables");
+        let mut part = Part::begin("counts of what is held");
         #[cfg(windows)]
         super::render_health::note_held(super::render_health::Held {
             media_bytes: self.combined_media_bytes(),
@@ -530,9 +558,10 @@ impl Root {
             presences: self.stores.presences.len(),
             users: self.stores.users.len(),
         });
-        done("counts of what is held");
+        part.next("videos and frame buffers");
         self.release_idle_paused_videos(false, cx);
         let now = Instant::now();
+        self.wallpaper.release_rested(now);
         if !super::memory_release::effective_shown() {
             self.suspend_hidden_nameplates(now, cx);
             self.suspend_hidden_gif_loops(now, cx);
@@ -542,8 +571,11 @@ impl Root {
         if !self.video_showing(now) {
             trim_gpui_buffers_if_idle(now, self.idle_route(), cx);
         }
+        // What the graphics driver could give back waited while a window was in use.
+        cx.defer(|cx| {
+            cx.trim_waiting_gpu_memory();
+        });
         self.update_power_mode(cx);
-        done("videos and frame buffers");
     }
 
     fn idle_route(&self) -> IdleRoute {
@@ -612,6 +644,7 @@ impl Root {
         cx: &mut gpui::App,
     ) {
         let _step = gpui::turns::step("trim pictures and stores", gpui::turns::Detail::None);
+        let mut part = Part::begin("pictures in use");
         let now = Instant::now();
         super::image_cache::sync_painted();
         self.sticker_ui.player.borrow_mut().trim_idle(now);
@@ -620,7 +653,7 @@ impl Root {
         let mut protected = self.protected_image_ids();
         protected.extend(extra_protected.iter().copied());
         let shop_idle = (!self.shop_active()).then_some(SHOP_CLOSED_IDLE_MS);
-        done("pictures in use");
+        part.next("encoded pictures over their budget");
         // The Shop pictures' ids, to drop their decoded copies too once they leave memory.
         let shop_ids: std::collections::HashMap<String, u64> = if shop_idle.is_some() {
             self.images
@@ -668,7 +701,7 @@ impl Root {
             }
             self.requested.remove(&key);
         }
-        done("encoded pictures over their budget");
+        part.next("encoded copies of drawn pictures");
         if thins_drawn() {
             let hollow = super::image_cache::hollow_ids();
             if !hollow.is_empty() {
@@ -701,7 +734,7 @@ impl Root {
                 }
             }
         }
-        done("encoded copies of drawn pictures");
+        part.next("pictures of closed surfaces");
         let mut tracked = super::image_cache::tracked_ids();
         let cells_shown = self.picker.is_some()
             || self.autocomplete.open.is_some()
@@ -793,7 +826,7 @@ impl Root {
         if !gone.is_empty() {
             super::image_cache::forget_unpainted(&gone, cx);
         }
-        done("pictures of closed surfaces");
+        part.next("answers of closed surfaces");
         let sticker_picker_open = self
             .picker
             .as_ref()
@@ -882,7 +915,7 @@ impl Root {
                 drop_discover_json,
             );
         }
-        done("answers of closed surfaces");
+        part.next("what the stores must keep");
         self.prune_inactive_member_lists();
         let budget = if pressure {
             dc_state::StoreBudget::CRITICAL
@@ -890,9 +923,9 @@ impl Root {
             dc_state::StoreBudget::NORMAL
         };
         let pins = self.build_store_pins();
-        done("what the stores must keep");
+        part.next("stores");
         self.stores.enforce_budget(&budget, &pins);
-        done("stores");
+        part.next("profiles and tables");
         PROFILE_LRU.with(|lru| {
             prune_profiles_lru(
                 &mut self.fetched,
@@ -1267,8 +1300,8 @@ struct IdleTrimState {
     pending_since: Option<Instant>,
 }
 
-/// Releases high-water GPUI arenas, spare and oversized rendered frame/layout buffers, glyph raster bounds,
-/// and idle platform GPU driver staging memory.
+/// Releases high-water GPUI arenas, spare and oversized rendered frame/layout buffers and glyph raster bounds, and
+/// the graphics driver's idle memory once no window is in use.
 pub(super) fn trim_gpui_buffers(cx: &mut gpui::App) {
     let _step = gpui::turns::step("trim frame buffers", gpui::turns::Detail::None);
     cx.trim_frame_buffers();

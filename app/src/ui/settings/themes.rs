@@ -406,9 +406,9 @@ impl ThemesTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Local => "Installed",
-            Self::Store => "Store",
-            Self::Online => "Links",
+            Self::Local => dc_intl::t("word.installed"),
+            Self::Store => dc_intl::tr("Store"),
+            Self::Online => dc_intl::tr("Links"),
             Self::QuickCss => "QuickCSS",
         }
     }
@@ -623,7 +623,7 @@ fn confirm(key: Option<String>) {
 }
 
 fn cancel(cx: &mut Context<Root>) -> gpui::Stateful<gpui::Div> {
-    quiet("themes-cancel", "Cancel").on_click(cx.listener(|_, _, _, cx| {
+    quiet("themes-cancel", dc_intl::tr("Cancel")).on_click(cx.listener(|_, _, _, cx| {
         confirm(None);
         cx.notify();
     }))
@@ -761,7 +761,7 @@ impl Root {
             let Some(bytes) = decode_b64_field(body) else {
                 let msg = body["error"]
                     .as_str()
-                    .unwrap_or("Failed to download theme file.");
+                    .unwrap_or(dc_intl::tr("Failed to download theme file."));
                 self.put_app_toast(msg.to_owned(), false, cx);
                 cx.notify();
                 return true;
@@ -771,7 +771,7 @@ impl Root {
                     self.themes_install(slug, css, key.starts_with(STORE_REPLACE_PREFIX), cx)
                 }
                 Err(_) => {
-                    self.put_app_toast("Downloaded theme is not valid UTF-8 CSS.".to_owned(), false, cx);
+                    self.put_app_toast(dc_intl::tr("Downloaded theme is not valid UTF-8 CSS.").to_owned(), false, cx);
                 }
             }
             cx.notify();
@@ -853,14 +853,14 @@ impl Root {
                     .flex_1()
                     .gap(px(3.))
                     .child(
-                        title("Custom themes")
+                        title(dc_intl::tr("Custom themes"))
                             .text_size(px(20.))
                             .line_height(px(26.)),
                     )
                     .child(subtle(if cfg.enabled {
-                        "Use theme files, online stylesheets and QuickCSS."
+                        dc_intl::tr("Use theme files, online stylesheets and QuickCSS.")
                     } else {
-                        "Styles are paused. Your selections are saved."
+                        dc_intl::tr("Styles are paused. Your selections are saved.")
                     })),
             )
             .child(master);
@@ -917,7 +917,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use themes::BackgroundMaterial::{Acrylic, Mica, Opaque};
-        let choices = [(Opaque, "Off"), (Acrylic, "Acrylic"), (Mica, "Mica")];
+        let choices = [(Opaque, dc_intl::t("nrUzFL")), (Acrylic, dc_intl::tr("Acrylic")), (Mica, dc_intl::tr("Mica"))];
         let buttons = row()
             .gap(px(2.))
             .p(px(3.))
@@ -941,9 +941,9 @@ impl Root {
                     }),
             );
         let description = match selected {
-            Acrylic => "Blur the windows behind transparent themes.",
-            Mica => "Tint transparent themes with your desktop wallpaper.",
-            Opaque => "Choose a Windows effect for transparent themes.",
+            Acrylic => dc_intl::tr("Blur the windows behind transparent themes."),
+            Mica => dc_intl::tr("Tint transparent themes with your desktop wallpaper."),
+            Opaque => dc_intl::tr("Choose a Windows effect for transparent themes."),
         };
         let stacked = width < 532.;
         row()
@@ -954,7 +954,7 @@ impl Root {
                 column()
                     .gap(px(3.))
                     .when(!stacked, |r| r.flex_1())
-                    .child(title("Background material"))
+                    .child(title(dc_intl::tr("Background material")))
                     .child(subtle(description)),
             )
             .child(buttons)
@@ -985,7 +985,7 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok((slug, css)) => this.themes_install(&slug, &css, false, cx),
-                    Err(err) => this.put_app_toast(format!("Import failed. {err}"), false, cx),
+                    Err(err) => this.put_app_toast(dc_intl::msg!("themes.import-failed", err = err), false, cx),
                 }
                 cx.notify();
             });
@@ -998,13 +998,13 @@ impl Root {
             Ok(_) => {
                 let meta = dc_themes::parse_meta(css, slug);
                 let message = if themes::config_snapshot().enabled {
-                    format!("{} installed and enabled", meta.name)
+                    dc_intl::msg!("themes.installed-on", name = meta.name)
                 } else {
-                    format!("{} installed. Custom themes are paused.", meta.name)
+                    dc_intl::msg!("themes.installed-paused", name = meta.name)
                 };
                 self.show_success_toast(message, cx);
             }
-            Err(err) => self.put_app_toast(format!("Install failed. {err}"), false, cx),
+            Err(err) => self.put_app_toast(dc_intl::msg!("themes.install-failed", err = err), false, cx),
         }
     }
 
@@ -1019,19 +1019,19 @@ impl Root {
             let st = s.borrow();
             (st.advanced, st.confirm.clone(), st.customising.clone())
         });
-        let import = action("themes-import", "Import file", Some("inbox_upload"), false)
+        let import = action("themes-import", dc_intl::tr("Import file"), Some("inbox_upload"), false)
             .on_click(cx.listener(|this, _, _, cx| this.themes_pick_file(cx)));
         let folder = control("themes-open-folder")
             .h(px(30.))
             .text_color(color("--text-link"))
             .hover(|s| s.underline())
             .child(icon("plugin_folder", 16., "--text-link"))
-            .child("Open folder")
+            .child(dc_intl::tr("Open folder"))
             .on_click(cx.listener(|_, _, _, _| open_themes_folder()));
         let mut page = column().gap(px(22.));
         if local.is_empty() {
             let stacked = width < 500.;
-            let browse = action("themes-go-store", "Browse themes", None, true)
+            let browse = action("themes-go-store", dc_intl::tr("Browse themes"), None, true)
                 .on_click(cx.listener(|this, _, _, cx| this.themes_select(ThemesTab::Store, cx)));
             let buttons = row().flex_wrap().mt(px(6.)).child(browse).child(import);
             let sample = div()
@@ -1046,8 +1046,8 @@ impl Root {
             let empty=row().gap(px(22.)).p(px(if stacked{14.}else{24.})).rounded(px(12.))
                 .bg(solid("--background-surface-high")).border_1().border_color(color("--border-subtle"))
                 .when(!stacked,|r|r.child(sample))
-                .child(column().flex_1().child(title("No themes installed"))
-                    .child(subtle("Find a theme in the store or import a .theme.css file from your computer."))
+                .child(column().flex_1().child(title(dc_intl::tr("No themes installed")))
+                    .child(subtle(dc_intl::tr("Find a theme in the store or import a .theme.css file from your computer.")))
                     .child(buttons));
             page = page.child(empty);
         } else {
@@ -1056,7 +1056,7 @@ impl Root {
                 row()
                     .justify_between()
                     .flex_wrap()
-                    .child(title(format!("Installed ({count})")))
+                    .child(title(dc_intl::msg!("themes.installed", count = count)))
                     .child(import),
             );
             for item in local {
@@ -1099,7 +1099,7 @@ impl Root {
                 .into_any_element();
                 let mut byline = Vec::new();
                 if !item.meta.author.is_empty() {
-                    byline.push(format!("by {}", item.meta.author));
+                    byline.push(dc_intl::msg!("uU9le8", artists = item.meta.author));
                 }
                 if !item.meta.version.is_empty() {
                     byline.push(format!("v{}", item.meta.version));
@@ -1119,14 +1119,14 @@ impl Root {
                     .border_b_1()
                     .border_color(color("--border-subtle"));
                 if selected {
-                    let label = format!("Delete {filename} from the themes folder?");
+                    let label = dc_intl::msg!("themes.delete-ask", filename = filename);
                     entry = entry
                         .child(subtle(label).text_color(color("--text-strong")))
                         .child(
                             row().flex_wrap().child(cancel(cx)).child(
                                 action(
                                     "themes-delete-confirm",
-                                    "Delete file",
+                                    dc_intl::tr("Delete file"),
                                     Some("plugin_trash"),
                                     false,
                                 )
@@ -1136,11 +1136,11 @@ impl Root {
                                         confirm(None);
                                         match themes::delete_local_theme(&filename) {
                                             Ok(()) => this.show_success_toast(
-                                                format!("Deleted {filename}"),
+                                                dc_intl::msg!("themes.deleted", filename = filename),
                                                 cx,
                                             ),
                                             Err(err) => this.put_app_toast(
-                                                format!("Delete failed. {err}"),
+                                                dc_intl::msg!("themes.delete-failed", err = err),
                                                 false,
                                                 cx,
                                             ),
@@ -1152,7 +1152,7 @@ impl Root {
                         );
                 } else {
                     let file = filename.clone();
-                    let remove = quiet(format!("theme-del-{filename}"), "Delete").on_click(
+                    let remove = quiet(format!("theme-del-{filename}"), dc_intl::t("oyYWHE")).on_click(
                         cx.listener(move |_, _, _, cx| {
                             confirm(Some(filename.clone()));
                             cx.notify();
@@ -1181,9 +1181,9 @@ impl Root {
                 .child(
                     column()
                         .gap(px(2.))
-                        .child(title("Themes folder"))
+                        .child(title(dc_intl::tr("Themes folder")))
                         .child(subtle(
-                            "File changes load automatically while this page is open.",
+                            dc_intl::tr("File changes load automatically while this page is open."),
                         )),
                 )
                 .child(folder),
@@ -1205,7 +1205,7 @@ impl Root {
                 16.,
                 "--text-subtle",
             ))
-            .child("Advanced")
+            .child(dc_intl::t("yb+9s7"))
             .on_click(cx.listener(move |_, _, _, cx| {
                 UI_STATE.with(|s| s.borrow_mut().advanced = !expanded);
                 cx.notify();
@@ -1218,13 +1218,13 @@ impl Root {
         if expanded {
             let rescan = action(
                 "themes-reload-local",
-                "Reload files",
+                dc_intl::tr("Reload files"),
                 Some("mod_refresh"),
                 false,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 themes::reload_all_local();
-                this.show_success_toast("Reloaded theme files".to_owned(), cx);
+                this.show_success_toast(dc_intl::tr("Reloaded theme files").to_owned(), cx);
                 cx.notify();
             }));
             tools = tools.child(
@@ -1243,10 +1243,10 @@ impl Root {
     }
 
     fn themes_refresh(cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        action("themes-refresh-cache", "Refresh imports", None, false).on_click(cx.listener(
+        action("themes-refresh-cache", dc_intl::tr("Refresh imports"), None, false).on_click(cx.listener(
             |this, _, _, cx| {
                 themes::refresh_remote_cache();
-                this.show_success_toast("Cleared cached theme imports".to_owned(), cx);
+                this.show_success_toast(dc_intl::tr("Cleared cached theme imports").to_owned(), cx);
                 cx.notify();
             },
         ))
@@ -1308,9 +1308,9 @@ impl Root {
         let pending = UI_STATE.with(|s| s.borrow().confirm.as_deref() == Some(key));
         if pending {
             let label = if tab == ThemesTab::QuickCss {
-                "Delete CSS"
+                dc_intl::tr("Delete CSS")
             } else {
-                "Remove all links"
+                dc_intl::tr("Remove all links")
             };
             return row()
                 .flex_wrap()
@@ -1334,7 +1334,7 @@ impl Root {
                 )
                 .into_any_element();
         }
-        quiet("themes-clear", "Clear")
+        quiet("themes-clear", dc_intl::tr("Clear"))
             .on_click(cx.listener(move |_, _, _, cx| {
                 confirm(Some(key.to_owned()));
                 cx.notify();
@@ -1351,21 +1351,19 @@ impl Root {
         let show_clear = !input.is_empty() || !saved.is_empty();
         let apply = editor.clone();
         let mut panel=column().gap(px(12.)).child(column().gap(px(4.))
-            .child(title("Online themes"))
-            .child(subtle("Paste one HTTPS link to a CSS file per line. Later themes override earlier ones.")))
+            .child(title(dc_intl::tr("Online themes")))
+            .child(subtle(dc_intl::tr("Paste one HTTPS link to a CSS file per line. Later themes override earlier ones."))))
             .child(field().p(px(12.)).min_h(px(148.)).font_family(MONO).child(editor.clone()));
         if let Err(line) = parsed {
             panel = panel.child(
-                subtle(format!(
-                    "Check the HTTPS link on line {line}. Your saved links are unchanged."
-                ))
+                subtle(dc_intl::msg!("themes.online-wrong", line = line))
                 .text_color(color("--text-feedback-critical")),
             );
         }
         let mut actions = row().flex_wrap();
         if changes {
             actions = actions.child(
-                action("themes-online-apply", "Save links", None, true).on_click(cx.listener(
+                action("themes-online-apply", dc_intl::tr("Save links"), None, true).on_click(cx.listener(
                     move |this, _, _, cx| {
                         if let Ok(urls) = themes::parse_online_links(apply.read(cx).text()) {
                             let normalized = urls.join("\n");
@@ -1375,7 +1373,7 @@ impl Root {
                                 cx.notify();
                             });
                             confirm(None);
-                            this.show_success_toast("Saved online themes".to_owned(), cx);
+                            this.show_success_toast(dc_intl::tr("Saved online themes").to_owned(), cx);
                             cx.notify();
                         }
                     },
@@ -1408,11 +1406,11 @@ impl Root {
                 column()
                     .flex_1()
                     .gap(px(4.))
-                    .child(title("Apply QuickCSS"))
+                    .child(title(dc_intl::tr("Apply QuickCSS")))
                     .child(subtle(if cfg.enabled && cfg.quick_css_enabled {
-                        "Changes save as you type and override other themes."
+                        dc_intl::tr("Changes save as you type and override other themes.")
                     } else {
-                        "Changes save as you type. Your CSS is currently paused."
+                        dc_intl::tr("Changes save as you type. Your CSS is currently paused.")
                     })),
             )
             .child(toggle);
@@ -1440,26 +1438,26 @@ impl Root {
         base_theme: dc_tokens::Theme,
         diag: &dc_themes::ThemeDiagnostics,
     ) -> AnyElement {
-        let ui_font = themes::active_ui_font(base_theme).unwrap_or_else(|| "Default (gg sans)".to_owned());
-        let code_font = themes::active_code_font(base_theme).unwrap_or_else(|| "Default (gg mono)".to_owned());
+        let ui_font = themes::active_ui_font(base_theme).unwrap_or_else(|| dc_intl::tr("Default (gg sans)").to_owned());
+        let code_font = themes::active_code_font(base_theme).unwrap_or_else(|| dc_intl::tr("Default (gg mono)").to_owned());
         let bg_label = match themes::active_background(base_theme) {
             Some(bg) if bg.image_url.is_some() => {
                 if bg.blur_px > 0.5 {
-                    format!("Wallpaper image (blur {:.0}px)", bg.blur_px)
+                    dc_intl::msg!("themes.wallpaper-blur", blur = format!("{:.0}", bg.blur_px))
                 } else {
-                    "Wallpaper image".to_owned()
+                    dc_intl::tr("Wallpaper image").to_owned()
                 }
             }
-            Some(bg) if bg.gradient.is_some() => "CSS linear-gradient".to_owned(),
-            _ => "None".to_owned(),
+            Some(bg) if bg.gradient.is_some() => dc_intl::tr("CSS linear-gradient").to_owned(),
+            _ => dc_intl::tr("None").to_owned(),
         };
 
-        let summary = format!(
-            "{} colors · {} variables · {} imports · {} font faces",
-            diag.resolved_tokens,
-            diag.custom_vars_count,
-            diag.import_urls.len(),
-            diag.font_faces_count,
+        let summary = dc_intl::msg!(
+            "themes.summary",
+            colors = diag.resolved_tokens,
+            variables = diag.custom_vars_count,
+            imports = diag.import_urls.len(),
+            fonts = diag.font_faces_count
         );
 
         let mut card = div()
@@ -1476,31 +1474,19 @@ impl Root {
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Active styles"),
+                    .child(dc_intl::tr("Active styles")),
             )
             .child(subtle(summary))
-            .child(subtle(format!(
-                "UI font: {ui_font} · Code font: {code_font} · Backdrop: {bg_label}"
-            )));
+            .child(subtle(dc_intl::msg!("themes.fonts", ui = ui_font, code = code_font, backdrop = bg_label)));
 
         if diag.unsupported_rules > 0 {
-            let sample_preview = if diag.unsupported_samples.is_empty() {
-                String::new()
+            let samples = diag.unsupported_samples.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+            let rules = diag.unsupported_rules;
+            card = card.child(subtle(if samples.is_empty() {
+                dc_intl::msg!("themes.skipped", rules = rules)
             } else {
-                format!(
-                    " (e.g. {})",
-                    diag.unsupported_samples
-                        .iter()
-                        .take(8)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            card = card.child(subtle(format!(
-                "Skipped {} browser-specific CSS rules{sample_preview}",
-                diag.unsupported_rules
-            )));
+                dc_intl::msg!("themes.skipped-such", rules = rules, samples = samples)
+            }));
         }
 
         card.into_any_element()

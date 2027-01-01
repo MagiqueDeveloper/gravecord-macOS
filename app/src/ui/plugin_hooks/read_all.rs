@@ -43,7 +43,7 @@ impl Root {
                     .cursor_pointer()
                     .hover(|style| style.underline())
                     .on_click(cx.listener(|this, _, _, cx| this.read_all(cx)))
-                    .child("Read All")
+                    .child(dc_intl::tr("Read All"))
                     .into_any_element(),
             );
         }
@@ -62,7 +62,7 @@ impl Root {
         Some(
             self.with_tip(
                 "read-all",
-                Tip::rail(Body::Heading("Read All".into())),
+                Tip::rail(Body::Heading(dc_intl::tr("Read All").into())),
                 button,
                 cx,
             )

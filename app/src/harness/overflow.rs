@@ -5,6 +5,9 @@
 //! `locale widest`: an interface language made of the widest text each message has in any language, measured with the
 //! interface font. Most of what sticks out in some language sticks out in this one. It stands in for German, whose
 //! plural rules fit most messages, and is kept beside the other catalogs (`intl/widest.json`).
+//!
+//! `locale marked`: English with its letters in full width (`Ｓｅｔｔｉｎｇｓ`), so that plain letters on the screen are
+//! texts that do not come from the catalog (`cargo xtask overflow plain`). It stands in for German too.
 
 #[path = "overflow_check.rs"]
 pub(crate) mod check;
@@ -16,11 +19,12 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
-/// The language `widest` is shown as.
+/// The language `widest` and `marked` are shown as.
 const STANDS_IN: &str = "de";
-static WIDEST: AtomicBool = AtomicBool::new(false);
+/// Which of the two this run has.
+static MADE: OnceLock<&'static str> = OnceLock::new();
 
 fn rect(bounds: Bounds<Pixels>) -> Rect {
     Rect {
@@ -104,13 +108,9 @@ pub(crate) fn beside_shot(
     );
 }
 
-/// The widest catalog stays installed after `locale` went on to another language.
-fn label_of(locale: &str, widest_installed: bool) -> &str {
-    if widest_installed && locale == STANDS_IN {
-        "widest"
-    } else {
-        locale
-    }
+/// The made catalog stays installed after `locale` went on to another language.
+fn label_of<'a>(locale: &'a str, made: Option<&'a str>) -> &'a str {
+    made.filter(|_| locale == STANDS_IN).unwrap_or(locale)
 }
 
 /// What `cargo xtask overflow` reads back.
@@ -137,7 +137,7 @@ fn to_json(frame: &Frame) -> Value {
 
 fn save(frame: &Frame, path: &Path) {
     let mut value = to_json(frame);
-    value["locale"] = Value::from(label_of(dc_intl::locale(), WIDEST.load(Ordering::Relaxed)));
+    value["locale"] = Value::from(label_of(dc_intl::locale(), MADE.get().copied()));
     if let Err(error) = std::fs::write(path, value.to_string()) {
         eprintln!("{}: {error}", path.display());
     }
@@ -188,26 +188,77 @@ fn width_of(value: &Value, measure: &mut impl FnMut(&str) -> f32) -> f32 {
     }
 }
 
-/// Makes the widest catalog from the ones on disk (or fetches them, as the interface would) and installs it.
-pub(crate) fn install_widest(cx: &mut App) -> Result<&'static str, String> {
-    if dc_intl::is_loaded(STANDS_IN) && !WIDEST.load(Ordering::Relaxed) {
+/// Installs a made language, `widest` or `marked`.
+pub(crate) fn install_made(name: &'static str, cx: &mut App) -> Result<&'static str, String> {
+    if MADE.get() == Some(&name) {
+        return Ok(STANDS_IN);
+    }
+    if dc_intl::is_loaded(STANDS_IN) {
         return Err(format!("{STANDS_IN} is loaded already, use a new run"));
     }
+    let json = if name == "marked" { marked()? } else { widest_on_disk(cx)? };
+    dc_intl::install(STANDS_IN, &[&json])?;
+    let _ = MADE.set(name);
+    Ok(STANDS_IN)
+}
+
+/// The letters of a text in full width.
+fn mark(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            _ if ch.is_ascii_alphabetic() => {
+                char::from_u32(u32::from(ch) + 0xfee0).unwrap_or(ch)
+            }
+            _ => ch,
+        })
+        .collect()
+}
+
+/// [`mark`] in every text of a catalog value, its names and choices as they are.
+fn mark_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = mark(text),
+        Value::Array(items) => match items.first().and_then(Value::as_u64) {
+            Some(5 | 6) => items
+                .get_mut(2)
+                .and_then(Value::as_object_mut)
+                .into_iter()
+                .flat_map(|options| options.values_mut())
+                .for_each(mark_value),
+            Some(8) => items.get_mut(2).into_iter().for_each(mark_value),
+            Some(_) => {}
+            None => items.iter_mut().for_each(mark_value),
+        },
+        _ => {}
+    }
+}
+
+fn marked() -> Result<String, String> {
+    let mut catalog: serde_json::Map<String, Value> =
+        serde_json::Map::new();
+    for json in dc_intl::en_us_json() {
+        let part: serde_json::Map<String, Value> =
+            serde_json::from_str(json).map_err(|error| error.to_string())?;
+        catalog.extend(part);
+    }
+    catalog.values_mut().for_each(mark_value);
+    serde_json::to_string(&catalog).map_err(|error| error.to_string())
+}
+
+/// The widest catalog as an earlier run left it, else made from the ones on disk (or fetched, as the interface would).
+fn widest_on_disk(cx: &mut App) -> Result<String, String> {
     let path = crate::storage::data_dir()
         .ok_or("no data folder")?
         .join("intl")
         .join("widest.json");
-    let json = match std::fs::read_to_string(&path) {
-        Ok(json) => json,
+    match std::fs::read_to_string(&path) {
+        Ok(json) => Ok(json),
         Err(_) => {
             let json = widest(cx)?;
             std::fs::write(&path, &json).map_err(|error| error.to_string())?;
-            json
+            Ok(json)
         }
-    };
-    dc_intl::install(STANDS_IN, &[&json])?;
-    WIDEST.store(true, Ordering::Relaxed);
-    Ok(STANDS_IN)
+    }
 }
 
 fn widest(cx: &mut App) -> Result<String, String> {
@@ -306,10 +357,28 @@ mod tests {
 
     #[test]
     fn only_the_language_it_stands_in_for_is_called_the_widest() {
-        assert_eq!(label_of("en-US", false), "en-US");
-        assert_eq!(label_of(STANDS_IN, false), STANDS_IN);
-        assert_eq!(label_of(STANDS_IN, true), "widest");
-        assert_eq!(label_of("en-US", true), "en-US");
+        assert_eq!(label_of("en-US", None), "en-US");
+        assert_eq!(label_of(STANDS_IN, None), STANDS_IN);
+        assert_eq!(label_of(STANDS_IN, Some("widest")), "widest");
+        assert_eq!(label_of("en-US", Some("widest")), "en-US");
+    }
+
+    #[test]
+    fn the_marked_language_marks_words_only() {
+        let mut value: Value =
+            serde_json::from_str(r#"["Hi ", [6, "count", {"one": ["1 day"]}, 0, "cardinal"], [8, "$b", ["B"]], [1, "name"]]"#)
+                .expect("a catalog value");
+        mark_value(&mut value);
+        let marked = r#"["Ｈｉ ",[6,"count",{"one":["1 ｄａｙ"]},0,"cardinal"],[8,"$b",["Ｂ"]],[1,"name"]]"#;
+        assert_eq!(value.to_string(), marked);
+        let catalog = marked_catalog_has("Settings");
+        assert!(catalog, "Settings is a message");
+    }
+
+    fn marked_catalog_has(text: &str) -> bool {
+        let catalog: serde_json::Map<String, Value> =
+            serde_json::from_str(&marked().expect("the catalog")).expect("json");
+        dc_intl::keys_of(text).all(|key| catalog[key].to_string().contains(&mark(text)))
     }
 
     /// `a_record_is_read_back` of `xtask/src/overflow.rs` reads the same text.

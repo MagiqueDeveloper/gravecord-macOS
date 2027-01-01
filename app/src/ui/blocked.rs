@@ -54,37 +54,25 @@ const AUTO_MODERATION_ACTION: u64 = 24;
 
 /// `xfkfTK`: "1 message hidden from likely spammer.", "N messages hidden from likely spammer." (no `=0` case).
 pub(super) fn spammer_count(count: usize) -> String {
-    if count == 1 {
-        "1 message hidden from likely spammer.".to_owned()
-    } else {
-        format!("{count} messages hidden from likely spammer.")
-    }
+    dc_intl::msg!("xfkfTK", count = count)
 }
 
 /// `+FcYM/`: "1 blocked message", "N blocked messages".
 pub(super) fn blocked_count(count: usize) -> String {
-    match count {
-        0 => "No blocked messages".to_owned(),
-        1 => "1 blocked message".to_owned(),
-        _ => format!("{count} blocked messages"),
-    }
+    dc_intl::msg!("+FcYM/", count = count)
 }
 
 /// `VFWjc+`: "1 ignored message", "N ignored messages".
 pub(super) fn ignored_count(count: usize) -> String {
-    match count {
-        0 => "No ignored messages".to_owned(),
-        1 => "1 ignored message".to_owned(),
-        _ => format!("{count} ignored messages"),
-    }
+    dc_intl::msg!("VFWjc+", count = count)
 }
 
 /// Not in the pinned client: MessageLogger's `DELETED_MESSAGE_COUNT` (`plugin_hooks/message_logger.rs`).
 pub(super) fn deleted_count(count: usize) -> String {
     match count {
-        0 => "No deleted messages".to_owned(),
-        1 => "1 deleted message".to_owned(),
-        _ => format!("{count} deleted messages"),
+        0 => dc_intl::tr("No deleted messages").to_owned(),
+        1 => dc_intl::tr("1 deleted message").to_owned(),
+        _ => dc_intl::msg!("server.deleted", count = count),
     }
 }
 
@@ -319,7 +307,7 @@ impl Root {
                                 this.restore_scroll_anchor(anchor);
                                 cx.notify();
                             }))
-                            .child(if shown { "Hide" } else { "Show" }),
+                            .child(if shown { dc_intl::tr("Hide") } else { dc_intl::tr("Show") }),
                     ),
             )
             .into_any_element()
@@ -344,7 +332,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("You cannot send messages to a user you have blocked."),
+                    .child(dc_intl::tr("You cannot send messages to a user you have blocked.")),
             )
             .child(
                 div()
@@ -367,7 +355,7 @@ impl Root {
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.set_relationship(user, false, cx)),
                     )
-                    .child("Unblock"),
+                    .child(dc_intl::t("XyHpKH")),
             )
             .into_any_element()
     }
@@ -594,7 +582,7 @@ impl Root {
                                     .line_height(px(24.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Show Profile?"),
+                                    .child(dc_intl::tr("Show Profile?")),
                             )
                             .child(
                                 div()
@@ -604,15 +592,9 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
                                     .child(if ignored {
-                                        format!(
-                                            "You ignored {}, so just making sure. They won't be notified, and will still be ignored",
-                                            user.display_name()
-                                        )
+                                        dc_intl::msg!("/cZp5s", username = user.display_name())
                                     } else {
-                                        format!(
-                                            "You blocked {}, so just making sure. They won't be notified, and will still be blocked",
-                                            user.display_name()
-                                        )
+                                        dc_intl::msg!("8F+WNz", username = user.display_name())
                                     }),
                             ),
                     )
@@ -637,7 +619,7 @@ impl Root {
                                 this.shown_blocked_profiles.insert(id);
                                 cx.notify();
                             }))
-                            .child("Yes, show profile"),
+                            .child(dc_intl::tr("Yes, show profile")),
                     )
                     .when(ignored, |this| {
                         this.child(
@@ -654,7 +636,7 @@ impl Root {
                                     this.disable_ignore_speedbump(id);
                                     cx.notify();
                                 }))
-                                .child("Don't show this again"),
+                                .child(dc_intl::tr("Don't show this again")),
                         )
                     }),
             )
@@ -895,6 +877,7 @@ impl Root {
                     ),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }

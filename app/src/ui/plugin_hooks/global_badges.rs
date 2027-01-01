@@ -959,12 +959,12 @@ impl Root {
         let mut items = Vec::new();
         if !name.is_empty() {
             items.push(Entry::Row(
-                Row::new(Act::PluginCopyBadgeName, "Copy Badge Name").icon("menu_copy_text"),
+                Row::new(Act::PluginCopyBadgeName, dc_intl::tr("Copy Badge Name")).icon("menu_copy_text"),
             ));
         }
         if !link.is_empty() {
             items.push(Entry::Row(
-                Row::new(Act::PluginCopyBadgeLink, "Copy Badge Image Link")
+                Row::new(Act::PluginCopyBadgeLink, dc_intl::tr("Copy Badge Image Link"))
                     .icon("menu_copy_message_link"),
             ));
         }
@@ -981,7 +981,7 @@ impl Root {
         } else {
             name
         }));
-        self.show_success_toast("Copied to clipboard!".to_owned(), cx);
+        self.show_success_toast(dc_intl::tr("Copied to clipboard!").to_owned(), cx);
     }
 
     /// The plugin card's "Join GlobalBadges Server".
@@ -1009,14 +1009,14 @@ impl Root {
             .bg(color("--control-secondary-background-default"))
             .text_color(color("--control-secondary-text-default"))
             .text_size(px(16.))
-            .child("Join GlobalBadges Server")
+            .child(dc_intl::tr("Join GlobalBadges Server"))
             .child(icon(
                 "link_external_small",
                 16.,
                 "--control-secondary-text-default",
             ))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.follow_link(INVITE_LINK, "Join GlobalBadges Server", cx)
+                this.follow_link(INVITE_LINK, dc_intl::tr("Join GlobalBadges Server"), cx)
             }))
             .into_any_element()
     }

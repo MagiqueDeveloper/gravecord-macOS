@@ -364,6 +364,10 @@ pub(super) fn rgb(red: u32, green: u32, blue: u32) -> Hsla {
     rgba((red << 24) | (green << 16) | (blue << 8) | 0xff).into()
 }
 
+/// The Orbs card's text, a message with the multiplier in it: "Grow your stash with monthly Orb drops and a 1.2x
+/// multiplier on Quest Rewards."
+const ORBS_BODY: &str = "djzJx6";
+
 /// One bento box (`container_pmhtZL`): the text, the button, and which side the art sits on.
 struct Bento {
     id: &'static str,
@@ -390,7 +394,8 @@ const WHATS_NEW: [Bento; 3] = [
         youtube: true,
         caption: Some("youtube"),
         title: "Level up your YouTube with Premium",
-        body: "If you like YouTube, you'll love Premium. Take 20% off your next 6 months, whether you're new to YouTube Premium or already in. ",
+        // `3jY5i3`, its words up to the link.
+        body: "3jY5i3",
         link: Some("Terms apply"),
         button: Some("Unlock Offer"),
         poster: "https://cdn.discordapp.com/assets/content/67348bc7420d5ab8029fb93d7d514fcdbd39b9273c238123bb1ea90b656bfe13.webp",
@@ -414,9 +419,9 @@ const WHATS_NEW: [Bento; 3] = [
         large: false,
         art_left: false,
         youtube: false,
-        caption: Some("BETA"),
+        caption: Some("oW0eUd"),
         title: "Unlock more Orbs with Nitro",
-        body: "Grow your stash with monthly Orb drops and a 1.2x multiplier on Quest Rewards.",
+        body: ORBS_BODY,
         link: None,
         button: Some("Check it out"),
         poster: "https://cdn.discordapp.com/assets/content/de126b095fb3d2353650e750d46c54b7156297482f9205ca1645a45fb0082169.png",
@@ -738,7 +743,7 @@ impl Root {
             if has_trial && !offer_expired(user_offer_trial_expires_at(offer)) {
                 return Some(NitroTermsKind::EligibleTrial {
                     plan_name: dc_intl::tr("Nitro").to_owned(),
-                    duration: "1 month".to_owned(),
+                    duration: dc_intl::format("kridzK", &[("months", dc_intl::Arg::Num(1.))]),
                     price: regular_price,
                 });
             }
@@ -991,24 +996,24 @@ impl Root {
             }
         } else if key == GIFT_CODE_CREATE_KEY {
             if report["ok"] == true {
-                self.show_success_toast("Gift link generated!".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Gift link generated!").to_owned(), cx);
                 self.refresh_gift_inventory();
             } else {
                 let msg = report["body"]["message"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Failed to generate gift link.");
+                    .unwrap_or(dc_intl::tr("Failed to generate gift link."));
                 self.put_app_toast(msg.to_owned(), false, cx);
             }
         } else if key.starts_with(GIFT_CODE_REVOKE_PREFIX) {
             if report["ok"] == true {
-                self.show_success_toast("Gift link revoked.".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Gift link revoked.").to_owned(), cx);
                 self.refresh_gift_inventory();
             } else {
                 let msg = report["body"]["message"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Failed to revoke gift link.");
+                    .unwrap_or(dc_intl::tr("Failed to revoke gift link."));
                 self.put_app_toast(msg.to_owned(), false, cx);
             }
         } else if key == PURCHASE_PREVIEW_KEY || key == PURCHASE_SUBMIT_KEY {
@@ -1061,6 +1066,7 @@ impl Root {
         );
         self.favorites_view = false;
         self.discover.open = false;
+        self.note_reading_place();
         self.guild = None;
         self.channel = None;
         self.nitro_open = true;
@@ -1344,7 +1350,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(700.))
                             .text_color(color("--white"))
-                            .child(caption)
+                            .child(dc_intl::uppercase(dc_intl::t(caption)))
                     }),
             )
             .children(
@@ -1367,7 +1373,13 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(dc_intl::tr(item.body))
+                    .child(if item.youtube {
+                        super::message_text::split_message(item.body, &[], "$link").0
+                    } else if item.body == ORBS_BODY {
+                        dc_intl::msg!(ORBS_BODY, bonusOrbMultiplier = "1.2")
+                    } else {
+                        dc_intl::tr(item.body).to_owned()
+                    })
                     .children(item.link.map(|link| {
                         let link_label = if link == "Terms apply" {
                             dc_intl::t("WQdkbb")
@@ -1690,7 +1702,7 @@ impl Root {
                 )
             }));
         // Module 543213: top-rim offer pill + Wumpus mascot accessible alt labels (`02VBaY` / `XP8vWR`).
-        let rim_pill_text: Option<&'static str> =
+        let rim_pill_text: Option<String> =
             super::premium_upsell::resolve_upsell_offer(self.fetched.get("user-offer"), sku).1;
         let mascot_alt = if nitro {
             dc_intl::t("02VBaY")
@@ -2169,7 +2181,7 @@ impl Root {
             .line_height(px(16.))
             .font_weight(FontWeight(700.))
             .text_color(color("--white"))
-            .child("POPULAR");
+            .child(dc_intl::uppercase(dc_intl::t("6bEcYr")));
         div()
             .id("nitro-compare")
             .relative()

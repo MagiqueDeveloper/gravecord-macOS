@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, FixedOffset, Local, Utc};
+use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 
 /// Every zone's offset holds for at least a quarter of an hour.
 const SLOT_SECONDS: i64 = 15 * 60;
@@ -48,10 +48,28 @@ thread_local! {
 pub fn local(time: DateTime<Utc>) -> DateTime<Local> {
     let offset = OFFSETS.with_borrow_mut(|offsets| {
         offsets.at(time, Instant::now(), |time| {
+            #[cfg(test)]
+            tests::ASKED.set(tests::ASKED.get() + 1);
             *time.with_timezone(&Local).offset()
         })
     });
     DateTime::from_naive_utc_and_offset(time.naive_utc(), offset)
+}
+
+/// The time `ms` milliseconds after the epoch on the local clock; `None` when that is no date.
+pub fn local_ms(ms: i64) -> Option<DateTime<Local>> {
+    DateTime::from_timestamp_millis(ms).map(local)
+}
+
+/// A time of any zone on the local clock, as [`local`] gives it.
+pub trait ToLocal {
+    fn to_local(&self) -> DateTime<Local>;
+}
+
+impl<Z: TimeZone> ToLocal for DateTime<Z> {
+    fn to_local(&self) -> DateTime<Local> {
+        local(self.with_timezone(&Utc))
+    }
 }
 
 /// `Local::now()` with the kept offset.
@@ -62,6 +80,26 @@ pub fn local_now() -> DateTime<Local> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How often this thread asked the system for the zone.
+        pub(super) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn every_way_to_a_local_time_asks_once() {
+        let time = DateTime::from_timestamp(1_790_000_100, 0).unwrap();
+        let elsewhere = time.with_timezone(&FixedOffset::west_opt(5 * 3600).unwrap());
+        let before = ASKED.get();
+        for _ in 0..50 {
+            assert_eq!(local(time), time);
+            assert_eq!(time.to_local(), local(time));
+            assert_eq!(elsewhere.to_local(), local(time));
+            assert_eq!(local_ms(1_790_000_100_000), Some(local(time)));
+        }
+        assert_eq!(ASKED.get() - before, 1);
+        assert_eq!(local_ms(i64::MAX), None);
+    }
 
     #[test]
     fn rows_drawn_again_do_not_ask_for_the_zone_again() {

@@ -56,6 +56,13 @@ pub enum Update {
     /// focused game.
     OverlayFocus(dc_overlay::decision::Watch),
     NotificationClicked(u64),
+    /// A notification of a signed in account that is not the open one was clicked.
+    OtherAccountClicked {
+        account: u64,
+        channel: u64,
+    },
+    /// What a signed in account that is not the open one heard (`other_accounts`).
+    OtherAccount(u64, crate::other_accounts::News),
     Tray(crate::tray::Action),
     /// The updater's state changed (`updater::state`): the title bar button follows it.
     Updater,
@@ -82,6 +89,8 @@ pub enum Update {
         nonce: String,
         outcome: crate::send_policy::Outcome,
     },
+    /// A request was answered with a captcha and waits for its token (`captcha_wait`).
+    Captcha(Box<crate::captcha_wait::Ask>),
     /// How much of file `index` of a [`Request::SendLocal`] has gone up (the placeholder row's progress bar).
     SendProgress {
         nonce: String,
@@ -124,6 +133,11 @@ pub enum Update {
     EmojiSheetReady,
     /// A `GVCELLS2` emoji cell pack vanished or failed validation while reading; rebuild with [`Request::EmojiSheet`].
     EmojiSheetStale,
+    /// Not in the pinned client: the pictures of emoji in names (places in `EMOJIS`) for [`Request::NameEmoji`].
+    NameEmoji {
+        look: u64,
+        pictures: Vec<(u16, image::RgbaImage)>,
+    },
     /// An event of the voice connection.
     /// An event of the voice connection with this number (`Request::VoiceConnect`): a connection that was replaced
     /// still reports its end, and that must not reach the call that replaced it.
@@ -202,6 +216,14 @@ pub enum Update {
 }
 
 impl Update {
+    /// A click on the notification of a channel, heard by `account` when it is not the open one.
+    pub(crate) fn clicked(account: Option<u64>, channel: u64) -> Self {
+        match account {
+            Some(account) => Self::OtherAccountClicked { account, channel },
+            None => Self::NotificationClicked(channel),
+        }
+    }
+
     /// What kind of update it is, for the log.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
@@ -218,6 +240,8 @@ impl Update {
             Self::Games(..) => "games",
             Self::OverlayFocus(..) => "overlay focus",
             Self::NotificationClicked(..) => "notification clicked",
+            Self::OtherAccountClicked { .. } => "other account clicked",
+            Self::OtherAccount(..) => "other account",
             Self::Tray(..) => "tray",
             Self::Updater => "updater",
             Self::SpotifySocket { .. } => "spotify socket",
@@ -225,6 +249,7 @@ impl Update {
             Self::Slowmode { .. } => "slowmode",
             Self::SlowmodeRejected { .. } => "slowmode rejected",
             Self::SendResult { .. } => "send result",
+            Self::Captcha(..) => "captcha",
             Self::SendProgress { .. } => "send progress",
             Self::Dispatch { .. } => "dispatch",
             Self::Messages { .. } => "messages",
@@ -235,6 +260,7 @@ impl Update {
             Self::Images(..) => "images",
             Self::EmojiSheetReady => "emoji sheet ready",
             Self::EmojiSheetStale => "emoji sheet stale",
+            Self::NameEmoji { .. } => "name emoji",
             Self::Voice(..) => "voice",
             Self::PushToTalk(..) => "push to talk",
             Self::RawMouseButton { .. } => "raw mouse button",
@@ -722,6 +748,14 @@ pub enum Request {
         route: String,
         body: Option<Value>,
     },
+    /// [`Self::Rest`] for something nobody pressed: sent once, so a rate limit is an answer too
+    /// (`dc_http::Client::request_once`).
+    RestOnce {
+        key: String,
+        method: reqwest::Method,
+        route: String,
+        body: Option<Value>,
+    },
     RestWithCaptcha {
         key: Option<String>,
         method: reqwest::Method,
@@ -807,8 +841,12 @@ pub enum Request {
     },
     /// Prepares and indexes the picker's `GVCELLS2` emoji cell packs (answers with [`Update::EmojiSheetReady`]).
     EmojiSheet,
-    /// Reads only the requested `sprite:<index>` / `dsprite:<index>` cells from the indexed `GVCELLS2` packs.
+    /// Reads only the requested `sprite:<index>` / `dsprite:<index>` cells from the indexed `GVCELLS2` packs. An emoji
+    /// with another picture has a key of `emoji_sets::cell_key`.
     EmojiCells(Vec<String>),
+    /// Not in the pinned client: the pictures names show for these emoji (places in `EMOJIS`). `look` is the
+    /// `emoji_sets::generation` that asks.
+    NameEmoji { look: u64, emoji: Vec<u16> },
     /// The colored sprite the composer's emoji button shows while hovered, cut into 77 cells (keys
     /// `button-sprite:<index>`).
     EmojiButtonSprites,
@@ -1308,6 +1346,267 @@ async fn download_image(
     }
 }
 
+/// How long another set's picture may take. Discord's is drawn after that.
+const OTHER_EMOJI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Not in the pinned client: the picture `emoji_sets` has in place of Discord's emoji `key`, asked for at `url`. `None`
+/// when Discord's is the one to draw: there is no other, or it cannot be had.
+///
+/// `draw` shows a copy on disk that may be out of date while the picture is fetched again.
+async fn other_emoji(
+    client: &dc_http::Client,
+    key: &str,
+    url: &str,
+    draw: &(dyn Fn(Vec<u8>) + Sync),
+) -> Option<Vec<u8>> {
+    while let Some(wanted) = crate::ui::emoji_sets::wanted(key, url) {
+        let picture = fetch_other_emoji(client, key, &wanted, draw).await;
+        // Another set was chosen meanwhile: its picture is the one to draw.
+        if wanted.is_current() {
+            return picture;
+        }
+    }
+    None
+}
+
+async fn fetch_other_emoji(
+    client: &dc_http::Client,
+    key: &str,
+    wanted: &crate::ui::emoji_sets::Wanted,
+    draw: &(dyn Fn(Vec<u8>) + Sync),
+) -> Option<Vec<u8>> {
+    if wanted.is_missing() {
+        return None;
+    }
+    let address = &wanted.address;
+    let lane = image_lane(key);
+    let mut old = None;
+    if crate::ui::start_cache::enabled() {
+        let at = address.clone();
+        let cached = picture_disk_io(lane, key, address, move || {
+            crate::ui::shop::art_cache::read_raw(&at)
+        })
+        .await
+        .flatten();
+        if let Some(cached) = cached {
+            crate::latency::image_bytes(key, crate::latency::Source::Disk);
+            if wanted.pinned || !cached.stale {
+                return Some(cached.bytes);
+            }
+            draw(cached.bytes.clone());
+            old = Some(cached.bytes);
+        }
+    }
+    let answer = {
+        let _slot = image_slots(address).slot(lane, key, address).await;
+        if wanted.host_rests() {
+            return old;
+        }
+        let download = download_image(
+            client,
+            key,
+            address,
+            #[cfg(feature = "capture")]
+            std::time::Instant::now(),
+        );
+        tokio::time::timeout(OTHER_EMOJI_TIMEOUT, download)
+            .await
+            .unwrap_or_else(|elapsed| Err((elapsed.to_string(), 0)))
+    };
+    match answer {
+        Ok(bytes) => {
+            wanted.host_answered();
+            let _slot = IMAGE_DRAWS.acquire().await;
+            let ready = tokio::task::spawn_blocking(move || crate::ui::emoji_sets::ready(bytes))
+                .await
+                .ok()
+                .flatten();
+            if let Some(ready) = ready {
+                if crate::ui::start_cache::enabled() {
+                    let (at, written) = (address.clone(), ready.clone());
+                    save_to_disk_cache(move || {
+                        crate::ui::shop::art_cache::write_raw(&at, &written);
+                    });
+                }
+                crate::latency::image_bytes(key, crate::latency::Source::Network);
+                return Some(ready);
+            }
+            wanted.has_no_picture();
+        }
+        Err((error, status)) => {
+            warn!("another set's emoji failed: {error}");
+            match crate::ui::image_retry::Failure::of_status(status) {
+                crate::ui::image_retry::Failure::Transient => wanted.host_failed(),
+                _ => wanted.has_no_picture(),
+            }
+        }
+    }
+    old
+}
+
+/// How long the emoji that are ready wait for more of them: a frame, as each batch redraws what shows them.
+const EMOJI_BATCH: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Not in the pinned client: the pictures the look in use has for `emoji` (places in `EMOJIS`), no larger than `side`,
+/// in batches as they are ready. The ones on disk need no wait; an emoji without another picture has Discord's.
+async fn emoji_pictures(
+    client: &dc_http::Client,
+    emoji: Vec<u16>,
+    side: u32,
+    send: impl Fn(Vec<(u16, image::RgbaImage)>) + Clone + Send + Sync + 'static,
+) {
+    use crate::ui::emoji_sets;
+    use futures_util::StreamExt as _;
+    let mut other = Vec::new();
+    let mut own = Vec::new();
+    for emoji in emoji {
+        let Some((key, url)) = emoji_sets::request(emoji) else {
+            continue;
+        };
+        match emoji_sets::wanted(&key, &url).filter(|wanted| !wanted.is_missing()) {
+            Some(wanted) => other.push((emoji, wanted)),
+            None => own.push(emoji),
+        }
+    }
+    let ready = send.clone();
+    let left = disk_cache_io(move || {
+        let mut left = Vec::new();
+        let mut batch = Vec::new();
+        let mut since = std::time::Instant::now();
+        for (emoji, wanted) in other {
+            let kept = crate::ui::start_cache::enabled()
+                .then(|| crate::ui::shop::art_cache::read_raw(&wanted.address))
+                .flatten()
+                .filter(|kept| wanted.pinned || !kept.stale);
+            match kept.and_then(|kept| emoji_sets::small(&kept.bytes, side)) {
+                Some(picture) => batch.push((emoji, picture)),
+                None => left.push(emoji),
+            }
+            if since.elapsed() >= EMOJI_BATCH && !batch.is_empty() {
+                ready(std::mem::take(&mut batch));
+                since = std::time::Instant::now();
+            }
+        }
+        let cells = sheet_emoji(&own);
+        left.extend(
+            own.into_iter()
+                .filter(|emoji| cells.iter().all(|(cell, _)| cell != emoji)),
+        );
+        batch.extend(
+            cells
+                .into_iter()
+                .map(|(emoji, cell)| (emoji, emoji_sets::cut(cell, side))),
+        );
+        if !batch.is_empty() {
+            ready(batch);
+        }
+        left
+    })
+    .await
+    .unwrap_or_default();
+    let size = left.len().max(1);
+    let mut waiting = left
+        .into_iter()
+        .map(|emoji| emoji_picture(client, emoji, side, &send))
+        .collect::<futures_util::stream::FuturesUnordered<_>>()
+        .ready_chunks(size);
+    while let Some(batch) = waiting.next().await {
+        let batch: Vec<_> = batch.into_iter().flatten().collect();
+        if !batch.is_empty() {
+            send(batch);
+            tokio::time::sleep(EMOJI_BATCH).await;
+        }
+    }
+}
+
+/// One of [`emoji_pictures`] that is not at hand: the other picture, or Discord's from its sheet or its own file.
+async fn emoji_picture(
+    client: &dc_http::Client,
+    emoji: u16,
+    side: u32,
+    send: &(impl Fn(Vec<(u16, image::RgbaImage)>) + Sync),
+) -> Option<(u16, image::RgbaImage)> {
+    use crate::ui::emoji_sets;
+    let (key, url) = emoji_sets::request(emoji)?;
+    let draw = |bytes: Vec<u8>| {
+        if let Some(picture) = emoji_sets::small(&bytes, side) {
+            send(vec![(emoji, picture)]);
+        }
+    };
+    let bytes = match other_emoji(client, &key, &url, &draw).await {
+        Some(bytes) => bytes,
+        None => {
+            let cell = disk_cache_io(move || sheet_emoji(&[emoji]).pop()).await;
+            if let Some((_, cell)) = cell.flatten() {
+                return Some((emoji, emoji_sets::cut(cell, side)));
+            }
+            discord_emoji(client, &key, &url).await?
+        }
+    };
+    tokio::task::spawn_blocking(move || Some((emoji, emoji_sets::small(&bytes, side)?)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The file of Discord's picture `key` at `url`, kept on disk as every emoji's is.
+async fn discord_emoji(client: &dc_http::Client, key: &str, url: &str) -> Option<Vec<u8>> {
+    let lane = image_lane(key);
+    let keep = crate::ui::start_cache::enabled();
+    if keep {
+        let at = url.to_owned();
+        let kept = picture_disk_io(lane, key, url, move || {
+            crate::ui::shop::art_cache::read_raw(&at)
+        })
+        .await
+        .flatten();
+        if let Some(kept) = kept {
+            return Some(kept.bytes);
+        }
+    }
+    let _slot = image_slots(url).slot(lane, key, url).await;
+    let bytes = download_image(
+        client,
+        key,
+        url,
+        #[cfg(feature = "capture")]
+        std::time::Instant::now(),
+    )
+    .await
+    .inspect_err(|(error, _)| warn!("an emoji failed: {error}"))
+    .ok()?;
+    if keep {
+        let (at, written) = (url.to_owned(), bytes.clone());
+        save_to_disk_cache(move || {
+            crate::ui::shop::art_cache::write_raw(&at, &written);
+        });
+    }
+    Some(bytes)
+}
+
+/// The cells Discord's sheets have for `emoji`, from their packs on disk.
+fn sheet_emoji(emoji: &[u16]) -> Vec<(u16, image::RgbaImage)> {
+    let mut found = Vec::with_capacity(emoji.len());
+    for (diversity, prefix) in [(false, "sprite"), (true, "dsprite")] {
+        let cells: std::collections::HashMap<u32, u16> = emoji
+            .iter()
+            .filter_map(|&place| {
+                let emoji = &dc_tokens::emoji_data::EMOJIS[usize::from(place)];
+                let sprite = emoji.sprite.filter(|_| emoji.has_diversity == diversity)?;
+                Some((u32::from(sprite), place))
+            })
+            .collect();
+        let mut indices = cells.keys().copied().collect();
+        let mut loaded = Vec::new();
+        read_pack_cells_batch(diversity, prefix, &mut indices, &mut loaded);
+        found.extend(loaded.iter().filter_map(|(key, bytes)| {
+            let (_, index) = parse_cell_key(key)?;
+            Some((*cells.get(&index)?, crate::clipboard_image::decode(bytes)?))
+        }));
+    }
+    found
+}
+
 /// The HTTP status of a failed download, 0 when there was no answer.
 fn http_status(error: &dc_http::Error) -> u16 {
     match error {
@@ -1519,6 +1818,16 @@ async fn fetch_cached_sheet(
     Ok(bytes)
 }
 
+/// The emoji button's sheet of the set or theme in use (`emoji_sets`), `None` when Discord's is the one to draw.
+async fn other_button_sheet(client: &Arc<Client>) -> Option<Arc<Vec<u8>>> {
+    let sheet = crate::ui::emoji_sets::button_sheet()?;
+    let bytes = tokio::time::timeout(OTHER_EMOJI_TIMEOUT, fetch_cached_sheet(client, &sheet))
+        .await
+        .ok()?
+        .ok()?;
+    bytes.starts_with(b"\x89PNG").then_some(bytes)
+}
+
 /// The box a Shop picture is drawn in (logical width, height, and the window's scale), for its name on disk.
 fn shop_art_box(key: &str) -> Option<(f32, f32, f32)> {
     let scale = SHOP_SCALE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.;
@@ -1720,7 +2029,7 @@ pub fn request_channel() -> (Requests, RequestQueue) {
     )
 }
 
-#[cfg(all(test, feature = "capture"))]
+#[cfg(test)]
 impl RequestQueue {
     /// The next request sent, if one is waiting.
     pub fn try_recv(&mut self) -> Option<Request> {
@@ -1892,6 +2201,7 @@ impl Request {
             Request::GuildSettings { .. } => "GuildSettings",
             Request::DmSettings { .. } => "DmSettings",
             Request::Rest { .. } => "Rest",
+            Request::RestOnce { .. } => "RestOnce",
             Request::RestWithCaptcha { .. } => "RestWithCaptcha",
             Request::RestWithContext { .. } => "RestWithContext",
             Request::SoundboardSounds { .. } => "SoundboardSounds",
@@ -1907,6 +2217,7 @@ impl Request {
             Request::Sprite { .. } => "Sprite",
             Request::EmojiSheet => "EmojiSheet",
             Request::EmojiCells(_) => "EmojiCells",
+            Request::NameEmoji { .. } => "NameEmoji",
             Request::EmojiButtonSprites => "EmojiButtonSprites",
         }
     }
@@ -1951,8 +2262,10 @@ impl Request {
             | Request::Sprite { .. }
             | Request::EmojiSheet
             | Request::EmojiCells(_)
+            | Request::NameEmoji { .. }
             | Request::EmojiButtonSprites => Inert::Allow,
             Request::Rest { method, route, .. }
+            | Request::RestOnce { method, route, .. }
             | Request::RestWithCaptcha { method, route, .. }
             | Request::RestWithContext { method, route, .. } => {
                 // `POST /channels/{id}/post-data` is how the official forum list reads post previews; it changes nothing.
@@ -2031,6 +2344,7 @@ impl Request {
     fn inert_route(&self) -> String {
         let (method, route) = match self {
             Request::Rest { method, route, .. }
+            | Request::RestOnce { method, route, .. }
             | Request::RestWithCaptcha { method, route, .. }
             | Request::RestWithContext { method, route, .. } => {
                 (method.as_str(), route.as_str())
@@ -2095,7 +2409,8 @@ pub(crate) fn inert_refuses(request: &Request, updates: &mpsc::UnboundedSender<U
         Request::Rest { key, .. }
         | Request::RestWithCaptcha { key, .. }
         | Request::RestWithContext { key, .. } => key.clone(),
-        Request::RestForm { key, .. }
+        Request::RestOnce { key, .. }
+        | Request::RestForm { key, .. }
         | Request::CreatePost { key, .. }
         | Request::CommandWithFiles { key, .. } => Some(key.clone()),
         _ => None,
@@ -3527,18 +3842,17 @@ async fn send_local(
     let route = format!("/channels/{channel}/messages");
     let mut backoff = Backoff::default();
     let mut retries = RETRIES;
+    let mut captcha = None;
     loop {
         let mut retry_after_wait = None;
-        let post = async {
-            match context {
-                Some(context) => {
-                    client
-                        .request_with_context(reqwest::Method::POST, &route, Some(&body), context)
-                        .await
-                }
-                None => client.post(&route, &body).await,
-            }
-        };
+        let post = rest_answer(
+            client,
+            reqwest::Method::POST,
+            &route,
+            Some(&body),
+            captcha.as_ref(),
+            context,
+        );
         let failure = match tokio::time::timeout(TIMEOUT, post).await {
             Ok(Ok(sent)) => return Outcome::Sent(sent),
             Ok(Err(dc_http::Error::Status {
@@ -3546,6 +3860,13 @@ async fn send_local(
                 body: answer,
                 ..
             })) => {
+                // The message stays on its way while the captcha is open; closed unsolved, it failed.
+                let key = format!("send:{nonce}");
+                captcha =
+                    crate::captcha_wait::ask(updates, &key, status.as_u16(), &answer).await;
+                if captcha.is_some() {
+                    continue;
+                }
                 if retries > 0 && status_is_retried(status.as_u16()) {
                     Failure::from_response(status.as_u16(), &answer)
                 } else {
@@ -3598,16 +3919,31 @@ async fn send_local(
 
 /// Cuts the cell and paints it in `tint` (0xRRGGBBAA), which is what the CSS mask over a colored box does.
 fn emoji_cell(sprite: &[u8], tint: u32) -> image::ImageResult<Vec<u8>> {
+    let [red, green, blue, _] = tint.to_be_bytes();
+    button_face(sprite, |face| image::Rgba([red, green, blue, face[3]]))
+}
+
+/// The same cell of another set's sheet, which has no mask: its picture in grey (`emoji_sets`).
+fn grey_emoji_cell(sprite: &[u8]) -> image::ImageResult<Vec<u8>> {
+    button_face(sprite, |face| {
+        let [grey] = image::Pixel::to_luma(&face).0;
+        image::Rgba([grey, grey, grey, face[3]])
+    })
+}
+
+fn button_face(
+    sprite: &[u8],
+    paint: impl Fn(image::Rgba<u8>) -> image::Rgba<u8>,
+) -> image::ImageResult<Vec<u8>> {
     let sheet = image::load_from_memory_with_format(sprite, image::ImageFormat::Png)?.to_rgba8();
     // The sheet is drawn at 360px wide but stored larger, by a factor that need not be whole.
     let scale = f64::from(sheet.width()) / 360.;
-    let [red, green, blue, _] = tint.to_be_bytes();
     let scaled = |value: f64| (value * scale).round() as u32;
     let cell =
         image::imageops::crop_imm(&sheet, scaled(180.), scaled(36.), scaled(18.), scaled(18.))
             .to_image();
     let painted = image::RgbaImage::from_fn(cell.width(), cell.height(), |x, y| {
-        image::Rgba([red, green, blue, cell.get_pixel(x, y)[3]])
+        paint(*cell.get_pixel(x, y))
     });
     let mut bytes = std::io::Cursor::new(Vec::new());
     painted.write_to(&mut bytes, image::ImageFormat::Png)?;
@@ -3973,7 +4309,8 @@ impl Session {
     }
 }
 
-struct Shutdown(mpsc::UnboundedSender<Command>);
+/// Closes the gateway session of these commands when it is dropped.
+pub(crate) struct Shutdown(pub(crate) mpsc::UnboundedSender<Command>);
 
 impl Drop for Shutdown {
     fn drop(&mut self) {
@@ -4058,6 +4395,33 @@ fn first_form_error_location(errors: &Value, prefix: &mut Vec<String>) -> Option
     None
 }
 
+/// A number of its own for every request that may wait for a captcha.
+fn next_wait() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One request with whatever goes along: the headers of a solved captcha, a context.
+async fn rest_answer(
+    client: &Client,
+    method: reqwest::Method,
+    route: &str,
+    body: Option<&Value>,
+    captcha: Option<&dc_http::CaptchaHeaders>,
+    context: Option<&Value>,
+) -> Result<Value, dc_http::Error> {
+    match (captcha, context) {
+        (Some(headers), Some(context)) => {
+            client
+                .request_with_context_and_captcha(method, route, body, context, headers)
+                .await
+        }
+        (Some(headers), None) => client.request_with_captcha(method, route, body, headers).await,
+        (None, Some(context)) => client.request_with_context(method, route, body, context).await,
+        (None, None) => client.request(method, route, body).await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_rest_request(
     client: &Arc<Client>,
@@ -4068,7 +4432,7 @@ fn dispatch_rest_request(
     method: reqwest::Method,
     route: String,
     body: Option<Value>,
-    captcha: Option<dc_http::CaptchaHeaders>,
+    mut captcha: Option<dc_http::CaptchaHeaders>,
     context: Option<Value>,
 ) {
     let updates = updates.clone();
@@ -4100,23 +4464,30 @@ fn dispatch_rest_request(
         };
         let method_name = method.to_string();
         let expected_method = method.clone();
-        let outcome = match (captcha.as_ref(), context.as_ref()) {
-            (Some(headers), Some(ctx)) => {
-                client
-                    .request_with_context_and_captcha(method, &route, body.as_ref(), ctx, headers)
-                    .await
+        let own_flow = key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("group-dm-flow:"));
+        let waits = crate::captcha_wait::waits(&method, &route, own_flow);
+        let wait_key = format!("wait:{}", next_wait());
+        let outcome = loop {
+            let outcome = rest_answer(
+                &client,
+                method.clone(),
+                &route,
+                body.as_ref(),
+                captcha.as_ref(),
+                context.as_ref(),
+            )
+            .await;
+            if waits
+                && let Err(dc_http::Error::Status { status, body, .. }) = &outcome
+                && let Some(token) =
+                    crate::captcha_wait::ask(&updates, &wait_key, status.as_u16(), body).await
+            {
+                captcha = Some(token);
+                continue;
             }
-            (Some(headers), None) => {
-                client
-                    .request_with_captcha(method, &route, body.as_ref(), headers)
-                    .await
-            }
-            (None, Some(ctx)) => {
-                client
-                    .request_with_context(method, &route, body.as_ref(), ctx)
-                    .await
-            }
-            (None, None) => client.request(method, &route, body.as_ref()).await,
+            break outcome;
         };
         if let (Some(write), Ok(value)) = (settings_write.as_mut(), outcome.as_ref()) {
             write.answer = value["settings"].as_str().map(str::to_owned);
@@ -4841,6 +5212,24 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     None,
                     None,
                 );
+            }
+            Request::RestOnce {
+                key,
+                method,
+                route,
+                body,
+            } => {
+                let (client, updates) = (Arc::clone(&client), updates.clone());
+                tokio::spawn(async move {
+                    let body = match client.request_once(method, &route, body.as_ref()).await {
+                        Ok(value) => json!({"ok": true, "status": 200, "body": value}),
+                        Err(error) => {
+                            warn!("{} failed: {error}", dc_http::redact::url(&route));
+                            rest_failure_report(&error)
+                        }
+                    };
+                    let _ = updates.send(Update::Fetched { key, body });
+                });
             }
             Request::RestWithCaptcha {
                 key,
@@ -5691,19 +6080,19 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         .await;
                     let bytes = match (fetched, native.is_some()) {
                         (Ok(dc_http::LimitedGet::Body(bytes)), _) => Ok(bytes),
-                        (Ok(dc_http::LimitedGet::TooLarge), _) => Err(zip::TOO_LARGE.to_owned()),
+                        (Ok(dc_http::LimitedGet::TooLarge), _) => Err(dc_intl::tr(zip::TOO_LARGE).to_owned()),
                         (Ok(dc_http::LimitedGet::Status(status, reason)), true) => {
-                            Err(format!("Fetch failed: {status} {reason}"))
+                            Err(dc_intl::msg!("zip.fetch-failed", status = status, reason = reason))
                         }
                         (Ok(dc_http::LimitedGet::Status(..)), false) => {
-                            Err("Could not fetch ZIP.".to_owned())
+                            Err(dc_intl::tr("Could not fetch ZIP.").to_owned())
                         }
                         (Err(error), _) => Err(error.to_string()),
                     };
                     let parsed = match bytes {
                         Ok(bytes) => tokio::task::spawn_blocking(move || zip::parse(&bytes))
                             .await
-                            .unwrap_or_else(|_| Err("Failed to preview ZIP.".to_owned())),
+                            .unwrap_or_else(|_| Err(dc_intl::tr("Failed to preview ZIP.").to_owned())),
                         Err(message) => Err(message),
                     };
                     match parsed {
@@ -5912,6 +6301,12 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             }
             Request::Sprite { key, tint } => {
                 tokio::spawn(async move {
+                    if let Some(sheet) = other_button_sheet(&client).await
+                        && let Ok(bytes) = grey_emoji_cell(&sheet)
+                    {
+                        let _ = updates.send(Update::Image { key, bytes, source: None });
+                        return;
+                    }
                     match fetch_cached_sheet(&client, EMOJI_SPRITE)
                         .await
                         .map(|bytes| emoji_cell(&bytes, tint))
@@ -5926,7 +6321,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             }
             Request::EmojiButtonSprites => {
                 tokio::spawn(async move {
-                    match fetch_cached_sheet(&client, EMOJI_SPRITE_COLORED).await {
+                    let sheet = match other_button_sheet(&client).await {
+                        Some(sheet) => Ok(sheet),
+                        None => fetch_cached_sheet(&client, EMOJI_SPRITE_COLORED).await,
+                    };
+                    match sheet {
                         Ok(bytes) => {
                             let cut = tokio::task::spawn_blocking(move || {
                                 sheet_cells(&bytes, 77, 20, "button-sprite")
@@ -6056,7 +6455,40 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _ = updates.send(Update::EmojiSheetReady);
                 });
             }
+            Request::NameEmoji { look, emoji } => {
+                let flight = InFlight::start();
+                tokio::spawn(async move {
+                    let _flight = flight;
+                    let side = crate::ui::emoji_sets::cell_side();
+                    emoji_pictures(&client, emoji, side, move |pictures| {
+                        let _ = updates.send(Update::NameEmoji { look, pictures });
+                    })
+                    .await;
+                });
+            }
             Request::EmojiCells(keys) => {
+                let other: std::collections::HashMap<u16, String> = keys
+                    .iter()
+                    .filter_map(|key| Some((crate::ui::emoji_sets::cell_emoji(key)?, key.clone())))
+                    .collect();
+                if !other.is_empty() {
+                    let (updates, client) = (updates.clone(), client.clone());
+                    let flight = InFlight::start();
+                    tokio::spawn(async move {
+                        let _flight = flight;
+                        let side = crate::ui::emoji_sets::cell_side();
+                        let emoji = other.keys().copied().collect();
+                        emoji_pictures(&client, emoji, side, move |pictures| {
+                            let cells = pictures.into_iter().filter_map(|(emoji, picture)| {
+                                let (width, height) = picture.dimensions();
+                                let cell = encode_rgba_bmp(&picture, width, height);
+                                Some((other.get(&emoji)?.clone(), cell))
+                            });
+                            let _ = updates.send(Update::Images(cells.collect()));
+                        })
+                        .await;
+                    });
+                }
                 let mut sprite = Vec::new();
                 let mut dsprite = Vec::new();
                 for key in &keys {
@@ -6117,6 +6549,20 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         crate::plugins::message_logger_enhanced::saved_image_bytes(&url)
                     {
                         crate::latency::image_bytes(&key, crate::latency::Source::Inline);
+                        let _ = updates.send(image(key, bytes));
+                        return;
+                    }
+                    // Not in the pinned client: a picture chosen on this computer in EditUsers, read from its file.
+                    if let Some(bytes) = crate::plugins::edit_users::picture_bytes(&url) {
+                        crate::latency::image_bytes(&key, crate::latency::Source::Inline);
+                        let _ = updates.send(image(key, bytes));
+                        return;
+                    }
+                    let draw = |bytes| {
+                        let _ = updates.send(image(key.clone(), bytes));
+                    };
+                    let other = other_emoji(&client, &key, &url, &draw).await;
+                    if let Some(bytes) = other {
                         let _ = updates.send(image(key, bytes));
                         return;
                     }
@@ -6952,7 +7398,7 @@ async fn clip_upload(
     let reading = path.to_owned();
     let bytes = match tokio::task::spawn_blocking(move || std::fs::read(reading)).await {
         Ok(Ok(bytes)) => bytes,
-        _ => return failed(Some("Couldn't read the selected file.")),
+        _ => return failed(Some(dc_intl::tr("Couldn't read the selected file."))),
     };
     let size = bytes.len() as u64;
     let granted = match client
@@ -6973,11 +7419,11 @@ async fn clip_upload(
         slot["upload_url"].as_str(),
         slot["upload_filename"].as_str(),
     ) else {
-        return failed(Some("Discord did not return an upload slot."));
+        return failed(Some(dc_intl::tr("Discord did not return an upload slot.")));
     };
     if let Err(error) = client.put_upload(url, bytes).await {
         warn!("clip upload failed: {error}");
-        return failed(Some("Upload failed."));
+        return failed(Some(dc_intl::tr("Upload failed.")));
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7001,9 +7447,9 @@ async fn clip_upload(
             // GAP: the original converts the file with FFmpeg and tries again on "not a valid clip"; there is no
             // FFmpeg here, so that answer ends with the original's own word for a file it cannot use.
             if crate::plugins::clip_upload::not_a_valid_clip(&body) {
-                failed(Some(
+                failed(Some(dc_intl::tr(
                     "This file is not compatible. Use an MP4 clip with H.264 video and AAC audio.",
-                ))
+                )))
             } else {
                 failed(None)
             }
@@ -7048,16 +7494,13 @@ async fn clone_sticker(
             }
             Ok(dc_http::LimitedGet::TooLarge) => size /= 2,
             Ok(dc_http::LimitedGet::Status(status, _)) => {
-                return failed(format!("Failed to fetch {url}: {status}"));
+                return failed(dc_intl::msg!("sticker.fetch-failed", url = url, status = status));
             }
             Err(error) => return failed(error.to_string()),
         }
     }
     let Some(file) = file else {
-        return failed(format!(
-            "Failed to fetch sticker within size limit of {}KiB",
-            MAX_BYTES / 1024
-        ));
+        return failed(dc_intl::msg!("sticker.too-big", size = MAX_BYTES / 1024));
     };
     let file_type = match format {
         4 => "image/gif",
@@ -7091,7 +7534,7 @@ async fn clone_sticker(
         Err(dc_http::Error::Status { body, .. }) => failed(
             body["message"]
                 .as_str()
-                .unwrap_or("Something went wrong (check console!)")
+                .unwrap_or(dc_intl::tr("Something went wrong (check console!)"))
                 .to_owned(),
         ),
         Err(error) => failed(error.to_string()),
@@ -8016,7 +8459,7 @@ async fn add_attachments(
             let msg = body["message"]
                 .as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("Failed to update message attachments ({status})."));
+                .unwrap_or_else(|| dc_intl::msg!("attachments.update-failed", status = status));
             json!({"ok": false, "message": msg})
         }
         Err(error) => {
@@ -9534,6 +9977,60 @@ mod preview_tests {
 }
 
 #[cfg(test)]
+mod request_once_tests {
+    use super::rest_failure_report;
+    use serde_json::json;
+
+    /// The server closes after its first answer: a second request would end in a transport error.
+    #[tokio::test]
+    async fn a_request_made_once_reports_the_first_rate_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut seen = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !String::from_utf8_lossy(&seen).contains(r#"{"mute":false}"#) {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let body = r#"{"message":"You are being rate limited.","retry_after":0.01,"global":false}"#;
+            let answer = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        let client = dc_http::Client::new(
+            dc_proto::secrets::Token::new("fixture"),
+            dc_proto::identity::Identity::new(),
+        )
+        .unwrap()
+        .with_api_base(format!("http://{address}/api/v9"));
+        let error = client
+            .request_once(
+                reqwest::Method::PATCH,
+                "/guilds/1/members/2",
+                Some(&json!({"mute": false})),
+            )
+            .await
+            .unwrap_err();
+        let report = rest_failure_report(&error);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["rate_limited"], true, "{error:?}");
+        assert_eq!(report["retry_after"], 0.01);
+        let seen = host.await.unwrap();
+        assert!(seen.starts_with("PATCH /api/v9/guilds/1/members/2 HTTP/1.1"), "{seen}");
+    }
+}
+
+#[cfg(test)]
 mod create_post_tests {
     use super::{Update, Upload, create_post};
     use crate::upload_flow::test_server::{Put, Seen, client, fixture, serve};
@@ -10619,6 +11116,117 @@ pub(crate) mod warm_page_replay_tests {
                 .unwrap()
                 .with_api_base(origin.to_owned()),
         )
+    }
+
+    /// A server that answers `/fire.png` with a picture and nothing else, and the paths it saw.
+    async fn serve_a_picture() -> (String, Arc<std::sync::Mutex<Vec<String>>>, Vec<u8>) {
+        let picture = crate::clipboard_image::png(&image::RgbaImage::new(64, 64)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, sent) = (paths.clone(), picture.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0_u8; 4096];
+                let read = stream.read(&mut head).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..read]).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let (status, body) = match path.as_str() {
+                    "/fire.png" | "/1f525.png" => ("200 OK", sent.clone()),
+                    "/page.png" => ("200 OK", b"<html>".to_vec()),
+                    _ => ("404 Not Found", Vec::new()),
+                };
+                seen.lock().unwrap().push(path);
+                let start = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(start.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+        (origin, paths, picture)
+    }
+
+    /// The picker and names have an emoji's other picture at the size they draw it, asked for once.
+    #[tokio::test]
+    async fn other_emoji_come_as_small_as_they_are_drawn() {
+        use crate::ui::emoji_sets::tests::Shown;
+        let (origin, paths, _) = serve_a_picture().await;
+        let _shown = Shown::at(&origin);
+        let fire = dc_tokens::emoji_data::EMOJIS
+            .iter()
+            .position(|emoji| emoji.surrogates == "\u{1f525}")
+            .unwrap() as u16;
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        super::emoji_pictures(&client(&origin), vec![fire], 40, move |pictures| {
+            let sizes = pictures.iter().map(|(emoji, picture)| (*emoji, picture.dimensions()));
+            seen.lock().unwrap().push(sizes.collect::<Vec<_>>());
+        })
+        .await;
+        assert_eq!(*sizes.lock().unwrap(), [[(fire, (40, 40))]]);
+        assert_eq!(*paths.lock().unwrap(), ["/1f525.png"]);
+    }
+
+    /// Another set's picture is drawn when it is there. Discord's is drawn for one that is not, and the set is not
+    /// asked for it again.
+    #[tokio::test]
+    async fn an_emoji_without_another_picture_keeps_discords() {
+        use crate::ui::emoji_sets::tests::{Shown, wanted_at};
+        let _shown = Shown::new("apple");
+        let (origin, paths, picture) = serve_a_picture().await;
+        let client = client(&origin);
+        let at = |path: &str| wanted_at(format!("{origin}{path}"));
+        let fetched = super::fetch_other_emoji(&client, "emoji:a", &at("/fire.png"), &|_| {}).await;
+        assert_eq!(fetched, Some(picture));
+        for path in ["/none.png", "/page.png"] {
+            for _ in 0..2 {
+                let fetched = super::fetch_other_emoji(&client, "emoji:b", &at(path), &|_| {}).await;
+                assert_eq!(fetched, None);
+            }
+            assert!(at(path).is_missing());
+        }
+        assert_eq!(*paths.lock().unwrap(), ["/fire.png", "/none.png", "/page.png"]);
+    }
+
+    /// A host without an answer is left alone, so no other emoji waits for it.
+    #[tokio::test]
+    async fn a_host_without_an_answer_is_left_alone() {
+        use crate::ui::emoji_sets::tests::{Shown, wanted_at};
+        let _shown = Shown::new("apple");
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let client = client(&origin);
+        let wanted = wanted_at(format!("{origin}/fire.png"));
+        assert_eq!(super::fetch_other_emoji(&client, "emoji:a", &wanted, &|_| {}).await, None);
+        assert!(wanted.host_rests() && !wanted.is_missing());
+        let (origin, paths, _) = serve_a_picture().await;
+        let next = wanted_at(format!("{origin}/fire.png"));
+        assert_eq!(super::fetch_other_emoji(&client, "emoji:b", &next, &|_| {}).await, None);
+        assert!(paths.lock().unwrap().is_empty());
+    }
+
+    /// Nothing is asked for without a set or a theme.
+    #[tokio::test]
+    async fn discords_emoji_are_asked_for_as_before() {
+        let client = client("http://127.0.0.1:9");
+        let url = crate::ui::emoji_sets::tests::discord("\u{1f525}");
+        assert_eq!(super::other_emoji(&client, "emoji:\u{1f525}", &url, &|_| {}).await, None);
+    }
+
+    /// The resting button of another set is its face in grey, with the same transparency.
+    #[test]
+    fn another_sets_emoji_button_rests_in_grey() {
+        let mut sheet = image::RgbaImage::from_pixel(960, 192, image::Rgba([255, 0, 0, 255]));
+        sheet.put_pixel(480, 96, image::Rgba([0, 255, 0, 0]));
+        let cell = super::grey_emoji_cell(&crate::clipboard_image::png(&sheet).unwrap()).unwrap();
+        let cell = image::load_from_memory(&cell).unwrap().to_rgba8();
+        assert_eq!(cell.dimensions(), (48, 48));
+        assert_eq!(cell.get_pixel(0, 0)[3], 0);
+        let [red, green, blue, alpha] = cell.get_pixel(9, 9).0;
+        assert!(red == green && green == blue && red > 0 && alpha == 255);
     }
 
     #[tokio::test]

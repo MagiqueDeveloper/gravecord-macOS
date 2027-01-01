@@ -308,7 +308,7 @@ impl Root {
                                 .line_height(px(16.))
                                 .font_weight(FontWeight(400.))
                                 .text_color(strong)
-                                .child(role_name.clone()),
+                                .child(crate::emoji_font::name(role_name.clone())),
                         )
                         // `.roleIcon_xL50-d`: 12px, 4px after the name.
                         .children(role_icon.map(|art| div().flex_none().ml(px(4.)).child(art)))
@@ -466,11 +466,13 @@ impl Root {
             )
             .unwrap_or_else(|| self.guild_display_name(&user));
         let presence = self.stores.status(id).to_owned();
-        let banner = if palette.themed {
-            palette.top
-        } else {
-            self.banner_color(&user)
-        };
+        // Not in the pinned client: a banner colour of EditUsers goes before the theme's (`plugin_hooks/edit_users.rs`).
+        let banner =
+            if palette.themed && crate::plugins::edit_users::banner_color(user.id).is_none() {
+                palette.top
+            } else {
+                self.banner_color(&user)
+            };
         let for_guild = self.guild.is_some_and(|guild| {
             body.is_some_and(|body| {
                 body["guild_member_profile"].is_object()
@@ -492,6 +494,8 @@ impl Root {
             })
             .filter(|pronouns| !pronouns.is_empty())
             .map(str::to_owned);
+        // Not in the pinned client: EditUsers' pronouns (`plugin_hooks/edit_users.rs`).
+        let pronouns = crate::plugins::edit_users::pronouns(user.id).or(pronouns);
         let bio = body
             .and_then(|body| {
                 for_guild
@@ -576,22 +580,23 @@ impl Root {
                             ),
                     ),
             )
-            // The custom status bubble beside the avatar, placed against it as this account's popout places its own
-            // (`outer_rmCN9_` 95px right of and 43px below the avatar's ring).
-            .children(self.status_bubble_at(
-                id,
-                self.guild,
-                &palette,
-                (
-                    "popout-status-bubble",
-                    8. + 95.,
-                    53. + 43.,
-                    crate::inline::PROFILE_POPOUT,
-                ),
-                window,
-                cx,
-            ))
             .into_any_element();
+        // The custom status bubble beside the avatar, placed against it as this account's popout places its own
+        // (`outer_rmCN9_` 95px right of and 43px below the avatar's ring). It is drawn after the names, which an open one
+        // lies on, 32px down when the private heading precedes the header.
+        let bubble = self.status_bubble_at(
+            id,
+            self.guild,
+            &palette,
+            (
+                "popout-status-bubble",
+                8. + 95.,
+                53. + 43. + if private { 32. } else { 0. },
+                crate::inline::PROFILE_POPOUT,
+            ),
+            window,
+            cx,
+        );
         // The buttons on the banner sit on the top layer, above the profile effect (z-index 3 against its 2), so they
         // are drawn after it as children of the card body: 32px down when the private heading precedes the header.
         let actions: AnyElement = if bot {
@@ -802,7 +807,7 @@ impl Root {
                                     .cursor_pointer()
                                     .text_size(px(11.))
                                     .text_color(super::color("--text-link"))
-                                    .child("Reviews")
+                                    .child(dc_intl::tr("Reviews"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.profile = None;
                                         this.open_review_db_modal(id, name.clone(), cx);
@@ -1136,6 +1141,7 @@ impl Root {
                     .when(bot, |c| {
                         c.children(self.bot_conjure_footer(id, self.guild, &palette, cx))
                     })
+                    .children(bubble)
                     .children(effect)
                     .child(actions),
             )
@@ -1170,6 +1176,7 @@ impl Root {
                     ))),
             )
             .with_priority(1)
+            .stacked_as("user-popout")
             .into_any_element(),
         )
     }

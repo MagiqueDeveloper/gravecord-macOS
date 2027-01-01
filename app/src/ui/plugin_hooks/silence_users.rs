@@ -21,7 +21,7 @@ pub(in crate::ui) fn is_enabled() -> bool {
 }
 
 /// Callback registered on `dc_state::Stores::silenced_author`.
-pub(in crate::ui) fn is_silenced(author: Id) -> bool {
+pub(crate) fn is_silenced(author: Id) -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|state| is_silenced_in(state, author))
 }
 

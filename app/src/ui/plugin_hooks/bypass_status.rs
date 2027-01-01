@@ -291,9 +291,9 @@ impl Root {
         let mut row = Row::new(
             Act::PluginStatusBypass,
             if enabled {
-                "Remove Status Bypass"
+                dc_intl::tr("Remove Status Bypass")
             } else {
-                "Add Status Bypass"
+                dc_intl::tr("Add Status Bypass")
             },
         );
         row.status_dot = Some(enabled);

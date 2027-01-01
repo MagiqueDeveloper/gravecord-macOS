@@ -23,6 +23,7 @@
 //! pictures turn grey: a deleted message's emoji, stickers, embed images and animated or video tiles keep their
 //! colour, and a deleted message's spoiler warning its own.
 
+use dc_state::local_time::ToLocal as _;
 use super::super::Root;
 use super::super::dm_profile::Spoiler;
 use super::message_diff::{Part, diff};
@@ -109,6 +110,14 @@ impl Logged {
 
 thread_local! {
     static LOGGED: RefCell<Logged> = RefCell::new(Logged::default());
+}
+
+pub(super) fn is_open() -> bool {
+    LOGGED.with_borrow(|logged| logged.dialog.is_some())
+}
+
+pub(super) fn close() {
+    LOGGED.with_borrow_mut(|logged| logged.dialog = None);
 }
 
 /// The messages whose kept state the server cannot give back (deleted, edited with a history, with an attachment
@@ -832,7 +841,7 @@ impl Root {
         if !self.message_logger_channel_has_history(channel) {
             return items;
         }
-        let mut row = Row::new(Act::PluginClearMessageLog, "Clear Message Log");
+        let mut row = Row::new(Act::PluginClearMessageLog, dc_intl::tr("Clear Message Log"));
         row.danger = true;
         let row = Entry::Row(row);
         match items
@@ -1020,6 +1029,15 @@ impl Root {
                 }
                 let root = root.clone();
                 let hovering = root.clone();
+                let middle = root.clone();
+                let marks = links
+                    .iter()
+                    .enumerate()
+                    .map(|(piece, link)| {
+                        link.is_some() && covered.get(piece).copied().flatten().is_none()
+                    })
+                    .collect();
+                let anchors = links.clone();
                 let name = format!(
                     "ml-edited-{}-{}",
                     message.id,
@@ -1040,6 +1058,12 @@ impl Root {
                                 cx,
                             );
                         });
+                    })
+                    .on_link_aux_click(marks, move |piece, _, cx| {
+                        if let Some(Some((url, label))) = anchors.get(piece).cloned() {
+                            let _ = middle
+                                .update(cx, |this, cx| this.middle_follow_link(&url, &label, cx));
+                        }
                     })
                     .on_piece_click(move |piece, _, cx| {
                         if let Some(spoiler) = covered.get(piece).copied().flatten() {
@@ -1180,9 +1204,9 @@ impl Root {
         times.extend(history.iter().map(|edit| edit.at));
         let mut contents: Vec<String> = history.iter().map(|edit| edit.content.clone()).collect();
         contents.push(message.content.clone());
-        let now = chrono::Local::now();
+        let now = dc_state::local_time::local_now();
         let stamp =
-            |at: DateTime<Utc>| super::super::header_time(at.with_timezone(&chrono::Local), now);
+            |at: DateTime<Utc>| super::super::header_time(at.to_local(), now);
         // `vc-settings-tab-bar` items, as ServerInfo's tabs draw them.
         let tab_item = |key: String, label: String, selected: bool, disabled: bool| {
             div()
@@ -1221,7 +1245,7 @@ impl Root {
                 self.with_tip(
                     "ml-tab-unlogged-tip",
                     super::super::tooltip::Tip::text(
-                        "This edit state was not logged so it can't be displayed.",
+                        dc_intl::tr("This edit state was not logged so it can't be displayed."),
                         super::super::tooltip::Side::Top,
                     ),
                     item,
@@ -1262,7 +1286,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(gpui::FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child("Show Diff"),
+                    .child(dc_intl::tr("Show Diff")),
             )
             .child(super::super::create_channel::switch(show))
             .on_click(cx.listener(|_, _, _, cx| {
@@ -1290,7 +1314,7 @@ impl Root {
             .into_any_element();
         let spec = modal::Spec {
             id: "ml-history-dialog",
-            title: "Message Edit History".into(),
+            title: dc_intl::tr("Message Edit History").into(),
             subtitle: None,
             body: Some(body),
             buttons: Vec::new(),

@@ -993,7 +993,7 @@ impl Root {
                 div()
                     .flex()
                     .items_start()
-                    .child(div().min_w(px(0.)).line_clamp(2).child(name)),
+                    .child(div().min_w(px(0.)).line_clamp(2).child(crate::emoji_font::name(name))),
             )
             .children(lines.into_iter().map(|line| div().mt(px(8.)).child(line)))
             .children(mute_line.map(|text| {

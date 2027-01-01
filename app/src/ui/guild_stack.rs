@@ -180,7 +180,7 @@ impl Root {
                         .justify_center()
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .child(acronym)
+                        .child(crate::emoji_font::name(acronym))
                         .into_any_element()
                 }
             };

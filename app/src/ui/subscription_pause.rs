@@ -3,7 +3,7 @@
 
 use super::{Root, color, icon};
 use crate::net::Request;
-use chrono::{Datelike, Duration, Utc};
+use chrono::{Duration, Utc};
 use dc_intl::Arg;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px, rgba,
@@ -14,7 +14,7 @@ use std::borrow::Cow;
 pub(in crate::ui) const PAUSE_SUB_KEY: &str = "billing:pause-subscription";
 
 fn format_short_month_day_year(dt: chrono::DateTime<Utc>) -> String {
-    format!("{} {}, {}", dt.format("%b"), dt.day(), dt.year())
+    super::timestamps::date_words(dt.date_naive(), "yMMMd")
 }
 
 fn compute_pause_dates(base_iso: Option<&str>, days: u32) -> (String, String, String) {
@@ -105,7 +105,7 @@ impl Root {
         if ok {
             self.subscription_pause_modal = None;
             self.refresh_subscriptions();
-            self.show_success_toast("Subscription paused.".to_owned(), cx);
+            self.show_success_toast(dc_intl::tr("Subscription paused.").to_owned(), cx);
         } else {
             modal.has_error = true;
             modal.error = inner["message"]
@@ -517,7 +517,7 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--white"))
                                     .child(if busy {
-                                        "Pausing..."
+                                        dc_intl::tr("Pausing...")
                                     } else {
                                         dc_intl::t("cY+Oob")
                                     })
@@ -610,6 +610,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }

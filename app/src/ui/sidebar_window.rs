@@ -489,6 +489,32 @@ mod window_tests {
         });
     }
 
+    /// The banner over the list shrinks as far as the list scrolls: not at all over a list that fits.
+    #[test]
+    fn the_banner_stays_over_a_list_that_does_not_scroll() {
+        for (channels, shrinks) in [
+            (json!([{"id": "1000", "type": 0, "name": "only", "position": 0}]), false),
+            (channels(), true),
+        ] {
+            in_a_guild(channels, move |root, cx, _| {
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "GUILD_UPDATE",
+                        &json!({"id": GUILD.to_string(), "name": "server", "banner": "hash"}),
+                    );
+                    cx.notify();
+                });
+                settle(cx);
+                let height = |cx: &mut VisualTestContext| {
+                    f32::from(cx.debug_bounds("guild-banner").expect("the banner").size.height)
+                };
+                assert_eq!(height(cx), 130.);
+                scroll(root, 40., cx);
+                assert_eq!(height(cx), if shrinks { 90. } else { 130. });
+            });
+        }
+    }
+
     /// A server whose open channel is far down its list shows that channel in the first frame, and builds no more
     /// rows for it.
     #[test]

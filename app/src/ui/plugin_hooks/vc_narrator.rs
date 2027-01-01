@@ -55,18 +55,18 @@ impl Root {
         let me = self.stores.current_user.as_ref().map(|u| u.id);
         let is_self = me == Some(user_id);
         let user = self.stores.users.get(&user_id);
-        let display_name = user.map_or("Someone", |u| u.display_name());
+        let display_name = user.map_or(dc_intl::tr("Someone"), |u| u.display_name());
         let nickname = self
             .stores
             .members
             .get(guild_id, user_id)
-            .and_then(|m| m.nick.as_deref())
+            .and_then(|m| m.shown_nick())
             .unwrap_or(display_name);
         let channel_name = self
             .stores
             .guild(guild_id)
             .and_then(|g| g.channels.iter().find(|c| c.id == channel_id))
-            .map_or("Voice", |c| c.name.as_str());
+            .map_or(dc_intl::t("0kBmow"), |c| c.name.as_str());
         let cfg = current_config();
         let spoken = format_message(event, &cfg, display_name, nickname, is_self, channel_name);
         if !spoken.is_empty() {
@@ -172,7 +172,7 @@ impl Root {
                 .hover(|s| s.bg(color("--background-mod-subtle")))
                 .text_size(px(13.))
                 .text_color(color("--text-strong"))
-                .child("System Default Voice")
+                .child(dc_intl::tr("System Default Voice"))
                 .on_click(cx.listener(|_, _, _, cx| {
                     set_selected_voice_id(None);
                     cx.notify();
@@ -206,7 +206,7 @@ impl Root {
         }
 
         let speak_preview = |event: VoiceEvent| {
-            let text = format_message(event, &cfg, "Sample User", "Sample User", false, "General");
+            let text = format_message(event, &cfg, dc_intl::tr("Sample User"), dc_intl::tr("Sample User"), false, dc_intl::tr("General"));
             (text, cfg.rate, cfg.volume)
         };
         let (join_txt, rate, vol) = speak_preview(VoiceEvent::Join);
@@ -234,10 +234,10 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("TTS Voice & Preview"),
+                            .child(dc_intl::tr("TTS Voice & Preview")),
                     )
                     .child(
-                        action_chip("vcn-refresh-voices", "Refresh Voices", false, false).on_click(
+                        action_chip("vcn-refresh-voices", dc_intl::tr("Refresh Voices"), false, false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.speech.refresh_voices();
                                 cx.notify();
@@ -252,7 +252,7 @@ impl Root {
                     .flex_wrap()
                     .gap(px(6.))
                     .child(
-                        action_chip("vcn-test-join", "Test Join", false, false).on_click(
+                        action_chip("vcn-test-join", dc_intl::tr("Test Join"), false, false).on_click(
                             cx.listener(move |this, _, _, _| {
                                 this.speech.speak_with(
                                     join_txt.clone(),
@@ -264,7 +264,7 @@ impl Root {
                         ),
                     )
                     .child(
-                        action_chip("vcn-test-leave", "Test Leave", false, false).on_click(
+                        action_chip("vcn-test-leave", dc_intl::tr("Test Leave"), false, false).on_click(
                             cx.listener(move |this, _, _, _| {
                                 this.speech.speak_with(
                                     leave_txt.clone(),
@@ -276,7 +276,7 @@ impl Root {
                         ),
                     )
                     .child(
-                        action_chip("vcn-test-move", "Test Move", false, false).on_click(
+                        action_chip("vcn-test-move", dc_intl::tr("Test Move"), false, false).on_click(
                             cx.listener(move |this, _, _, _| {
                                 this.speech.speak_with(
                                     move_txt.clone(),
@@ -288,7 +288,7 @@ impl Root {
                         ),
                     )
                     .child(
-                        action_chip("vcn-test-mute", "Test Mute", false, false).on_click(
+                        action_chip("vcn-test-mute", dc_intl::tr("Test Mute"), false, false).on_click(
                             cx.listener(move |this, _, _, _| {
                                 this.speech.speak_with(
                                     mute_txt.clone(),
@@ -300,7 +300,7 @@ impl Root {
                         ),
                     )
                     .child(
-                        action_chip("vcn-test-deaf", "Test Deafen", false, false).on_click(
+                        action_chip("vcn-test-deaf", dc_intl::tr("Test Deafen"), false, false).on_click(
                             cx.listener(move |this, _, _, _| {
                                 this.speech.speak_with(
                                     deaf_txt.clone(),

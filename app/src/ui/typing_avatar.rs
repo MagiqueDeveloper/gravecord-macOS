@@ -291,7 +291,7 @@ pub(super) fn typing_pill_overlay(
                 .w(px(shape.w))
                 .h(px(shape.h))
                 .rounded(px(shape.radius))
-                .bg(color(status_tint(status))),
+                .bg(super::status_ring::corner_tint(status, status_tint(status))),
         )
         .child(
             div()

@@ -143,18 +143,18 @@ fn main_page(session: &Session, now: Instant) -> Vec<Entry> {
                 (Some(track), None) => track,
                 (None, _) => off(),
             };
-            rows.push(Entry::opens("Subtitles", note, Page::Subtitles));
+            rows.push(Entry::opens(dc_intl::tr("Subtitles"), note, Page::Subtitles));
         }
         if details.audio.len() > 1 {
             let chosen = details.audio.iter().find(|track| track.chosen);
             let note = chosen.map(|track| track.name.clone()).unwrap_or_default();
-            rows.push(Entry::opens("Audio track", note, Page::Audio));
+            rows.push(Entry::opens(dc_intl::tr("Audio track"), note, Page::Audio));
         }
         // A live stream has no end to start again from.
         let looped = details.looped.filter(|_| !matches!(look.clock, Clock::Live));
         for (label, on, act) in [
-            ("Stable volume", details.stable, Act::Stable as fn(bool) -> Act),
-            ("Loop", looped, Act::Loop),
+            (dc_intl::tr("Stable volume"), details.stable, Act::Stable as fn(bool) -> Act),
+            (dc_intl::tr("Loop"), looped, Act::Loop),
         ] {
             rows.extend(on.map(|on| Entry::new(label, Kind::Turns(on, act(!on)))));
         }
@@ -172,18 +172,18 @@ fn main_page(session: &Session, now: Instant) -> Vec<Entry> {
     ));
     rows.extend(at.map(|at| {
         Entry::new(
-            "Copy link at current time",
+            dc_intl::tr("Copy link at current time"),
             Kind::Does(Act::CopyLink(Some(at))),
         )
     }));
     rows.push(Entry::new(
-        "Open on YouTube",
+        dc_intl::tr("Open on YouTube"),
         Kind::Does(Act::Open(at.unwrap_or(0))),
     ));
     rows.extend(details.stats.into_iter().flat_map(|on| {
         [
             Entry::new("", Kind::Separator),
-            Entry::new("Stats for nerds", Kind::Turns(on, Act::Stats(!on))),
+            Entry::new(dc_intl::tr("Stats for nerds"), Kind::Turns(on, Act::Stats(!on))),
         ]
     }));
     rows
@@ -199,10 +199,10 @@ fn subtitles(session: &Session) -> Vec<Entry> {
     if session.translates() {
         let note = session.translation().map(|language| language.name.clone());
         let note = note.unwrap_or_else(|| dc_intl::tr("Off").to_owned());
-        rows.push(Entry::opens("Auto-translate", note, Page::Translate));
+        rows.push(Entry::opens(dc_intl::tr("Auto-translate"), note, Page::Translate));
     }
     if let Some(size) = session.details().text {
-        rows.push(Entry::opens("Text size", percent(size), Page::TextSize));
+        rows.push(Entry::opens(dc_intl::tr("Text size"), percent(size), Page::TextSize));
     }
     if !rows.is_empty() {
         rows.push(Entry::new("", Kind::Separator));
@@ -752,13 +752,13 @@ impl Root {
     #[cfg(all(feature = "capture", not(test)))]
     fn youtube_copy(&mut self, link: String, cx: &mut Context<Self>) {
         self.youtube_cards.borrow_mut().write(format!("= copies {link}"));
-        self.show_success_toast("Link Copied!".into(), cx);
+        self.show_success_toast(dc_intl::tr("Link Copied!").into(), cx);
     }
 
     #[cfg(not(all(feature = "capture", not(test))))]
     fn youtube_copy(&mut self, link: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
-        self.show_success_toast("Link Copied!".into(), cx);
+        self.show_success_toast(dc_intl::tr("Link Copied!").into(), cx);
     }
 
     #[cfg(all(feature = "capture", not(test)))]

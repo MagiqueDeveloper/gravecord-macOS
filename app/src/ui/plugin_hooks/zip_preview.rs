@@ -37,6 +37,26 @@ thread_local! {
     static DIALOG: RefCell<Option<Opened>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    DIALOG.with_borrow(Option::is_some)
+}
+
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn show() {
+    DIALOG.set(Some(Opened::new(Entry {
+        path: "notes.txt".to_owned(),
+        name: "notes.txt".to_owned(),
+        size: 5,
+        data: Arc::from(&b"notes"[..]),
+        kind: Kind::Text,
+        extension: "txt".to_owned(),
+    })));
+}
+
+pub(super) fn close() {
+    DIALOG.take();
+}
+
 fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::on(ID)
 }
@@ -146,15 +166,12 @@ impl Root {
                 });
             }
             zip::Load::Ask(path) => {
-                let detail = format!(
-                    "Attachment: {}\n\nIf you did not request this intentionally, choose Cancel.",
-                    zip::dialog_name(&path)
-                );
+                let detail = dc_intl::msg!("plugin.zip-preview.attachment-if-you-did-not-request", dialog_name = zip::dialog_name(&path));
                 let answer = window.prompt(
                     PromptLevel::Info,
-                    "Discord is about to fetch this ZIP attachment for preview.",
+                    dc_intl::tr("Discord is about to fetch this ZIP attachment for preview."),
                     Some(&detail),
-                    &["Cancel", "Preview ZIP"],
+                    &[dc_intl::tr("Cancel"), dc_intl::tr("Preview ZIP")],
                     cx,
                 );
                 let url = url.to_owned();
@@ -203,13 +220,13 @@ impl Root {
         });
         let archive = match state {
             None | Some(State::Pending) => {
-                return muted("Loading ZIP preview...").into_any_element();
+                return muted(dc_intl::tr("Loading ZIP preview...")).into_any_element();
             }
-            Some(State::Rejected(message)) => return muted(message).into_any_element(),
+            Some(State::Rejected(message)) => return muted(dc_intl::tr(&message).to_owned()).into_any_element(),
             Some(State::Resolved(archive)) => archive,
         };
         if archive.entries.is_empty() {
-            return muted("This ZIP is empty.").into_any_element();
+            return muted(dc_intl::tr("This ZIP is empty.")).into_any_element();
         }
         let (folders, files) = zip::visible(&archive.entries, path);
         // `ZipPreviewBreadcrumb`: the folder icon, "/" and each part up to the current one.
@@ -248,7 +265,7 @@ impl Root {
         }
         let mut list = div().flex().flex_col().items_start();
         if folders.is_empty() && files.is_empty() {
-            list = list.child(muted("This folder is empty."));
+            list = list.child(muted(dc_intl::tr("This folder is empty.")));
         }
         for folder in folders {
             let target = if path.is_empty() {
@@ -294,9 +311,9 @@ impl Root {
             .flex_col()
             .child(crumbs)
             .when(archive.truncated, |this| {
-                this.child(muted(format!(
-                    "Only showing first {} entries.",
-                    zip::MAX_ENTRIES
+                this.child(muted(dc_intl::msg!(
+                    "plugin.zip-preview.only-first",
+                    count = zip::MAX_ENTRIES
                 )))
             })
             .child(list)
@@ -353,7 +370,7 @@ impl Root {
                     .into_any_element(),
                 vec![modal::button(
                     "zip-preview-download",
-                    "Download",
+                    dc_intl::t("ZDtJ10"),
                     modal::Tone::Primary,
                     download,
                 )],
@@ -377,19 +394,19 @@ impl Root {
                 vec![
                     modal::button(
                         "zip-preview-copy",
-                        "Copy",
+                        dc_intl::tr("Copy"),
                         modal::Tone::Secondary,
                         move |this, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
                             this.show_success_toast(
-                                "File contents copied to clipboard!".into(),
+                                dc_intl::tr("File contents copied to clipboard!").into(),
                                 cx,
                             );
                         },
                     ),
                     modal::button(
                         "zip-preview-download",
-                        "Download",
+                        dc_intl::t("ZDtJ10"),
                         modal::Tone::Primary,
                         download,
                     ),

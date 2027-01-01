@@ -239,10 +239,7 @@ impl Root {
         div()
             .text_size(px(12.))
             .text_color(color("--text-muted"))
-            .child(format!(
-                "Configured platforms available: {} (configure individual entries in the Services list above).",
-                PROVIDERS.len()
-            ))
+            .child(dc_intl::msg!("plugin.song-link.configured-platforms-available-configure-ind", v0 = PROVIDERS.len()))
             .into_any_element()
     }
 }

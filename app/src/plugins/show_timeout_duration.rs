@@ -23,7 +23,7 @@ impl DisplayStyle {
 pub(crate) fn format_countdown(remaining_secs: i64) -> String {
     let mut secs = remaining_secs.max(0) as u64;
     if secs == 0 {
-        return "0s".to_owned();
+        return dc_intl::format("pyvjRp", &[("seconds", dc_intl::Arg::Num(0.))]);
     }
     let days = secs / 86_400;
     secs %= 86_400;
@@ -34,16 +34,16 @@ pub(crate) fn format_countdown(remaining_secs: i64) -> String {
 
     let mut parts = Vec::new();
     if days > 0 {
-        parts.push(format!("{days}d"));
+        parts.push(dc_intl::format("GBLpQ8", &[("days", dc_intl::Arg::Num(days as f64))]));
     }
     if hours > 0 {
-        parts.push(format!("{hours}h"));
+        parts.push(dc_intl::format("rhY1Rs", &[("hours", dc_intl::Arg::Num(hours as f64))]));
     }
     if minutes > 0 {
-        parts.push(format!("{minutes}m"));
+        parts.push(dc_intl::format("XIGt+W", &[("minutes", dc_intl::Arg::Num(minutes as f64))]));
     }
     if secs > 0 || parts.is_empty() {
-        parts.push(format!("{secs}s"));
+        parts.push(dc_intl::format("pyvjRp", &[("seconds", dc_intl::Arg::Num(secs as f64))]));
     }
     parts.join(" ")
 }
@@ -58,7 +58,7 @@ pub(crate) fn remaining_display(
         return None;
     }
     let countdown = format_countdown(secs);
-    let tooltip = format!("This user will be able to communicate again in {countdown}.");
+    let tooltip = dc_intl::msg!("plugin.show-timeout-duration.this-user-will-be-able-to", countdown = countdown);
     Some((countdown, tooltip))
 }
 

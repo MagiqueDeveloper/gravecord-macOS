@@ -137,7 +137,7 @@ pub(super) fn channel_guild_icon(
                     .line_height(gpui::relative(1.2))
                     .font_weight(gpui::FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child(acronym.to_owned()),
+                    .child(crate::emoji_font::name(acronym.to_owned())),
             )
             .into_any_element(),
     };

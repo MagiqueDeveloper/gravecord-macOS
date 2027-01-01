@@ -59,7 +59,7 @@ impl Root {
             state.set_value(ID, "soundId", &Value::String(sound.id.clone()));
         });
         self.put_app_toast(
-            format!("Set \"{}\" as global exit sound.", sound.name),
+            dc_intl::msg!("plugin.exit-sounds.set-as-global-exit-sound", name = sound.name),
             true,
             cx,
         );
@@ -131,7 +131,7 @@ impl Root {
             sound_id: s.value(ID, "soundId").as_str().unwrap_or("").to_owned(),
         });
         let label = if cfg.sound_id.is_empty() {
-            "No exit sound selected (right-click a soundboard sound to set one).".to_owned()
+            dc_intl::tr("No exit sound selected (right-click a soundboard sound to set one).").to_owned()
         } else {
             let name = self
                 .soundboard
@@ -140,8 +140,8 @@ impl Root {
                 .chain(self.soundboard.guilds.values().flatten())
                 .find(|s| s.id == cfg.sound_id)
                 .map(|s| s.name.clone())
-                .unwrap_or_else(|| format!("Sound {}", cfg.sound_id));
-            format!("Configured exit sound: {name}")
+                .unwrap_or_else(|| dc_intl::msg!("plugin.exit-sounds.sound", id = cfg.sound_id));
+            dc_intl::msg!("plugin.exit-sounds.configured-exit-sound", name = name)
         };
         div()
             .flex()
@@ -156,7 +156,7 @@ impl Root {
                     .child(label),
             )
             .children((!cfg.sound_id.is_empty()).then(|| {
-                super::action_chip("exit-sound-clear", "Clear", false, false).on_click(cx.listener(
+                super::action_chip("exit-sound-clear", dc_intl::tr("Clear"), false, false).on_click(cx.listener(
                     |_this, _, _, cx| {
                         crate::plugins::update(|state| {
                             state.set_value(ID, "soundGuildId", &Value::String(String::new()));

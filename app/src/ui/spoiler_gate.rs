@@ -112,10 +112,13 @@ fn parsed_topic(topic: &str) -> std::rc::Rc<Vec<dc_markdown::Block>> {
     })
 }
 
-/// Whether a topic has anything markdown would draw differently from its plain text.
+/// Whether a topic has anything markdown would draw differently from its plain text, an emoji included: the `text` rule
+/// of module 605275, which `CHANNEL_TOPIC_RULES` keeps, makes a picture of each.
 pub(super) fn has_markup(topic: &str) -> bool {
     topic.contains(['<', '*', '_', '`', '[', '~', '|', ':', '#', '>', '\n'])
         || topic.contains("://")
+        || (!topic.is_ascii()
+            && topic.char_indices().any(|(at, _)| dc_tokens::emoji_prefix(&topic[at..]).is_some()))
 }
 
 /// `isSpoilerChannel` of module 95701.
@@ -367,7 +370,7 @@ impl Root {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(channel.name.clone()),
+                        .child(crate::emoji_font::name(channel.name.clone())),
                 )
                 .into_any_element(),
             None => dc_intl::t("q38/ae").into_any_element(),
@@ -557,6 +560,20 @@ mod tests {
         assert_eq!(state["users"]["10"]["channels"]["2"], true);
         assert_eq!(read_state(&state), pairs);
         assert!(read_state(&json!({"users": {"10": {"channels": {"5": false}}}})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod markup_tests {
+    use super::has_markup;
+
+    #[test]
+    fn an_emoji_in_a_topic_is_a_picture() {
+        assert!(has_markup("Talk about anything \u{1f308} be kind"));
+        assert!(has_markup("be kind \u{2764}\u{fe0f}"));
+        for text in ["be kind", "d\u{fc}r\u{fc}st ol", "be kind \u{2764}", "\u{4e2d}\u{6587}"] {
+            assert!(!has_markup(text), "{text}");
+        }
     }
 }
 

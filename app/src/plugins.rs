@@ -76,6 +76,7 @@ pub(crate) mod decode_base64;
 pub(crate) mod discord_dev_banner;
 pub(crate) mod drag_favorite_emotes;
 pub(crate) mod dragify;
+pub(crate) mod edit_users;
 pub(crate) mod equi_tweaks;
 pub(crate) mod export_messages;
 pub(crate) mod fake_profile_themes;
@@ -289,9 +290,10 @@ fn current_cached() -> Arc<CachedPlugins> {
 
 /// Plugins that change a setting of a library crate rather than a place in the app set it here, at start and after
 /// every change: DontRoundMyTimestamps (Vencord `src/plugins/dontRoundMyTimestamps`) is
-/// `moment.relativeTimeRounding(Math.floor)` while on, `Math.round` while off.
+/// `moment.relativeTimeRounding(Math.floor)` while on, `Math.round` while off. EditUsers gives `dc_state` its names.
 fn sync_globals(state: &State) {
     dc_intl::set_round_down(!bypassed() && state.is_on("DontRoundMyTimestamps"));
+    edit_users::sync(!bypassed() && state.is_on(edit_users::ID));
 }
 
 /// The reference mode of the plugins-off check (`cargo xtask plugins-off`): with `GRAVECORD_PLUGINS_BYPASS=1` a
@@ -360,6 +362,13 @@ pub(crate) fn reset_effects() {
 /// A copy of the current state, for the settings pages.
 pub(crate) fn snapshot() -> State {
     (*current_cached().state).clone()
+}
+
+/// Writes what plugins still have to write to files of their own, before the program ends. Any thread may call it.
+pub(crate) fn flush_files() {
+    message_logger_enhanced::log::flush_all();
+    i_remember_you::flush_all();
+    music_controls::flush_lyrics();
 }
 
 /// Reads the state without copying it (the settings pages copy it with [`snapshot`]).
@@ -568,6 +577,22 @@ pub(crate) fn encode_query_component(raw: &str) -> String {
 
 #[cfg(test)]
 pub(crate) use registry::Lit;
+
+/// Whether a label of the registry is the key of one of our own words.
+pub fn is_word(label: &str) -> bool {
+    label.starts_with("word.")
+}
+
+/// A label of the registry in the chosen language. A word that Discord has in another sense ("Delete" is what a button
+/// does there and a key of the keyboard here) stands in the registry as the key of a message of our own.
+pub fn word(label: &str) -> &str {
+    if is_word(label) { dc_intl::t(label) } else { dc_intl::tr(label) }
+}
+
+/// The en-US text of a label.
+pub fn word_in_english(label: &str) -> &str {
+    if is_word(label) { dc_intl::en_us_text(label).unwrap_or(label) } else { label }
+}
 
 #[cfg(test)]
 mod tests {

@@ -474,8 +474,14 @@ struct RateWatch {
     pictures: u32,
     bits: f64,
     wanted: f64,
+    /// The capture time of the picture before the running window.
+    since: Option<Duration>,
     /// Windows in a row that came out at the opened rate though another was wanted.
     strikes: u32,
+    /// It once gave clearly more bits a second than it was opened at when told to, which settles the question: what
+    /// comes out near the opened rate after that is the picture's own need.
+    follows: bool,
+    ignores: bool,
     /// Whether pictures smaller than wanted count too. A picture often needs less than it may have, so only an encoder
     /// known to keep its rate is judged by that; one that spends more than it is told is judged always.
     small_counts: bool,
@@ -484,10 +490,13 @@ struct RateWatch {
 impl RateWatch {
     const WINDOW: u32 = 60;
     /// How far the wanted rate has to be from the opened one to tell them apart, and how near the pictures have to come
-    /// to the opened one. Pictures that need fewer bits than they may have can land there by chance, hence three
-    /// windows in a row.
+    /// to the opened one.
     const APART: f64 = 1.4;
     const NEAR: f64 = 0.12;
+    /// The windows in a row that settle it. Pictures that need fewer bits than they may have land near the opened rate
+    /// by chance for seconds at a time, so those take longer.
+    const STRIKES: u32 = 3;
+    const SMALL_STRIKES: u32 = 10;
 
     fn new(bitrate: u32, fps: u32, small_counts: bool) -> Self {
         Self {
@@ -496,12 +505,20 @@ impl RateWatch {
             pictures: 0,
             bits: 0.,
             wanted: 0.,
+            since: None,
             strikes: 0,
+            follows: false,
+            ignores: false,
         }
     }
 
-    /// Takes a picture of `bytes` made while `wanted` bits a picture were asked for. Keyframes have a size of their own.
-    fn picture(&mut self, bytes: usize, keyframe: bool, wanted: f64) {
+    /// Takes a picture of `bytes`, captured at `at`, made while `wanted` bits a picture were asked for at `fps`.
+    /// Keyframes have a size of their own.
+    fn picture(&mut self, bytes: usize, keyframe: bool, wanted: f64, at: Duration, fps: u32) {
+        if self.follows {
+            return;
+        }
+        let since = *self.since.get_or_insert(at);
         if keyframe {
             return;
         }
@@ -515,20 +532,32 @@ impl RateWatch {
             self.bits / f64::from(self.pictures),
             self.wanted / f64::from(self.pictures),
         );
-        let apart = self.small_counts && wanted > self.opened * Self::APART
-            || wanted * Self::APART < self.opened;
+        let more = wanted > self.opened * Self::APART;
+        let apart = self.small_counts && more || wanted * Self::APART < self.opened;
         let as_opened = (got / self.opened - 1.).abs() < Self::NEAR;
+        let a_second = self.bits / at.saturating_sub(since).as_secs_f64().max(0.001);
+        let follows = more
+            && got > self.opened * Self::APART
+            && a_second > self.opened * f64::from(fps) * Self::APART;
+        let needed = if more {
+            Self::SMALL_STRIKES
+        } else {
+            Self::STRIKES
+        };
         *self = Self {
             pictures: 0,
             bits: 0.,
             wanted: 0.,
+            since: Some(at),
             strikes: if apart && as_opened { self.strikes + 1 } else { 0 },
+            follows,
+            ignores: self.ignores || (apart && as_opened && self.strikes + 1 >= needed),
             ..*self
         };
     }
 
     fn ignores(&self) -> bool {
-        self.strikes >= 3
+        self.ignores
     }
 }
 
@@ -1005,6 +1034,13 @@ impl Encoder {
         self.watch.ignores()
     }
 
+    /// Whether the encoder spends its rate by the time between pictures, not by their number: slower pictures then get
+    /// more bits each without being told a higher rate. An Intel live session does: told three times the target at 20
+    /// pictures a second, it gave 1.7 times the target.
+    pub(super) fn spends_by_time(&self) -> bool {
+        self.intel_live
+    }
+
     pub(super) fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
         self.per_picture = f64::from(bitrate) / f64::from(self.fps);
         // SAFETY: dynamic codec control stays on the encoder's owning thread.
@@ -1271,8 +1307,13 @@ impl Encoder {
             self.have_output -= 1;
             match self.take_output_once()? {
                 OutputStep::Ready(output) => {
-                    self.watch
-                        .picture(output.data.len(), output.keyframe, self.per_picture);
+                    self.watch.picture(
+                        output.data.len(),
+                        output.keyframe,
+                        self.per_picture,
+                        output.at,
+                        self.fps,
+                    );
                     self.pending_outputs.push_back(output);
                 }
                 OutputStep::Oversized => {
@@ -1936,12 +1977,13 @@ mod tests {
         spends: impl Fn(f64) -> f64,
     ) -> bool {
         let mut watch = RateWatch::new(1_920_000, 60, small_counts);
-        for picture in 0..24 * 60 {
+        for picture in 0..24 * 60_u32 {
+            let at = Duration::from_micros(u64::from(picture) * 41_667);
             let told = told(picture) / 60.;
             let bits = spends(told) * if picture % 2 == 0 { 0.8 } else { 1.2 };
             // Keyframes have a size of their own and say nothing.
-            watch.picture((bits * 12. / 8.) as usize, true, told);
-            watch.picture((bits / 8.) as usize, false, told);
+            watch.picture((bits * 12. / 8.) as usize, true, told, at, 60);
+            watch.picture((bits / 8.) as usize, false, told, at, 60);
         }
         watch.ignores()
     }
@@ -1964,6 +2006,33 @@ mod tests {
         // Another make's pictures may need just what the opened rate gave them; too many bits are plain.
         assert!(!watched_as(false, |_| 5_000_000., |_| 32_000.));
         assert!(watched_as(false, |_| 600_000., |_| 32_000.));
+    }
+
+    /// A share opened at 2 Mb/s that had given 8 Mb/s, and later showed a calm picture of 36 kbit, was taken for one
+    /// that keeps its first rate (33 kbit a picture) and had its encoder closed and opened again in the middle.
+    #[test]
+    fn a_calm_picture_is_not_an_encoder_that_keeps_its_rate() {
+        let share = |pictures: &[(u32, f64, f64)]| {
+            let mut watch = RateWatch::new(2_000_000, 60, true);
+            let mut at = Duration::ZERO;
+            for &(count, told, bits) in pictures {
+                for _ in 0..count {
+                    at += Duration::from_micros(23_000);
+                    watch.picture((bits / 8.) as usize, false, told / 60., at, 60);
+                }
+            }
+            watch.ignores()
+        };
+        assert!(!share(&[(600, 9_000_000., 150_000.), (3_000, 3_200_000., 36_000.)]));
+        // The same seconds without the busy ones before them: too few to tell.
+        assert!(!share(&[(5 * 60, 3_200_000., 36_000.)]));
+        // At 20 pictures a second the opened rate is 100 kbit each: that proves nothing about a higher rate.
+        let mut slow = RateWatch::new(2_000_000, 60, true);
+        for picture in 0..600_u64 {
+            let at = Duration::from_millis(picture * 50);
+            slow.picture(100_000 / 8, false, 9_000_000. / 60., at, 60);
+        }
+        assert!(!slow.follows);
     }
 
     /// Synthetic memory only: no transform, GPU or device is touched.

@@ -181,7 +181,7 @@ pub(crate) struct Activities {
     pub(super) oauth: Option<super::oauth::Flow>,
     /// True while OS window title is set to `3S2494` ("Authorize access to your account", module 321987).
     pub(super) oauth_title_active: bool,
-    /// Application names the shelf has told, for rows of activities running in other channels.
+    /// Application names the shelf or the applications' own records have told (`name_activities`).
     pub(super) names: std::collections::HashMap<String, String>,
     /// Each application's bot user as the authorize GET named it (`bot.id`), `None` for an application without one.
     pub(super) bot_users: std::collections::HashMap<String, Option<Id>>,
@@ -227,10 +227,17 @@ impl Activities {
         self.launching.is_some()
     }
 
+    /// Whether the launch that is not answered yet is of `app` in `channel` (`getLaunchState`).
+    pub(super) fn is_launching_in(&self, channel: Id, app: &str) -> bool {
+        self.launching
+            .as_ref()
+            .is_some_and(|launching| launching.app == app && launching.channel == channel)
+    }
+
     /// The page could not be created: say so.
     pub(super) fn host_failed(&mut self, why: &str) {
         self.dialog = Some(Dialog::Failed {
-            text: format!("The activity could not be shown. {why}"),
+            text: dc_intl::msg!("activity.failed", why = why),
         });
     }
 
@@ -501,7 +508,7 @@ fn collection_application(body: &Value, app: &str) -> Option<(ShelfCard, u64, bo
             };
             let card = ShelfCard {
                 app_id: app.to_owned(),
-                name: application["name"].as_str().unwrap_or(app).to_owned(),
+                name: application["name"].as_str().unwrap_or_default().to_owned(),
                 description: application["description"]
                     .as_str()
                     .unwrap_or_default()
@@ -538,6 +545,54 @@ impl Root {
             return Some((call.guild, call.channel));
         }
         self.channel.map(|ch| (self.guild.unwrap_or(0), ch))
+    }
+
+    /// The name of an activity's application, when the shelf or its own record told it.
+    pub(super) fn activity_name(&self, app: &str) -> Option<String> {
+        self.activities.names.get(app).cloned().or_else(|| {
+            self.app_widget_record(app)?["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
+    /// Names the activities that run by what is known now, and asks for the applications nobody has told of: the shelf
+    /// lists only what can be started from it.
+    pub(super) fn name_activities(&mut self) {
+        let running = self.activities.running.iter();
+        let mut apps: Vec<String> = running
+            .map(|running| &running.application_id)
+            .chain(self.activities.instances.iter().map(|i| &i.application_id))
+            .filter(|app| !self.activities.names.contains_key(*app))
+            .cloned()
+            .collect();
+        apps.sort_unstable();
+        apps.dedup();
+        apps.retain(|app| {
+            let Some(name) = self.activity_name(app) else {
+                return true;
+            };
+            let icon = self
+                .app_widget_record(app)
+                .and_then(|record| record["icon"].as_str())
+                .map(str::to_owned);
+            if let Some(hash) = icon {
+                self.request_image(
+                    format!("shelf-icon:{app}"),
+                    format!("https://cdn.discordapp.com/app-icons/{app}/{hash}.png?size=128"),
+                );
+            }
+            self.activities.names.insert(app.clone(), name);
+            false
+        });
+        self.request_presence_apps_batch(&apps);
+        if let Some(running) = self.activities.running.as_mut()
+            && running.name.is_empty()
+            && let Some(name) = self.activities.names.get(&running.application_id)
+        {
+            running.name.clone_from(name);
+        }
     }
 
     fn shelf_application(&self, app: &str) -> Option<(ShelfCard, u64, bool)> {
@@ -578,16 +633,11 @@ impl Root {
                 return Some(found);
             }
         }
-        let fallback_name = self
-            .activities
-            .names
-            .get(app)
-            .cloned()
-            .unwrap_or_else(|| app.to_owned());
         Some((
             ShelfCard {
                 app_id: app.to_owned(),
-                name: fallback_name,
+                // Empty while it is not known: `name_activities` fills it in.
+                name: self.activity_name(app).unwrap_or_default(),
                 description: String::new(),
                 icon: None,
                 banner: None,
@@ -632,7 +682,7 @@ impl Root {
         let Some((_, channel)) = target else {
             tracing::warn!("activity not launched: no channel to start it in");
             self.activities.dialog = Some(Dialog::Failed {
-                text: "Select a channel or join a voice channel to start an Activity.".to_owned(),
+                text: dc_intl::tr("Select a channel or join a voice channel to start an Activity.").to_owned(),
             });
             cx.notify();
             return;
@@ -653,7 +703,7 @@ impl Root {
             }
             self.activities.target = target;
             self.activities.dialog = Some(Dialog::Leave {
-                current: running.name.clone(),
+                current: self.running_activity_name().unwrap_or_default(),
                 next: app.to_owned(),
             });
             cx.notify();
@@ -687,7 +737,7 @@ impl Root {
                     .map(|(card, _, _)| card.name)
                     .filter(|n| !n.is_empty())
             })
-            .unwrap_or_else(|| app.to_owned());
+            .unwrap_or_default();
         let launch_id = format!("main:{app}");
         let instance = Instance {
             application_id: app.to_owned(),
@@ -720,6 +770,7 @@ impl Root {
             route: format!("/applications/{app}/proxy-tickets"),
             body: Some(ticket_body(0)),
         });
+        self.name_activities();
         self.sync_quest_heartbeats(cx);
         cx.notify();
     }
@@ -839,7 +890,8 @@ impl Root {
         let app_name = self
             .shelf_application(&waiting.app)
             .map(|(card, _, _)| card.name)
-            .unwrap_or_default();
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| dc_intl::t("IC5Ann").to_owned());
         self.activities.dialog = Some(Dialog::Failed {
             text: launch_reason_text(
                 reason,
@@ -1113,6 +1165,7 @@ impl Root {
                 {
                     self.voice_channel_log_on_activity(&instance);
                 }
+                self.name_activities();
             }
             // `CONNECTION_OPEN_SUPPLEMENTAL`: what is listed now is all there is.
             "READY_SUPPLEMENTAL" => {
@@ -1120,6 +1173,7 @@ impl Root {
                 for guild in data["guilds"].as_array().into_iter().flatten() {
                     self.guild_activity_instances(guild, cx);
                 }
+                self.name_activities();
                 let me = self.stores.current_user.as_ref().map(|user| user.id);
                 let gone = self.activities.running.as_ref().is_some_and(|running| {
                     running.channel != 0
@@ -1137,7 +1191,10 @@ impl Root {
                     self.activity_closed(cx);
                 }
             }
-            "GUILD_CREATE" => self.guild_activity_instances(data, cx),
+            "GUILD_CREATE" => {
+                self.guild_activity_instances(data, cx);
+                self.name_activities();
+            }
             "CHANNEL_DELETE" => {
                 if let Some(channel) = data["id"].as_str() {
                     self.activities
@@ -1225,7 +1282,7 @@ impl Root {
                     })
                 })
             });
-            (running.name.clone(), ads)
+            (self.running_activity_name().unwrap_or_default(), ads)
         });
         self.leave_activity(cx);
         if let Some((name, ads)) = left {
@@ -1765,6 +1822,82 @@ mod launch_tests {
             root.interaction_dispatched("INTERACTION_FAILURE", &ours, cx);
             assert!(root.activities.dialog_open());
             assert!(!root.activities.is_launching());
+        });
+    }
+
+    /// The shelf does not list every activity. One it does not is asked for, and no window shows its number.
+    #[gpui::test]
+    fn an_activity_the_shelf_does_not_know_is_asked_for(cx: &mut TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            let ours = event(None, DM, "L1", &[("1", "s1")]);
+            root.activity_dispatched("EMBEDDED_ACTIVITY_UPDATE_V2", &ours, cx);
+            assert_eq!(root.running_activity_name().as_deref(), Some("Activity"));
+        });
+        let asked = std::iter::from_fn(|| queue.try_recv()).find_map(|request| match request {
+            Request::Fetch { key, route } if route.starts_with("/applications/public") => {
+                Some((key, route))
+            }
+            _ => None,
+        });
+        let (key, route) = asked.expect("the application is asked for");
+        assert!(route.contains("application_ids=880"), "{route}");
+        // The next word of it, before the answer, does not ask again.
+        root.update(cx, |root, cx| {
+            let ours = event(None, DM, "L1", &[("1", "s1"), ("2", "s2")]);
+            root.activity_dispatched("EMBEDDED_ACTIVITY_UPDATE_V2", &ours, cx);
+        });
+        let again = std::iter::from_fn(|| queue.try_recv()).any(|request| {
+            matches!(request, Request::Fetch { route, .. } if route.starts_with("/applications/public"))
+        });
+        assert!(!again, "it was asked for twice");
+        root.update(cx, |root, cx| {
+            let answer = json!([{"id": APP, "name": "Card Table", "icon": null}]);
+            root.live_application_batch_fetched(&key, &answer, cx);
+            assert_eq!(root.running_activity_name().as_deref(), Some("Card Table"));
+            let running = root.activities.running.as_ref().expect("it runs");
+            assert_eq!(running.name, "Card Table");
+            // It keeps its name when the records are let go of.
+            root.fetched.clear();
+            assert_eq!(root.activity_name(APP).as_deref(), Some("Card Table"));
+        });
+    }
+
+    /// An application the answer leaves out is not asked for with every further word of its activity.
+    #[gpui::test]
+    fn an_application_nobody_knows_is_asked_for_once(cx: &mut TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        let mut asked = Vec::new();
+        for _ in 0..3 {
+            root.update(cx, |root, cx| {
+                let theirs = event(None, DM, "L1", &[("2", "s2")]);
+                root.activity_dispatched("EMBEDDED_ACTIVITY_UPDATE_V2", &theirs, cx);
+            });
+            let keys = std::iter::from_fn(|| queue.try_recv()).filter_map(|request| match request {
+                Request::Fetch { key, route } if route.starts_with("/applications/public") => {
+                    Some(key)
+                }
+                _ => None,
+            });
+            asked.extend(keys);
+            root.update(cx, |root, cx| {
+                root.live_application_batch_fetched(&asked[0], &json!([]), cx);
+            });
+        }
+        assert_eq!(asked.len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_frame_without_a_name_shows_no_number(cx: &mut TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.launch_frame_activity(APP, None, cx);
+            assert_eq!(root.running_activity_name().as_deref(), Some("Activity"));
+            let collection = json!([{"application_directory_collection_items": [
+                {"application": {"id": APP}}
+            ]}]);
+            let (card, ..) = collection_application(&collection, APP).expect("it is listed");
+            assert_eq!(card.name, "");
         });
     }
 

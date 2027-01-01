@@ -106,7 +106,7 @@ pub fn offer_cta_text(offer: &NitroOffer) -> String {
 
 /// Body copy for each upsell kind (`Ay` of module 811611).
 pub fn upsell_body_copy(kind: UpsellKind, is_tier0: bool) -> (Option<String>, String) {
-    let plan_name = if is_tier0 { "Nitro Basic" } else { "Nitro" };
+    let plan_name = if is_tier0 { dc_intl::t("t9uG/o") } else { "Nitro" };
     match kind {
         UpsellKind::EmptyStickerPicker => (
             Some(dc_intl::t("HEm04J").to_owned()),
@@ -133,7 +133,7 @@ pub fn upsell_body_copy(kind: UpsellKind, is_tier0: bool) -> (Option<String>, St
             let max_size = if is_tier0 {
                 dc_intl::t("C/Rhb9")
             } else {
-                "500MB"
+                dc_intl::t("EaBfeq")
             };
             (
                 None,
@@ -469,6 +469,7 @@ impl Root {
                         ),
                 )
                 .with_priority(90)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -632,6 +633,7 @@ impl Root {
                         .child(card),
                 )
                 .with_priority(3)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -793,6 +795,7 @@ impl Root {
                         .child(card),
                 )
                 .with_priority(3)
+                .stacked()
                 .into_any_element(),
             );
         }
@@ -839,9 +842,9 @@ impl Root {
                     .child(icon("home_nitro", 20., "--text-overlay-light"))
                     .child(text(15., 20., 700., "--text-overlay-light").child(
                         if modal.offer.is_tier0 {
-                            "NITRO BASIC"
+                            dc_intl::uppercase(dc_intl::t("UbWtn5"))
                         } else {
-                            "NITRO"
+                            "NITRO".to_owned()
                         },
                     )),
             )
@@ -1029,6 +1032,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(3)
+            .stacked()
             .into_any_element(),
         )
     }

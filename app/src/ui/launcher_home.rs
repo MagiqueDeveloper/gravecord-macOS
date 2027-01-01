@@ -53,7 +53,7 @@ fn title_case(name: &str) -> String {
 fn participants_label(max: Option<u64>) -> String {
     match max {
         Some(max) if max > 0 => format!("1-{max}"),
-        _ => "Unlimited".to_owned(),
+        _ => dc_intl::tr("Unlimited").to_owned(),
     }
 }
 
@@ -302,7 +302,7 @@ impl Root {
                     .cursor_pointer()
                     .text_color(color("--text-brand"))
                     .hover(|style| style.underline())
-                    .child("View More")
+                    .child(dc_intl::t("gVw57p"))
                     .on_click(self.on_view(cx, move |this, _, _, cx| {
                         if let Some(launcher) = this.slash.launcher.as_mut() {
                             launcher
@@ -316,7 +316,7 @@ impl Root {
     }
 
     /// The application record a collection or the activity shelf holds for this app.
-    fn launcher_application(&self, id: &str) -> Option<Value> {
+    pub(super) fn launcher_application(&self, id: &str) -> Option<Value> {
         self.collected_application(id)
             .or_else(|| self.shelved_application(id))
     }
@@ -715,7 +715,7 @@ impl Root {
         let play = primary
             .as_ref()
             .and_then(|command| command["name"].as_str().map(title_case))
-            .unwrap_or_else(|| "Launch".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Launch").to_owned());
         let place = self.command_place();
         let mut commands: Vec<super::slash::Cmd> = super::slash::merged_chat_commands(
             self.user_command_index_value(),
@@ -796,7 +796,7 @@ impl Root {
                         "share_link",
                         move |this, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
-                            this.show_success_toast("Link Copied!".to_owned(), cx);
+                            this.show_success_toast(dc_intl::t("L/PwZf").to_owned(), cx);
                         },
                         cx,
                     ))
@@ -1062,7 +1062,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Launch in DM")
+                            .child(dc_intl::tr("Launch in DM"))
                             .on_click(self.on_view(cx, move |this, _, _, cx| {
                                 this.slash.launcher = None;
                                 this.close_activity_shelf(cx);
@@ -1197,7 +1197,8 @@ impl Root {
                 );
             let button = div()
                 .id(SharedString::from(format!("launcher-app-send-{list}-{index}")))
-                .w(px(100.))
+                .min_w(px(100.))
+                .px(px(8.))
                 .h(px(40.))
                 .flex_none()
                 .rounded(px(8.))
@@ -1212,7 +1213,7 @@ impl Root {
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--control-secondary-text-default"))
-                .child("Send")
+                .child(dc_intl::t("TXNS7S"))
                 .child(super::icon(
                     "send_message",
                     20.,

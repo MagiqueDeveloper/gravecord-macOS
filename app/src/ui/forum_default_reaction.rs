@@ -162,7 +162,7 @@ impl Root {
                                     .child(if !emoji_display.is_empty() {
                                         div()
                                             .text_size(px(14.))
-                                            .child(emoji_display)
+                                            .child(crate::emoji_font::name(emoji_display))
                                             .into_any_element()
                                     } else {
                                         icon("menu_add_reaction", 14., "--interactive-text-default")
@@ -382,7 +382,7 @@ impl Root {
                                                             .items_center()
                                                             .justify_center()
                                                             .text_size(px(18.))
-                                                            .child(em)
+                                                            .child(crate::emoji_font::name(em))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if let Some(m) = this
@@ -485,6 +485,7 @@ impl Root {
                     ),
             )
             .with_priority(96)
+            .stacked()
             .into_any_element(),
         )
     }

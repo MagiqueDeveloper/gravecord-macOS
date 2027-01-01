@@ -190,11 +190,20 @@ impl ChannelTabsState {
 
     /// Observe regular navigation, including back, forward and route changes
     /// that don't originate from a sidebar click (search, a link, a shortcut).
-    fn follow(&mut self, here: Route) {
+    /// A place that already has a tab is shown in that tab, and the one it was
+    /// opened from stays where it was. Back and forward stay in their own tab.
+    fn follow(&mut self, here: Route, live: &mut History) {
         let Some(i) = self.index(self.active) else {
             return;
         };
         if self.tabs[i].route == here {
+            return;
+        }
+        let known = self.tabs.iter().find(|tab| tab.route == here);
+        if let Some(id) = known.map(|tab| tab.id)
+            && live.unvisit(self.tabs[i].route)
+        {
+            self.select(id, live);
             return;
         }
         if self.tabs[i].pinned && self.tabs.len() < MAX_TABS {
@@ -489,7 +498,7 @@ impl Root {
             self.channel_tabs =
                 ChannelTabsState::restore(account, here, saved, |r| self.tab_route_available(r));
         }
-        self.channel_tabs.follow(here);
+        self.channel_tabs.follow(here, &mut self.history);
         self.save_desktop_tabs();
     }
 
@@ -610,7 +619,7 @@ impl Root {
         }
         self.sync_desktop_tabs();
         if let Some(route) = self.channel_tabs.select(id, &mut self.history) {
-            self.finish_desktop_tab(Some(route), cx);
+            self.returning_to_a_tab(|this| this.finish_desktop_tab(Some(route), cx));
         }
     }
 
@@ -636,7 +645,7 @@ impl Root {
         self.sync_desktop_tabs();
         let target = id.unwrap_or(self.channel_tabs.active);
         let selected = self.channel_tabs.close(target, how, &mut self.history);
-        self.finish_desktop_tab(selected, cx);
+        self.returning_to_a_tab(|this| this.finish_desktop_tab(selected, cx));
     }
 
     /// Handles macOS `Cmd+W` on the main window. Returns `true` when the keystroke is consumed
@@ -714,7 +723,7 @@ impl gpui::Render for DragLabel {
                     .truncate()
                     .text_size(px(13.))
                     .text_color(color("--text-default"))
-                    .child(self.0.clone()),
+                    .child(crate::emoji_font::name(self.0.clone())),
             )
     }
 }
@@ -773,7 +782,7 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .text_size(px(9.))
-                        .child(g.acronym())
+                        .child(crate::emoji_font::name(g.acronym()))
                         .into_any_element()
                 }
             };
@@ -843,19 +852,19 @@ impl Root {
             );
         }
         let label = if route.discover.is_some() {
-            "Discover"
+            dc_intl::tr("Discover")
         } else if route.shop {
-            "Shop"
+            dc_intl::tr("Shop")
         } else if route.nitro {
             "Nitro"
         } else if route.quests {
-            "Quests"
+            dc_intl::tr("Quests")
         } else if route.message_requests {
-            "Message Requests"
+            dc_intl::tr("Message Requests")
         } else if route.library {
-            "Library"
+            dc_intl::tr("Library")
         } else {
-            "Friends"
+            dc_intl::t("2C4YGg")
         };
         (dc_intl::tr(label).to_owned(), pict("home_friends"))
     }
@@ -1071,7 +1080,7 @@ impl Root {
                             } else {
                                 "--text-muted"
                             }))
-                            .child(label.clone()),
+                            .child(crate::emoji_font::name(label.clone())),
                     );
                 let content = if compact || label.chars().count() > 18 {
                     self.with_tip(
@@ -1317,7 +1326,7 @@ mod tests {
         assert_eq!(state.tabs[0].route, channel(11));
         assert_eq!(state.select(second, &mut live), Some(channel(21)));
         live.visit(channel(21), channel(22));
-        state.follow(channel(22));
+        state.follow(channel(22), &mut live);
         assert_eq!(state.select(first, &mut live), Some(channel(11)));
         assert!(live.can_go_back());
         assert_eq!(state.select(second, &mut live), Some(channel(22)));
@@ -1335,8 +1344,8 @@ mod tests {
         let first = state.active;
         state.pin(first, &live);
         live.visit(channel(11), channel(21));
-        state.follow(channel(21));
-        state.follow(channel(21));
+        state.follow(channel(21), &mut live);
+        state.follow(channel(21), &mut live);
         assert_eq!(state.tabs.len(), 2);
         assert_ne!(state.active, first);
         assert!(state.tabs[0].pinned);
@@ -1346,16 +1355,59 @@ mod tests {
     }
 
     #[test]
+    fn a_place_with_a_tab_opens_in_that_tab() {
+        for pinned in [true, false] {
+            let mut state = initial();
+            let mut live = History::default();
+            let first = state.active;
+            if pinned {
+                state.pin(first, &live);
+            }
+            let second = state.open(channel(21), &live).unwrap();
+            state.select(second, &mut live);
+            live.visit(channel(21), channel(22));
+            state.follow(channel(22), &mut live);
+            // A click on the channel of the first tab.
+            live.visit(channel(22), channel(11));
+            state.follow(channel(11), &mut live);
+            assert_eq!(state.active, first);
+            assert_eq!(state.tabs.len(), 2);
+            assert_eq!(state.tabs[0].pinned, pinned);
+            assert_eq!(state.tabs[1].route, channel(22));
+            assert!(!live.can_go_back());
+            // The second tab kept its place and its way back.
+            assert_eq!(state.select(second, &mut live), Some(channel(22)));
+            assert!(live.can_go_back());
+            assert!(live.unvisit(channel(21)) && live.unvisit(channel(11)));
+        }
+    }
+
+    #[test]
+    fn a_step_back_stays_in_its_tab() {
+        let mut state = initial();
+        let mut live = History::default();
+        live.visit(channel(11), channel(12));
+        state.follow(channel(12), &mut live);
+        state.open(channel(11), &live).unwrap();
+        let active = state.active;
+        // No visit is on record for the step.
+        let mut stepped = History::default();
+        state.follow(channel(11), &mut stepped);
+        assert_eq!(state.active, active);
+        assert_eq!(state.tabs[0].route, channel(11));
+    }
+
+    #[test]
     fn at_nine_tabs_pinned_navigation_unpins_without_evicting_another_tab() {
         let mut state = initial();
-        let live = History::default();
+        let mut live = History::default();
         for i in 0..8 {
             assert!(state.open(channel(20 + i), &live).is_some());
         }
         assert!(state.open(channel(101), &live).is_none());
         let first = state.active;
         state.pin(first, &live);
-        state.follow(channel(42));
+        state.follow(channel(42), &mut live);
         assert!(state.full());
         assert_eq!(state.active, first);
         assert_eq!(state.tabs[0].route, channel(42));
@@ -1455,7 +1507,7 @@ mod tests {
         state.open(channel(12), &History::default());
         state.open(channel(13), &History::default());
         state.discard_missing(|r| r == channel(13));
-        state.follow(channel(14));
+        state.follow(channel(14), &mut History::default());
         assert_eq!(state.active, active);
         assert_eq!(state.tabs.len(), 2);
         assert_eq!(state.tabs[0].route, channel(14));

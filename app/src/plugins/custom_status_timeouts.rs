@@ -53,11 +53,6 @@ pub(crate) fn parse_positive_list(raw: &str) -> Vec<u64> {
     out
 }
 
-fn unit_label(count: u64, singular: &str, plural: &str) -> String {
-    let unit = if count == 1 { singular } else { plural };
-    format!("For {count} {unit}")
-}
-
 /// Merges `base` duration presets with CustomStatusTimeouts extras from `options`.
 pub(crate) fn duration_choices(
     base: &[(&str, Option<u64>)],
@@ -72,7 +67,7 @@ pub(crate) fn duration_choices(
     let mut choices: Vec<TimeoutChoice> = base
         .iter()
         .map(|(label, ms)| TimeoutChoice {
-            label: (*label).to_owned(),
+            label: dc_intl::tr(label).to_owned(),
             duration_ms: *ms,
         })
         .collect();
@@ -88,29 +83,29 @@ pub(crate) fn duration_choices(
 
     for s in seconds {
         if let Some(ms) = s.checked_mul(SECOND_MS) {
-            push_unique(unit_label(s, "Second", "Seconds"), Some(ms));
+            push_unique(dc_intl::msg!("plugin.custom-status-timeouts.seconds", count = s), Some(ms));
         }
     }
     for m in minutes {
         if let Some(ms) = m.checked_mul(MINUTE_MS) {
-            push_unique(unit_label(m, "Minute", "Minutes"), Some(ms));
+            push_unique(dc_intl::msg!("plugin.custom-status-timeouts.minutes", count = m), Some(ms));
         }
     }
     for h in hours {
         if let Some(ms) = h.checked_mul(HOUR_MS) {
-            push_unique(unit_label(h, "Hour", "Hours"), Some(ms));
+            push_unique(dc_intl::msg!("plugin.custom-status-timeouts.hours", count = h), Some(ms));
         }
     }
     for d in days {
         if let Some(ms) = d.checked_mul(DAY_MS) {
-            push_unique(unit_label(d, "Day", "Days"), Some(ms));
+            push_unique(dc_intl::msg!("plugin.custom-status-timeouts.days", count = d), Some(ms));
         }
     }
     for w in [1u64, 2, 3] {
-        push_unique(unit_label(w, "Week", "Weeks"), Some(w * WEEK_MS));
+        push_unique(dc_intl::msg!("plugin.custom-status-timeouts.weeks", count = w), Some(w * WEEK_MS));
     }
     for m in [2u64, 4] {
-        push_unique(unit_label(m, "Month", "Months"), Some(m * MONTH_MS));
+        push_unique(dc_intl::msg!("plugin.custom-status-timeouts.months", count = m), Some(m * MONTH_MS));
     }
 
     choices.sort_by(|a, b| match (a.duration_ms, b.duration_ms) {

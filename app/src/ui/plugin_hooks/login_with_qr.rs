@@ -80,6 +80,10 @@ thread_local! {
     static MANUAL_EDITOR: RefCell<Option<Entity<Editor>>> = const { RefCell::new(None) };
 }
 
+pub(super) fn is_open() -> bool {
+    STATE.with_borrow(|state| state.phase != ModalPhase::Closed)
+}
+
 pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
 }
@@ -147,21 +151,21 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Scan a QR code"),
+                            .child(dc_intl::tr("Scan a QR code")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(color("--text-muted"))
                             .child(if enabled {
-                                "Approve another Discord login by scanning or pasting its QR code."
+                                dc_intl::tr("Approve another Discord login by scanning or pasting its QR code.")
                             } else {
-                                "Enable LoginWithQR to scan a Remote Auth QR code."
+                                dc_intl::tr("Enable LoginWithQR to scan a Remote Auth QR code.")
                             }),
                     ),
             )
             .child(
-                action_chip("lwq-settings-open", "Scan QR Code", enabled, !enabled).on_click(
+                action_chip("lwq-settings-open", dc_intl::tr("Scan QR Code"), enabled, !enabled).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.open_login_with_qr_modal(cx);
                     }),
@@ -184,7 +188,7 @@ impl Root {
         cx.notify();
     }
 
-    fn close_qr_modal(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_qr_modal(&mut self, cx: &mut Context<Self>) {
         let cancel_tok = STATE.with(|s| {
             let mut st = s.borrow_mut();
             let cancel = if matches!(st.phase, ModalPhase::Verify) {
@@ -238,7 +242,7 @@ impl Root {
                 } else {
                     STATE.with(|s| {
                         s.borrow_mut().error =
-                            Some("That QR code is not a Discord login QR code.".to_owned());
+                            Some(dc_intl::tr("That QR code is not a Discord login QR code.").to_owned());
                     });
                     cx.notify();
                 }
@@ -246,7 +250,7 @@ impl Root {
             Ok(None) => {
                 STATE.with(|s| {
                     s.borrow_mut().error =
-                        Some("Could not find a readable QR code in that image.".to_owned());
+                        Some(dc_intl::tr("Could not find a readable QR code in that image.").to_owned());
                 });
                 cx.notify();
             }
@@ -262,7 +266,7 @@ impl Root {
     fn handle_qr_clipboard_paste(&mut self, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             STATE.with(|s| {
-                s.borrow_mut().error = Some("Clipboard is empty.".to_owned());
+                s.borrow_mut().error = Some(dc_intl::tr("Clipboard is empty.").to_owned());
             });
             cx.notify();
             return;
@@ -315,7 +319,7 @@ impl Root {
         }
         STATE.with(|s| {
             s.borrow_mut().error =
-                Some("No QR image or Discord login link found in clipboard.".to_owned());
+                Some(dc_intl::tr("No QR image or Discord login link found in clipboard.").to_owned());
         });
         cx.notify();
     }
@@ -463,7 +467,7 @@ impl Root {
                 let manual_ed = ensure_manual_editor(cx);
                 plugin_modal::shell("login-with-qr-modal", 460.)
                     .child(plugin_modal::header(
-                        "Scan QR Code",
+                        dc_intl::tr("Scan QR Code"),
                         None,
                         cx.listener(|this, _, _, cx| this.close_qr_modal(cx)),
                     ))
@@ -477,7 +481,7 @@ impl Root {
                                 div()
                                     .text_size(px(13.))
                                     .text_color(color("--text-muted"))
-                                    .child("Choose a screenshot/image containing a Discord login QR code, or paste an image/link from clipboard."),
+                                    .child(dc_intl::tr("Choose a screenshot/image containing a Discord login QR code, or paste an image/link from clipboard.")),
                             )
                             .when_some(preview, |d, img_ref| {
                                 d.child(
@@ -499,14 +503,14 @@ impl Root {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(
-                                        action_chip("lwq-pick-file", "Choose Image", true, loading)
+                                        action_chip("lwq-pick-file", dc_intl::tr("Choose Image"), true, loading)
                                             .on_click(cx.listener(|_this, _, _, cx| {
                                                 let rx = open_paths(
                                                     PathPromptOptions {
                                                         files: true,
                                                         directories: false,
                                                         multiple: false,
-                                                        prompt: Some("Select QR code image".into()),
+                                                        prompt: Some(dc_intl::tr("Select QR code image").into()),
                                                     },
                                                     IMAGE_FILTERS,
                                                     cx,
@@ -527,7 +531,7 @@ impl Root {
                                     .child(
                                         action_chip(
                                             "lwq-paste-clipboard",
-                                            "Paste Clipboard",
+                                            dc_intl::tr("Paste Clipboard"),
                                             false,
                                             loading,
                                         )
@@ -556,7 +560,7 @@ impl Root {
                                             .child(manual_ed.clone()),
                                     )
                                     .child(
-                                        action_chip("lwq-submit-url", "Verify Link", false, loading)
+                                        action_chip("lwq-submit-url", dc_intl::tr("Verify Link"), false, loading)
                                             .on_click(cx.listener(move |_this, _, _, cx| {
                                                 let txt = manual_ed.read(cx).text().to_owned();
                                                 if let Some(tok) = extract_remote_auth_token(&txt) {
@@ -582,14 +586,14 @@ impl Root {
                             }),
                     )
                     .child(plugin_modal::footer(vec![
-                        action_chip("lwq-cancel-btn", "Close", false, false)
+                        action_chip("lwq-cancel-btn", dc_intl::tr("Close"), false, false)
                             .on_click(cx.listener(|this, _, _, cx| this.close_qr_modal(cx)))
                             .into_any_element(),
                     ]))
             }
             ModalPhase::Verify => plugin_modal::shell("login-with-qr-verify", 440.)
                 .child(plugin_modal::header(
-                    "Verify Login",
+                    dc_intl::tr("Verify Login"),
                     None,
                     cx.listener(|this, _, _, cx| this.close_qr_modal(cx)),
                 ))
@@ -605,7 +609,7 @@ impl Root {
                                 .text_size(px(16.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--text-strong"))
-                                .child("Are you trying to log in?"),
+                                .child(dc_intl::tr("Are you trying to log in?")),
                         )
                         .child(
                             div()
@@ -613,7 +617,7 @@ impl Root {
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-feedback-critical"))
                                 .child(
-                                    "Never scan a login QR code from another user or application.",
+                                    dc_intl::tr("Never scan a login QR code from another user or application."),
                                 ),
                         )
                         .child(
@@ -645,9 +649,9 @@ impl Root {
                                         .font_weight(FontWeight(600.))
                                         .text_color(gpui::white())
                                         .child(if loading {
-                                            "Confirming..."
+                                            dc_intl::tr("Confirming...")
                                         } else {
-                                            "Hold to confirm login"
+                                            dc_intl::tr("Hold to confirm login")
                                         }),
                                 )
                                 .on_mouse_down(
@@ -671,13 +675,13 @@ impl Root {
                         ),
                 )
                 .child(plugin_modal::footer(vec![
-                    action_chip("lwq-verify-cancel", "Cancel", false, false)
+                    action_chip("lwq-verify-cancel", dc_intl::tr("Cancel"), false, false)
                         .on_click(cx.listener(|this, _, _, cx| this.close_qr_modal(cx)))
                         .into_any_element(),
                 ])),
             ModalPhase::LoggedIn => plugin_modal::shell("login-with-qr-success", 420.)
                 .child(plugin_modal::header(
-                    "Verify Login",
+                    dc_intl::tr("Verify Login"),
                     None,
                     cx.listener(|this, _, _, cx| this.close_qr_modal(cx)),
                 ))
@@ -693,23 +697,23 @@ impl Root {
                                 .text_size(px(16.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--status-positive"))
-                                .child("You're in!"),
+                                .child(dc_intl::t("HbwTOZ")),
                         )
                         .child(
                             div()
                                 .text_size(px(13.))
                                 .text_color(color("--text-default"))
-                                .child("Successfully logged into the other device."),
+                                .child(dc_intl::tr("Successfully logged into the other device.")),
                         ),
                 )
                 .child(plugin_modal::footer(vec![
-                    action_chip("lwq-done-btn", "Okay", true, false)
+                    action_chip("lwq-done-btn", dc_intl::tr("Okay"), true, false)
                         .on_click(cx.listener(|this, _, _, cx| this.close_qr_modal(cx)))
                         .into_any_element(),
                 ])),
             ModalPhase::NotFound => plugin_modal::shell("login-with-qr-notfound", 420.)
                 .child(plugin_modal::header(
-                    "Verify Login",
+                    dc_intl::tr("Verify Login"),
                     None,
                     cx.listener(|this, _, _, cx| this.close_qr_modal(cx)),
                 ))
@@ -725,19 +729,19 @@ impl Root {
                                 .text_size(px(16.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--text-feedback-critical"))
-                                .child("QR Code Not Found"),
+                                .child(dc_intl::tr("QR Code Not Found")),
                         )
                         .child(
                             div()
                                 .text_size(px(13.))
                                 .text_color(color("--text-default"))
                                 .child(
-                                    "The QR code has expired or is invalid. Try scanning again.",
+                                    dc_intl::tr("The QR code has expired or is invalid. Try scanning again."),
                                 ),
                         ),
                 )
                 .child(plugin_modal::footer(vec![
-                    action_chip("lwq-nf-close", "Close", false, false)
+                    action_chip("lwq-nf-close", dc_intl::tr("Close"), false, false)
                         .on_click(cx.listener(|this, _, _, cx| this.close_qr_modal(cx)))
                         .into_any_element(),
                 ])),

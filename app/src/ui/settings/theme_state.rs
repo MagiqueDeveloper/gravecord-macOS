@@ -420,7 +420,7 @@ impl Root {
         let light = wanted.theme == LIGHT;
         let preset = match self.custom_wanted() {
             Some(custom) => crate::plugins::quick_theme_switcher::CustomThemePreset {
-                name: format!("Custom {}", chrono::Local::now().format("%H%M%S")),
+                name: dc_intl::msg!("themes.custom-name", time = chrono::Local::now().format("%H%M%S")),
                 colors: custom
                     .colors
                     .iter()
@@ -450,7 +450,7 @@ impl Root {
             if let Ok(text) = serde_json::to_string_pretty(&preset)
                 && std::fs::write(&path, text).is_ok()
             {
-                self.put_app_toast(format!("Saved theme to {}", path.display()), true, cx);
+                self.put_app_toast(dc_intl::msg!("settings.theme-saved", path = path.display()), true, cx);
             }
         }
     }
@@ -772,8 +772,8 @@ impl Root {
             .grid_cols(2)
             .gap(px(24.))
             .items_start()
-            .child(side(true, "Light Mode", cx))
-            .child(side(false, "Dark Mode", cx))
+            .child(side(true, dc_intl::tr("Light Mode"), cx))
+            .child(side(false, dc_intl::tr("Dark Mode"), cx))
             .into_any_element()
     }
 

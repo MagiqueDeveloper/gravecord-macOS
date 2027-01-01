@@ -240,14 +240,7 @@ impl Root {
         let name = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(
-                if category {
-                    "New Category"
-                } else {
-                    "new-channel"
-                }
-                .to_owned(),
-            );
+            editor.set_placeholder_message(if category { "New Category" } else { "new-channel" });
             editor
         });
         let events = cx.subscribe(&name, |this, editor, event: &EditorEvent, cx| {
@@ -362,13 +355,13 @@ impl Root {
                     if kind == Kind::Stage {
                         form.private = false;
                     }
-                    let hint = if kind == Kind::Forum {
-                        "forum-discussion"
-                    } else {
-                        "new-channel"
-                    };
-                    form.name
-                        .update(cx, |editor, _| editor.set_placeholder(hint.to_owned()));
+                    form.name.update(cx, |editor, _| {
+                        editor.set_placeholder_message(if kind == Kind::Forum {
+                            "forum-discussion"
+                        } else {
+                            "new-channel"
+                        })
+                    });
                     if matches!(kind, Kind::Text | Kind::Forum | Kind::Announcement) {
                         let text = form.name.read(cx).text().to_owned();
                         let slug = channel_slug_live(&text);
@@ -437,7 +430,7 @@ impl Root {
             .when(!category, |this| {
                 this.child(
                     div()
-                        .child(label("Channel Type"))
+                        .child(label(dc_intl::tr("Channel Type")))
                         .child(
                             div()
                                 .pt(px(8.))
@@ -448,35 +441,35 @@ impl Root {
                                 .child(option(
                                     Kind::Text,
                                     "channel_type_text",
-                                    "Text",
-                                    "Send messages, images, GIFs, emoji, opinions, and puns",
+                                    dc_intl::tr("Text"),
+                                    dc_intl::tr("Send messages, images, GIFs, emoji, opinions, and puns"),
                                 ))
                                 .child(option(
                                     Kind::Voice,
                                     "channel_type_voice",
-                                    "Voice",
-                                    "Hang out together with voice, video, and screen share",
+                                    dc_intl::t("Sx55Oh"),
+                                    dc_intl::tr("Hang out together with voice, video, and screen share"),
                                 ))
                                 .child(option(
                                     Kind::Forum,
                                     "channel_type_forum",
-                                    "Forum",
-                                    "Create a space for organized discussions",
+                                    dc_intl::tr("Forum"),
+                                    dc_intl::tr("Create a space for organized discussions"),
                                 ))
                                 .children(news.then(|| {
                                     option(
                                         Kind::Announcement,
                                         "announcement_channel",
-                                        "Announcement",
-                                        "Important updates for people in and out of the server",
+                                        dc_intl::tr("Announcement"),
+                                        dc_intl::tr("Important updates for people in and out of the server"),
                                     )
                                 }))
                                 .children(stage.then(|| {
                                     option(
                                         Kind::Stage,
                                         "stage_channel",
-                                        "Stage",
-                                        "Host events, panels, and Q&As for an audience",
+                                        dc_intl::t("pNWst0"),
+                                        dc_intl::tr("Host events, panels, and Q&As for an audience"),
                                     )
                                 })),
                         ),
@@ -484,7 +477,7 @@ impl Root {
             })
             .child(
                 div()
-                    .child(label(if category { "Category Name" } else { "Channel Name" }))
+                    .child(label(if category { dc_intl::tr("Category Name") } else { dc_intl::tr("Channel Name") }))
                     .child(
                         div()
                             .h(px(40.))
@@ -572,7 +565,7 @@ impl Root {
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
                     .child(
-                        "Users can Follow this channel in their own servers. Posts you \"Publish\" from this channel will appear in those servers. Learn more.",
+                        dc_intl::t("tI7KNX"),
                     )
             }))
             // Neither an Announcement channel nor a Stage has the private switch (`renderPrivacyOptions`).
@@ -606,7 +599,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
-                                            .child(if category { "Private Category" } else { "Private Channel" }),
+                                            .child(if category { dc_intl::tr("Private Category") } else { dc_intl::tr("Private Channel") }),
                                     ),
                             )
                             .child(
@@ -615,9 +608,9 @@ impl Root {
                                     .line_height(px(18.))
                                     .text_color(color("--text-subtle"))
                                     .child(if category {
-                                        "By making a category private, only selected members and roles will be able to view this category. Synced channels in this category will automatically match to this setting."
+                                        dc_intl::t("RQUk61")
                                     } else {
-                                        "Only selected members and roles will be able to view this channel."
+                                        dc_intl::tr("Only selected members and roles will be able to view this channel.")
                                     }),
                             ),
                     )
@@ -625,9 +618,9 @@ impl Root {
             }))
             .into_any_element();
         let create_label = if category {
-            "Create Category"
+            dc_intl::tr("Create Category")
         } else {
-            "Create Channel"
+            dc_intl::tr("Create Channel")
         };
         if form.slide == Slide::Moderators {
             return Some(self.stage_moderators_modal(form, cx));
@@ -668,7 +661,7 @@ impl Root {
                     .find(|known| known.id == parent)
                     .map(|known| known.name.clone())
             })
-            .map(|name| div().child(format!("in {name}")).into_any_element());
+            .map(|name| div().child(dc_intl::msg!("5YBAcS", guildName = name)).into_any_element());
         // A Stage goes on to pick its moderators (`g` in module 410380: "Next").
         let stage_next = form.kind == Kind::Stage;
         Some(modal::render(
@@ -680,13 +673,13 @@ impl Root {
                 buttons: vec![
                     modal::button(
                         "create-channel-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         modal::Tone::Secondary,
                         |this, _, _| this.create_channel = None,
                     ),
                     modal::button(
                         "create-channel-submit",
-                        if stage_next { "Next" } else { create_label },
+                        if stage_next { dc_intl::t("PDTjLN") } else { create_label },
                         if typed {
                             modal::Tone::Primary
                         } else {
@@ -769,7 +762,7 @@ impl Root {
                     .text_size(px(16.))
                     .text_color(color("--text-default"))
                     .child(icon("stage_channel", 16., "--text-default"))
-                    .child(div().min_w_0().child(name)),
+                    .child(div().min_w_0().child(crate::emoji_font::name(name))),
             )
             .child(
                 div()
@@ -777,7 +770,7 @@ impl Root {
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
                     .child(
-                        "Stage moderators are Speakers who can add and remove other Speakers. They can also start the Stage event. Stage moderators don't have to be mods of the server.",
+                        dc_intl::tr("Stage moderators are Speakers who can add and remove other Speakers. They can also start the Stage event. Stage moderators don't have to be mods of the server."),
                     ),
             )
             .child(
@@ -785,25 +778,25 @@ impl Root {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(color("--text-subtle"))
-                    .child("Add individual members by starting with @ or type a role name"),
+                    .child(dc_intl::tr("Add individual members by starting with @ or type a role name")),
             )
             .child(div().max_h(px(240.)).flex().flex_col().children(rows))
             .into_any_element();
         let label = if form.moderators.is_empty() {
-            "Skip"
+            dc_intl::t("5Wxrcd")
         } else {
-            "Create Channel"
+            dc_intl::tr("Create Channel")
         };
         modal::render(
             modal::Spec {
                 id: "create-channel-modal",
-                title: "Add Stage moderators".into(),
+                title: dc_intl::tr("Add Stage moderators").into(),
                 subtitle: None,
                 body: Some(body),
                 buttons: vec![
                     modal::button(
                         "create-channel-back",
-                        "Back",
+                        dc_intl::tr("Back"),
                         modal::Tone::Secondary,
                         |this, _, _| {
                             if let Some(form) = this.create_channel.as_mut() {

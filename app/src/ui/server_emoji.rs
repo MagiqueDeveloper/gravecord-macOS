@@ -138,11 +138,7 @@ pub(super) fn sanitize_emoji_name(name: &str) -> String {
 
 /// `sgL8sI`: "no slots", "1 slot", "N slots", then " available".
 fn slots_available(count: usize) -> String {
-    match count {
-        0 => "no slots available".to_owned(),
-        1 => "1 slot available".to_owned(),
-        n => format!("{n} slots available"),
-    }
+    dc_intl::format("sgL8sI", &[("count", dc_intl::Arg::Num(count as f64))])
 }
 
 fn parse_emoji_mutation_response(envelope: &Value) -> Result<(), String> {
@@ -791,7 +787,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-muted"))
-                    .child("None")
+                    .child(dc_intl::tr("None"))
                     .into_any_element()
             } else {
                 div()
@@ -809,9 +805,9 @@ impl Root {
                             .border_color(color("--border-subtle"))
                             .bg(color("--background-mod-muted"))
                             .flex()
-                            .child(div().w(px(49.)).flex_none().child(label("Image")))
-                            .child(div().w(px(257.)).flex_none().child(label("Name")))
-                            .child(div().w(px(257.)).flex_none().child(label("Uploaded By"))),
+                            .child(div().w(px(49.)).flex_none().truncate().child(label(dc_intl::tr("Image"))))
+                            .child(div().w(px(257.)).flex_none().truncate().child(label(dc_intl::t("lLFvlT"))))
+                            .child(div().w(px(257.)).flex_none().truncate().child(label(dc_intl::tr("Uploaded By")))),
                     )
                     .child(div().py(px(4.)).px(px(24.)).children(rows))
                     .into_any_element()
@@ -843,21 +839,21 @@ impl Root {
                         .line_height(px(24.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-muted"))
-                        .child("No Emoji"),
+                        .child(dc_intl::tr("No Emoji")),
                 )
                 .child(
                     div()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-muted"))
-                        .child("Get the party started by uploading an emoji"),
+                        .child(dc_intl::tr("Get the party started by uploading an emoji")),
                 )
                 .into_any_element(),
             Some(_) => div()
                 .flex()
                 .flex_col()
-                .child(self.emoji_section(guild, "Emoji", &still, cx))
-                .child(self.emoji_section(guild, "Animated Emoji", &animated, cx))
+                .child(self.emoji_section(guild, dc_intl::t("XBkDoA"), &still, cx))
+                .child(self.emoji_section(guild, dc_intl::tr("Animated Emoji"), &animated, cx))
                 .into_any_element(),
         };
         div()
@@ -881,14 +877,14 @@ impl Root {
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Emoji"),
+                            .child(dc_intl::t("XBkDoA")),
                     )
                     .child(
                         div()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))
-                            .child(format!("Add up to {BASE_SLOTS} custom emoji that anyone can use in this server. Animated GIF emoji may be used by members with Discord Nitro.")),
+                            .child(dc_intl::msg!("TA1BR0", count = BASE_SLOTS)),
                     ),
             )
             .child(
@@ -917,7 +913,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--control-primary-text-default"))
-                                .child("Upload Emoji")
+                                .child(dc_intl::tr("Upload Emoji"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.pick_emoji_files(guild, cx))),
                         ),
                     )
@@ -926,7 +922,7 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-default"))
-                            .child("If you want to upload multiple emojis or skip the editor, drag and drop the file(s) onto this page. The emojis will be named using the file name."),
+                            .child(dc_intl::tr("If you want to upload multiple emojis or skip the editor, drag and drop the file(s) onto this page. The emojis will be named using the file name.")),
                     ),
             )
             .child(list)
@@ -1012,6 +1008,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(95)
+            .stacked()
             .into_any_element(),
         )
     }

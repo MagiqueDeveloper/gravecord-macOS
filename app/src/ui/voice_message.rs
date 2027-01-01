@@ -1946,7 +1946,7 @@ impl Root {
             Spec {
                 id: "voice-discard-modal",
                 title: dc_intl::t!("YeUur2").into(),
-                subtitle: Some(div().child(subtitle).into_any_element()),
+                subtitle: Some(div().child(crate::emoji_font::name(subtitle)).into_any_element()),
                 body: card,
                 buttons: vec![
                     button(

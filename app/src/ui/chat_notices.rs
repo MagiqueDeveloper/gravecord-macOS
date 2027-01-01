@@ -399,18 +399,12 @@ pub(super) fn channel_topic_alert(channel: Id) -> Alert {
 /// Formats module 181094's linked-lobby notice (`Ud5ryv`) before the clickable "Learn more" link.
 fn linked_lobby_notice_text(application_name: &str) -> String {
     let raw = dc_intl::t!("Ud5ryv", applicationName = application_name);
-    let stripped = raw
-        .split('•')
+    raw.split('•')
         .next()
         .unwrap_or(&raw)
         .replace("**", "")
         .trim()
-        .to_owned();
-    if stripped.is_empty() {
-        format!("This channel is linked to {application_name}")
-    } else {
-        stripped
-    }
+        .to_owned()
 }
 
 impl Content {
@@ -684,23 +678,23 @@ impl Root {
         });
         let (text, label, step) = match (thread.archived, post) {
             (true, true) => (
-                "This post has been closed and locked. Only moderators can reopen it.",
-                "Open",
+                dc_intl::tr("This post has been closed and locked. Only moderators can reopen it."),
+                dc_intl::tr("Open"),
                 ThreadStep::Open,
             ),
             (true, false) => (
-                "This thread has been closed and locked. Only moderators can reopen it.",
-                "Open",
+                dc_intl::tr("This thread has been closed and locked. Only moderators can reopen it."),
+                dc_intl::tr("Open"),
                 ThreadStep::Open,
             ),
             (false, true) => (
-                "This post has been locked. Only moderators can send messages.",
-                "Unlock",
+                dc_intl::tr("This post has been locked. Only moderators can send messages."),
+                dc_intl::t("zA9d1J"),
                 ThreadStep::Unlock,
             ),
             (false, false) => (
-                "This thread has been locked. Only moderators can send messages.",
-                "Unlock",
+                dc_intl::tr("This thread has been locked. Only moderators can send messages."),
+                dc_intl::t("zA9d1J"),
                 ThreadStep::Unlock,
             ),
         };
@@ -1129,7 +1123,7 @@ impl Root {
             style.line_height = 21.;
             let mut input = crate::editor::Editor::new(style, cx);
             input.set_keeps_text(true);
-            input.set_placeholder(dc_intl::t("PAM+JR").to_owned());
+            input.set_placeholder_key("PAM+JR");
             input
         });
         self.chat_extra.lockdown_other = Some(input);
@@ -1195,7 +1189,7 @@ impl Root {
                         .flex_none()
                         .child(super::icon(name, 16., "--text-subtle")),
                 )
-                .child(div().min_w(px(0.)).child(known.name.clone()))
+                .child(div().min_w(px(0.)).child(crate::emoji_font::name(known.name.clone())))
                 .into_any_element(),
         )
     }
@@ -1389,7 +1383,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(super::color("--text-strong"))
-                                    .child(name),
+                                    .child(crate::emoji_font::name(name)),
                             )
                     }))
                     .into_any_element()
@@ -1996,7 +1990,7 @@ impl Root {
                                     .justify_center()
                                     .text_size(px(acronym_size))
                                     .text_color(super::color("--text-default"))
-                                    .when(picture.is_none(), |this| this.child(acronym))
+                                    .when(picture.is_none(), |this| this.child(crate::emoji_font::name(acronym)))
                                     .when_some(picture, |this, picture| {
                                         this.child(gpui::img(picture).size(px(30.)).rounded_full())
                                     }),
@@ -2009,7 +2003,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(super::color("--text-default"))
-                                    .child(name),
+                                    .child(crate::emoji_font::name(name)),
                             ),
                     ),
             )

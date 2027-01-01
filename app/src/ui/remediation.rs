@@ -36,7 +36,7 @@ impl Root {
         });
         self.stores.set_ignored(user, true);
         let name = self.user_name(user);
-        self.show_success_toast(format!("{name} ignored"), cx);
+        self.show_success_toast(dc_intl::msg!("+joqrP", username = name), cx);
     }
 
     /// Unignore (`unignoreUser`): the DELETE and `showUnignoreSuccessToast`.
@@ -49,21 +49,21 @@ impl Root {
         });
         self.stores.set_ignored(user, false);
         let name = self.user_name(user);
-        self.show_success_toast(format!("{name} unignored"), cx);
+        self.show_success_toast(dc_intl::msg!("THExKa", username = name), cx);
     }
 
     /// Block (`blockUser`) and `showBlockSuccessToast`.
     pub(super) fn block_user(&mut self, user: Id, cx: &mut Context<Self>) {
         self.set_relationship(user, true, cx);
         let name = self.user_name(user);
-        self.show_success_toast(format!("{name} blocked"), cx);
+        self.show_success_toast(dc_intl::msg!("XXPrIs", username = name), cx);
     }
 
     /// Unblock from a menu: the DELETE and `showUnblockSuccessToast`.
     pub(super) fn unblock_user(&mut self, user: Id, cx: &mut Context<Self>) {
         self.set_relationship(user, false, cx);
         let name = self.user_name(user);
-        self.show_success_toast(format!("{name} unblocked"), cx);
+        self.show_success_toast(dc_intl::msg!("uExcGX", username = name), cx);
     }
 
     /// `getName`: the display name, else the username.
@@ -84,55 +84,55 @@ impl Root {
             match remedy {
                 Remedy::Ignore => (
                     "eye_slash",
-                    format!("Ignore {name}?"),
-                    "Get space without letting them know",
+                    dc_intl::msg!("WrQD/Y", username = name),
+                    dc_intl::tr("Get space without letting them know"),
                     [
                         (
                             "circle_check",
-                            "Hide their profile and messages",
-                            "You can unhide them at any time",
+                            dc_intl::tr("Hide their profile and messages"),
+                            dc_intl::tr("You can unhide them at any time"),
                         ),
                         (
                             "circle_check",
-                            "Mute their notifications and activity",
-                            "You'll see less of them on Discord",
+                            dc_intl::tr("Mute their notifications and activity"),
+                            dc_intl::tr("You'll see less of them on Discord"),
                         ),
                         (
                             "circle_info",
-                            "They can still message you and see your activity",
-                            "They won't know you ignored them",
+                            dc_intl::tr("They can still message you and see your activity"),
+                            dc_intl::tr("They won't know you ignored them"),
                         ),
                     ],
-                    "Not enough?",
-                    "Block instead",
-                    "Stop direct contact and limit what they view",
-                    "Ignore",
+                    dc_intl::tr("Not enough?"),
+                    dc_intl::tr("Block instead"),
+                    dc_intl::t("NTnf1T"),
+                    dc_intl::t("ytCpKs"),
                 ),
                 Remedy::Block => (
                     "deny_circle",
-                    format!("Block {name}?"),
-                    "Stop direct contact and limit what they view",
+                    dc_intl::msg!("CIbzHR", username = name),
+                    dc_intl::t("NTnf1T"),
                     [
                         (
                             "circle_check",
-                            "Stop direct messages",
-                            "You can unhide past messages if you want",
+                            dc_intl::tr("Stop direct messages"),
+                            dc_intl::tr("You can unhide past messages if you want"),
                         ),
                         (
                             "circle_check",
-                            "Limit access to your profile and activity",
-                            "They won't see your mutual friends, bio, or status",
+                            dc_intl::tr("Limit access to your profile and activity"),
+                            dc_intl::tr("They won't see your mutual friends, bio, or status"),
                         ),
                         (
                             "warning_triangle",
-                            "They can interact with you in GDMs and servers",
-                            "If you join a voice channel they're active in, we'll let you know",
+                            dc_intl::tr("They can interact with you in GDMs and servers"),
+                            dc_intl::tr("If you join a voice channel they're active in, we'll let you know"),
                         ),
                     ],
-                    "Too much?",
-                    "Ignore instead",
-                    "Get space from them without letting them know",
-                    "Block",
+                    dc_intl::tr("Too much?"),
+                    dc_intl::tr("Ignore instead"),
+                    dc_intl::tr("Get space from them without letting them know"),
+                    dc_intl::tr("Block"),
                 ),
             };
         // `confirmationHeader_RETnwM`: the avatar with its badge (32px, 4px of modal colour around a 24px icon).
@@ -289,7 +289,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("View details")
+                            .child(dc_intl::tr("View details"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 // The other confirmation replaces this one.
                                 this.remediation = Some((
@@ -312,9 +312,10 @@ impl Root {
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-link"))
-                        .child("Explore feature guide")
+                        .child(super::message_text::split_message("DJN6eZ", &[], "$link").1)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.follow_link(FEATURE_GUIDE, "Explore feature guide", cx);
+                            let label = super::message_text::split_message("DJN6eZ", &[], "$link").1;
+                            this.follow_link(FEATURE_GUIDE, &label, cx);
                         })),
                 ),
             );
@@ -389,7 +390,7 @@ impl Root {
                     .child(
                         footer_button(
                             "remediation-cancel",
-                            "Cancel",
+                            dc_intl::t("ETE/oC"),
                             "--control-secondary-background-default",
                             "--control-secondary-border-default",
                             "--control-secondary-text-default",
@@ -437,6 +438,7 @@ impl Root {
                     .child(modal.posed(pose)),
             )
             .with_priority(2)
+            .stacked()
             .into_any_element(),
         )
     }
@@ -444,5 +446,5 @@ impl Root {
 
 /// Labels for the profile menu's Ignore and Block entries in the current state.
 pub(super) fn ignore_label(ignored: bool) -> SharedString {
-    if ignored { "Unignore" } else { "Ignore" }.into()
+    if ignored { dc_intl::tr("Unignore") } else { dc_intl::t("ytCpKs") }.into()
 }

@@ -28,9 +28,9 @@ pub(crate) fn refusal(existing: usize, more: usize) -> Option<String> {
         return None;
     }
     Some(match MAX_ATTACHMENTS.saturating_sub(existing) {
-        0 => "You cannot add more attachments to this message.".to_owned(),
-        1 => "You can only add 1 more attachment to this message.".to_owned(),
-        left => format!("You can only add {left} more attachments to this message."),
+        0 => dc_intl::tr("You cannot add more attachments to this message.").to_owned(),
+        1 => dc_intl::tr("You can only add 1 more attachment to this message.").to_owned(),
+        left => dc_intl::msg!("plugin.add-attachments.you-can-only-add-more-attachments", left = left),
     })
 }
 

@@ -55,14 +55,14 @@ pub(in crate::ui) enum BulkOp {
     Undeafen,
 }
 
-pub(in crate::ui) fn bulk_actions_list() -> &'static [(BulkOp, &'static str)] {
-    &[
-        (BulkOp::Mention, "Mention all Users"),
-        (BulkOp::Disconnect, "Disconnect all"),
-        (BulkOp::Mute, "Mute all"),
-        (BulkOp::Unmute, "Unmute all"),
-        (BulkOp::Deafen, "Deafen all"),
-        (BulkOp::Undeafen, "Undeafen all"),
+pub(in crate::ui) fn bulk_actions_list() -> [(BulkOp, &'static str); 6] {
+    [
+        (BulkOp::Mention, dc_intl::tr("Mention all Users")),
+        (BulkOp::Disconnect, dc_intl::tr("Disconnect all")),
+        (BulkOp::Mute, dc_intl::tr("Mute all")),
+        (BulkOp::Unmute, dc_intl::tr("Unmute all")),
+        (BulkOp::Deafen, dc_intl::tr("Deafen all")),
+        (BulkOp::Undeafen, dc_intl::tr("Undeafen all")),
     ]
 }
 
@@ -93,7 +93,7 @@ impl Root {
         if self.stores.voice_members(guild_id, channel_id).is_empty() {
             return items;
         }
-        let row = Entry::Row(Row::new(Act::PluginVoiceTools, "Voice Tools").caret());
+        let row = Entry::Row(Row::new(Act::PluginVoiceTools, dc_intl::tr("Voice Tools")).caret());
         // `children.splice(-1, 0, item)`: before the last group, a separator between them.
         match items
             .iter()
@@ -194,7 +194,7 @@ impl Root {
             })
             .collect();
         rows.push(SubRow {
-            label: "Move all".to_owned(),
+            label: dc_intl::tr("Move all").to_owned(),
             caret: true,
             disabled: self.voice_tools_destinations(channel_id).is_empty(),
             ..SubRow::default()

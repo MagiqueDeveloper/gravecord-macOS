@@ -477,9 +477,11 @@ pub(crate) const AURAS: &[TraitOption] = &[
 ];
 
 /// Official Checkpoint 2026 localized copy (en-US + tr from live build 688956 module `547507`).
-pub(crate) fn cp_str(key: &str) -> &'static str {
+///
+/// Only the messages whose text the public catalog leaves out; the rest are read from there, in every language.
+fn left_out(key: &str) -> Option<&'static str> {
     let turkish = is_turkish();
-    match key {
+    Some(match key {
         "8hclXY" | "M4C8At" => "Checkpoint 2026",
         "tgYaeZ" => if turkish { "Checkpoint 2026 yayında!" } else { "Checkpoint 2026 is live!" },
         "BFc4lY" => if turkish { "İstatistiklerini keşfet ve yılına göre bir karakter oluştur." } else { "Discover your stats and cook up a character based on your year." },
@@ -580,10 +582,7 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "uT5tyB" => if turkish { "Bu yıl kazanılmadı. En az bir gün oynayan herkes için." } else { "Not earned this year. For everyone who played at least one day." },
         "5Mc39J" => if turkish { "Bu yıl kazanılmadı. En sık oyun oynayan ilk %{percent} için." } else { "Not earned this year. For the top {percent}% of days played." },
         "Zl5vPW" => if turkish { "Kategori Seç" } else { "Select Category" },
-        "CdU/PF" => "Checkpoint",
         "Og2R9d" => "Checkpoint 2026",
-        "goiR2u" => "Checkpoint 2025",
-        "fEptJP" => if turkish { "Bir şeyler ters gitti. Lütfen tekrar dene." } else { "Something went wrong. Please try again." },
         "4IdR/H" => if turkish { "Lütfen Nitro olmayan bir yüz ifadesi seç." } else { "Please select a non-Nitro facial expression." },
         "NuujPd" => if turkish { "Lütfen Nitro olmayan bir kıyafet seç." } else { "Please select a non-Nitro outfit." },
         "o1Zign" => if turkish { "Lütfen Nitro olmayan bir başlık seç." } else { "Please select non-Nitro headwear." },
@@ -613,9 +612,7 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "M1L00s" => if turkish { "En çok izlenen" } else { "Most watched" },
         "7nfXWu" => if turkish { "Bazı oyuncular hiçbir oyun gününü kaçırmadı. Kaytardıysan gelecek yıl yine bir fırsatın olacak." } else { "Some players never skipped a game day. If you slacked off, there’s always next year." },
         "u40i9u" => if turkish { "Tekrar Oynat" } else { "Replay" },
-        "T7cl+Y" => if turkish { "Paylaş" } else { "Share" },
         "P5zyko" => if turkish { "Checkpoint'ini paylaş" } else { "Share your Checkpoint" },
-        "g476ZL" => if turkish { "Müzik: {name}" } else { "Music By: {name}" },
         "SntY/v" => if turkish { "Müzik: Exyl. Checkpoint'ini sadece sen görebilirsin (paylaşmayı seçmediğin sürece). Daha Fazla Bilgi Edin" } else { "Music by Exyl. Only you can see your Checkpoint (unless you choose to share it). Learn More" },
         "CQfBsB" => if turkish { "{hours} s" } else { "{hours}h" },
         "yRfTht" => if turkish { "{minutes} dk" } else { "{minutes}m" },
@@ -625,26 +622,11 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "cQXIkj" => if turkish { "{days} g" } else { "{days}d" },
         "RHYx1k" => if turkish { "{count} emoji" } else { "{count} emojis" },
         "mg1NPe" => if turkish { "Oyun yok" } else { "No games" },
-        "fn+gnp" => if turkish { "Tepki Yok" } else { "No Reactions" },
-        "26V/4h" => if turkish { "Oyun Yok" } else { "No Games" },
-        "eoLmk1" => if turkish { "Sunucu Yok" } else { "No Servers" },
-        "0ZQw/X" => if turkish { "@{name} kullanıcısına mesaj gönder" } else { "Message @{name}" },
-        "fjcCk5" => if turkish { "Mesaj gönderildi!" } else { "Message sent!" },
         "cWdGf9" => if turkish { "Checkpoint'i tekrar oynat" } else { "Replay Checkpoint" },
-        "ir6nEQ" => if turkish { "Checkpoint'in" } else { "Your Checkpoint" },
-        "RDE0Sc" => if turkish { "Paylaş" } else { "Share" },
-        "I3ltXO" => if turkish { "İlet" } else { "Forward" },
-        "i4jeWR" => if turkish { "Bitti" } else { "Done" },
-        "R3BPH+" => if turkish { "Kaydet" } else { "Save" },
-        "8XPMJj" => if turkish { "En İyi Sunucu" } else { "Top Server" },
-        "3sARW7" => if turkish { "Emojiyi Favorilere Ekle" } else { "Favorite Emoji" },
-        "RbT4Zq" => if turkish { "En Çok Oynanan Oyun" } else { "Most Played Game" },
-        "PoWNfe" => if turkish { "Yok" } else { "None" },
         "J0fVII" => if turkish { "Mesajlar" } else { "Messages" },
         "ef+B+T" => "Emoji",
         "qbCgI7" => if turkish { "Oyunlar" } else { "Games" },
         "gmMD2I" => if turkish { "Tamamla" } else { "Finalize" },
-        "y4M1na" => if turkish { "Özet" } else { "Summary" },
         "43M941" => if turkish { "En İyi Sunucu" } else { "Top Server" },
         "KlujoK" => if turkish { "En Çok Oynanan Oyun" } else { "Top Game" },
         "jEBIJ2" => if turkish { "En Popüler Emoji" } else { "Top Emoji" },
@@ -655,11 +637,6 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "sIDTV1" => if turkish { "En çok ziyaret ettiğin sunucuyu {numDays} gün ziyaret ettin. Discord genelindeki sunucu ziyaretçilerinin [[ilk %{percent}]] yüzdelik dilimindesin. Geldiğin için teşekkürler :')" } else { "You visited your top server {numDays} {days}. You’re in the [[top {percent}%]] of server visitors across Discord. Thanks for showing up :’)" },
         "hc0/yJ" => if turkish { "Benzersiz oynanan oyunların [[ilk %{percent}]] yüzdelik diliminde. Çökme sayısına göre değil, oturum sayısına göre sıralandı." } else { "That’s in the [[top {percent}%]] of unique games played. Ranked by number of sessions, not crashouts." },
         "o7vDrk" => if turkish { "Emoji kullananların [[ilk %{percent}]] yüzdelik dilimi arasındasın. İşte favorilerinden bazıları:" } else { "You’re in the [[top {percent}%]] of emoji droppers. Here were some of your faves:" },
-        "wWKySP" => if turkish { "Gönderilen mesajlar" } else { "Messages sent" },
-        "F0fkrh" => if turkish { "Sunucular" } else { "Servers" },
-        "OzY5Ns" => if turkish { "Ekip" } else { "Squad" },
-        "ZQakPR" => if turkish { "Senin Discord'un" } else { "Your Discord" },
-        "+uwOHt" => if turkish { "Kanka" } else { "Sidekick" },
         "/7XYsa" => if turkish { "Sesli konuşma dakikaları" } else { "Voice minutes" },
         "f5S+pt" => if turkish { "En İyi Sunucu Günleri" } else { "Top Server Days" },
         "xVSlv3" => if turkish { "Gönderilen Emoji" } else { "Emoji Sent" },
@@ -669,9 +646,6 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "mkwFiV" => if turkish { "Karakter oluşturuluyor" } else { "Generating character" },
         "d9mYtC" => if turkish { "Özellikler yükleniyor" } else { "Uploading attributes" },
         "Vfq58K" => if turkish { "{earnedCount}/{totalCount} kazanıldı" } else { "Earned: {earnedCount}/{totalCount}" },
-        "MugpMu" => if turkish { "{numSessions} oturum" } else { "{numSessions} sessions" },
-        "i5nVyC" => if turkish { "{count} saat" } else { "{count} hours" },
-        "Gobn4e" => if turkish { "{count} dakika" } else { "{count} minutes" },
         // `countHook` around the count, as `[[...]]`.
         "SMXZXX" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Temeller:" } else { "[[{earnedCount}/{totalCount}]] Bases Earned:" },
         "IgiEDV" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Kozmetik Varyantlar:" } else { "[[{earnedCount}/{totalCount}]] Colorways Earned:" },
@@ -681,15 +655,20 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "BaI4wD" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Ayakkabılar:" } else { "[[{earnedCount}/{totalCount}]] Shoes Earned:" },
         "QqeBEO" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Başlıklar:" } else { "[[{earnedCount}/{totalCount}]] Headwear Earned:" },
         "q8GA6h" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan İfadeler:" } else { "[[{earnedCount}/{totalCount}]] Expressions Earned:" },
-        _ => {
-            let existing = dc_intl::t(key);
-            if !existing.is_empty() && existing != key { existing } else { "" }
-        }
-    }
+        _ => return None,
+    })
+}
+
+pub(crate) fn cp_str(key: &str) -> &'static str {
+    left_out(key).unwrap_or_else(|| Some(dc_intl::t(key)).filter(|text| *text != key).unwrap_or(""))
 }
 
 pub(crate) fn cp_fmt(key: &str, vars: &[(&str, &str)]) -> String {
-    let mut out = cp_str(key).to_owned();
+    let Some(text) = left_out(key) else {
+        let values: Vec<_> = vars.iter().map(|(name, value)| (*name, dc_intl::Arg::from(*value))).collect();
+        return dc_intl::format(key, &values);
+    };
+    let mut out = text.to_owned();
     for (k, v) in vars {
         out = out.replace(&format!("{{{k}}}"), v);
     }

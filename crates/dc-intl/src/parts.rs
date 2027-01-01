@@ -24,15 +24,20 @@ pub enum Style {
 const LINK: char = '\u{1}';
 const BOLD: char = '\u{2}';
 
-/// The message's text with its `$link` and `$b` tags marked, when it is literals and such tags around literals.
+/// `$link`, or a hook: the element the caller draws there, a link nearly everywhere.
+fn is_link(name: &str) -> bool {
+    name == "$link" || !name.starts_with('$')
+}
+
+/// The message's text with its `$link` (or hook) and `$b` tags marked, when it is literals and such tags around literals.
 fn shape(nodes: &[Node]) -> Option<String> {
     let mut out = String::new();
     let mut tagged = false;
     for node in nodes {
         match node {
             Node::Text(text) => out.push_str(text),
-            Node::Tag { name, children, .. } if &**name == "$link" || &**name == "$b" => {
-                let mark = if &**name == "$link" { LINK } else { BOLD };
+            Node::Tag { name, children, .. } if &**name == "$b" || is_link(name) => {
+                let mark = if &**name == "$b" { BOLD } else { LINK };
                 out.push(mark);
                 out.push_str(&crate::ast::literal(children)?);
                 out.push(mark);
@@ -79,40 +84,89 @@ pub fn key_of(parts: &[(&str, Style)]) -> Option<&'static str> {
     let shapes = shapes();
     shapes
         .get(&whole)
-        .or_else(|| shapes.get(whole.trim_end()))
+        .or_else(|| shapes.get(whole.trim()))
         .map(|key| &**key)
+}
+
+/// What tells the links of a message apart in every language: the hook's name, or where `$link` leads.
+fn link_name(node: &Node) -> Option<String> {
+    match node {
+        Node::Tag { name, control, .. } if is_link(name) => Some(format!("{name}{control:?}")),
+        _ => None,
+    }
 }
 
 /// `parts` in the current locale (see the module's notes). In en-US they come back as they are.
 pub fn parts(parts: &[(&str, Style)]) -> Vec<(String, Style)> {
+    linked(parts)
+        .into_iter()
+        .map(|(text, style, _)| (text, style))
+        .collect()
+}
+
+/// [`parts`], each link with its place among the links of `parts` (0 for the rest): another language may name them in
+/// another order.
+pub fn linked(parts: &[(&str, Style)]) -> Vec<(String, Style, usize)> {
+    let mut links = 0;
+    let places: Vec<usize> = parts
+        .iter()
+        .map(|(_, style)| {
+            let place = links;
+            links += usize::from(*style == Style::Link);
+            if *style == Style::Link { place } else { 0 }
+        })
+        .collect();
     let unchanged = || {
         parts
             .iter()
-            .map(|(text, style)| ((*text).to_owned(), *style))
+            .zip(&places)
+            .map(|((text, style), place)| ((*text).to_owned(), *style, *place))
             .collect()
     };
     let (locale, catalog) = crate::current();
     if locale == DEFAULT_LOCALE {
         return unchanged();
     }
-    if parts.len() > 1
+    // A lone link with a literal message of its own takes that one, below.
+    let whole = match parts {
+        [(text, Style::Link)] => matches!(
+            crate::resolve(text.trim(), locale, catalog),
+            Resolved::Unknown
+        ),
+        _ => parts.len() > 1,
+    };
+    if whole
         && let Some(key) = key_of(parts)
-        && catalog.is_some_and(|catalog| catalog.get(key).is_some())
+        && let Some((_, message)) = crate::translated(locale, catalog, key)
+        && let Some(english) = crate::en_us().get(key)
     {
-        let mut out: Vec<(String, Style)> = crate::format_runs(key, &[])
-            .into_iter()
-            .map(|(text, tag)| {
+        let names: Vec<String> = english.nodes.iter().filter_map(link_name).collect();
+        let formatters = crate::locale_data::formatters(locale);
+        let mut out: Vec<(String, Style, usize)> = Vec::new();
+        for node in &message.nodes {
+            let place = link_name(node)
+                .and_then(|name| names.iter().position(|known| *known == name))
+                .unwrap_or_default();
+            for (text, tag) in crate::format::runs(std::slice::from_ref(node), &[], formatters) {
                 let style = match tag.as_deref() {
-                    Some("$link") => Style::Link,
                     Some("$b") => Style::Bold,
+                    Some(tag) if is_link(tag) => Style::Link,
                     _ => Style::Plain,
                 };
-                (text, style)
-            })
-            .collect();
-        // The en-US parts' trailing space (a gap before what the view draws next) is kept.
+                out.push((text, style, place));
+            }
+        }
+        // The en-US parts' leading space (room for an icon) and trailing space (a gap before what the view draws
+        // next) are kept.
+        let first = parts[0].0;
+        let leading = &first[..first.len() - first.trim_start().len()];
+        if let Some((text, ..)) = out.first_mut()
+            && !text.starts_with(leading)
+        {
+            text.insert_str(0, leading);
+        }
         let trailing = &parts[parts.len() - 1].0[parts[parts.len() - 1].0.trim_end().len()..];
-        if let Some((last, Style::Plain)) = out.last_mut()
+        if let Some((last, Style::Plain, _)) = out.last_mut()
             && !trailing.is_empty()
             && !last.ends_with(trailing)
         {
@@ -122,9 +176,10 @@ pub fn parts(parts: &[(&str, Style)]) -> Vec<(String, Style)> {
     }
     parts
         .iter()
-        .map(|(text, style)| {
+        .zip(&places)
+        .map(|((text, style), place)| {
             let core = text.trim();
-            let shown = match crate::resolve(core, catalog) {
+            let shown = match crate::resolve(core, locale, catalog) {
                 Resolved::One(found) | Resolved::Ambiguous(found) if !core.is_empty() => {
                     let lead = &text[..text.len() - text.trim_start().len()];
                     let tail = &text[text.trim_end().len()..];
@@ -132,7 +187,7 @@ pub fn parts(parts: &[(&str, Style)]) -> Vec<(String, Style)> {
                 }
                 _ => (*text).to_owned(),
             };
-            (shown, *style)
+            (shown, *style, *place)
         })
         .collect()
 }

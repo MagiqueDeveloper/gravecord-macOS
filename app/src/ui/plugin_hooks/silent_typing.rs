@@ -194,22 +194,22 @@ pub(super) fn button(settings: &Settings, channel: Id, guild: Option<Id>, implic
     let list = settings.effective_list();
     let disallowed = settings.disallowed(channel, guild);
     let location = if guild.is_some_and(|guild| list.contains(&guild.to_string())) {
-        "Guild"
+        dc_intl::tr("Guild")
     } else if list.contains(&channel.to_string()) {
-        "Channel"
+        dc_intl::tr("Channel")
     } else {
-        "Global"
+        dc_intl::tr("Global")
     };
     let tooltip = if !settings.enabled_globally {
-        "Typing Visible (Global)".to_owned()
+        dc_intl::tr("Typing Visible (Global)").to_owned()
     } else if implicit == 1 {
-        "Typing Always Visible In The Connected Voice Channel Chat".to_owned()
+        dc_intl::tr("Typing Always Visible In The Connected Voice Channel Chat").to_owned()
     } else if implicit == 2 {
-        "Typing Temporarily Visible In This Channel Due To A Recent Message".to_owned()
+        dc_intl::tr("Typing Temporarily Visible In This Channel Due To A Recent Message").to_owned()
     } else if disallowed {
-        format!("Typing Hidden ({location})")
+        dc_intl::msg!("plugin.silent-typing.typing-hidden", location = location)
     } else {
-        format!("Typing Visible ({location})")
+        dc_intl::msg!("plugin.silent-typing.typing-visible", location = location)
     };
     Button {
         hidden: disallowed && implicit == 0,
@@ -302,7 +302,7 @@ impl Root {
         if self.silent_typing_menu().is_none() {
             return items;
         }
-        let mut row = Row::new(Act::PluginSilentTyping, "Silent Typing");
+        let mut row = Row::new(Act::PluginSilentTyping, dc_intl::tr("Silent Typing"));
         row.caret = true;
         let at = items
             .iter()
@@ -321,7 +321,7 @@ impl Root {
             .iter()
             .zip(checks)
             .map(|((label, _), on)| SubRow {
-                label: (*label).to_owned(),
+                label: dc_intl::tr(label).to_owned(),
                 on,
                 checkbox: true,
                 ..SubRow::default()
@@ -379,9 +379,9 @@ impl Root {
         self.clyde_says(
             channel,
             if updated {
-                "Silent typing settings updated."
+                dc_intl::tr("Silent typing settings updated.")
             } else {
-                "No changes made to silent typing settings."
+                dc_intl::tr("No changes made to silent typing settings.")
             },
             "Clyde",
         );

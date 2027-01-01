@@ -98,7 +98,7 @@ fn command_entry(command: Value, application: Option<Value>) -> CommandEntry {
         .as_ref()
         .and_then(|a| a["name"].as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("App")
+        .unwrap_or(dc_intl::t("qwJHjo"))
         .to_owned();
     let app_icon = application
         .as_ref()
@@ -369,7 +369,7 @@ impl Root {
             let mut editor = Editor::new(style, cx);
             editor.set_keeps_text(true);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::t("m1UwbP").to_owned());
+            editor.set_placeholder_key("m1UwbP");
             editor
         });
         let sub = cx.subscribe(&input, |this, _, event: &EditorEvent, cx| {
@@ -614,7 +614,7 @@ impl Root {
             .line_height(px(14.))
             .font_weight(FontWeight(700.))
             .text_color(color("--text-muted"))
-            .child(label.to_uppercase())
+            .child(dc_intl::uppercase(label))
             .into_any_element()
     }
 

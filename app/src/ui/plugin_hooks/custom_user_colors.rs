@@ -17,7 +17,7 @@ use std::cell::RefCell;
 
 const ID: &str = "CustomUserColors";
 
-const SWATCHES: [&str; 12] = [
+pub(super) const SWATCHES: [&str; 12] = [
     "#1abc9c", "#2ecc71", "#3498db", "#9b59b6", "#e91e63", "#f1c40f", "#e67e22", "#e74c3c",
     "#95a5a6", "#607d8b", "#5865f2", "#ffffff",
 ];
@@ -32,6 +32,10 @@ struct ColorDialog {
 
 thread_local! {
     static DIALOG: RefCell<Option<ColorDialog>> = const { RefCell::new(None) };
+}
+
+pub(super) fn is_open() -> bool {
+    DIALOG.with_borrow(Option::is_some)
 }
 
 fn on_in(state: &State) -> bool {
@@ -236,28 +240,28 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "custom-user-colors-modal",
-                title: "Set Custom Color".into(),
+                title: dc_intl::tr("Set Custom Color").into(),
                 subtitle: Some(
                     div()
                         .text_color(color("--text-muted"))
-                        .child(format!("Pick a hex color for {title}"))
+                        .child(dc_intl::msg!("plugin.custom-user-colors.pick-a-hex-color-for", title = title))
                         .into_any_element(),
                 ),
                 body: Some(body.into_any_element()),
                 buttons: vec![
                     modal::button(
                         "custom-color-clear",
-                        "Reset Color",
+                        dc_intl::tr("Reset Color"),
                         Tone::CriticalSecondary,
                         move |this, _, cx| {
                             set_color_hex(target_id, None);
                             close();
-                            this.put_app_toast("Custom color cleared.".to_owned(), true, cx);
+                            this.put_app_toast(dc_intl::tr("Custom color cleared.").to_owned(), true, cx);
                         },
                     ),
                     modal::button(
                         "custom-color-cancel",
-                        "Cancel",
+                        dc_intl::tr("Cancel"),
                         Tone::Secondary,
                         |_, _, cx| {
                             close();
@@ -266,7 +270,7 @@ impl Root {
                     ),
                     modal::button(
                         "custom-color-save",
-                        "Save Color",
+                        dc_intl::tr("Save Color"),
                         if valid {
                             Tone::Primary
                         } else {
@@ -282,7 +286,7 @@ impl Root {
                                 && set_color_hex(target_id, Some(&raw)).is_some()
                             {
                                 close();
-                                this.put_app_toast("Saved custom color.".to_owned(), true, cx);
+                                this.put_app_toast(dc_intl::tr("Saved custom color.").to_owned(), true, cx);
                             }
                         },
                     ),
@@ -366,5 +370,11 @@ mod window_tests {
         crate::plugins::update(|state| state.set_enabled(ID, false));
         set_color_hex(PERSON, None);
         assert_eq!(custom, (false, false));
+        // The inbox names a message's author by the message's own server, whichever is open.
+        root.update(cx, |root, _| {
+            root.guild = None;
+            assert!(root.name_gradient_in(Some(100), PERSON, false).is_some());
+            assert!(root.name_gradient_in(None, PERSON, false).is_none());
+        });
     }
 }

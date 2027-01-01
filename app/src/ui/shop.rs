@@ -448,6 +448,7 @@ impl Root {
     pub(super) fn set_shop_open(&mut self, cx: &mut Context<Self>) {
         self.favorites_view = false;
         self.shop.open = true;
+        self.note_reading_place();
         self.guild = None;
         self.channel = None;
         self.nitro_open = false;
@@ -789,7 +790,7 @@ impl Root {
                 let msg = body["body"]["message"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Failed to claim item.")
+                    .unwrap_or(dc_intl::tr("Failed to claim item."))
                     .to_owned();
                 self.put_app_toast(msg, false, cx);
             }
@@ -1140,8 +1141,8 @@ impl Root {
             "funds" => Some("Not enough Orbs."),
             "bundle" => Some("You already own one or more items in this bundle."),
             "expired" => Some("Your checkout session expired. Reopen checkout to continue."),
-            "late" => Some(data::ENTITLEMENTS_LATE),
-            "generic" => Some(data::GENERIC_CLAIM_ERROR),
+            "late" => Some(dc_intl::tr(data::ENTITLEMENTS_LATE)),
+            "generic" => Some(dc_intl::tr(data::GENERIC_CLAIM_ERROR)),
             _ => None,
         };
         let stage = if state.starts_with("done") {
@@ -1239,7 +1240,7 @@ impl Root {
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::tr("Search the Shop").into());
+            editor.set_placeholder_message("Search the Shop");
             editor
         });
         let events = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
@@ -1925,9 +1926,12 @@ impl Root {
             upgraded && !crate::ui::motion::reduced() && !self.shop.suggestions.is_empty();
         if self.shop.search_placeholder_animated != Some(animated) {
             self.shop.search_placeholder_animated = Some(animated);
-            let placeholder = if animated { "" } else { dc_intl::t("arz34K") };
             editor.update(cx, |editor, _| {
-                editor.set_placeholder(placeholder.to_owned())
+                if animated {
+                    editor.set_placeholder(String::new());
+                } else {
+                    editor.set_placeholder_key("arz34K");
+                }
             });
         }
         if focused != self.shop.search_was_focused {
@@ -2558,16 +2562,16 @@ impl Root {
                 179.,
                 // "Offer Eligible" leads while the account holds an earned targeted offer (module 513513 `ei`).
                 deals::offer_eligible(&self.shop.promotions)
-                    .then_some(OFFER_ELIGIBLE)
+                    .then(|| dc_intl::tr(OFFER_ELIGIBLE))
                     .into_iter()
                     .chain([
-                        "Avatar Decorations",
-                        "Nameplates",
-                        "Profile Effects",
-                        "Profile Frames",
-                        "Bundles",
-                        "Collabs",
-                        "Shop All",
+                        dc_intl::tr("Avatar Decorations"),
+                        dc_intl::tr("Nameplates"),
+                        dc_intl::tr("Profile Effects"),
+                        dc_intl::tr("Profile Frames"),
+                        dc_intl::tr("Bundles"),
+                        dc_intl::tr("Collabs"),
+                        dc_intl::t("xFcotU"),
                     ])
                     .map(|label| (label.to_owned(), None, false, Some(Tab::Browse), None, None))
                     .collect(),
@@ -2615,7 +2619,7 @@ impl Root {
             .into_iter()
             .map(|(label, icon_url, beta, tab, game, collection)| {
                 let art = icon_url.and_then(|url| self.shop_img_box(&url, 32., 32.));
-                let offer = menu == Menu::Browse && label == OFFER_ELIGIBLE;
+                let offer = menu == Menu::Browse && label == dc_intl::tr(OFFER_ELIGIBLE);
                 let shown = if game.is_some() || collection.is_some() {
                     label.clone()
                 } else {
@@ -2733,21 +2737,23 @@ impl Root {
     ) {
         self.shop.close_menu();
         if menu == Menu::Browse {
-            let kind = match label {
-                "Avatar Decorations" => Some("AVATAR_DECORATION"),
-                "Nameplates" => Some("NAMEPLATE"),
-                "Profile Effects" => Some("PROFILE_EFFECT"),
-                "Profile Frames" => Some("PROFILE_FRAME"),
-                "Bundles" => Some("BUNDLE"),
-                _ => None,
-            };
+            let kind = [
+                ("Avatar Decorations", "AVATAR_DECORATION"),
+                ("Nameplates", "NAMEPLATE"),
+                ("Profile Effects", "PROFILE_EFFECT"),
+                ("Profile Frames", "PROFILE_FRAME"),
+                ("Bundles", "BUNDLE"),
+            ]
+            .into_iter()
+            .find(|(name, _)| label == dc_intl::tr(name))
+            .map(|(_, kind)| kind);
             self.shop.filters = Filters::default();
             if let Some(kind) = kind {
                 self.shop.filters.item_types.push(kind.to_owned());
             }
-            self.shop.filters.collabs = label == "Collabs";
+            self.shop.filters.collabs = label == dc_intl::tr("Collabs");
             // `setOfferEligibleFilter`: the search sends `promotion_filter=true`.
-            self.shop.filters.offer_eligible = label == OFFER_ELIGIBLE;
+            self.shop.filters.offer_eligible = label == dc_intl::tr(OFFER_ELIGIBLE);
             self.shop.resort();
         }
         if let Some(tab) = tab {
@@ -2793,7 +2799,7 @@ impl Root {
                         )
                         .child(
                             text(14., 18., 400., "--text-default").child(
-                                "Complete Quests to earn Orbs, then spend them in the Shop.",
+                                dc_intl::tr("Complete Quests to earn Orbs, then spend them in the Shop."),
                             ),
                         )
                         .child(
@@ -3041,7 +3047,7 @@ fn beta_badge() -> impl IntoElement {
         .bg(color("--background-mod-strong"))
         .flex()
         .items_center()
-        .child(text(10., 12., 700., "--text-default").child("BETA"))
+        .child(text(10., 12., 700., "--text-default").child(dc_intl::uppercase(dc_intl::t("oW0eUd"))))
 }
 
 #[cfg(test)]

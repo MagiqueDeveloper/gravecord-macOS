@@ -49,6 +49,8 @@ pub(super) const SOUNDBOARD_VOLUME: &str = "soundboard_volume_setting";
 pub(super) const SOUNDMOJI_VOLUME: &str = "soundmoji_volume_setting";
 const MIC_TEST: &str = "voice_microphone_test_setting";
 pub(super) const ADVANCED_ACCORDION: &str = "input_profile_voice_advanced_accordion";
+const STREAMING_ACCORDION: &str = "streaming_advanced_accordion";
+const NOTIFICATIONS_ACCORDION: &str = "notifications_advanced_accordion";
 
 /// Where the choices are kept in storage.json, beside the user panel's devices and volumes (`audio.input_device`...).
 const NOISE_STORED: &str = "audio.noise_suppression";
@@ -480,6 +482,19 @@ pub(super) fn collapsed_subtitle(titles: &[&str], limit: usize) -> String {
         .into_iter()
         .map(|(text, _)| text)
         .collect()
+}
+
+/// `formatter` of `j6` in module 565133: small letters, the first title's first letter a capital. A title that ends in
+/// a full stop, as one of the Turkish ones does, loses it before the comma.
+fn as_one_sentence(titles: &[&str]) -> Vec<String> {
+    let mut titles: Vec<String> = titles.iter().map(|title| dc_intl::lowercase(title.trim_end_matches('.'))).collect();
+    if let Some(first) = titles.first_mut()
+        && let Some(letter) = first.chars().next()
+    {
+        let rest = first.split_off(letter.len_utf8());
+        *first = dc_intl::uppercase(first) + &rest;
+    }
+    titles
 }
 
 /// The title a node shows (`useTitle`), for the accordion's collapsed subtitle.
@@ -1419,15 +1434,31 @@ impl Root {
         }
     }
 
-    /// The advanced accordion's collapsed subtitle, from the rows it shows now.
-    pub(super) fn voice_accordion_subtitle(&self, children: &'static [Node]) -> String {
+    /// An accordion's collapsed subtitle, from the rows it holds now (`useCollapsedSubtitle`, module 565133); none for
+    /// one whose subtitle is a text of its own.
+    pub(super) fn accordion_subtitle(
+        &self,
+        key: &str,
+        children: &'static [Node],
+    ) -> Option<String> {
+        let limit = match key {
+            ADVANCED_ACCORDION if self.voice_custom_profile() => 3,
+            super::render::VOICE_SOUNDS_LIST => 3,
+            ADVANCED_ACCORDION | STREAMING_ACCORDION | NOTIFICATIONS_ACCORDION => 2,
+            _ => return None,
+        };
         let titles: Vec<&str> = children
             .iter()
             .filter(|child| self.voice_row_shown(child.key()))
             .filter_map(node_title)
+            .map(dc_intl::tr)
             .collect();
-        let limit = if self.voice_custom_profile() { 3 } else { 2 };
-        collapsed_subtitle(&titles, limit)
+        if key != NOTIFICATIONS_ACCORDION {
+            return Some(collapsed_subtitle(&titles, limit));
+        }
+        let titles = as_one_sentence(&titles);
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        Some(collapsed_subtitle(&titles, limit))
     }
 
     /// A page choice changed (the generated switch, radio or select already wrote it into `setting_choices`): the
@@ -2074,29 +2105,31 @@ impl Root {
         self.ptt_held_changed();
     }
 
-    /// A source of push to talk changed (the window's keys, the hook or a keybind): the sound of the state all of
-    /// them make, inside a call.
+    /// A source of push to talk changed (the window's keys, the hook or a keybind). Its sound was played by
+    /// [`set_push_to_talk_held`].
     pub(in crate::ui) fn ptt_held_changed(&mut self) {
         if self.voice.recording {
             release_push_to_talk();
             self.ptt_down = false;
             return;
         }
-        let held = push_to_talk_held();
-        if std::mem::replace(&mut self.ptt_down, held) == held || self.call.is_none() {
-            return;
-        }
-        let push_to_talk = self.voice.stored.effective().push_to_talk;
-        if let Some(sound) =
-            crate::ui::voice_sounds::ptt_sound(held, push_to_talk, self.self_mute || self.self_deaf)
-        {
-            crate::sounds::play_event(sound);
-        }
+        self.ptt_down = push_to_talk_held();
+    }
+
+    /// Tells the threads that see the keys whether push to talk makes a sound now. In a call with push to talk the
+    /// speaker stays open for it, muted or not.
+    pub(in crate::ui) fn sync_ptt_sounds(&self) {
+        let talk = self.call.is_some()
+            && !self.voice.recording
+            && self.voice.stored.effective().push_to_talk;
+        crate::ui::voice_sounds::set_ptt_sounds(talk && !(self.self_mute || self.self_deaf));
+        crate::sounds::keep_speaker_ready(talk);
     }
 
     /// The system-wide hook runs only while connected to voice in push to talk mode with a keybind, and not while the
     /// keybind is being recorded. It never runs in harness runs (nothing there may read the real keyboard).
     pub(in crate::ui) fn sync_ptt_hook(&mut self) {
+        self.sync_ptt_sounds();
         let stored = &self.voice.stored;
         let wanted = !storage::is_capture_run()
             && !self.voice.recording
@@ -2251,7 +2284,7 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(label_text(label))
+                .child(label_text(dc_intl::tr(label)))
                 .child(
                     div()
                         .text_size(px(14.))
@@ -2268,7 +2301,7 @@ impl Root {
                 )
                 .into_any_element()
         } else if description.is_empty() {
-            label_text(label).into_any_element()
+            label_text(dc_intl::tr(label)).into_any_element()
         } else {
             super::render::label_block(label, false, description).into_any_element()
         };
@@ -2887,6 +2920,11 @@ impl Root {
         Vec::new()
     }
 
+    /// Whether there is a camera, for a view. Until the first list is made, the machine is taken to have one.
+    pub(in crate::ui) fn has_camera(&self, cx: &mut Context<Self>) -> bool {
+        !self.cameras(cx).is_empty() || self.voice.listing_cameras.get()
+    }
+
     /// `voice_microphone_input_select` / `voice_speakers_output_select` (625841 with 74848's options).
     fn device_select(&self, side: Side, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let devices = self.audio_devices(cx);
@@ -2900,7 +2938,7 @@ impl Root {
                 "voice_select_mic",
             ),
             Side::Output => (
-                dc_intl::tr("Speaker"),
+                dc_intl::t("xuYQ0n"),
                 &devices.outputs,
                 &devices.default_output,
                 prefs.output_device(),
@@ -3251,7 +3289,7 @@ impl Root {
                     self.text_with_link(
                         "mic-test-help",
                         &format!("{text} "),
-                        dc_intl::tr("Help!"),
+                        "Help!",
                         "",
                         cx,
                         |_, cx| cx.open_url(NO_INPUT_HELP),
@@ -3434,8 +3472,8 @@ impl Root {
                                 // `openUserSettings(SYSTEM_CUSTOM_KEYBINDS_CATEGORY)`.
                                 |this, cx| {
                                     this.open_settings_category(
-                                        dc_intl::tr("System"),
-                                        dc_intl::tr("Custom Keybinds"),
+                                        "System",
+                                        "Custom Keybinds",
                                         cx,
                                     )
                                 },
@@ -3551,9 +3589,16 @@ static TALK: TalkSources = TalkSources::new();
 /// The app-level push to talk switch (`PUSH_TO_TALK_STATE_CHANGE`): `source` holds it or lets go, and the engine is
 /// held while any source holds it. Returns whether push to talk is held now.
 pub(in crate::ui) fn set_push_to_talk_held(source: Talk, held: bool) -> bool {
-    TALK.set(source, held, |any| {
-        dc_voice::prefs().processing.set_push_to_talk_held(any);
-    })
+    let processing = &dc_voice::prefs().processing;
+    let mut moved = false;
+    let any = TALK.set(source, held, |any| {
+        moved = processing.push_to_talk_held() != any;
+        processing.set_push_to_talk_held(any);
+    });
+    if moved {
+        crate::ui::voice_sounds::ptt_moved(any);
+    }
+    any
 }
 
 /// Every source lets go of push to talk.
@@ -3663,10 +3708,16 @@ mod tests {
                 root.update(cx, |root, cx| {
                     assert_eq!(Some(root.audio_devices(cx)), kept);
                     assert!(!root.voice.listing.get());
-                    root.cameras(cx);
+                    let there = root.has_camera(cx);
+                    if root.voice.listing_cameras.get() {
+                        assert!(there && root.cameras(cx).is_empty());
+                    }
                 });
                 cx.run_until_parked();
                 assert!(dc_voice::cameras_listed());
+                root.update(cx, |root, cx| {
+                    assert_eq!(root.has_camera(cx), !root.cameras(cx).is_empty());
+                });
             })
             .unwrap()
             .join()
@@ -4037,6 +4088,41 @@ mod tests {
         assert_eq!(collapsed_subtitle(&["A", "B"], 3), "A and B");
         assert_eq!(collapsed_subtitle(&["A", "B", "C"], 3), "A, B, and C");
         assert_eq!(collapsed_subtitle(&["A"], 2), "A");
+    }
+
+    /// The subtitles the generated pages were captured with are the ones the rows give.
+    #[test]
+    fn the_other_accordions_name_their_rows() {
+        let titles = |key: &str, skip: usize| -> Vec<&'static str> {
+            fn find(nodes: &'static [Node], key: &str) -> Option<&'static [Node]> {
+                nodes.iter().find_map(|node| match node {
+                    Node::Accordion { key: known, children, .. } if *known == key => Some(*children),
+                    Node::Category { children, .. } => find(children, key),
+                    _ => None,
+                })
+            }
+            let nodes = [super::super::Page::VoiceVideo, super::super::Page::Notifications]
+                .into_iter()
+                .find_map(|page| find(super::super::pages::nodes(page), key))
+                .expect("a generated accordion");
+            nodes[skip..].iter().filter_map(node_title).collect()
+        };
+        assert_eq!(
+            collapsed_subtitle(&titles(STREAMING_ACCORDION, 0), 2),
+            "Stream Attenuation, Stream Attenuation Strength, and more"
+        );
+        let hidden = super::super::render::SOUNDS_SHOWN_NODES + 1;
+        assert_eq!(
+            collapsed_subtitle(&titles(super::super::render::VOICE_SOUNDS_LIST, hidden), 3),
+            "Camera On, Camera Off, Voice Disconnected, and more"
+        );
+        assert_eq!(as_one_sentence(&["Bir gecikme", "Komutlara izin ver."]), ["Bir gecikme", "komutlara izin ver"]);
+        let titles = as_one_sentence(&titles(NOTIFICATIONS_ACCORDION, 0));
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        assert_eq!(
+            collapsed_subtitle(&titles, 2),
+            "Mobile notification delay, allow playback and usage of /tts command, and more"
+        );
     }
 
     /// The meter is a whole number of 8px cells and uncovers the gradient in 8px steps.

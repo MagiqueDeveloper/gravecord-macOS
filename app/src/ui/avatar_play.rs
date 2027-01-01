@@ -123,11 +123,17 @@ impl super::Root {
 
     /// The animated file of a user's avatar in a server (their server avatar first), as a cache key and URL.
     fn live_avatar_source(&self, user: &User, side: u32) -> Option<(String, String)> {
-        // Not in the pinned client: UserPFP's moving avatar, or none over a custom one (`plugin_hooks/userpfp.rs`).
-        if let Some(custom) = super::plugin_hooks::userpfp_live_avatar(user) {
+        // Not in the pinned client: the moving avatar of EditUsers or UserPFP, or none over a custom one
+        // (`plugin_hooks/edit_users.rs`).
+        let guild = self
+            .guild
+            .filter(|guild| !self.server_avatar_hidden(user, *guild));
+        if !guild.is_some_and(|guild| self.server_avatar_kept(user, guild))
+            && let Some(custom) = super::plugin_hooks::edit_users::custom_live_avatar(user)
+        {
             return custom;
         }
-        let guild_hash = self.guild.and_then(|guild| {
+        let guild_hash = guild.and_then(|guild| {
             self.stores
                 .members
                 .get(guild, user.id)?

@@ -110,7 +110,7 @@ impl ServiceType {
             Self::Filebin => "filebin.net",
             Self::PixelVault => "PixelVault",
             Self::PixelDrain => "PixelDrain",
-            Self::ShareX => "ShareX Custom Uploader",
+            Self::ShareX => dc_intl::tr("ShareX Custom Uploader"),
             Self::WebDav => "WebDAV (Nextcloud/Owncloud)",
         }
     }
@@ -223,18 +223,18 @@ pub struct ShareXUploaderConfig {
 pub fn parse_sharex_config(config_text: &str) -> Result<ShareXUploaderConfig, String> {
     let trimmed = config_text.trim_start_matches('\u{FEFF}').trim();
     let parsed: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|_| "Invalid ShareX JSON".to_owned())?;
+        serde_json::from_str(trimmed).map_err(|_| dc_intl::tr("Invalid ShareX JSON").to_owned())?;
     if !parsed.is_object() {
-        return Err("ShareX config must be a JSON object".to_owned());
+        return Err(dc_intl::tr("ShareX config must be a JSON object").to_owned());
     }
     let config: ShareXUploaderConfig =
-        serde_json::from_value(parsed).map_err(|_| "Invalid ShareX JSON".to_owned())?;
+        serde_json::from_value(parsed).map_err(|_| dc_intl::tr("Invalid ShareX JSON").to_owned())?;
     if config
         .request_url
         .as_deref()
         .is_none_or(|s| s.trim().is_empty())
     {
-        return Err("ShareX RequestURL is required".to_owned());
+        return Err(dc_intl::tr("ShareX RequestURL is required").to_owned());
     }
     if let Some(dest) = config.destination_type.as_deref() {
         let types: Vec<&str> = dest
@@ -247,7 +247,7 @@ pub fn parse_sharex_config(config_text: &str) -> Result<ShareXUploaderConfig, St
             && !types.contains(&"ImageUploader")
         {
             return Err(
-                "ShareX DestinationType must include FileUploader or ImageUploader".to_owned(),
+                dc_intl::tr("ShareX DestinationType must include FileUploader or ImageUploader").to_owned(),
             );
         }
     }
@@ -666,9 +666,9 @@ pub fn sign_s3_put(
     date_stamp: &str,
 ) -> Result<S3SignedPut, String> {
     let endpoint = url::Url::parse(cfg.s3_endpoint.trim())
-        .map_err(|_| "S3 endpoint must be a valid HTTP(S) URL".to_owned())?;
+        .map_err(|_| dc_intl::tr("S3 endpoint must be a valid HTTP(S) URL").to_owned())?;
     if !matches!(endpoint.scheme(), "http" | "https") {
-        return Err("S3 endpoint must be a valid HTTP(S) URL".to_owned());
+        return Err(dc_intl::tr("S3 endpoint must be a valid HTTP(S) URL").to_owned());
     }
     let bucket = cfg.s3_bucket.trim();
     let region = if cfg.s3_region.trim().is_empty() {
@@ -680,7 +680,7 @@ pub fn sign_s3_put(
     let secret_key = cfg.secrets.get("s3SecretAccessKey").trim();
     if bucket.is_empty() || access_key.is_empty() || secret_key.is_empty() {
         return Err(
-            "S3 endpoint, bucket, region, access key ID, and secret key are required".to_owned(),
+            dc_intl::tr("S3 endpoint, bucket, region, access key ID, and secret key are required").to_owned(),
         );
     }
     let session_token = cfg.secrets.get("s3SessionToken").trim();
@@ -702,7 +702,7 @@ pub fn sign_s3_put(
 
     let base_host = endpoint
         .host_str()
-        .ok_or_else(|| "S3 endpoint missing host".to_owned())?;
+        .ok_or_else(|| dc_intl::tr("S3 endpoint missing host").to_owned())?;
     let host = match (cfg.s3_force_path_style, endpoint.port()) {
         (true, Some(p)) => format!("{base_host}:{p}"),
         (true, None) => base_host.to_owned(),

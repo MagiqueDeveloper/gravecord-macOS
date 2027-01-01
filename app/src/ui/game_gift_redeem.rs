@@ -104,7 +104,7 @@ impl Root {
             }
             self.refresh_gift_inventory();
             self.refresh_entitlements();
-            self.show_success_toast("Game gift redeemed!".to_owned(), cx);
+            self.show_success_toast(dc_intl::tr("Game gift redeemed!").to_owned(), cx);
             cx.notify();
             return true;
         }
@@ -142,7 +142,7 @@ impl Root {
         let err_msg = inner["message"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or("Failed to redeem gift.")
+            .unwrap_or(dc_intl::tr("Failed to redeem gift."))
             .to_owned();
         if let Some(m) = self.game_gift_redeem_modal.as_mut() {
             m.busy = false;
@@ -359,7 +359,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--control-primary-text-default"))
-                                    .child(if modal.busy { "Redeeming..." } else { cta_label }),
+                                    .child(if modal.busy { dc_intl::tr("Redeeming...") } else { cta_label }),
                             ),
                     )
                     .into_any_element()
@@ -596,6 +596,7 @@ impl Root {
                     .child(dialog),
             )
             .with_priority(4)
+            .stacked()
             .into_any_element(),
         )
     }

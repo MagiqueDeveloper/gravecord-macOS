@@ -362,13 +362,15 @@ mod tests {
     fn memory_divider_only_appears_with_a_reading(cx: &mut gpui::TestAppContext) {
         let (requests, _queue) = crate::net::request_channel();
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
-        let root = cx.update(|cx| cx.new(|cx| Root::new(requests, updates, cx)));
-        root.update(cx, |root, cx| {
-            // The ribbon and support rows share a single divider without a memory sample.
-            root.settings_extra.memory.bytes = None;
-            assert_eq!(root.gravecord_page(cx).len(), 3);
-            root.settings_extra.memory.bytes = Some(214 << 20);
-            assert_eq!(root.gravecord_page(cx).len(), 5);
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        cx.update(|window, cx| {
+            root.update(cx, |root, cx| {
+                // Ribbon, status ring setting and support rows have two dividers.
+                root.settings_extra.memory.bytes = None;
+                assert_eq!(root.gravecord_page(696., window, cx).len(), 5);
+                root.settings_extra.memory.bytes = Some(214 << 20);
+                assert_eq!(root.gravecord_page(696., window, cx).len(), 7);
+            });
         });
     }
 

@@ -77,9 +77,9 @@ impl Root {
                 "ingtoninator-toggle",
                 Tip::text(
                     if active {
-                        "Disable Ingtoninator"
+                        dc_intl::tr("Disable Ingtoninator")
                     } else {
-                        "Enable Ingtoninator"
+                        dc_intl::tr("Enable Ingtoninator")
                     },
                     Side::Top,
                 ),

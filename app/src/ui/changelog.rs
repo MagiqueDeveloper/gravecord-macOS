@@ -550,7 +550,7 @@ impl Root {
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(accent)
-                                                    .child(SharedString::from(text.to_uppercase())),
+                                                    .child(SharedString::from(dc_intl::uppercase(&text))),
                                             )
                                             .child(
                                                 div()
@@ -688,6 +688,7 @@ impl Root {
                     .child(card),
             )
             .with_priority(6)
+            .stacked()
             .into_any_element(),
         )
     }

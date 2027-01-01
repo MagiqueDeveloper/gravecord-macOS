@@ -4,7 +4,7 @@
 
 use fixed_decimal::{Decimal, FloatPrecision, SignedRoundingMode, UnsignedRoundingMode};
 use icu_decimal::DecimalFormatter;
-use icu_decimal::options::DecimalFormatterOptions;
+use icu_decimal::options::{DecimalFormatterOptions, GroupingStrategy};
 use icu_locale_core::Locale;
 use icu_plurals::{PluralCategory, PluralRules};
 use std::collections::HashMap;
@@ -14,6 +14,14 @@ pub struct Formatters {
     cardinal: Option<PluralRules>,
     ordinal: Option<PluralRules>,
     decimal: Option<DecimalFormatter>,
+    /// Groups from five integer digits on, as compact notation does. Made on first use.
+    compact: OnceLock<Option<DecimalFormatter>>,
+    locale: Locale,
+}
+
+/// The exact shortest decimal of a number; `None` for one that is not finite.
+pub fn decimal_of(value: f64) -> Option<Decimal> {
+    Decimal::try_from_f64(value, FloatPrecision::RoundTrip).ok()
 }
 
 /// The ICU locale the official locale code formats with. `Intl` is given `[locale, "en-US"]` (IntlManager of
@@ -34,13 +42,36 @@ impl Formatters {
                 DecimalFormatterOptions::default(),
             )
             .ok(),
+            compact: OnceLock::new(),
+            locale,
+        }
+    }
+
+    /// The digits of a decimal with the language's grouping and symbols.
+    pub fn decimal_text(&self, decimal: &Decimal) -> String {
+        match &self.decimal {
+            Some(formatter) => formatter.format(decimal).to_string(),
+            None => decimal.to_string(),
+        }
+    }
+
+    /// [`Self::decimal_text`] for compact notation.
+    pub fn compact_text(&self, decimal: &Decimal) -> String {
+        let made = self.compact.get_or_init(|| {
+            let mut options = DecimalFormatterOptions::default();
+            options.grouping_strategy = Some(GroupingStrategy::Min2);
+            DecimalFormatter::try_new((&self.locale).into(), options).ok()
+        });
+        match made {
+            Some(formatter) => formatter.format(decimal).to_string(),
+            None => decimal.to_string(),
         }
     }
 
     /// `Intl.NumberFormat`'s default: at most three fraction digits (or `max_fraction`), rounded half away from
     /// zero, trailing zeros dropped, the locale's grouping and symbols.
     fn decimal(value: f64, max_fraction: i16) -> Option<Decimal> {
-        let mut decimal = Decimal::try_from_f64(value, FloatPrecision::RoundTrip).ok()?;
+        let mut decimal = decimal_of(value)?;
         decimal.round_with_mode(
             -max_fraction,
             SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
@@ -53,10 +84,7 @@ impl Formatters {
         let Some(decimal) = Self::decimal(value, max_fraction.unwrap_or(3)) else {
             return crate::format::js_number(value);
         };
-        match &self.decimal {
-            Some(formatter) => formatter.format(&decimal).to_string(),
-            None => decimal.to_string(),
-        }
+        self.decimal_text(&decimal)
     }
 
     /// `Intl.PluralRules.select`: the CLDR category name of a number.

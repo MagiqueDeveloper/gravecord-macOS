@@ -285,8 +285,8 @@ impl TimeError {
     /// `w/fgvh` and `Nt0tz7`.
     pub fn text(self) -> &'static str {
         match self {
-            Self::TooSoon => "Scheduled time is too soon",
-            Self::TooFar => "Scheduled time is too far away",
+            Self::TooSoon => dc_intl::t("w/fgvh"),
+            Self::TooFar => dc_intl::t("Nt0tz7"),
         }
     }
 }
@@ -317,17 +317,17 @@ pub fn quick_times(now: NaiveDateTime) -> [(&'static str, NaiveDateTime); 3] {
         + Duration::weeks(1);
     [
         if nine > soonest {
-            ("Today at 9:00am", nine)
+            (dc_intl::t("qINKo/"), nine)
         } else {
-            ("Tomorrow at 9:00am", nine + Duration::days(1))
+            (dc_intl::t("tjIn9i"), nine + Duration::days(1))
         },
         if one > soonest {
-            ("Today at 1:00pm", one)
+            (dc_intl::t("qT6LjY"), one)
         } else {
-            ("Tomorrow at 1:00pm", one + Duration::days(1))
+            (dc_intl::t("EMRZyS"), one + Duration::days(1))
         },
         (
-            "Monday at 9:00am",
+            dc_intl::t("+P5MmK"),
             monday.and_hms_opt(9, 0, 0).unwrap_or(now),
         ),
     ]
@@ -338,47 +338,19 @@ pub fn limit(has_tier_two: bool) -> (u32, bool) {
     if has_tier_two { (25, false) } else { (1, true) }
 }
 
-/// `Y8`: the state line of a listed message, and whether it is an error.
+/// `Y8` of module 566908: the state line of a listed message, and whether it is an error.
 pub fn state_message(state: u64) -> Option<(bool, &'static str)> {
     Some(match state {
-        STATE_SCHEDULED => (false, "Scheduled"),
-        STATE_ERROR_CHANNEL_NOT_FOUND => (true, "Message could not be sent"),
-        STATE_ERROR_USER_NOT_FOUND => (true, "Message could not be sent"),
+        STATE_SCHEDULED => (false, dc_intl::t("Fn6Odn")),
+        STATE_ERROR_CHANNEL_NOT_FOUND => (true, dc_intl::t("v5O2dK")),
+        STATE_ERROR_USER_NOT_FOUND => (true, dc_intl::t("j8uIfG")),
         STATE_ERROR_USER_CANNOT_USE_SCHEDULED_MESSAGES => {
-            (true, "Message could not be sent, permission was denied")
+            (true, dc_intl::t("w6zHX/"))
         }
-        STATE_ERROR_SEND_FAILED => (true, "Message could not be sent"),
-        STATE_ERROR_SCHEDULED_MESSAGES_DISABLED => (true, "Message could not be sent"),
+        STATE_ERROR_SEND_FAILED => (true, dc_intl::t("pflV7z")),
+        STATE_ERROR_SCHEDULED_MESSAGES_DISABLED => (true, dc_intl::t("j8uIfG")),
         _ => return None,
     })
-}
-
-/// The composer bar's line (`MQcRX/`): `Scheduling message for November 10 at 2:00 PM`.
-pub fn bar_label(when: NaiveDateTime) -> String {
-    format!(
-        "Scheduling message for {} at {}",
-        when.format("%B %-d"),
-        short_time(when)
-    )
-}
-
-/// The toast after a create (`CvHu/j`): `Message scheduled for November 10, 2026 at 2:00 PM`.
-pub fn scheduled_toast(when: NaiveDateTime) -> String {
-    format!(
-        "Message scheduled for {} at {}",
-        when.format("%B %-d, %Y"),
-        short_time(when)
-    )
-}
-
-/// `LT`: `2:00 PM`.
-fn short_time(when: NaiveDateTime) -> String {
-    let (pm, hour) = when.time().hour12();
-    format!(
-        "{hour}:{:02} {}",
-        when.minute(),
-        if pm { "PM" } else { "AM" }
-    )
 }
 
 /// What `pr` puts in the body of `POST /users/@me/scheduled-messages`.
@@ -542,22 +514,6 @@ mod tests {
         assert_eq!(
             quick_times(at(2026, 11, 15, 8, 0))[2].1,
             at(2026, 11, 16, 9, 0)
-        );
-    }
-
-    #[test]
-    fn labels_follow_the_official_strings() {
-        assert_eq!(
-            bar_label(at(2026, 11, 10, 14, 0)),
-            "Scheduling message for November 10 at 2:00 PM"
-        );
-        assert_eq!(
-            bar_label(at(2026, 12, 5, 0, 15)),
-            "Scheduling message for December 5 at 12:15 AM"
-        );
-        assert_eq!(
-            scheduled_toast(at(2026, 11, 10, 14, 0)),
-            "Message scheduled for November 10, 2026 at 2:00 PM"
         );
     }
 

@@ -897,7 +897,7 @@ impl Root {
             .text_size(px(14.))
             .line_height(px(18.))
             .text_color(color("--text-muted"))
-            .child("Please update Discord to view this message")
+            .child(dc_intl::tr("Please update Discord to view this message"))
             .into_any_element()
     }
 
@@ -1069,6 +1069,9 @@ impl Root {
                         this.open_lightbox(&clicked, &open_key, cx);
                         cx.stop_propagation();
                     }))
+            })
+            .when(interactive && !video, |this| {
+                self.middle_click_media(this, media.url.as_str(), cx)
             })
             .when_some(menu, |this, url| {
                 this.on_mouse_up(
@@ -1463,9 +1466,10 @@ impl Root {
             )
             .when(hidden, |this| this.invisible())
             .when(!hidden && !self.components.inert.get(), |this| {
-                this.on_click(
-                    self.on_row(cx, move |this, _, _, cx| this.follow_link(&url, &label, cx)),
-                )
+                self.middle_click_link(this, url.as_str(), label.as_str(), cx)
+                    .on_click(
+                        self.on_row(cx, move |this, _, _, cx| this.follow_link(&url, &label, cx)),
+                    )
             })
             .into_any_element()
     }
@@ -1736,7 +1740,7 @@ impl Root {
         let placeholder = select
             .placeholder
             .clone()
-            .unwrap_or_else(|| "Make a selection".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("Make a selection").to_owned());
         let value: AnyElement = if shown.is_empty() {
             div()
                 .overflow_hidden()
@@ -2071,7 +2075,7 @@ impl Root {
                                 .p(px(12.))
                                 .text_size(px(14.))
                                 .text_color(color("--text-muted"))
-                                .child("No results"),
+                                .child(dc_intl::tr("No results")),
                         )
                     })
                     .children(items),
@@ -2118,7 +2122,7 @@ impl Root {
         if wants_users {
             if let Some(guild) = guild {
                 for member in self.stores.members.of(guild.id) {
-                    out.push(self.user_entity(&member.user, member.nick.as_deref()));
+                    out.push(self.user_entity(&member.user, member.shown_nick()));
                 }
             }
             if out.is_empty() {
@@ -2191,7 +2195,7 @@ impl Root {
 /// "bytes", "KB", "MB", ..., a comma between thousands, "0 bytes" for nothing.
 pub(super) fn humanize_filesize(bytes: u64) -> String {
     if bytes == 0 {
-        return "0 bytes".to_owned();
+        return dc_intl::tr("0 bytes").to_owned();
     }
     let units = ["bytes", "KB", "MB", "GB", "TB", "PB"];
     let value = bytes as f64;

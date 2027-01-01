@@ -26,22 +26,6 @@ pub(crate) fn extras() -> bool {
     !crate::plugins::bypassed() && crate::plugins::on(ID)
 }
 
-/// `CLIPS_LENGTH_MINUTES`: "{count} Minutes".
-pub(in crate::ui) fn minutes_label(minutes: u64) -> &'static str {
-    match minutes {
-        3 => "3 Minutes",
-        4 => "4 Minutes",
-        5 => "5 Minutes",
-        6 => "6 Minutes",
-        7 => "7 Minutes",
-        10 => "10 Minutes",
-        15 => "15 Minutes",
-        20 => "20 Minutes",
-        25 => "25 Minutes",
-        _ => "30 Minutes",
-    }
-}
-
 /// `SCREENSHARE_RESOLUTION_ABBREVIATED`: "{resolution}p".
 pub(in crate::ui) fn height_label(height: u64) -> &'static str {
     match height {
@@ -165,7 +149,6 @@ mod tests {
 
     #[test]
     fn labels_follow_the_messages() {
-        assert_eq!(minutes_label(10), "10 Minutes");
         assert_eq!(height_label(2160), "2160p");
         assert_eq!(rate_label(144), "144FPS");
         let mut state = State::default();

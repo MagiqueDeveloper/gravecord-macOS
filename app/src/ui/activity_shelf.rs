@@ -153,7 +153,7 @@ fn flag_bits(application: &Value) -> u64 {
 pub(crate) fn activity_notification_label_text(label_type: u64) -> Option<String> {
     match label_type {
         1 => Some(dc_intl::t("PHioKd").to_owned()),
-        2 => Some(dc_intl::t("/qdhkk").to_uppercase()),
+        2 => Some(dc_intl::uppercase(dc_intl::t("/qdhkk"))),
         _ => None,
     }
 }
@@ -371,7 +371,7 @@ impl Root {
         let search = cx.new(|cx| {
             let mut editor = Editor::search(editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::tr("Search").to_owned());
+            editor.set_placeholder_message("Search");
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -440,6 +440,7 @@ impl Root {
                 );
             }
         }
+        self.name_activities();
         cx.notify();
     }
 
@@ -539,7 +540,7 @@ impl Root {
                                 .gap(px(4.))
                                 .when(card.promoted, |row| {
                                     row.child(pill(
-                                        "PROMOTED".into(),
+                                        dc_intl::uppercase(dc_intl::t("/eVltv")).into(),
                                         "--badge-expressive-background",
                                         "--badge-expressive-border",
                                         "--badge-expressive-text",
@@ -814,6 +815,7 @@ impl Root {
                     ),
             )
             .with_priority(1)
+            .stacked()
             .into_any_element(),
         )
     }
