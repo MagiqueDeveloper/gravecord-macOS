@@ -40,6 +40,9 @@ jobs:
       - name: Test macOS app behavior
         run: >-
           cargo test --locked -p gravecord --
+          a_closed_folder_is_a_grid_at_every_scale
+          a_call_menu_grows_for_a_long_label_and_keeps_its_checkbox_inside
+          ui::emoji_names::tests:: notifications::macos::tests::
           app_bundle_loads_its_own_resources
           updater:: ui::settings::tester:: ui::update_button:: ui::update_splash::
           deep_link::tests:: relaunch::tests:: gravecord_memory_refresh_stops_when_page_closes_or_hides

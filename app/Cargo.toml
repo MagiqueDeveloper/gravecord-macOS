@@ -132,4 +132,6 @@ gpui_platform = { path = "../vendor/zed/crates/gpui_platform", features = ["x11"
 embed-resource = "3"
 
 [dev-dependencies]
+# Window tests use TestAppContext even without the optional capture harness.
+gpui = { path = "../vendor/zed/crates/gpui", default-features = false, features = ["test-support"] }
 qrcode = { version = "0.14", default-features = false }
