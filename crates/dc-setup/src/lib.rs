@@ -215,7 +215,7 @@ fn close_running(exe: &Path, silent: bool) -> anyhow::Result<()> {
     if silent {
         anyhow::ensure!(
             winsys::close_or_end(exe, std::time::Duration::from_secs(8)),
-            "gravecord-macOS is still running; close it and run setup again."
+            "gravecord is still running; close it and run setup again."
         );
         Ok(())
     } else {

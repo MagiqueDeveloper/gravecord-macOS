@@ -667,7 +667,7 @@ fn run_install(
 pub fn close_running(exe: &Path, owner: Option<HWND>) -> anyhow::Result<()> {
     while !winsys::ask_to_close(exe, std::time::Duration::from_secs(8)) {
         if !dialog::ask_retry(owner) {
-            anyhow::bail!("gravecord-macOS is still running; close it and run setup again.");
+            anyhow::bail!("gravecord is still running; close it and run setup again.");
         }
     }
     Ok(())

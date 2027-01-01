@@ -32,7 +32,7 @@ jobs:
           git -C vendor/zed checkout --detach FETCH_HEAD
           git -C vendor/zed apply ../../patches/gpui.patch
       - name: Test macOS platform crates
-        run: cargo test --locked -p dc-auth -p dc-detect -p dc-hotkey -p dc-media -p dc-webhost -p dc-release -p xtask
+        run: cargo test --locked -p dc-auth -p dc-detect -p dc-hotkey -p dc-media -p dc-webhost -p dc-release -p dc-setup -p xtask
       - name: Test macOS updater recovery
         run: |
           xcrun swiftc xtask/macos/updater/Update.swift xtask/macos/updater/tests/main.swift -o "$RUNNER_TEMP/gravecord-updater-tests"

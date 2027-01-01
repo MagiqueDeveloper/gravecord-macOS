@@ -267,7 +267,7 @@ fn commit_with(
                 }
                 discard(staged);
                 return Err(anyhow::anyhow!(
-                    "Could not replace {}: {error}. Nothing was changed; close gravecord-macOS and run setup again.",
+                    "Could not replace {}: {error}. Nothing was changed; close gravecord and run setup again.",
                     item.target.display()
                 ));
             }
@@ -479,7 +479,7 @@ pub fn uninstall(dir: &Path, removal: &Removal) -> Result<()> {
 fn uninstall_as(dir: &Path, removal: &Removal, me: Option<&Path>) -> Result<()> {
     let Some(manifest) = read_manifest(dir) else {
         bail!(
-            "{} is not a gravecord-macOS install (no {MANIFEST}).",
+            "{} is not a gravecord install (no {MANIFEST}).",
             dir.display()
         );
     };
@@ -500,7 +500,7 @@ fn uninstall_as(dir: &Path, removal: &Removal, me: Option<&Path>) -> Result<()> 
     }
     if !leftover.is_empty() {
         bail!(
-            "Could not remove: {} (is gravecord-macOS still running?)",
+            "Could not remove: {} (is gravecord still running?)",
             leftover.join(", ")
         );
     }

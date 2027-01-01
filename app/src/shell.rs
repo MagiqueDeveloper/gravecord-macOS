@@ -902,6 +902,15 @@ mod tests {
     #[cfg(feature = "capture")]
     #[gpui::test]
     fn login_clears_the_previous_conversation_title(cx: &mut gpui::TestAppContext) {
+        // The login screen suspends theme overrides for the whole process.
+        let _themes = crate::themes::test_theme_lock();
+        struct RestoreOverrides;
+        impl Drop for RestoreOverrides {
+            fn drop(&mut self) {
+                crate::ui::leave_login_theme();
+            }
+        }
+        let _restore = RestoreOverrides;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
